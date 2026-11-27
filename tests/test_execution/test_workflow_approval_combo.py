@@ -650,32 +650,6 @@ async def test_production_snapshot_save_ownership(owner):
         assert await store.load(derived, derived, session) is None
 
 
-@pytest.mark.parametrize("ownership", ["different_agent", "missing_agent", "human"])
-async def test_resume_refuses_mismatched_snapshot_ownership(harness, ownership):
-    """An existing snapshot is never loaded through a different owner key."""
-    from dataclasses import replace
-
-    from hecate.execution.task_run_registry import TaskRunRegistry
-
-    parent_id, _, _, worker, _ = await _submit_workflow(harness)
-    child_id, child_ref = await _find_child(harness, parent_id, 0, worker=worker)
-    dispatcher = _dispatcher(harness)
-    payload = await asyncio.to_thread(harness["store"].get_task_input, child_ref)
-    context = dispatcher._context_of(child_ref, payload)
-    context = (
-        replace(context, agent_id=uuid.uuid4())
-        if ownership == "different_agent"
-        else (
-            replace(context, agent_id=None) if ownership == "missing_agent" else replace(context, user_id=uuid.uuid4())
-        )
-    )
-    detail = await _task_detail(harness, child_id)
-    async with harness["session_factory"]() as db:
-        run = await TaskRunRegistry(db).get_run(uuid.UUID(detail["runs"][-1]["run_id"]), WS)
-        assert await dispatcher._resume_engine_session(db, run, context, approval_wake=True) is None
-        assert dispatcher._last_resume_refusal
-
-
 @pytest.mark.parametrize("policy,expected", [("fail", "failed"), ("await", "reconciliation_required")])
 async def test_invalid_child_output_after_approval_never_advances(harness, policy, expected):
     """A resumed child may finish yet violate its declared output contract."""

@@ -55,7 +55,7 @@ from hecate.execution.delivery_acceptance_view import delivery_projection
 from hecate.execution.entry_events import RunEventMapper
 from hecate.execution.governance_events import PlatformEventService
 from hecate.execution.task_input import human_input_contract, input_wait_timeout, plain_human_input_wait
-from hecate.execution.task_run_registry import TaskRunRegistry, TaskRunRegistryError
+from hecate.execution.task_run_registry import EXECUTION_MECHANISM, TaskRunRegistry, TaskRunRegistryError
 from hecate.execution.timer_wait import (
     TIMER_WAIT_CONTRACT_KIND,
     timer_deadline_for,
@@ -688,26 +688,25 @@ class PlatformTaskDispatcher:
         elif latest is not None and (
             context.controller_loop
             or (context.workflow_plan is not None and context.workflow_plan.has_controller_steps)
+            or approval_wake
+            or (
+                hasattr(self._store, "list_run_actions")
+                and any(
+                    (action.get("intent") or {}).get("side_effect_class") != "readonly"
+                    for action in await asyncio.to_thread(self._store.list_run_actions, run_row_ref(latest))
+                )
+            )
         ):
-            # The controller's continuation position is the durable
-            # accepted-decision chain keyed by the task's stable run, not a
-            # Pregel engine session: re-dispatches (crash recovery, retry,
+            # M1-T2: the continuation position is the durable
+            # accepted-decision chain keyed by the task's stable run — never
+            # a Pregel engine session. Re-dispatches (crash recovery, retry,
             # approval/input wake) continue the SAME run and replay the
-            # chain from storage. Admission was re-validated above.
-            run = latest
-            engine_session = self._engine_session_of(latest)
-            resume_interrupted = True
-        elif approval_wake and latest is not None:
-            # An authorized approval wake continues the parked attempt
-            # NATIVELY (same run / engine session): the action ledger's
-            # recovery decisions are session-keyed, so a fresh session would
-            # lose the completed-action receipts and re-execute writes. The
-            # resumption gate still enforces digest/snapshot admission; the
-            # terminal-projection refusal is lifted for waiting_approval
-            # parks only (design D4).
-            resume_session = await self._resume_engine_session(db, latest, context, approval_wake=True)
-            if resume_session is None:
-                reason = self._last_resume_refusal or "approval wake could not resume the parked attempt"
+            # chain from storage: completed actions backfill from their
+            # ledger receipts and are never re-executed, undecided ones
+            # stop claim-free. The resumption gate refuses graph-era
+            # attempts and drifted definitions with auditable reasons.
+            if not await self._resume_run_chain(db, latest, context, approval_wake=approval_wake):
+                reason = self._last_resume_refusal or "attempt cannot continue its decision chain"
                 await asyncio.to_thread(
                     self._store.apply_task_state,
                     task_ref,
@@ -718,35 +717,9 @@ class PlatformTaskDispatcher:
                 )
                 return
             run = latest
-            engine_session = resume_session
+            engine_session = self._engine_session_of(latest)
             resume_interrupted = True
         else:
-            if latest is not None and hasattr(self._store, "list_run_actions"):
-                actions = await asyncio.to_thread(self._store.list_run_actions, run_row_ref(latest))
-                if any((action.get("intent") or {}).get("side_effect_class") != "readonly" for action in actions):
-                    # step6d: an interrupted attempt with protected actions
-                    # resumes NATIVELY on the same run/engine session when the
-                    # resumption gate passes (snapshot loadable + frozen
-                    # definition digest matches); the ledger arbitrates the
-                    # actions (decided backfill, undecided stop). Chat history
-                    # alone never qualifies. Anything the gate refuses keeps
-                    # the conservative reconciliation.
-                    resume_session = await self._resume_engine_session(db, latest, context)
-                    if resume_session is not None:
-                        run = latest
-                        engine_session = resume_session
-                        resume_interrupted = True
-                    else:
-                        reason = self._last_resume_refusal or "interrupted attempt contains protected actions"
-                        await asyncio.to_thread(
-                            self._store.apply_task_state,
-                            task_ref,
-                            TaskLifecycleState.RECONCILIATION_REQUIRED,
-                            expected_revision=record.revision + 1,
-                            extra_update={"reconciliation_reason": reason},
-                            **({"lease": lease} if lease is not None else {}),
-                        )
-                        return
             if lease is not None and hasattr(self._store, "engine"):
                 await db.run_sync(lambda session: self._store.leases.assert_valid(session, lease))
             if not resume_interrupted:
@@ -1306,82 +1279,85 @@ class PlatformTaskDispatcher:
 
     _last_resume_refusal: str | None = None
 
-    async def _resume_engine_session(
+    async def _resume_run_chain(
         self, db: AsyncSession, latest: RunModel, context: _DispatchContext, *, approval_wake: bool = False
-    ) -> uuid.UUID | None:
-        """step6d resumption gate for a protected-interrupted attempt.
+    ) -> bool:
+        """Resumption gate for chain-replay continuation (M1-T2).
 
-        Returns the engine session to resume natively, or ``None`` (with the
-        refusal reason recorded for the reconciliation trail) when any
-        precondition fails: no recorded definition digest, resolved
-        definition drift, a terminal projection on the run, or a missing
-        engine-session snapshot. Admission (principal/deployment/version)
-        has already been re-validated by the caller before this gate.
+        The continuation position is the run's accepted-decision chain:
+        completed actions backfill from their ledger receipts, undecided
+        ones stop claim-free. The gate keeps the mechanism-agnostic
+        admissions — frozen-definition drift and terminal projections —
+        and refuses graph-era attempts (runs without the chain-era marker
+        and without any committed decisions, whose only executable history
+        lives on the retired Pregel stack) with an auditable stable reason.
+        Their history stays readable and cancelable; they never re-execute.
 
         ``approval_wake`` lifts ONLY the terminal-projection refusal: a
         parked approval attempt finalizes its run with the waiting_approval
         stop category, and an authorized resume continues that same
-        attempt/session (session-keyed receipt recovery demands it). Every
-        other gate — digest match, snapshot loadable — still applies.
+        attempt and chain (the ledger's receipts demand it). Every other
+        gate still applies.
         """
 
         self._last_resume_refusal = None
         snapshot = latest.execution_snapshot or {}
+        chain_alive = await self._chain_has_decisions(latest)
+        if not chain_alive:
+            if snapshot.get("execution_mechanism") != EXECUTION_MECHANISM:
+                self._last_resume_refusal = (
+                    "re-dispatch blocked: attempt executed only on the retired graph stack (graph_run_retired)"
+                )
+                return False
+            if hasattr(self._store, "list_run_actions") and any(
+                (action.get("intent") or {}).get("side_effect_class") != "readonly"
+                for action in await asyncio.to_thread(self._store.list_run_actions, run_row_ref(latest))
+            ):
+                # Protected-action intents that no committed decision
+                # references cannot be arbitrated (nothing backfills or
+                # stops them): keep the conservative reconciliation instead
+                # of risking a second external write.
+                self._last_resume_refusal = (
+                    "re-dispatch blocked: protected actions have no committed decision chain (reconciliation_required)"
+                )
+                return False
         recorded = snapshot.get("definition_digest")
-        if not recorded:
-            self._last_resume_refusal = "resume refused: no recorded definition digest"
-            return None
+        if recorded:
+            # Entry-path attempts pin their resolved definition; drift stops
+            # the continuation instead of silently running a different one.
+            from hecate.core.composition.entry_assembly import load_agent_tools
+
+            config = snapshot.get("config_snapshot") or {}
+            tool_refs = config.get("tools") or []
+            effective_tools: list[dict[str, Any]] = []
+            if tool_refs:
+                try:
+                    effective_tools = await load_agent_tools(db, tool_refs, workspace_id=context.workspace_id)
+                except Exception as exc:  # noqa: BLE001 — drift/failure both refuse
+                    self._last_resume_refusal = f"resume refused: tool resolution failed: {exc}"
+                    return False
+            model_name = config.get("model_config", {}).get("model", "gpt-4o")
+            digest = _definition_digest(snapshot, effective_tools, model_name)
+            if digest != recorded:
+                self._last_resume_refusal = "resume refused: execution definition digest drifted"
+                return False
         if (latest.projection or {}).get("state") in _RUN_PROJECTION_TERMINAL and not (
             approval_wake and (latest.projection or {}).get("error_category") == "waiting_approval"
         ):
             self._last_resume_refusal = "resume refused: run already reached a terminal projection"
-            return None
+            return False
+        return True
 
-        from hecate.core.composition.entry_assembly import load_agent_tools
+    async def _chain_has_decisions(self, latest: RunModel) -> bool:
+        """Whether the run's accepted-decision chain carries committed turns."""
 
-        config = snapshot.get("config_snapshot") or {}
-        tool_refs = config.get("tools") or []
-        effective_tools: list[dict[str, Any]] = []
-        if tool_refs:
-            try:
-                effective_tools = await load_agent_tools(db, tool_refs, workspace_id=context.workspace_id)
-            except Exception as exc:  # noqa: BLE001 — drift/failure both refuse
-                self._last_resume_refusal = f"resume refused: tool resolution failed: {exc}"
-                return None
-        model_name = config.get("model_config", {}).get("model", "gpt-4o")
-        digest = _definition_digest(snapshot, effective_tools, model_name)
-        if digest != recorded:
-            self._last_resume_refusal = "resume refused: execution definition digest drifted"
-            return None
-
-        engine_session = self._engine_session_of(latest)
-        from hecate_runtime.execution_assembly import system_execution_tenant
-
-        from hecate.core.composition.entry_assembly import get_shared_session_state_store
-
-        # The tenant key mirrors the save side (execution_assembly): the
-        # verified user for human-initiated tasks, the agent-principal
-        # derived key for system-initiated ones (workflow children —
-        # step5e). Both derive from the same persisted task payload.
-        tenant = context.user_id or system_execution_tenant(context.agent_id)
-        if tenant is None:
-            self._last_resume_refusal = "resume refused: execution carries no user or agent attribution"
-            return None
-
+        count = getattr(self._store, "count_accepted_decisions", None)
+        if count is None:
+            return False
         try:
-            state_store = get_shared_session_state_store()
-            snapshot_state = await state_store.load(
-                org_id=tenant,
-                user_id=tenant,
-                session_id=engine_session,
-            )
-        except Exception as exc:  # noqa: BLE001 — unloadable is unresumable
-            self._last_resume_refusal = f"resume refused: engine session snapshot not loadable: {exc}"
-            return None
-        if snapshot_state is None:
-            self._last_resume_refusal = "resume refused: engine session snapshot missing"
-            return None
-        return engine_session
+            return await asyncio.to_thread(count, run_row_ref(latest)) > 0
+        except Exception:  # noqa: BLE001 — unavailable history cannot prove a chain exists
+            return False
 
     async def _new_attempt(
         self, db: AsyncSession, task: Any, latest: RunModel | None, context: _DispatchContext
@@ -1569,6 +1545,10 @@ class PlatformTaskDispatcher:
             await db.commit()
         outcome = await entry.execute(
             resume_interrupted=resume_interrupted,
+            # M1-T2: the task's run is the controller chain identity, so a
+            # resume or approval wake replays this run's committed decisions
+            # (and their ledger receipts) instead of restoring a checkpoint.
+            run_ref={"issuer_domain": run_ref.issuer_domain, "run_id": run_ref.id},
             agent_mode="chat",
             messages=[
                 *(

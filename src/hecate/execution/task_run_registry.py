@@ -69,6 +69,12 @@ class BackendSessionConflictError(TaskRunRegistryError):
 
 _ENTRY_TERMINAL_STATES = {"succeeded", "failed", "cancelled"}
 
+# M1-T2: identity of the execution mechanism every new run is admitted for.
+# The accepted-decision chain is the only continuation for these runs; runs
+# whose snapshot lacks the marker predate it (graph-era) and refuse
+# re-dispatch with an auditable stable reason.
+EXECUTION_MECHANISM = "agent-controller/1"
+
 
 def _now() -> datetime:
     return datetime.now(UTC)
@@ -816,6 +822,11 @@ class TaskRunRegistry:
                 "capability_snapshot": deployment.capability_snapshot,
                 "hosted_config": deployment.hosted_config,
                 "access_level": deployment.access_level.value,
+                # M1-T2: the execution mechanism that may continue this run.
+                # Runs without the marker predate the accepted-decision chain
+                # (their only executable history lives on the retired graph
+                # stack) and refuse re-dispatch with an auditable reason.
+                "execution_mechanism": EXECUTION_MECHANISM,
             }
         )
 
