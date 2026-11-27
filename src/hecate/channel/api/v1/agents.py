@@ -23,6 +23,8 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
+from hecate_runtime.eventstore import EventStore
+from hecate_runtime.session_state import SessionStateStore
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -39,8 +41,6 @@ from hecate.core.deps_event_store import get_event_store
 from hecate.core.deps_state_store import get_session_state_store
 from hecate.core.deps_workspace import get_auth_context
 from hecate.models.agent import AgentModel
-from hecate.runtime.eventstore import EventStore
-from hecate.runtime.session_state import SessionStateStore
 
 router = APIRouter()
 

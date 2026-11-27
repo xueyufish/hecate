@@ -12,10 +12,9 @@ import uuid
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-
-from hecate.runtime.monotonic_denials import MonotonicDenialTracker
-from hecate.runtime.tool_access import RuleAction, ToolAccessPolicy, ToolRule
-from hecate.runtime.workers.tool_worker import ToolWorker
+from hecate_runtime.monotonic_denials import MonotonicDenialTracker
+from hecate_runtime.tool_access import RuleAction, ToolAccessPolicy, ToolRule
+from hecate_runtime.workers.tool_worker import ToolWorker
 
 
 class _StubPort:
@@ -97,7 +96,7 @@ async def test_denied_call_is_not_resurrected_by_later_allow_rule():
 @pytest.mark.asyncio
 async def test_denied_call_is_not_resurrected_by_callback_approval():
     """After a DENY, even an approving callback MUST NOT authorize the same call."""
-    from hecate.runtime.tool_access import ApprovalDecision, ApprovalScope
+    from hecate_runtime.tool_access import ApprovalDecision, ApprovalScope
 
     port = _StubPort()
     tracker = MonotonicDenialTracker()

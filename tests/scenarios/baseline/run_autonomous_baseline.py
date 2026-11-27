@@ -166,7 +166,7 @@ class _DenyFirstInner:
         self.decisions: list[dict[str, Any]] = []
 
     async def request_approval(self, tool_name: str, arguments: dict, risk_level: str, context: dict) -> Any:
-        from hecate.runtime.tool_access import ApprovalDecision, ApprovalScope
+        from hecate_runtime.tool_access import ApprovalDecision, ApprovalScope
 
         if tool_name == "create_test_ticket":
             self.write_asks += 1
@@ -421,7 +421,7 @@ async def run_case(path: str, case: str, model_name: str, completion: Any = None
     started = time.monotonic()
     try:
         if path == "direct":
-            from hecate.runtime.tool_access import RuleAction, ToolAccessPolicy, ToolRule
+            from hecate_runtime.tool_access import RuleAction, ToolAccessPolicy, ToolRule
 
             result = await _chat_with_tools(
                 MESSAGES,
@@ -442,7 +442,7 @@ async def run_case(path: str, case: str, model_name: str, completion: Any = None
             content = result.content or ""
         else:
             port = create_runtime_port(None, checked, tool_registry=registry, governance=governance)
-            from hecate.runtime.tool_access import RuleAction, ToolRule
+            from hecate_runtime.tool_access import RuleAction, ToolRule
 
             entry = EntryExecutionService(
                 port=port,

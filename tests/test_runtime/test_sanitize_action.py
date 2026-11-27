@@ -6,7 +6,7 @@ import uuid
 from collections.abc import AsyncGenerator
 from typing import Any
 
-from hecate.runtime.guardrail import (
+from hecate_runtime.guardrail import (
     GuardrailAction,
     GuardrailResult,
     NoOpPostLLMHook,
@@ -17,10 +17,10 @@ from hecate.runtime.guardrail import (
     PostToolHook,
     PreLLMHook,
 )
-from hecate.runtime.ports import RuntimePort
-from hecate.runtime.types import WorkerResult
-from hecate.runtime.workers.llm_worker import LLMWorker
-from hecate.runtime.workers.tool_worker import ToolWorker
+from hecate_runtime.ports import RuntimePort
+from hecate_runtime.types import WorkerResult
+from hecate_runtime.workers.llm_worker import LLMWorker
+from hecate_runtime.workers.tool_worker import ToolWorker
 
 # -- Helper hooks that return SANITIZE --
 

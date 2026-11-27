@@ -16,12 +16,11 @@ from __future__ import annotations
 import uuid
 
 import pytest
-
-from hecate.runtime.channel import ChannelManager
-from hecate.runtime.checkpoint import InMemoryCheckpointStore
-from hecate.runtime.eventstore import Event, EventType, InMemoryEventStore
-from hecate.runtime.pregel import PregelRuntime
-from hecate.runtime.types import (
+from hecate_runtime.channel import ChannelManager
+from hecate_runtime.checkpoint import InMemoryCheckpointStore
+from hecate_runtime.eventstore import Event, EventType, InMemoryEventStore
+from hecate_runtime.pregel import PregelRuntime
+from hecate_runtime.types import (
     ChannelDef,
     ChannelType,
     Command,
@@ -31,7 +30,7 @@ from hecate.runtime.types import (
     NodeType,
     WorkerResult,
 )
-from hecate.runtime.worker import Worker
+from hecate_runtime.worker import Worker
 
 
 def _make_linear_graph() -> CompiledGraph:

@@ -13,10 +13,10 @@ import uuid
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from hecate_runtime.agent_tool import AgentDefinition
 
 from hecate.core.composition.agent_execution_port import AgentExecutionPort
 from hecate.models.agent import AgentModel
-from hecate.runtime.agent_tool import AgentDefinition
 
 
 def _make_agent(persona: str = "Production persona.") -> AgentModel:

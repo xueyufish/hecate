@@ -56,8 +56,11 @@ PACKAGES_ROOT = REPO_ROOT / "packages"
 
 # In-main-package domain directories that have been established.
 # Phase R-complete adds entries here as new domain directories land.
+# The runtime domain left the main package: ``hecate.runtime`` (the
+# compatibility shim) is removed and the engine lives in the workspace
+# wheel, so the runtime scan follows the code home.
 ESTABLISHED_DOMAINS: dict[str, Path] = {
-    "runtime": SRC_ROOT / "runtime",
+    "runtime": PACKAGES_ROOT / "hecate-runtime" / "src" / "hecate_runtime",
     "tools": SRC_ROOT / "tools",
     "enterprise": SRC_ROOT / "enterprise",
     "channel": SRC_ROOT / "channel",
@@ -154,7 +157,7 @@ class TestOtherDomainImportMatcher:
     def test_core_runtime_and_external_modules_pass(self) -> None:
         assert _is_other_domain_import("hecate.core.deps", "tools") is None
         # runtime is the engine layer — consumable by every domain.
-        assert _is_other_domain_import("hecate.runtime.eventstore", "studio") is None
+        assert _is_other_domain_import("hecate_runtime.eventstore", "studio") is None
         assert _is_other_domain_import("hecate.models.alert", "ops") is None
         assert _is_other_domain_import("fastapi", "ops") is None
 
@@ -174,7 +177,7 @@ class TestToolsDomainNeverImportsOtherDomains:
 
 
 class TestRuntimeDomainNeverImportsBlockedPrefixes:
-    """The runtime/ domain is the future ``hecate-runtime`` wheel.
+    """The runtime engine (the ``hecate-runtime`` wheel).
 
     The runtime sees only core, not other in-main-package domains or any
     workspace wheel. This is a stricter version of the runtime
@@ -525,7 +528,7 @@ class TestDeploymentRegistryTablesAreExecutionOwned:
 class TestSharedExecutionAssemblyBoundary:
     """The shared execution assembly (step5a) must stay platform-agnostic.
 
-    ``runtime/execution_assembly.py`` is the extraction target for the
+    ``hecate_runtime/execution_assembly.py`` is the assembly home in the
     standalone ``hecate-runtime`` wheel (plan step5b), so unlike the
     domain-level rules above — which only police module-level imports —
     this boundary scans EVERY import site in the file, including
@@ -534,7 +537,7 @@ class TestSharedExecutionAssemblyBoundary:
     resolution belongs to the platform adapter.
     """
 
-    ASSEMBLY_MODULE = SRC_ROOT / "runtime" / "execution_assembly.py"
+    ASSEMBLY_MODULE = PACKAGES_ROOT / "hecate-runtime" / "src" / "hecate_runtime" / "execution_assembly.py"
     FORBIDDEN_PREFIXES = ("hecate.studio", "hecate.models", "sqlalchemy")
 
     def _all_import_modules(self, path: Path) -> list[tuple[int, str]]:
@@ -571,3 +574,21 @@ class TestSharedExecutionAssemblyBoundary:
                 if "AsyncSession" in ann or ann.split("[")[0].split(".")[-1] == "Session":
                     offenders.append(f"{node.name}:{arg.arg}")
         assert not offenders, f"assembly callables must not take DB sessions: {offenders}"
+
+
+class TestLegacyRuntimeNamespaceRemoved:
+    """The ``hecate.runtime`` compatibility shim is gone (M1-T2).
+
+    Surviving consumers import ``hecate_runtime`` directly; the forwarding
+    namespace must stay absent from both the source tree and the
+    importable package surface. The deletion round for the graph modules
+    extends this class with the graph-module and Graph-DSL absence checks.
+    """
+
+    def test_shim_directory_is_gone(self) -> None:
+        assert not (SRC_ROOT / "runtime").exists(), "src/hecate/runtime/ must be removed with the shim migration"
+
+    def test_namespace_is_not_importable(self) -> None:
+        import importlib.util
+
+        assert importlib.util.find_spec("hecate.runtime") is None, "hecate.runtime must not resolve after shim removal"

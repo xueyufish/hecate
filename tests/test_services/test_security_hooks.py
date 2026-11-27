@@ -6,13 +6,13 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+from hecate_runtime.guardrail import GuardrailAction
+from hecate_runtime.security.hooks.input_security import InputSecurityHook
+from hecate_runtime.security.hooks.output_security import OutputSecurityHook
+from hecate_runtime.security.hooks.stream_deanonymizer import StreamDeanonymizer
+from hecate_runtime.security.hooks.tool_result_security import ToolResultSecurityHook
 
 from hecate.ops.dlp.result import DLPAction, DLPFinding, DLPResult
-from hecate.runtime.guardrail import GuardrailAction
-from hecate.runtime.security.hooks.input_security import InputSecurityHook
-from hecate.runtime.security.hooks.output_security import OutputSecurityHook
-from hecate.runtime.security.hooks.stream_deanonymizer import StreamDeanonymizer
-from hecate.runtime.security.hooks.tool_result_security import ToolResultSecurityHook
 
 # -- InputSecurityHook tests --
 

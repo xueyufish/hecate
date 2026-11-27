@@ -301,9 +301,10 @@ class TestWorkflowExecutor:
 
 async def test_real_scheduled_workflow_preserves_business_channels(db_session, default_workspace, monkeypatch):
     """The real graph branches on business input, with no service replacement."""
+    from hecate_runtime.eventstore import InMemoryEventStore
+    from hecate_runtime.session_state import InMemorySessionStateStore
+
     from hecate.models.workflow import WorkflowModel, WorkflowVersionModel
-    from hecate.runtime.eventstore import InMemoryEventStore
-    from hecate.runtime.session_state import InMemorySessionStateStore
 
     workflow = WorkflowModel(name="channel-driven", workspace_id=default_workspace.id, execution_mode="task")
     db_session.add(workflow)

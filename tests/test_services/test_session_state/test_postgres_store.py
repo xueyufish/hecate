@@ -12,9 +12,9 @@ import uuid
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from hecate_runtime.session_state import SessionState
 from sqlalchemy.dialects import postgresql
 
-from hecate.runtime.session_state import SessionState
 from hecate.studio.session_state.postgres_store import PostgresSessionStateStore
 
 

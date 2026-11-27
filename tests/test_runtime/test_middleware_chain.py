@@ -8,9 +8,8 @@ engine kernel contract is verifiable independently of how stages are sourced.
 from __future__ import annotations
 
 import pytest
-
-from hecate.runtime.guardrail import GuardrailAction
-from hecate.runtime.middleware import (
+from hecate_runtime.guardrail import GuardrailAction
+from hecate_runtime.middleware import (
     Chain,
     Phase,
     StageDecision,

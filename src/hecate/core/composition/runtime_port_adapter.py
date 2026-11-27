@@ -16,11 +16,11 @@ from hecate_ops.span_adapter import (
     create_otel_span,
     end_otel_span,
 )
+from hecate_runtime.ports import RuntimePort, SpanContext
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from hecate.core.composition.agent_execution_port import AgentExecutionPort
 from hecate.core.composition.governance import PlatformGovernance
-from hecate.runtime.ports import RuntimePort, SpanContext
 
 logger = logging.getLogger(__name__)
 
@@ -435,7 +435,7 @@ class _ProductionRuntimePort(RuntimePort):
         provider receives a conversation shape it accepts (system-message
         consolidation for Claude, orphan tool-message dropping for OpenAI).
         """
-        from hecate.runtime.context_shaping import shape_context
+        from hecate_runtime.context_shaping import shape_context
 
         shaped_messages, shaped_tools, strategy = shape_context(messages, tools, model)
         return {

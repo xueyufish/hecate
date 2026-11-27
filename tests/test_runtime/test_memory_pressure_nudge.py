@@ -13,9 +13,8 @@ from dataclasses import replace
 
 import pytest
 from hecate_runtime.config import kernel_config
-
-from hecate.runtime.context_policy import PROCESSOR_REGISTRY, validate_policy_spec
-from hecate.runtime.context_processors import (
+from hecate_runtime.context_policy import PROCESSOR_REGISTRY, validate_policy_spec
+from hecate_runtime.context_processors import (
     ChainContext,
     ContextProcessorChain,
     HeuristicTokenEstimator,

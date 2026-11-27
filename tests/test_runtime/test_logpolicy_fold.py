@@ -5,24 +5,23 @@ from __future__ import annotations
 import uuid
 
 import pytest
-
-from hecate.runtime.channel import ChannelManager
-from hecate.runtime.eventstore import (
+from hecate_runtime.channel import ChannelManager
+from hecate_runtime.eventstore import (
     CURRENT_LOG_SCHEMA_VERSION,
     Event,
     EventStore,
     EventType,
     InMemoryEventStore,
 )
-from hecate.runtime.replay.logfold import (
+from hecate_runtime.replay.logfold import (
     NonReplayablePrefixError,
     derive_messages,
     fold_session,
     fold_session_from_store,
 )
-from hecate.runtime.replay.loginvariants import InvariantViolation, list_registered, run_all
-from hecate.runtime.replay.logpolicy import should_log_channel
-from hecate.runtime.types import ChannelDef, ChannelType
+from hecate_runtime.replay.loginvariants import InvariantViolation, list_registered, run_all
+from hecate_runtime.replay.logpolicy import should_log_channel
+from hecate_runtime.types import ChannelDef, ChannelType
 
 # --- LogPolicy ---
 
@@ -62,7 +61,7 @@ def test_logpolicy_dispatch_explicitly_included():
 
 def test_fold_rebuilds_fanout_subchannels_from_step_end_payload():
     """1.3.21③ T2b: STEP_END ``fanout`` segment rebuilds branch sub-channels."""
-    from hecate.runtime.replay.logfold import _apply_fanout_segments
+    from hecate_runtime.replay.logfold import _apply_fanout_segments
 
     cm = _make_manager(("messages", ChannelType.TOPIC))
     cm.register("_fanout__planner__idx0", ChannelDef(type=ChannelType.LAST_VALUE))
@@ -86,8 +85,8 @@ def test_fold_rebuilds_fanout_subchannels_from_step_end_payload():
 
 def test_fold_step_end_with_fanout_segment_rehydrates_branches():
     """End-to-end fold over a real event stream with a STEP_END fanout payload."""
-    from hecate.runtime.channel import ChannelManager
-    from hecate.runtime.types import ChannelDef, ChannelType
+    from hecate_runtime.channel import ChannelManager
+    from hecate_runtime.types import ChannelDef, ChannelType
 
     sid = uuid.uuid4()
     cm = ChannelManager()

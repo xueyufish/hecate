@@ -12,11 +12,10 @@ import uuid
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-
-from hecate.runtime.guardrail import GuardrailAction, GuardrailResult, PreToolHook
-from hecate.runtime.middleware import Chain, Phase, StageDecision
-from hecate.runtime.middleware_factory import build_tool_chain
-from hecate.runtime.workers.tool_worker import ToolWorker
+from hecate_runtime.guardrail import GuardrailAction, GuardrailResult, PreToolHook
+from hecate_runtime.middleware import Chain, Phase, StageDecision
+from hecate_runtime.middleware_factory import build_tool_chain
+from hecate_runtime.workers.tool_worker import ToolWorker
 
 
 def _tool_call_payload(call_id: str, name: str, args: dict) -> dict:

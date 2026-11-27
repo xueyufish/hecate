@@ -13,8 +13,9 @@ import json
 import uuid
 from typing import Any
 
-from hecate.runtime.eventstore import InMemoryEventStore
-from hecate.runtime.workers.tool_worker import ToolWorker
+from hecate_runtime.eventstore import InMemoryEventStore
+from hecate_runtime.workers.tool_worker import ToolWorker
+
 from tests.scenarios.tools.stub_ticket import StubTicketService
 
 SCENARIO_TOOL = "create_test_ticket"

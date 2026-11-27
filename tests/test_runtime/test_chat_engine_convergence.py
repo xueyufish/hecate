@@ -13,10 +13,10 @@ import uuid
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from hecate_runtime.eventstore import EventType, InMemoryEventStore
+from hecate_runtime.tool_access import ToolAccessPolicy
+from hecate_runtime.workers.tool_worker import ToolWorker
 
-from hecate.runtime.eventstore import EventType, InMemoryEventStore
-from hecate.runtime.tool_access import ToolAccessPolicy
-from hecate.runtime.workers.tool_worker import ToolWorker
 from hecate.studio.workflows.execution_service import WorkflowExecutionService
 
 
@@ -162,7 +162,7 @@ async def test_engine_chat_graph_emits_paired_tool_events():
 async def test_first_tool_iteration_streams_nothing():
     """With tools configured and no tool results in the channel, the LLM's
     intermediate text must not stream — only the follow-up answer does."""
-    from hecate.runtime.workers.llm_worker import LLMWorker
+    from hecate_runtime.workers.llm_worker import LLMWorker
 
     turns = [
         {"content": "intermediate thinking", "tool_calls": [_assistant_tool_call("call-1", "web_search")]},

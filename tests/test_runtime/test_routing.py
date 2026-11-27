@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from hecate.runtime.routing import evaluate_routing
+from hecate_runtime.routing import evaluate_routing
 
 
 class MockEnginePort:

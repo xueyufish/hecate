@@ -6,7 +6,7 @@ import asyncio
 from types import SimpleNamespace
 from uuid import uuid4
 
-from hecate.runtime.agent_tool import AgentDefinition, AgentTool
+from hecate_runtime.agent_tool import AgentDefinition, AgentTool
 
 
 class TestAgentDefinition:

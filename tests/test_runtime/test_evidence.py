@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from hecate.runtime.evidence import EvidenceTracker
+from hecate_runtime.evidence import EvidenceTracker
 
 
 class TestEvidenceCapture:
@@ -97,9 +97,9 @@ class TestPregelEvidenceInjection:
     async def test_tracker_reaches_workers_via_context(self) -> None:
         import uuid as uuid_mod
 
-        from hecate.runtime.checkpoint import InMemoryCheckpointStore
-        from hecate.runtime.pregel import PregelRuntime
-        from hecate.runtime.types import (
+        from hecate_runtime.checkpoint import InMemoryCheckpointStore
+        from hecate_runtime.pregel import PregelRuntime
+        from hecate_runtime.types import (
             ChannelDef,
             ChannelType,
             CompiledGraph,
@@ -108,7 +108,7 @@ class TestPregelEvidenceInjection:
             NodeType,
             WorkerResult,
         )
-        from hecate.runtime.worker import Worker
+        from hecate_runtime.worker import Worker
 
         class CaptureWorker(Worker):
             def __init__(self) -> None:

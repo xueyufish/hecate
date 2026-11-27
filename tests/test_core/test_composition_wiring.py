@@ -93,7 +93,7 @@ class TestCompositionHasNoBusinessLogic:
     def test_no_top_level_domain_imports(self, wiring_imports: list[str]) -> None:
         """Composition should not import any domain package at module level."""
         forbidden_prefixes = (
-            "hecate.runtime",
+            "hecate_runtime",
             "hecate.tools",
             "hecate.enterprise",
             "hecate.channel",

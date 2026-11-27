@@ -16,6 +16,12 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from hecate_runtime.eventstore import (
+    CURRENT_LOG_SCHEMA_VERSION,
+    Event,
+    EventType,
+    InMemoryEventStore,
+)
 
 from hecate.core.auth_context import AuthContext
 from hecate.core.deps import get_db
@@ -23,12 +29,6 @@ from hecate.core.deps_event_store import get_event_store
 from hecate.core.deps_state_store import get_session_state_store
 from hecate.core.deps_workspace import get_auth_context
 from hecate.main import app
-from hecate.runtime.eventstore import (
-    CURRENT_LOG_SCHEMA_VERSION,
-    Event,
-    EventType,
-    InMemoryEventStore,
-)
 
 
 @pytest.fixture(autouse=True)

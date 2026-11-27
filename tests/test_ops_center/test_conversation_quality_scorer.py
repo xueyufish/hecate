@@ -56,10 +56,10 @@ async def _create_message(  # noqa: ARG001
     Uses the module-level ``_shared_event_store`` so the scorer under
     test reads from the same instance.
     """
+    from hecate_runtime.eventstore import Event, EventType
     from sqlalchemy import select
 
     from hecate.models.session import SessionModel
-    from hecate.runtime.eventstore import Event, EventType
 
     store = _shared_event_store()
     session_uuid = getattr(_create_message, "_session_ids", {}).get(str(conversation_id))

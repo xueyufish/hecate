@@ -11,14 +11,14 @@ from __future__ import annotations
 from unittest.mock import MagicMock
 
 import pytest
-
-from hecate.runtime.tool_access import (
+from hecate_runtime.tool_access import (
     ApprovalDecision,
     ApprovalScope,
     RuleAction,
     ToolAccessPolicy,
     ToolRule,
 )
+
 from hecate.studio.workflows.execution_service import WorkflowExecutionService
 
 

@@ -11,13 +11,14 @@ from __future__ import annotations
 
 import uuid
 
-from hecate.core.composition.guardrail_platform import assemble_guardrails
-from hecate.models.tool_policy import ToolPolicyModel, ToolPolicyRuleModel
-from hecate.runtime.security.guardrail_assembly import (
+from hecate_runtime.security.guardrail_assembly import (
     GuardrailBundle,
     NoAnswerApprovalCallback,
 )
-from hecate.runtime.tool_access import ApprovalDecision, RuleAction
+from hecate_runtime.tool_access import ApprovalDecision, RuleAction
+
+from hecate.core.composition.guardrail_platform import assemble_guardrails
+from hecate.models.tool_policy import ToolPolicyModel, ToolPolicyRuleModel
 
 
 async def _make_workspace_policy(db, workspace_id, action, pattern, *, arg_conditions=None, priority=0):
@@ -58,7 +59,7 @@ async def test_assemble_returns_bundle_with_policy_and_callback(db_session):
     assert isinstance(bundle.access_policy, object)  # ToolAccessPolicy concrete class
     # step7: the assembly wraps the fail-closed callback with the
     # authority-backed binding callback (which subclasses FailingClosed).
-    from hecate.runtime.security.approval import FailingClosedApprovalCallback
+    from hecate_runtime.security.approval import FailingClosedApprovalCallback
 
     assert isinstance(bundle.approval_callback, FailingClosedApprovalCallback)
     assert bundle.rules == []
@@ -181,7 +182,7 @@ async def test_assemble_builds_middleware_chains_for_each_phase(db_session):
     Phase values. Stages that are disabled in ``guardrail_config`` are
     filtered at assembly time (here the default config keeps every stage).
     """
-    from hecate.runtime.middleware import Phase
+    from hecate_runtime.middleware import Phase
 
     bundle = await assemble_guardrails(
         db_session,
@@ -205,7 +206,7 @@ async def test_assemble_builds_middleware_chains_for_each_phase(db_session):
 async def test_assemble_filters_disabled_stages_from_chain(db_session):
     """A disabled section (e.g. ``input_security.enabled=False``) collapses
     that pre-LLM chain to a NoOp wrapper — the stage is NOT added to the chain."""
-    from hecate.runtime.middleware import Phase
+    from hecate_runtime.middleware import Phase
 
     bundle = await assemble_guardrails(
         db_session,

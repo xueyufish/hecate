@@ -12,8 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-
-from hecate.runtime.citation_provenance import (
+from hecate_runtime.citation_provenance import (
     CITATION_INSTRUCTION,
     EXECUTION_CONTEXT_KEY,
     INSTRUCTION_TAG,
@@ -25,23 +24,23 @@ from hecate.runtime.citation_provenance import (
     rebuild_registry_from_events,
     uncited_ratio,
 )
-from hecate.runtime.context_processors import (
+from hecate_runtime.context_processors import (
     ChainContext,
     HeuristicTokenEstimator,
     ToolResultTruncationProcessor,
     unitize,
 )
-from hecate.runtime.eventstore import Event, EventType
-from hecate.runtime.provenance_policy import (
+from hecate_runtime.eventstore import Event, EventType
+from hecate_runtime.provenance_policy import (
     CitationPolicyError,
     resolve_citation_policy,
 )
-from hecate.runtime.workers.llm_worker import (
+from hecate_runtime.workers.llm_worker import (
     LLMWorker,
     _inject_citation_instruction,
     _reconcile_truncated_chunks,
 )
-from hecate.runtime.workers.tool_worker import ToolWorker
+from hecate_runtime.workers.tool_worker import ToolWorker
 
 
 class StubEventStore:

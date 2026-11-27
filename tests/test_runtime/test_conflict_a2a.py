@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from hecate.runtime.eventbus import CollaborationEventType
+from hecate_runtime.eventbus import CollaborationEventType
 
 
 def test_a2a_event_types_exist() -> None:

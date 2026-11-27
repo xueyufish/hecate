@@ -9,9 +9,9 @@ from __future__ import annotations
 import uuid
 
 import pytest
+from hecate_runtime.eventstore import Event, EventType, InMemoryEventStore
+from hecate_runtime.session_state import SessionState
 
-from hecate.runtime.eventstore import Event, EventType, InMemoryEventStore
-from hecate.runtime.session_state import SessionState
 from hecate.studio.workflows.execution_service import _sync_event_position
 
 

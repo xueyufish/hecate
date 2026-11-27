@@ -14,14 +14,13 @@ import uuid
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-
-from hecate.runtime.citation_provenance import CitationProvenanceManager, mark_tool_result
-from hecate.runtime.eventstore import Event
-from hecate.runtime.grounding_policy import (
+from hecate_runtime.citation_provenance import CitationProvenanceManager, mark_tool_result
+from hecate_runtime.eventstore import Event
+from hecate_runtime.grounding_policy import (
     GroundingPolicyError,
     resolve_grounding_policy,
 )
-from hecate.runtime.grounding_scoring import (
+from hecate_runtime.grounding_scoring import (
     EVENT_NAME_SCORE,
     ClaimEvidencePair,
     EscalatingScorer,
@@ -37,9 +36,9 @@ from hecate.runtime.grounding_scoring import (
     score_response,
     score_triggered,
 )
-from hecate.runtime.guardrail import GuardrailAction, GuardrailResult
-from hecate.runtime.middleware_factory import build_llm_chain
-from hecate.runtime.workers.llm_worker import LLMWorker
+from hecate_runtime.guardrail import GuardrailAction, GuardrailResult
+from hecate_runtime.middleware_factory import build_llm_chain
+from hecate_runtime.workers.llm_worker import LLMWorker
 
 JUDGE_PROMPT_TAG = "fact-checking judge"
 
@@ -249,7 +248,7 @@ class _FakeAsyncClient:
 
 @pytest.fixture()
 def fake_http_client(monkeypatch):
-    import hecate.runtime.grounding_scoring as gs
+    import hecate_runtime.grounding_scoring as gs
 
     _FakeAsyncClient.next_payload = None
     _FakeAsyncClient.fail = False
@@ -320,7 +319,7 @@ class TestEscalatingScorer:
     async def test_low_confidence_escalated(self) -> None:
         primary = _PrimaryScorer([0.2, 0.9])
         judge = LlmJudgeScorer(port=MagicMock(llm_invoke=_judge_reply(_JUDGE_JSON)), model="m")
-        from hecate.runtime.grounding_policy import EscalationConfig
+        from hecate_runtime.grounding_policy import EscalationConfig
 
         scorer = EscalatingScorer(primary, judge, EscalationConfig(enabled=True, confidence=0.5, max_pairs=8))
         results = await scorer.score(_pairs(2))
@@ -339,7 +338,7 @@ class TestEscalatingScorer:
                     for p in pairs
                 ]
 
-        from hecate.runtime.grounding_policy import EscalationConfig
+        from hecate_runtime.grounding_policy import EscalationConfig
 
         scorer = EscalatingScorer(primary, CountingJudge(), EscalationConfig(enabled=True, confidence=0.5, max_pairs=1))
         results = await scorer.score(_pairs(3))
@@ -356,7 +355,7 @@ class TestEscalatingScorer:
                 called += 1
                 return []
 
-        from hecate.runtime.grounding_policy import EscalationConfig
+        from hecate_runtime.grounding_policy import EscalationConfig
 
         scorer = EscalatingScorer(primary, NoJudge(), EscalationConfig(enabled=False))
         results = await scorer.score(_pairs(1))
@@ -432,7 +431,7 @@ class TestEvidenceAcquisition:
 
 class TestAggregationAndShadow:
     def _results(self):
-        from hecate.runtime.grounding_scoring import ScoringResult
+        from hecate_runtime.grounding_scoring import ScoringResult
 
         return [
             ScoringResult(claim="a", verdict="supported", confidence=0.9, evidence_kind="cited"),
@@ -448,15 +447,15 @@ class TestAggregationAndShadow:
         assert agg["unverifiable_ratio"] == round(1 / 3, 4)
 
     def test_would_block_any_contradicted(self) -> None:
-        from hecate.runtime.grounding_policy import ShadowThresholds
+        from hecate_runtime.grounding_policy import ShadowThresholds
 
         payload = build_scoring_payload(self._results(), ShadowThresholds())
         assert payload["would_block"]["triggered"] is True
         assert "any_claim_contradicted" in payload["would_block"]["reason"]
 
     def test_would_block_clean_response(self) -> None:
-        from hecate.runtime.grounding_policy import ShadowThresholds
-        from hecate.runtime.grounding_scoring import ScoringResult
+        from hecate_runtime.grounding_policy import ShadowThresholds
+        from hecate_runtime.grounding_scoring import ScoringResult
 
         results = [ScoringResult(claim="a", verdict="supported", confidence=0.95, evidence_kind="cited")]
         payload = build_scoring_payload(results, ShadowThresholds())

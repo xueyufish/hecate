@@ -99,7 +99,7 @@ async def validate_graph_intent_references(
     path; failures surface as :class:`GraphValidationError` so the API
     contract matches other graph validation errors.
     """
-    from hecate.runtime.types import NodeType
+    from hecate_runtime.types import NodeType
 
     for node_id, node in graph_config.nodes.items():
         if node.type == NodeType.CONTROLLER:

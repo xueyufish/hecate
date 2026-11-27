@@ -1,6 +1,6 @@
 """Runtime self-sufficiency guard.
 
-Verifies that ``hecate.runtime`` (the future ``hecate-runtime`` wheel) can be
+Verifies that ``hecate_runtime`` (the ``hecate-runtime`` wheel) can be
 imported and exercised without the in-main-package optional domains being
 importable. Runs in a subprocess with a sanitized ``sys.path`` and
 ``sys.modules`` so any sneaky lazy import would be caught.
@@ -43,10 +43,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 # domains / packages. Listed in roughly dependency order; conftest and
 # other side-effecting modules are intentionally excluded (they require
 # pytest fixtures).
-# Probe the kernel directly (the distribution root) AND the shim path the
-# platform still imports. Kernel entries are prefixed with hecate_runtime.;
-# shim entries keep hecate.runtime. and verify forwarding works under the
-# same blocked-prefix gate.
+# Probe the kernel directly (the distribution root). The ``hecate.runtime``
+# compatibility shim is removed (M1-T2); the old namespace is pinned absent
+# by ``tests/test_layering_domain.py::TestLegacyRuntimeNamespaceRemoved``.
 CORE_RUNTIME_MODULES: tuple[str, ...] = (
     "hecate_runtime.types",
     "hecate_runtime.ports",
@@ -60,43 +59,33 @@ CORE_RUNTIME_MODULES: tuple[str, ...] = (
     "hecate_runtime.memory",
     "hecate_runtime.config",
     "hecate_runtime.capabilities_status",
-    "hecate.runtime.types",
-    "hecate.runtime.ports",
-    "hecate.runtime.eventstore",
-    "hecate.runtime.context",
-    "hecate.runtime.dynamic_types",
-    "hecate.runtime.ports",
-    "hecate.runtime.eventstore",
-    "hecate.runtime.context",
-    "hecate.runtime.dynamic_types",
-    "hecate.runtime.channel",
-    "hecate.runtime.tool_access",
-    "hecate.runtime.tool_gate",
-    "hecate.runtime.tool_matcher",
-    "hecate.runtime.guardrail",
-    "hecate.runtime.middleware",
-    "hecate.runtime.retry",
-    "hecate.runtime.environment_volumes",
-    "hecate.runtime.handoff",
-    "hecate.runtime.worker",
-    "hecate.runtime.scheduler",
-    "hecate.runtime.eviction",
-    "hecate.runtime.optimization",
-    "hecate.runtime.monotonic_denials",
-    "hecate.runtime.routing",
-    "hecate.runtime.task_allocator",
-    "hecate.runtime.command",
-    "hecate.runtime.compiler",
-    "hecate.runtime.pregel",
-    "hecate.runtime.errors",
+    "hecate_runtime.dynamic_types",
+    "hecate_runtime.channel",
+    "hecate_runtime.tool_access",
+    "hecate_runtime.tool_gate",
+    "hecate_runtime.tool_matcher",
+    "hecate_runtime.guardrail",
+    "hecate_runtime.middleware",
+    "hecate_runtime.retry",
+    "hecate_runtime.environment_volumes",
+    "hecate_runtime.handoff",
+    "hecate_runtime.worker",
+    "hecate_runtime.scheduler",
+    "hecate_runtime.eviction",
+    "hecate_runtime.optimization",
+    "hecate_runtime.monotonic_denials",
+    "hecate_runtime.routing",
+    "hecate_runtime.task_allocator",
+    "hecate_runtime.command",
+    "hecate_runtime.errors",
     # Security assembly bridge files. These historically escaped the probe
     # (not on this allowlist) while carrying module-level sibling-domain
     # imports; they now lazy-import siblings — keep them on the list so a
     # regression resurfaces here, not only in the AST guard. (The
     # AgentExecutionPort adapter left runtime in
     # runtime-boundary-pluggability and no longer needs this exemption.)
-    "hecate.runtime.security.egress",
-    "hecate.runtime.security.hooks.output_security",
+    "hecate_runtime.security.egress",
+    "hecate_runtime.security.hooks.output_security",
 )
 
 # Optional in-main-package domains whose import is forbidden in the runtime
@@ -267,7 +256,7 @@ def test_runtime_has_no_undocumented_business_imports() -> None:
                     violations.append(f"{rel}:{node.lineno} imports {module}")
 
     assert violations == [], (
-        "Undocumented business imports in hecate.runtime — add the row to "
+        "Undocumented business imports in hecate_runtime — add the row to "
         "runtime/AGENTS.md (with an exit condition) and ALLOWED_LAZY_IMPORTS, "
         "or remove the import:\n" + "\n".join(violations)
     )

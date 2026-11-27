@@ -5,8 +5,9 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime, timedelta
 
+from hecate_runtime.eventstore import Event, EventType, InMemoryEventStore
+
 from hecate.ops.evaluation.tasks.trace_input import build_eval_input
-from hecate.runtime.eventstore import Event, EventType, InMemoryEventStore
 
 _SESSION = uuid.UUID("00000000-0000-0000-0000-000000000001")
 _BASE = datetime(2026, 9, 10, 12, 0, 0, tzinfo=UTC)

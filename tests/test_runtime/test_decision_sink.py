@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from hecate.runtime.decision_sink import (
+from hecate_runtime.decision_sink import (
     DecisionSink,
     NullDecisionSink,
     ToolDecisionEmitter,

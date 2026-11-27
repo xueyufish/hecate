@@ -20,13 +20,12 @@ from __future__ import annotations
 import uuid
 
 import pytest
-
-from hecate.runtime.channel import ChannelManager
-from hecate.runtime.checkpoint import InMemoryCheckpointStore
-from hecate.runtime.errors import MaxSuperstepsError
-from hecate.runtime.eviction import SizeBasedEviction
-from hecate.runtime.pregel import PregelRuntime
-from hecate.runtime.types import (
+from hecate_runtime.channel import ChannelManager
+from hecate_runtime.checkpoint import InMemoryCheckpointStore
+from hecate_runtime.errors import MaxSuperstepsError
+from hecate_runtime.eviction import SizeBasedEviction
+from hecate_runtime.pregel import PregelRuntime
+from hecate_runtime.types import (
     ChannelDef,
     ChannelType,
     Command,
@@ -36,7 +35,7 @@ from hecate.runtime.types import (
     NodeType,
     WorkerResult,
 )
-from hecate.runtime.worker import Worker
+from hecate_runtime.worker import Worker
 
 
 class SimpleWorker(Worker):
@@ -624,7 +623,7 @@ class TestEventStoreIntegration:
     @pytest.mark.asyncio
     async def test_pregel_records_lifecycle_events(self):
         """PregelRuntime records NODE_START, NODE_END, CHANNEL_WRITE, SUPERSTEP_END events."""
-        from hecate.runtime.eventstore import EventType, InMemoryEventStore
+        from hecate_runtime.eventstore import EventType, InMemoryEventStore
 
         graph = _make_linear_graph()
         worker = SimpleWorker()
@@ -647,7 +646,7 @@ class TestEventStoreIntegration:
     @pytest.mark.asyncio
     async def test_pregel_records_resume_event(self):
         """PregelRuntime records RESUME event when resuming from checkpoint."""
-        from hecate.runtime.eventstore import EventType, InMemoryEventStore
+        from hecate_runtime.eventstore import EventType, InMemoryEventStore
 
         graph = _make_linear_graph()
         worker = InterruptWorker(interrupt_at="B")
@@ -672,7 +671,7 @@ class TestEventStoreIntegration:
     @pytest.mark.asyncio
     async def test_pregel_records_interrupt_event(self):
         """PregelRuntime records INTERRUPT event when worker returns interrupt command."""
-        from hecate.runtime.eventstore import EventType, InMemoryEventStore
+        from hecate_runtime.eventstore import EventType, InMemoryEventStore
 
         graph = _make_linear_graph()
         worker = InterruptWorker(interrupt_at="B")
@@ -690,7 +689,7 @@ class TestEventStoreIntegration:
     @pytest.mark.asyncio
     async def test_pregel_records_error_event(self):
         """PregelRuntime records ERROR event when worker returns error."""
-        from hecate.runtime.eventstore import EventType, InMemoryEventStore
+        from hecate_runtime.eventstore import EventType, InMemoryEventStore
 
         class ErrorWorker(Worker):
             async def execute(self, node_id, node_config, channel_snapshot, execution_context=None) -> WorkerResult:
@@ -730,7 +729,7 @@ class TestEventStoreIntegration:
         APPROVAL_ASKED/APPROVAL_DECIDED events emitted later (1.3.4) and
         anchors turn-level replay analysis (ADR-030 seam registry).
         """
-        from hecate.runtime.eventstore import EventType, InMemoryEventStore
+        from hecate_runtime.eventstore import EventType, InMemoryEventStore
 
         graph = _make_linear_graph()
         worker = SimpleWorker()
@@ -756,7 +755,7 @@ class TestEventStoreIntegration:
         returning, so the audit pair stays closed even when the loop exits via
         ``break`` rather than while-condition exhaustion.
         """
-        from hecate.runtime.eventstore import EventType, InMemoryEventStore
+        from hecate_runtime.eventstore import EventType, InMemoryEventStore
 
         graph = _make_linear_graph()
         worker = InterruptWorker(interrupt_at="B")
@@ -781,7 +780,7 @@ class TestEventStoreIntegration:
         and continue. This pins the fail-stop contract for the 9.4
         MONOTONIC.DENIAL invariant and the corrected TOOL.PAIRING check.
         """
-        from hecate.runtime.eventstore import CURRENT_LOG_SCHEMA_VERSION, Event, EventType, InMemoryEventStore
+        from hecate_runtime.eventstore import CURRENT_LOG_SCHEMA_VERSION, Event, EventType, InMemoryEventStore
 
         # Plant a violating event stream: TOOL_CALL without matching TOOL_RESULT.
         session_id = uuid.uuid4()
@@ -809,8 +808,8 @@ class TestEventStoreIntegration:
         # Build a runtime whose channel manager matches the event stream so the
         # projection-equivalence path does not also raise; we isolate the
         # invariant violation.
-        from hecate.runtime.channel import ChannelDef, ChannelManager, ChannelType
-        from hecate.runtime.types import CompiledGraph, Edge, NodeConfig, NodeType
+        from hecate_runtime.channel import ChannelDef, ChannelManager, ChannelType
+        from hecate_runtime.types import CompiledGraph, Edge, NodeConfig, NodeType
 
         cm = ChannelManager()
         cm.register("messages", ChannelDef(type=ChannelType.TOPIC, default=[]))

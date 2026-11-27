@@ -10,7 +10,7 @@ updating tests.
 
 from __future__ import annotations
 
-from hecate.runtime.dynamic_types import BENEFIT_BASED_DELEGATION_RUBRIC
+from hecate_runtime.dynamic_types import BENEFIT_BASED_DELEGATION_RUBRIC
 
 EXPECTED_RUBRIC: str = """\
 Benefit-based delegation rubric:

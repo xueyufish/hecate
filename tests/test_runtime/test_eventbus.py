@@ -8,8 +8,7 @@ from datetime import datetime
 from uuid import UUID
 
 import pytest
-
-from hecate.runtime.eventbus import (
+from hecate_runtime.eventbus import (
     CollaborationEvent,
     CollaborationEventType,
     EventBus,
@@ -225,11 +224,11 @@ class TestPregelRuntimeEventBusIntegration:
     """Tests for PregelRuntime passing event_bus via execution_context."""
 
     async def test_event_bus_in_context(self) -> None:
-        from hecate.runtime.channel import ChannelDef, ChannelType
-        from hecate.runtime.checkpoint import InMemoryCheckpointStore
-        from hecate.runtime.pregel import PregelRuntime
-        from hecate.runtime.types import CompiledGraph, Edge, NodeConfig, NodeType
-        from hecate.runtime.worker import Worker, WorkerResult
+        from hecate_runtime.channel import ChannelDef, ChannelType
+        from hecate_runtime.checkpoint import InMemoryCheckpointStore
+        from hecate_runtime.pregel import PregelRuntime
+        from hecate_runtime.types import CompiledGraph, Edge, NodeConfig, NodeType
+        from hecate_runtime.worker import Worker, WorkerResult
 
         captured_ctx: dict = {}
 
@@ -275,11 +274,11 @@ class TestPregelRuntimeEventBusIntegration:
         assert captured_ctx["event_bus"] is bus
 
     async def test_no_event_bus_omitted_from_context(self) -> None:
-        from hecate.runtime.channel import ChannelDef, ChannelType
-        from hecate.runtime.checkpoint import InMemoryCheckpointStore
-        from hecate.runtime.pregel import PregelRuntime
-        from hecate.runtime.types import CompiledGraph, Edge, NodeConfig, NodeType
-        from hecate.runtime.worker import Worker, WorkerResult
+        from hecate_runtime.channel import ChannelDef, ChannelType
+        from hecate_runtime.checkpoint import InMemoryCheckpointStore
+        from hecate_runtime.pregel import PregelRuntime
+        from hecate_runtime.types import CompiledGraph, Edge, NodeConfig, NodeType
+        from hecate_runtime.worker import Worker, WorkerResult
 
         captured_ctx: dict = {}
 

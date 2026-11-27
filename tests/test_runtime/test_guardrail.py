@@ -12,8 +12,7 @@ Validates the composition-over-inheritance guardrail design:
 from __future__ import annotations
 
 import pytest
-
-from hecate.runtime.guardrail import (
+from hecate_runtime.guardrail import (
     GuardrailAction,
     GuardrailResult,
     NoOpPostLLMHook,

@@ -9,16 +9,16 @@ from __future__ import annotations
 import uuid
 
 import pytest
-
-from hecate.runtime.checkpoint import InMemoryCheckpointStore
-from hecate.runtime.compiler import GraphCompiler
-from hecate.runtime.pregel import PregelRuntime
-from hecate.runtime.types import (
+from hecate_runtime.checkpoint import InMemoryCheckpointStore
+from hecate_runtime.compiler import GraphCompiler
+from hecate_runtime.pregel import PregelRuntime
+from hecate_runtime.types import (
     NodeType,
     StreamMode,
     WorkerResult,
 )
-from hecate.runtime.worker import Worker
+from hecate_runtime.worker import Worker
+
 from hecate.studio.workflows.graph_dsl import parse_graph
 
 # --- DSL fixtures ---

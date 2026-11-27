@@ -6,8 +6,7 @@ import logging
 from typing import Any
 
 import pytest
-
-from hecate.runtime.channel import (
+from hecate_runtime.channel import (
     AccumulatorBehavior,
     ChannelBehavior,
     LastValueBehavior,
@@ -20,7 +19,7 @@ from hecate.runtime.channel import (
     register,
     register_reducer,
 )
-from hecate.runtime.types import ChannelDef, ChannelType
+from hecate_runtime.types import ChannelDef, ChannelType
 
 
 class TestLastValueBehavior:
@@ -136,7 +135,7 @@ class TestAccumulatorBehavior:
             defn = ChannelDef(type=ChannelType.ACCUMULATOR, reduce_fn="_test_merge_dicts")
             assert behavior.write({"a": 1}, {"b": 2}, defn) == {"a": 1, "b": 2}
         finally:
-            from hecate.runtime.channel import _REDUCERS
+            from hecate_runtime.channel import _REDUCERS
 
             _REDUCERS.pop("_test_merge_dicts", None)
 
@@ -165,14 +164,14 @@ class TestReducerRegistry:
         try:
             assert get_reducer("_test_reducer")("old", "new") == "new"
         finally:
-            from hecate.runtime.channel import _REDUCERS
+            from hecate_runtime.channel import _REDUCERS
 
             _REDUCERS.pop("_test_reducer", None)
 
     def test_compile_rejects_unknown_reducer(self) -> None:
-        from hecate.runtime.compiler import GraphCompiler
-        from hecate.runtime.errors import GraphValidationError
-        from hecate.runtime.types import (
+        from hecate_runtime.compiler import GraphCompiler
+        from hecate_runtime.errors import GraphValidationError
+        from hecate_runtime.types import (
             ChannelDef,
             ChannelType,
             Edge,
@@ -194,8 +193,8 @@ class TestReducerRegistry:
             GraphCompiler().compile(config)
 
     def test_compile_accepts_registered_custom_reducer(self) -> None:
-        from hecate.runtime.compiler import GraphCompiler
-        from hecate.runtime.types import (
+        from hecate_runtime.compiler import GraphCompiler
+        from hecate_runtime.types import (
             ChannelDef,
             ChannelType,
             CompiledGraph,
@@ -219,7 +218,7 @@ class TestReducerRegistry:
             compiled: CompiledGraph = GraphCompiler().compile(config)
             assert "score" in compiled.channels
         finally:
-            from hecate.runtime.channel import _REDUCERS
+            from hecate_runtime.channel import _REDUCERS
 
             _REDUCERS.pop("_test_compile_reducer", None)
 
@@ -296,7 +295,7 @@ class TestChannelTypeRegistry:
         assert "custom" in list_types()
         assert isinstance(get("custom"), CustomBehavior)
 
-        from hecate.runtime.channel import _REGISTRY
+        from hecate_runtime.channel import _REGISTRY
 
         del _REGISTRY["custom"]
 
@@ -305,8 +304,8 @@ class TestChannelAccess:
     """Tests for ChannelManager node_id-based channel access warnings."""
 
     def test_read_logs_warning_for_undeclared_access(self, caplog: Any) -> None:
-        from hecate.runtime.channel import ChannelManager
-        from hecate.runtime.types import ChannelAccess, ChannelDef, ChannelType
+        from hecate_runtime.channel import ChannelManager
+        from hecate_runtime.types import ChannelAccess, ChannelDef, ChannelType
 
         cm = ChannelManager(
             channel_access={
@@ -321,8 +320,8 @@ class TestChannelAccess:
         assert any("secret" in r.message and "readable" in r.message for r in caplog.records)
 
     def test_write_logs_warning_for_undeclared_access(self, caplog: Any) -> None:
-        from hecate.runtime.channel import ChannelManager
-        from hecate.runtime.types import ChannelAccess, ChannelDef, ChannelType
+        from hecate_runtime.channel import ChannelManager
+        from hecate_runtime.types import ChannelAccess, ChannelDef, ChannelType
 
         cm = ChannelManager(
             channel_access={
@@ -337,8 +336,8 @@ class TestChannelAccess:
         assert any("results" in r.message and "writable" in r.message for r in caplog.records)
 
     def test_read_no_warning_when_node_id_is_none(self, caplog: Any) -> None:
-        from hecate.runtime.channel import ChannelManager
-        from hecate.runtime.types import ChannelDef, ChannelType
+        from hecate_runtime.channel import ChannelManager
+        from hecate_runtime.types import ChannelDef, ChannelType
 
         cm = ChannelManager()
         cm.register("messages", ChannelDef(type=ChannelType.TOPIC))
@@ -349,8 +348,8 @@ class TestChannelAccess:
         assert not any("readable" in r.message for r in caplog.records)
 
     def test_read_no_warning_for_declared_access(self, caplog: Any) -> None:
-        from hecate.runtime.channel import ChannelManager
-        from hecate.runtime.types import ChannelAccess, ChannelDef, ChannelType
+        from hecate_runtime.channel import ChannelManager
+        from hecate_runtime.types import ChannelAccess, ChannelDef, ChannelType
 
         cm = ChannelManager(
             channel_access={

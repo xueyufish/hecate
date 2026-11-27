@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from hecate.runtime.tool_access import ToolAccessPolicy
+from hecate_runtime.tool_access import ToolAccessPolicy
+
 from hecate.tools.policy.policy_layers import (
     ModeLayer,
     PluginAvailabilityLayer,

@@ -11,7 +11,7 @@ from __future__ import annotations
 from typing import Any
 from unittest.mock import MagicMock
 
-from hecate.runtime.environment_volumes import (
+from hecate_runtime.environment_volumes import (
     _SANDBOX_MOUNT_POINT,
     resolve_environment_volumes,
 )

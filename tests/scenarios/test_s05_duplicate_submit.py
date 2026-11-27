@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import uuid
 
-from hecate.runtime.eventstore import InMemoryEventStore
+from hecate_runtime.eventstore import InMemoryEventStore
+
 from tests.scenarios.tools.receipt_harness import (
     ScenarioToolPort,
     execution_context,

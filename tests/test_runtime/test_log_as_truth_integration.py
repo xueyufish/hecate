@@ -5,24 +5,23 @@ from __future__ import annotations
 import uuid
 
 import pytest
-
-from hecate.runtime.checkpoint import InMemoryCheckpointStore
-from hecate.runtime.command import Command
-from hecate.runtime.compiler import GraphCompiler
-from hecate.runtime.context import InMemoryContextEngine
-from hecate.runtime.eventstore import (
+from hecate_runtime.checkpoint import InMemoryCheckpointStore
+from hecate_runtime.command import Command
+from hecate_runtime.compiler import GraphCompiler
+from hecate_runtime.context import InMemoryContextEngine
+from hecate_runtime.eventstore import (
     CURRENT_LOG_SCHEMA_VERSION,
     EventType,
     InMemoryEventStore,
 )
-from hecate.runtime.pregel import PregelRuntime
-from hecate.runtime.types import (
+from hecate_runtime.pregel import PregelRuntime
+from hecate_runtime.types import (
     Edge,
     GraphConfig,
     NodeConfig,
     NodeType,
 )
-from hecate.runtime.worker import Worker, WorkerResult
+from hecate_runtime.worker import Worker, WorkerResult
 
 
 class _EchoWorker(Worker):

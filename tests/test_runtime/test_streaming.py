@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from hecate.runtime.types import StreamMode, WorkerResult
-from hecate.runtime.worker import Worker
+from hecate_runtime.types import StreamMode, WorkerResult
+from hecate_runtime.worker import Worker
 
 
 class TokenWorker(Worker):

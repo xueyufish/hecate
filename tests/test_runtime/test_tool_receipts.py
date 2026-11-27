@@ -14,11 +14,8 @@ import uuid
 
 import pytest
 from hecate_runtime.errors import ExecutionStoppedError
-
-from hecate.execution.temporal.run_worker import main as run_worker_main
-from hecate.execution.temporal.worker_pool import TemporalWorkerPool
-from hecate.runtime.eventstore import EventType, InMemoryEventStore
-from hecate.runtime.tool_side_effects import (
+from hecate_runtime.eventstore import EventType, InMemoryEventStore
+from hecate_runtime.tool_side_effects import (
     RECEIPT_FAILED,
     RECEIPT_SUCCEEDED,
     RECEIPT_UNKNOWN,
@@ -26,7 +23,10 @@ from hecate.runtime.tool_side_effects import (
     classify,
     should_auto_retry,
 )
-from hecate.runtime.workers.tool_worker import ToolWorker, get_tool_receipt
+from hecate_runtime.workers.tool_worker import ToolWorker, get_tool_receipt
+
+from hecate.execution.temporal.run_worker import main as run_worker_main
+from hecate.execution.temporal.worker_pool import TemporalWorkerPool
 from hecate.tools.tool.builtin import BUILTIN_TOOL_DEFINITIONS
 
 
@@ -236,7 +236,7 @@ def test_builtin_tools_all_registered():
 
 
 def _mapped_names() -> dict[str, SideEffectClass | None]:
-    from hecate.runtime.tool_side_effects import _BUILTIN_CLASSIFICATIONS
+    from hecate_runtime.tool_side_effects import _BUILTIN_CLASSIFICATIONS
 
     deliberate_unknown: set[str] = set()
     return {

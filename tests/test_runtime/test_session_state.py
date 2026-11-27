@@ -14,15 +14,14 @@ import uuid
 from datetime import UTC, datetime
 
 import pytest
-from pydantic import ValidationError
-
-from hecate.runtime.session_state import (
+from hecate_runtime.session_state import (
     InMemorySessionStateStore,
     SessionNotFoundError,
     SessionState,
     SessionStateStore,
     SessionSummary,
 )
+from pydantic import ValidationError
 
 # ----------------------------------------------------------------------
 # 5.2 SessionState is frozen

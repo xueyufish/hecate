@@ -14,16 +14,16 @@ import uuid
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-
-from hecate.channel.api.v1.chat import _execute_tool_calls
-from hecate.runtime.tool_access import (
+from hecate_runtime.tool_access import (
     ApprovalDecision,
     ApprovalScope,
     RuleAction,
     ToolAccessPolicy,
     ToolRule,
 )
-from hecate.runtime.workers.tool_worker import ToolWorker
+from hecate_runtime.workers.tool_worker import ToolWorker
+
+from hecate.channel.api.v1.chat import _execute_tool_calls
 
 
 def _tc_payload(call_id: str, name: str, args: dict) -> dict:

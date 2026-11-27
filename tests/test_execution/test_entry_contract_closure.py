@@ -13,6 +13,8 @@ import uuid
 from typing import Any
 
 import pytest
+from hecate_runtime.errors import ExecutionStoppedError, MaxSuperstepsError
+from hecate_runtime.eventstore import InMemoryEventStore
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from hecate.contracts.execution.events import EventKind
@@ -22,8 +24,6 @@ from hecate.core.config import settings
 from hecate.execution.entry_events import RunEventMapper
 from hecate.execution.entry_service import CorrelationInput, EntryExecutionService
 from hecate.models.agent import AgentModel
-from hecate.runtime.errors import ExecutionStoppedError, MaxSuperstepsError
-from hecate.runtime.eventstore import InMemoryEventStore
 
 
 async def _agent_with_deployment(db_session: AsyncSession, workspace_id: uuid.UUID) -> AgentModel:

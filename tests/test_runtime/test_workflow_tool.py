@@ -6,8 +6,7 @@ import uuid
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-
-from hecate.runtime.workflow_tool import WorkflowTool
+from hecate_runtime.workflow_tool import WorkflowTool
 
 
 @pytest.fixture

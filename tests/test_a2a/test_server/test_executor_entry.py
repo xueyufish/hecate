@@ -150,7 +150,7 @@ def tool_executor(monkeypatch: pytest.MonkeyPatch) -> StubToolExecutor:
 @pytest.fixture
 def shared_event_store(monkeypatch: pytest.MonkeyPatch):
     """Pin the shared process-level event store the entry assembly resolves."""
-    from hecate.runtime.eventstore import InMemoryEventStore
+    from hecate_runtime.eventstore import InMemoryEventStore
 
     store = InMemoryEventStore()
     monkeypatch.setattr(entry_assembly, "_shared_event_store", store)

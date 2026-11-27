@@ -10,23 +10,22 @@ from __future__ import annotations
 import uuid
 
 import pytest
-
-from hecate.runtime.channel import ChannelManager
-from hecate.runtime.checkpoint import InMemoryCheckpointStore
-from hecate.runtime.command import Command
-from hecate.runtime.compiler import GraphCompiler
-from hecate.runtime.context import InMemoryContextEngine
-from hecate.runtime.eventstore import (
+from hecate_runtime.channel import ChannelManager
+from hecate_runtime.checkpoint import InMemoryCheckpointStore
+from hecate_runtime.command import Command
+from hecate_runtime.compiler import GraphCompiler
+from hecate_runtime.context import InMemoryContextEngine
+from hecate_runtime.eventstore import (
     CURRENT_LOG_SCHEMA_VERSION,
     Event,
     EventType,
     InMemoryEventStore,
 )
-from hecate.runtime.pregel import PregelRuntime
-from hecate.runtime.replay.continuation import derive_continuation, resolve_out_edges
-from hecate.runtime.replay.logfold import fold_session
-from hecate.runtime.replay.loginvariants import run_all
-from hecate.runtime.types import (
+from hecate_runtime.pregel import PregelRuntime
+from hecate_runtime.replay.continuation import derive_continuation, resolve_out_edges
+from hecate_runtime.replay.logfold import fold_session
+from hecate_runtime.replay.loginvariants import run_all
+from hecate_runtime.types import (
     ChannelDef,
     ChannelType,
     CompiledGraph,
@@ -34,7 +33,7 @@ from hecate.runtime.types import (
     NodeConfig,
     NodeType,
 )
-from hecate.runtime.worker import Worker, WorkerResult
+from hecate_runtime.worker import Worker, WorkerResult
 
 
 class _EchoWorker(Worker):
@@ -98,7 +97,7 @@ def _linear_graph(a_to_end: bool = False) -> CompiledGraph:
 
 
 def _graph_config(nodes: list[str], edges: list[tuple[str, str | dict]], state: dict | None = None) -> object:
-    from hecate.runtime.types import GraphConfig
+    from hecate_runtime.types import GraphConfig
 
     channels: dict = {"messages": ChannelDef(type=ChannelType.TOPIC, default=[])}
     channels.update(state or {})
@@ -279,7 +278,7 @@ def test_derive_dynamic_fanout_plan_adopted_when_planner_in_executed():
     """1.3.21③: STEP_END with planner in executed + dispatch plan wins over static edges."""
     # The graph needs a CONDITION node (planner) so the live-planner guard
     # passes. Build a minimal one inline.
-    from hecate.runtime.types import CompiledGraph, NodeConfig, NodeType
+    from hecate_runtime.types import CompiledGraph, NodeConfig, NodeType
 
     graph = CompiledGraph(
         nodes={
@@ -348,7 +347,7 @@ async def test_commit_points_exposes_fanout_metadata():
     sid = uuid.uuid4()
     store = InMemoryEventStore()
     # Emit a planner superstep with a fanout segment.
-    from hecate.runtime.eventstore import CURRENT_LOG_SCHEMA_VERSION
+    from hecate_runtime.eventstore import CURRENT_LOG_SCHEMA_VERSION
 
     await store.append(
         Event(

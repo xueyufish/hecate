@@ -14,9 +14,9 @@ from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from hecate_runtime.session_state import SessionState, SessionStateStore
 from pydantic import ValidationError
 
-from hecate.runtime.session_state import SessionState, SessionStateStore
 from hecate.studio.state.state import AgentState
 from hecate.studio.workflows.execution_service import WorkflowExecutionService
 

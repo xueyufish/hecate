@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import uuid
 
-from hecate.runtime.session_state import SessionState
+from hecate_runtime.session_state import SessionState
+
 from hecate.studio.session_state.redis_store import RedisSessionStateStore
 
 

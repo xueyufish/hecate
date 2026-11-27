@@ -16,17 +16,16 @@ import json
 import uuid
 
 import pytest
-from hecate_runtime.errors import ExecutionStoppedError
-
-from hecate.runtime.action_ledger import (
+from hecate_runtime.action_ledger import (
     ActionClaimVerdict,
     ActionLedgerHook,
     ToolExecutionResolution,
     ToolExecutionState,
     stable_execution_id,
 )
-from hecate.runtime.eventstore import EventType, InMemoryEventStore
-from hecate.runtime.workers.tool_worker import ToolWorker
+from hecate_runtime.errors import ExecutionStoppedError
+from hecate_runtime.eventstore import EventType, InMemoryEventStore
+from hecate_runtime.workers.tool_worker import ToolWorker
 
 
 class _StubPort:
@@ -342,7 +341,7 @@ async def test_no_hook_behavior_unchanged():
 
 
 def hook_digest_for(arguments: dict) -> str:
-    from hecate.runtime.action_ledger import tool_arguments_digest
+    from hecate_runtime.action_ledger import tool_arguments_digest
 
     return tool_arguments_digest(arguments)
 

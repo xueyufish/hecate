@@ -19,16 +19,12 @@ from collections.abc import AsyncGenerator
 from typing import Any
 
 from anyio import CancelScope
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
-
-from hecate.models.workflow import WorkflowModel, WorkflowVersionModel
-from hecate.runtime.checkpoint import InMemoryCheckpointStore
-from hecate.runtime.compiler import GraphCompiler
-from hecate.runtime.context import PriorityContextEngine
-from hecate.runtime.eventstore import CURRENT_LOG_SCHEMA_VERSION, Event, EventStore, EventType
-from hecate.runtime.evidence import EvidenceTracker
-from hecate.runtime.execution_assembly import (
+from hecate_runtime.checkpoint import InMemoryCheckpointStore
+from hecate_runtime.compiler import GraphCompiler
+from hecate_runtime.context import PriorityContextEngine
+from hecate_runtime.eventstore import CURRENT_LOG_SCHEMA_VERSION, Event, EventStore, EventType
+from hecate_runtime.evidence import EvidenceTracker
+from hecate_runtime.execution_assembly import (
     AssembledExecution,
     CompositeWorker,
     PortCompactionSummarizer,
@@ -36,15 +32,19 @@ from hecate.runtime.execution_assembly import (
     assemble_execution,
     create_composite_worker,
 )
-from hecate.runtime.guardrail import (
+from hecate_runtime.guardrail import (
     PostLLMHook,
     PostToolHook,
     PreLLMHook,
     PreToolHook,
 )
-from hecate.runtime.pregel import PregelRuntime
-from hecate.runtime.session_state import SessionState, SessionStateConflictError, SessionStateStore
-from hecate.runtime.types import StreamMode
+from hecate_runtime.pregel import PregelRuntime
+from hecate_runtime.session_state import SessionState, SessionStateConflictError, SessionStateStore
+from hecate_runtime.types import StreamMode
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from hecate.models.workflow import WorkflowModel, WorkflowVersionModel
 from hecate.studio.state.state import AgentState
 from hecate.studio.workflows.graph_dsl import parse_graph
 
@@ -58,7 +58,7 @@ _LOCK_RETRY_MIN_S = 0.02
 _LOCK_RETRY_MAX_S = 0.150
 
 # step5a: the composite worker and port summarizer moved to the shared
-# runtime assembly (hecate.runtime.execution_assembly); keep the legacy
+# runtime assembly (hecate_runtime.execution_assembly); keep the legacy
 # private name as a type alias so existing references keep working.
 type _CompositeWorker = CompositeWorker
 
@@ -147,7 +147,7 @@ class WorkflowExecutionService:
         if access_policy is not None:
             self._access_policy = access_policy
         elif self._tool_policy_rules:
-            from hecate.runtime.tool_access import ToolAccessPolicy
+            from hecate_runtime.tool_access import ToolAccessPolicy
 
             self._access_policy = ToolAccessPolicy()
         else:
@@ -160,7 +160,7 @@ class WorkflowExecutionService:
         # chains per canonical hash so session-scoped latches persist.
         # ADR-033: the durable compaction summarizer adapter and the
         # model-window lookup are composition concerns, forwarded to chains.
-        from hecate.runtime.context_policy import ContextChainFactory
+        from hecate_runtime.context_policy import ContextChainFactory
 
         self._context_chain_factory = ContextChainFactory(
             compaction_summarizer=PortCompactionSummarizer(self._port),
@@ -168,7 +168,7 @@ class WorkflowExecutionService:
         )
         # 1.3.5e citation provenance (Stage 1): per-session chunk registries,
         # mirrored into every execution context via PregelRuntime.
-        from hecate.runtime.citation_provenance import CitationProvenanceManager
+        from hecate_runtime.citation_provenance import CitationProvenanceManager
 
         self._citation_provenance = CitationProvenanceManager()
 
@@ -1048,7 +1048,7 @@ class WorkflowExecutionService:
 
         session = await self._resolve_session_row(session_id)
         compiled, _ = await self._build_continuation_graph(session, model=model, workflow_id=workflow_id)
-        from hecate.runtime.replay.logpolicy import should_log_channel
+        from hecate_runtime.replay.logpolicy import should_log_channel
 
         for name in values:
             if not should_log_channel(name) or name not in compiled.channels:
@@ -1105,7 +1105,7 @@ class WorkflowExecutionService:
             raise InvalidForkAnchorError(msg)
 
         compiled, execution_mode = await self._build_continuation_graph(session, model=model, workflow_id=workflow_id)
-        from hecate.runtime.replay.continuation import derive_continuation
+        from hecate_runtime.replay.continuation import derive_continuation
 
         # Snapshot + continuation derive against a pristine runtime (the
         # snapshot path folds into a fresh projection, never runtime state).
@@ -1306,7 +1306,7 @@ class WorkflowExecutionService:
         """Checkpoint cache for a fork run (mirrors execute()'s wiring)."""
         if self._checkpoint_store is None:
             return InMemoryCheckpointStore()
-        from hecate.runtime.session_state_materializer import SessionStateMaterializer
+        from hecate_runtime.session_state_materializer import SessionStateMaterializer
 
         tenant_uuid = uuid.UUID(str(user_id)) if user_id is not None else None
         captured_user_id = tenant_uuid
@@ -1347,8 +1347,8 @@ def _commit_versions(events: list[Any]) -> list[int]:
 
 def _fold_state(compiled: Any, events: list[Any]) -> dict[str, Any]:
     """Fold events into a fresh channel manager registered from the graph."""
-    from hecate.runtime.channel import ChannelManager
-    from hecate.runtime.replay.logfold import fold_session
+    from hecate_runtime.channel import ChannelManager
+    from hecate_runtime.replay.logfold import fold_session
 
     cm = ChannelManager()
     for name, defn in compiled.channels.items():

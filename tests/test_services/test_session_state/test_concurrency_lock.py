@@ -20,12 +20,12 @@ from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-
-from hecate.runtime.session_state import (
+from hecate_runtime.session_state import (
     InMemorySessionStateStore,
     SessionState,
     SessionStateConflictError,
 )
+
 from hecate.studio.session_state.postgres_store import PostgresSessionStateStore
 from hecate.studio.session_state.redis_store import RedisSessionStateStore
 

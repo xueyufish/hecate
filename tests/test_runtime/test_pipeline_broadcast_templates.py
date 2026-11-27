@@ -6,8 +6,8 @@ import json
 from pathlib import Path
 
 import pytest
+from hecate_runtime.types import ChannelType, GraphConfig, NodeType
 
-from hecate.runtime.types import ChannelType, GraphConfig, NodeType
 from hecate.studio.workflows.graph_dsl import parse_graph
 from hecate.studio.workflows.templates import build_broadcast_pipeline, build_sequential_pipeline
 

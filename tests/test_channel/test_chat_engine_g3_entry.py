@@ -173,8 +173,8 @@ def engine_path(monkeypatch: pytest.MonkeyPatch):
 @pytest.fixture(autouse=True)
 def wired_stores():
     """Pin the event/checkpoint store singletons the HTTP path resolves."""
-    from hecate.runtime.eventstore import InMemoryEventStore
-    from hecate.runtime.session_state import InMemorySessionStateStore
+    from hecate_runtime.eventstore import InMemoryEventStore
+    from hecate_runtime.session_state import InMemorySessionStateStore
 
     app.state.event_store = InMemoryEventStore()
     app.state.session_state_store = InMemorySessionStateStore()

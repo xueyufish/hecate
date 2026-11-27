@@ -11,9 +11,9 @@ reconciles by idempotent id.
 from __future__ import annotations
 
 import pytest
+from hecate_runtime.tool_side_effects import SideEffectClass
 
 from hecate.contracts.execution.tools import ToolDeclaration, ToolSideEffectClass
-from hecate.runtime.tool_side_effects import SideEffectClass
 from tests.test_execution.conftest import SAMPLES_DIR, load_sample, validate_against_schema
 
 TOOLS_DIR = SAMPLES_DIR / "tools"

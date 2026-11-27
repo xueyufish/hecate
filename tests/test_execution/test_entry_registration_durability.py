@@ -14,6 +14,7 @@ import uuid
 
 import pytest
 import sqlalchemy as sa
+from hecate_runtime.eventstore import InMemoryEventStore
 from sqlalchemy import event as sa_event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
@@ -23,7 +24,6 @@ from hecate.contracts.execution.references import task_ref as make_task_ref
 from hecate.execution.entry_events import RunEventMapper
 from hecate.execution.entry_service import CorrelationInput, EntryExecutionService
 from hecate.models.agent import AgentModel
-from hecate.runtime.eventstore import InMemoryEventStore
 from tests.conftest import Base
 
 

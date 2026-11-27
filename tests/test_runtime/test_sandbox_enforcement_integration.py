@@ -6,8 +6,8 @@ EXECUTE_SANDBOX decisions to DockerEnvironment when enforcement is enabled.
 
 from __future__ import annotations
 
-from hecate.runtime.tool_access import AccessDecision
-from hecate.runtime.workers.sandbox_router import SandboxEnforcementRouter
+from hecate_runtime.tool_access import AccessDecision
+from hecate_runtime.workers.sandbox_router import SandboxEnforcementRouter
 
 
 class TestToolWorkerSandboxEnforcement:

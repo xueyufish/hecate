@@ -24,14 +24,13 @@ from __future__ import annotations
 
 import uuid
 
+import hecate_runtime.node_cache as node_cache_module
 import pytest
-
-import hecate.runtime.node_cache as node_cache_module
-from hecate.runtime.checkpoint import InMemoryCheckpointStore
-from hecate.runtime.compiler import GraphCompiler
-from hecate.runtime.errors import GraphValidationError
-from hecate.runtime.eventstore import Event, EventType, InMemoryEventStore
-from hecate.runtime.node_cache import (
+from hecate_runtime.checkpoint import InMemoryCheckpointStore
+from hecate_runtime.compiler import GraphCompiler
+from hecate_runtime.errors import GraphValidationError
+from hecate_runtime.eventstore import Event, EventType, InMemoryEventStore
+from hecate_runtime.node_cache import (
     InMemoryNodeCache,
     UnknownKeyFuncError,
     derive_cache_key,
@@ -39,8 +38,8 @@ from hecate.runtime.node_cache import (
     list_node_key_funcs,
     register_node_key_func,
 )
-from hecate.runtime.pregel import PregelRuntime
-from hecate.runtime.types import (
+from hecate_runtime.pregel import PregelRuntime
+from hecate_runtime.types import (
     ChannelDef,
     ChannelType,
     CompiledGraph,
@@ -50,7 +49,8 @@ from hecate.runtime.types import (
     NodeType,
     WorkerResult,
 )
-from hecate.runtime.worker import Worker
+from hecate_runtime.worker import Worker
+
 from hecate.studio.workflows.graph_dsl import parse_graph
 
 
@@ -323,7 +323,7 @@ class TestNodeCacheUnit:
             get_node_key_func("never_registered")
 
     def _policy(self, scope: str = "session", key_func: str | None = None):
-        from hecate.runtime.node_cache import CachePolicy
+        from hecate_runtime.node_cache import CachePolicy
 
         return CachePolicy(ttl=60, key_func=key_func, scope=scope)
 

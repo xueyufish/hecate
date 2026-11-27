@@ -20,8 +20,8 @@ import logging
 from typing import Any
 
 import pytest
+from hecate_runtime.compiler import GraphCompiler
 
-from hecate.runtime.compiler import GraphCompiler
 from hecate.studio.workflows.graph_dsl import GraphValidationError, parse_graph
 from hecate.studio.workflows.templates import build_three_layer_graph
 
@@ -163,7 +163,7 @@ class TestGraphCompiler:
 
     def test_dangling_edge_target_raises(self):
         """An edge whose target does not match any node triggers a validation error."""
-        from hecate.runtime.types import ChannelDef, ChannelType, Edge, GraphConfig, NodeConfig, NodeType
+        from hecate_runtime.types import ChannelDef, ChannelType, Edge, GraphConfig, NodeConfig, NodeType
 
         config = GraphConfig(
             name="bad",
@@ -177,7 +177,7 @@ class TestGraphCompiler:
 
     def test_unreachable_node_warning(self):
         """A node with no incoming edges from the main graph is detected as unreachable."""
-        from hecate.runtime.types import ChannelDef, ChannelType, Edge, GraphConfig, NodeConfig, NodeType
+        from hecate_runtime.types import ChannelDef, ChannelType, Edge, GraphConfig, NodeConfig, NodeType
 
         config = GraphConfig(
             name="orphan",
@@ -198,7 +198,7 @@ class TestGraphCompiler:
         """Two disconnected components: the engine warns about the unreachable one."""
         import logging
 
-        from hecate.runtime.types import ChannelDef, ChannelType, Edge, GraphConfig, NodeConfig, NodeType
+        from hecate_runtime.types import ChannelDef, ChannelType, Edge, GraphConfig, NodeConfig, NodeType
 
         config = GraphConfig(
             name="disconnected",
@@ -369,7 +369,7 @@ class TestOptimizationPassIntegration:
 
     def test_compiler_default_no_optimization(self):
         """GraphCompiler with no passes preserves all nodes including unreachable."""
-        from hecate.runtime.compiler import GraphCompiler
+        from hecate_runtime.compiler import GraphCompiler
 
         config = parse_graph(self.GRAPH_WITH_UNREACHABLE)
         compiled = GraphCompiler().compile(config)
@@ -379,8 +379,8 @@ class TestOptimizationPassIntegration:
 
     def test_compiler_single_pass(self):
         """GraphCompiler with DeadNodeElimination removes unreachable nodes."""
-        from hecate.runtime.compiler import GraphCompiler
-        from hecate.runtime.optimization import DeadNodeElimination
+        from hecate_runtime.compiler import GraphCompiler
+        from hecate_runtime.optimization import DeadNodeElimination
 
         config = parse_graph(self.GRAPH_WITH_UNREACHABLE)
         compiled = GraphCompiler(passes=[DeadNodeElimination()]).compile(config)
@@ -390,8 +390,8 @@ class TestOptimizationPassIntegration:
 
     def test_compiler_multi_pass_pipeline(self):
         """GraphCompiler applies passes in order."""
-        from hecate.runtime.compiler import GraphCompiler
-        from hecate.runtime.optimization import DeadNodeElimination
+        from hecate_runtime.compiler import GraphCompiler
+        from hecate_runtime.optimization import DeadNodeElimination
 
         config = parse_graph(self.GRAPH_WITH_UNREACHABLE)
         compiler = GraphCompiler(passes=[DeadNodeElimination(), DeadNodeElimination()])
@@ -454,7 +454,7 @@ class TestPersistentField:
 
     def test_compiled_graph_to_json_includes_persistent(self) -> None:
         """CompiledGraph.to_json() includes persistent field."""
-        from hecate.runtime.compiler import GraphCompiler
+        from hecate_runtime.compiler import GraphCompiler
 
         graph = parse_graph(
             {
@@ -583,7 +583,7 @@ class TestCompilerChannelAccessAndRouting:
     """Tests for compiler channel access validation and routing config validation."""
 
     def test_compiler_warns_on_nonexistent_readable_channel(self, caplog: Any) -> None:
-        from hecate.runtime.compiler import GraphCompiler
+        from hecate_runtime.compiler import GraphCompiler
 
         graph = parse_graph(
             {
@@ -609,7 +609,7 @@ class TestCompilerChannelAccessAndRouting:
         assert any("nonexistent" in r.message and "readable" in r.message for r in caplog.records)
 
     def test_compiler_warns_on_nonexistent_writable_channel(self, caplog: Any) -> None:
-        from hecate.runtime.compiler import GraphCompiler
+        from hecate_runtime.compiler import GraphCompiler
 
         graph = parse_graph(
             {
@@ -635,7 +635,7 @@ class TestCompilerChannelAccessAndRouting:
         assert any("nonexistent" in r.message and "writable" in r.message for r in caplog.records)
 
     def test_compiler_rejects_intent_mode_without_patterns(self) -> None:
-        from hecate.runtime.compiler import GraphCompiler
+        from hecate_runtime.compiler import GraphCompiler
 
         graph = parse_graph(
             {
@@ -657,7 +657,7 @@ class TestCompilerChannelAccessAndRouting:
             GraphCompiler().compile(graph)
 
     def test_compiler_rejects_dynamic_mode_without_candidates(self) -> None:
-        from hecate.runtime.compiler import GraphCompiler
+        from hecate_runtime.compiler import GraphCompiler
 
         graph = parse_graph(
             {
@@ -679,7 +679,7 @@ class TestCompilerChannelAccessAndRouting:
             GraphCompiler().compile(graph)
 
     def test_compiler_rejects_dynamic_mode_with_nonexistent_candidate(self) -> None:
-        from hecate.runtime.compiler import GraphCompiler
+        from hecate_runtime.compiler import GraphCompiler
 
         graph = parse_graph(
             {
@@ -704,7 +704,7 @@ class TestCompilerChannelAccessAndRouting:
             GraphCompiler().compile(graph)
 
     def test_compiler_populates_channel_access_map(self) -> None:
-        from hecate.runtime.compiler import GraphCompiler
+        from hecate_runtime.compiler import GraphCompiler
 
         graph = parse_graph(
             {
@@ -736,7 +736,7 @@ class TestCompilerChannelAccessAndRouting:
         assert compiled.channel_access["start"].writable == {"messages"}
 
     def test_compiler_accepts_valid_intent_routing(self) -> None:
-        from hecate.runtime.compiler import GraphCompiler
+        from hecate_runtime.compiler import GraphCompiler
 
         graph = parse_graph(
             {
@@ -767,7 +767,7 @@ class TestCompilerChannelAccessAndRouting:
         assert compiled is not None
 
     def test_compiler_accepts_valid_dynamic_routing(self) -> None:
-        from hecate.runtime.compiler import GraphCompiler
+        from hecate_runtime.compiler import GraphCompiler
 
         graph = parse_graph(
             {
@@ -803,7 +803,7 @@ class TestDynamicHandoff:
     """Tests for dynamic_handoff edge trigger support."""
 
     def test_dynamic_handoff_cycle_detection(self) -> None:
-        from hecate.runtime.compiler import GraphCompiler
+        from hecate_runtime.compiler import GraphCompiler
 
         graph = parse_graph(
             {
@@ -827,7 +827,7 @@ class TestDynamicHandoff:
             GraphCompiler().compile(graph)
 
     def test_dynamic_handoff_validates_agent_nodes(self) -> None:
-        from hecate.runtime.compiler import GraphCompiler
+        from hecate_runtime.compiler import GraphCompiler
 
         graph = parse_graph(
             {

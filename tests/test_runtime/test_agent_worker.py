@@ -6,9 +6,9 @@ import uuid
 from collections.abc import AsyncGenerator
 from typing import Any
 
-from hecate.runtime.ports import RuntimePort
-from hecate.runtime.types import WorkerResult
-from hecate.runtime.workers.agent_worker import AgentWorker
+from hecate_runtime.ports import RuntimePort
+from hecate_runtime.types import WorkerResult
+from hecate_runtime.workers.agent_worker import AgentWorker
 
 
 class MockAgentPort(RuntimePort):
@@ -187,7 +187,7 @@ async def test_agent_worker_uuid_object():
 
 async def test_agent_worker_forwards_agent_definition():
     """AgentWorker passes agent_definition from node_config to port.agent_execute."""
-    from hecate.runtime.agent_tool import AgentDefinition
+    from hecate_runtime.agent_tool import AgentDefinition
 
     agent_id = uuid.uuid4()
     port = MockAgentPort()

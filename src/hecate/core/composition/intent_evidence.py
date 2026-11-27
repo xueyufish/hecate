@@ -1,6 +1,6 @@
 """Composition-root provider for intent evidence (6.23 ⊕ 6.49).
 
-Implements :class:`hecate.runtime.intent.types.IntentEvidencePort` against
+Implements :class:`hecate_runtime.intent.types.IntentEvidencePort` against
 the studio intent package store. This is the only place the runtime engine
 touches package persistence — via the port, wired here, where the
 composition root is allowed to see both sides. The runtime itself keeps
@@ -17,10 +17,10 @@ from __future__ import annotations
 import logging
 import uuid
 
+from hecate_runtime.intent.types import EvidenceCategory, EvidencePayload, IntentEvidencePort
 from sqlalchemy import select
 
 from hecate.models.intent_package import IntentPackageVersionModel
-from hecate.runtime.intent.types import EvidenceCategory, EvidencePayload, IntentEvidencePort
 
 logger = logging.getLogger(__name__)
 

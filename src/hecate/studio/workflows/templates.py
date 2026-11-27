@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from hecate.runtime.types import (
+from hecate_runtime.types import (
     ChannelDef,
     ChannelType,
     Edge,

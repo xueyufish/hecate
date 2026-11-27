@@ -5,6 +5,8 @@ from __future__ import annotations
 import uuid
 
 import pytest
+from hecate_runtime.compiler import GraphCompiler
+from hecate_runtime.types import ExecutionMode
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -12,8 +14,6 @@ from hecate.models.workflow import (
     WorkflowCreateSchema,
     WorkflowUpdateSchema,
 )
-from hecate.runtime.compiler import GraphCompiler
-from hecate.runtime.types import ExecutionMode
 from hecate.studio.workflows.graph_dsl import GraphValidationError, parse_graph
 
 CONVERSATIONAL_DSL = {

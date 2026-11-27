@@ -104,7 +104,7 @@ async def pg_stack(tmp_path, monkeypatch) -> AsyncGenerator[_PgStack, None]:
     register_shared_event_store(store)
     register_shared_registry_session_factory(factory)
 
-    from hecate.runtime.session_state import InMemorySessionStateStore
+    from hecate_runtime.session_state import InMemorySessionStateStore
 
     monkeypatch.setattr(app.state, "session_state_store", InMemorySessionStateStore(), raising=False)
 

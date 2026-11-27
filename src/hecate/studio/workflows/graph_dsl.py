@@ -20,9 +20,8 @@ import logging
 from importlib.resources import files
 
 import jsonschema
-
-from hecate.runtime.errors import GraphValidationError
-from hecate.runtime.types import (
+from hecate_runtime.errors import GraphValidationError
+from hecate_runtime.types import (
     ChannelDef,
     ChannelType,
     Edge,

@@ -21,9 +21,9 @@ from __future__ import annotations
 
 import uuid
 
-from hecate.runtime.eventstore import EventType, InMemoryEventStore
-from hecate.runtime.security.approval import FailingClosedApprovalCallback
-from hecate.runtime.tool_access import (
+from hecate_runtime.eventstore import EventType, InMemoryEventStore
+from hecate_runtime.security.approval import FailingClosedApprovalCallback
+from hecate_runtime.tool_access import (
     AccessDecision,
     ApprovalScope,
     RuleAction,

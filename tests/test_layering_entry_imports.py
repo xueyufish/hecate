@@ -126,7 +126,7 @@ def test_entry_layer_does_not_construct_execution_service_inline() -> None:
 def test_layering_guard_rejects_injected_violation(tmp_path: Path) -> None:
     """The scanner itself works: a planted import is reported precisely."""
     module = tmp_path / "violating_entry.py"
-    module.write_text("from hecate.runtime.pregel import PregelRuntime\n", encoding="utf-8")
+    module.write_text("from hecate_runtime.pregel import PregelRuntime\n", encoding="utf-8")
     tree = ast.parse(module.read_text(encoding="utf-8"))
     hits = [
         (line, mod, name)

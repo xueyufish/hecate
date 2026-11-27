@@ -2,7 +2,7 @@
 
 First real implementation of the plan's platform-to-backend contract
 (``AgentExecutionBackend``): it drives the shared runtime assembly
-(``hecate.runtime.execution_assembly``, plan step5a) instead of duplicating
+(``hecate_runtime.execution_assembly``, plan step5a) instead of duplicating
 it, so the platform adapter path and this backend execute through one
 assembly. The platform adapter resolves definitions (graph config, session
 identity) BEFORE submission; the backend never queries platform ORM — a
@@ -36,12 +36,14 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 
+from hecate_runtime.execution_assembly import WorkerDependencies, assemble_execution
 from hecate_runtime.execution_service import (
     RuntimeEventDecision,
     RuntimeExecutionRequest,
     RuntimeScheduleCancelledError,
     runtime_execution_service,
 )
+from hecate_runtime.types import StreamMode
 
 from hecate.contracts.execution.capabilities import (
     BackendCapabilities,
@@ -67,8 +69,6 @@ from hecate.execution.backend import (
     SubmitReceipt,
     backend_error,
 )
-from hecate.runtime.execution_assembly import WorkerDependencies, assemble_execution
-from hecate.runtime.types import StreamMode
 
 logger = logging.getLogger(__name__)
 

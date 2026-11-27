@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from hecate.runtime.compiler import GraphCompiler
-from hecate.runtime.types import NodeType
+from hecate_runtime.compiler import GraphCompiler
+from hecate_runtime.types import NodeType
+
 from hecate.studio.workflows.templates import build_debate_graph, build_negotiation_graph
 
 

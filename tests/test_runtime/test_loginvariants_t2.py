@@ -5,10 +5,9 @@ from __future__ import annotations
 import uuid
 
 import pytest
-
-from hecate.runtime.eventstore import CURRENT_LOG_SCHEMA_VERSION, Event, EventType
-from hecate.runtime.replay import loginvariants_t2  # noqa: F401  side-effect: register
-from hecate.runtime.replay.loginvariants import InvariantViolationError, run_all
+from hecate_runtime.eventstore import CURRENT_LOG_SCHEMA_VERSION, Event, EventType
+from hecate_runtime.replay import loginvariants_t2  # noqa: F401  side-effect: register
+from hecate_runtime.replay.loginvariants import InvariantViolationError, run_all
 
 
 def _ev(sid, ss, etype, **payload):

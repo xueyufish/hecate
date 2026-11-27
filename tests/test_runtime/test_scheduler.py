@@ -11,8 +11,7 @@ Validates the pluggable scheduling contract:
 from __future__ import annotations
 
 import pytest
-
-from hecate.runtime.scheduler import FIFOScheduler, SchedulerStrategy
+from hecate_runtime.scheduler import FIFOScheduler, SchedulerStrategy
 
 # --- SchedulerStrategy ABC ---
 

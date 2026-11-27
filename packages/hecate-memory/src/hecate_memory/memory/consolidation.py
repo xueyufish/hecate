@@ -1282,7 +1282,7 @@ class ConsolidationScheduler:
             # unit on the next call, so the next turn sees the just-applied
             # memory updates without the prior pinned snapshot going stale.
             try:
-                from hecate.runtime.context_processors import invalidate_prefetch_cache_for_unit
+                from hecate_runtime.context_processors import invalidate_prefetch_cache_for_unit
 
                 invalidate_prefetch_cache_for_unit(window.unit.key)
             except Exception as inv_err:  # noqa: BLE001 — never fails the run

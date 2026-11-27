@@ -13,11 +13,10 @@ from __future__ import annotations
 import uuid
 
 import pytest
-
-from hecate.runtime.checkpoint import InMemoryCheckpointStore
-from hecate.runtime.eventstore import EventType, InMemoryEventStore
-from hecate.runtime.pregel import FanoutLimitError, PregelRuntime
-from hecate.runtime.types import (
+from hecate_runtime.checkpoint import InMemoryCheckpointStore
+from hecate_runtime.eventstore import EventType, InMemoryEventStore
+from hecate_runtime.pregel import FanoutLimitError, PregelRuntime
+from hecate_runtime.types import (
     ChannelDef,
     ChannelType,
     CompiledGraph,
@@ -26,7 +25,7 @@ from hecate.runtime.types import (
     NodeType,
     WorkerResult,
 )
-from hecate.runtime.worker import Worker
+from hecate_runtime.worker import Worker
 
 
 class _PlannerWorker(Worker):
@@ -260,7 +259,7 @@ class TestDynamicFanoutDispatch:
     @pytest.mark.asyncio
     async def test_superstep_invocation_cap_enforced(self):
         """superstep-wide cap fires when dispatch exceeds ceiling."""
-        from hecate.runtime.types import ABSOLUTE_MAX_FANOUT, DEFAULT_MAX_INVOCATIONS_PER_SUPERSTEP
+        from hecate_runtime.types import ABSOLUTE_MAX_FANOUT, DEFAULT_MAX_INVOCATIONS_PER_SUPERSTEP
 
         graph = CompiledGraph(
             nodes={

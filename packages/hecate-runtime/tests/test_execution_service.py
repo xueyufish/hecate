@@ -139,7 +139,7 @@ async def test_schedule_cancel_returns_unknown_partial_result() -> None:
 # --- Blocked-import environment: the service must load and drive a stub ---
 
 
-_BLOCKED_MODULES = ("hecate_runtime.pregel", "hecate.runtime.pregel")
+_BLOCKED_MODULES = ("hecate_runtime.pregel",)
 _FRESH_MODULES = ("hecate_runtime.execution_service", "hecate_runtime.execution_driver")
 
 

@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import pytest
-
-from hecate.runtime.context_policy import (
+from hecate_runtime.context_policy import (
     ChainPolicyError,
     ContextChainFactory,
     canonical_policy_hash,
@@ -15,7 +14,7 @@ from hecate.runtime.context_policy import (
     validate_compaction_exclusivity,
     validate_policy_spec,
 )
-from hecate.runtime.eviction import NoEviction, SizeBasedEviction
+from hecate_runtime.eviction import NoEviction, SizeBasedEviction
 
 
 class TestModelCapability:

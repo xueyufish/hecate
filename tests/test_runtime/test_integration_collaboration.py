@@ -9,16 +9,17 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from hecate.runtime.agent_tool import AgentDefinition, AgentTool
-from hecate.runtime.checkpoint import InMemoryCheckpointStore
-from hecate.runtime.compiler import GraphCompiler
-from hecate.runtime.eventbus import CollaborationEvent, CollaborationEventType, InMemoryEventBus
-from hecate.runtime.pregel import PregelRuntime
-from hecate.runtime.task_allocator import RoundRobinTaskAllocator, SemanticTaskAllocator
-from hecate.runtime.types import (
+from hecate_runtime.agent_tool import AgentDefinition, AgentTool
+from hecate_runtime.checkpoint import InMemoryCheckpointStore
+from hecate_runtime.compiler import GraphCompiler
+from hecate_runtime.eventbus import CollaborationEvent, CollaborationEventType, InMemoryEventBus
+from hecate_runtime.pregel import PregelRuntime
+from hecate_runtime.task_allocator import RoundRobinTaskAllocator, SemanticTaskAllocator
+from hecate_runtime.types import (
     WorkerResult,
 )
-from hecate.runtime.worker import Worker
+from hecate_runtime.worker import Worker
+
 from hecate.studio.workflows.templates import build_debate_graph, build_negotiation_graph
 
 # ---------------------------------------------------------------------------
@@ -164,7 +165,7 @@ class MockPort:
 
 async def test_eventbus_in_pregel_execution_context():
     """EventBus is passed in execution_context and workers can publish events."""
-    from hecate.runtime.types import ChannelDef, ChannelType, CompiledGraph, Edge, NodeConfig, NodeType
+    from hecate_runtime.types import ChannelDef, ChannelType, CompiledGraph, Edge, NodeConfig, NodeType
 
     graph = CompiledGraph(
         entry_point="agent_a",
@@ -228,7 +229,7 @@ async def test_eventbus_in_pregel_execution_context():
 
 async def test_eventbus_not_in_context_when_not_configured():
     """When event_bus is not configured, execution_context has no event_bus key."""
-    from hecate.runtime.types import ChannelDef, ChannelType, CompiledGraph, Edge, NodeConfig, NodeType
+    from hecate_runtime.types import ChannelDef, ChannelType, CompiledGraph, Edge, NodeConfig, NodeType
 
     class ContextInspectWorker(Worker):
         def __init__(self) -> None:

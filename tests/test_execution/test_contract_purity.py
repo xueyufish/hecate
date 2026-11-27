@@ -39,7 +39,7 @@ FORBIDDEN_PREFIXES: tuple[str, ...] = (
     "hecate.tools",
     "hecate.ops",
     "hecate.enterprise",
-    "hecate.runtime.pregel",  # runtime package allowed; engine modules are not
+    "hecate_runtime.pregel",  # runtime package allowed; engine modules are not
     "sqlalchemy",
     "fastapi",
     "litellm",

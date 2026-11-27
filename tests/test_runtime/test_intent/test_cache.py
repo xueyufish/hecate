@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 import uuid
 
-from hecate.runtime.intent.cache import (
+from hecate_runtime.intent.cache import (
     CachedDecision,
     IntentDecisionCache,
     fingerprint,

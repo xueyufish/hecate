@@ -9,10 +9,11 @@ from __future__ import annotations
 import asyncio
 import uuid
 
-from hecate.runtime.checkpoint import InMemoryCheckpointStore
-from hecate.runtime.compiler import GraphCompiler
-from hecate.runtime.pregel import PregelRuntime
-from hecate.runtime.types import StreamMode
+from hecate_runtime.checkpoint import InMemoryCheckpointStore
+from hecate_runtime.compiler import GraphCompiler
+from hecate_runtime.pregel import PregelRuntime
+from hecate_runtime.types import StreamMode
+
 from hecate.studio.workflows.graph_dsl import parse_graph
 from hecate.studio.workflows.test_runner import _TestWorker
 

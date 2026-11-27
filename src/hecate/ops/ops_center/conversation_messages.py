@@ -10,11 +10,11 @@ from __future__ import annotations
 
 import uuid
 
+from hecate_runtime.eventstore import EventStore
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from hecate.models.session import SessionModel
-from hecate.runtime.eventstore import EventStore
 
 
 async def project_conversation_messages(

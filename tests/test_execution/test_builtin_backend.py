@@ -85,7 +85,7 @@ async def test_backend_rejects_wrong_reference_kind():
 
 
 async def test_shared_assembly_wires_engine_commit_events():
-    from hecate.runtime.eventstore import EventType, InMemoryEventStore
+    from hecate_runtime.eventstore import EventType, InMemoryEventStore
 
     store = InMemoryEventStore()
     backend = _make_backend(event_store=store)

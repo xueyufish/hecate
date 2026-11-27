@@ -11,8 +11,7 @@ from hecate_ops.span_adapter import (
     end_otel_span,
     reset_span_registry,
 )
-
-from hecate.runtime.ports import SpanContext
+from hecate_runtime.ports import SpanContext
 
 
 def _sdk_tracer() -> object:

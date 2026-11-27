@@ -11,9 +11,8 @@ from __future__ import annotations
 import uuid
 
 import pytest
-
-from hecate.runtime.checkpoint import InMemoryCheckpointStore
-from hecate.runtime.compaction import (
+from hecate_runtime.checkpoint import InMemoryCheckpointStore
+from hecate_runtime.compaction import (
     CompactionEntry,
     CompactionSummarizer,
     apply_ledger,
@@ -24,10 +23,10 @@ from hecate.runtime.compaction import (
     surface_token_estimate,
     validate_summary,
 )
-from hecate.runtime.context_processors import CompressionProcessor, ContextProcessorChain
-from hecate.runtime.eventstore import Event, EventType, InMemoryEventStore
-from hecate.runtime.pregel import PregelRuntime
-from hecate.runtime.types import ChannelDef, ChannelType, CompiledGraph, Edge, NodeConfig, NodeType
+from hecate_runtime.context_processors import CompressionProcessor, ContextProcessorChain
+from hecate_runtime.eventstore import Event, EventType, InMemoryEventStore
+from hecate_runtime.pregel import PregelRuntime
+from hecate_runtime.types import ChannelDef, ChannelType, CompiledGraph, Edge, NodeConfig, NodeType
 
 
 def _user(content: str) -> dict:
@@ -85,7 +84,7 @@ def _surface_chain(
         CompressionProcessor(backend="surface_replacement", trigger_ratio=trigger_ratio, retain_ratio=retain_ratio)
     ]
     if with_termination:
-        from hecate.runtime.context_processors import TerminationProcessor
+        from hecate_runtime.context_processors import TerminationProcessor
 
         processors.append(TerminationProcessor())
     return ContextProcessorChain(
@@ -482,7 +481,7 @@ class TestBracketLock:
         assert report.metadata["compression"]["compacted"] is True
 
     async def test_in_process_lock_skips_without_waiting(self) -> None:
-        from hecate.runtime.compaction import _session_lock
+        from hecate_runtime.compaction import _session_lock
 
         store = InMemoryEventStore()
         summarizer = StubSummarizer()
@@ -587,7 +586,7 @@ class TestMissingComponents:
         assert summarizer.calls == []
 
     async def test_unresolvable_window_fails_fast(self) -> None:
-        from hecate.runtime.context_policy import ChainPolicyError
+        from hecate_runtime.context_policy import ChainPolicyError
 
         store = InMemoryEventStore()
         summarizer = StubSummarizer()
@@ -616,7 +615,7 @@ class TestSummaryBounding:
 
 class TestFactoryForwarding:
     def test_factory_forwards_compaction_wiring_to_chains(self) -> None:
-        from hecate.runtime.context_policy import ContextChainFactory
+        from hecate_runtime.context_policy import ContextChainFactory
 
         summarizer = StubSummarizer()
         factory = ContextChainFactory(compaction_summarizer=summarizer)
@@ -642,8 +641,8 @@ class TestRuntimeWiring:
         )
 
     def test_runtime_rejects_surface_backend_with_active_eviction(self) -> None:
-        from hecate.runtime.context_policy import ChainPolicyError, ContextChainFactory
-        from hecate.runtime.eviction import SizeBasedEviction
+        from hecate_runtime.context_policy import ChainPolicyError, ContextChainFactory
+        from hecate_runtime.eviction import SizeBasedEviction
 
         with pytest.raises(ChainPolicyError, match="eviction"):
             PregelRuntime(
@@ -655,7 +654,7 @@ class TestRuntimeWiring:
             )
 
     def test_runtime_accepts_surface_backend_with_noop_eviction(self) -> None:
-        from hecate.runtime.context_policy import ContextChainFactory
+        from hecate_runtime.context_policy import ContextChainFactory
 
         PregelRuntime(
             self._graph([{"type": "compression", "params": {"backend": "surface_replacement"}}]),
@@ -665,7 +664,7 @@ class TestRuntimeWiring:
         )
 
     def test_checkpoint_metadata_stamps_last_compaction(self) -> None:
-        from hecate.runtime.context_policy import ContextChainFactory
+        from hecate_runtime.context_policy import ContextChainFactory
 
         factory = ContextChainFactory()
         runtime = PregelRuntime(

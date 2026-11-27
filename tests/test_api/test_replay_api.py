@@ -12,6 +12,7 @@ from __future__ import annotations
 import uuid
 
 import pytest
+from hecate_runtime.eventstore import CURRENT_LOG_SCHEMA_VERSION, Event, EventType, InMemoryEventStore
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -19,7 +20,6 @@ from hecate.core.deps_event_store import get_event_store
 from hecate.main import app
 from hecate.models.agent import AgentModel
 from hecate.models.session import SessionModel
-from hecate.runtime.eventstore import CURRENT_LOG_SCHEMA_VERSION, Event, EventType, InMemoryEventStore
 
 
 @pytest.fixture(autouse=True)

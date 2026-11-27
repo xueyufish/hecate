@@ -10,10 +10,9 @@ Validates the pluggable eviction contract:
 from __future__ import annotations
 
 import pytest
-
-from hecate.runtime.channel import ChannelManager
-from hecate.runtime.eviction import EvictionPolicy, NoEviction, SizeBasedEviction
-from hecate.runtime.types import ChannelDef, ChannelType
+from hecate_runtime.channel import ChannelManager
+from hecate_runtime.eviction import EvictionPolicy, NoEviction, SizeBasedEviction
+from hecate_runtime.types import ChannelDef, ChannelType
 
 # --- EvictionPolicy ABC ---
 

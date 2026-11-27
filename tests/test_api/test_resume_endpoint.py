@@ -7,13 +7,13 @@ import uuid
 
 import pytest
 from fastapi.testclient import TestClient
+from hecate_runtime.eventstore import Event, EventType, InMemoryEventStore
 
 from hecate.core.auth_context import AuthContext
 from hecate.core.deps import get_db
 from hecate.core.deps_event_store import get_event_store
 from hecate.core.deps_workspace import get_auth_context
 from hecate.main import app
-from hecate.runtime.eventstore import Event, EventType, InMemoryEventStore
 
 
 @pytest.fixture(autouse=True)
@@ -184,10 +184,10 @@ def test_resume_endpoint_accepts_engine_generated_declarative_interrupt() -> Non
     writes a real event log; the resume endpoint's log gate accepts it exactly
     like a worker-authored interrupt (same EventType.INTERRUPT).
     """
-    from hecate.runtime.checkpoint import InMemoryCheckpointStore
-    from hecate.runtime.compiler import GraphCompiler
-    from hecate.runtime.pregel import PregelRuntime
-    from hecate.runtime.types import (
+    from hecate_runtime.checkpoint import InMemoryCheckpointStore
+    from hecate_runtime.compiler import GraphCompiler
+    from hecate_runtime.pregel import PregelRuntime
+    from hecate_runtime.types import (
         ChannelDef,
         ChannelType,
         Edge,
@@ -196,7 +196,7 @@ def test_resume_endpoint_accepts_engine_generated_declarative_interrupt() -> Non
         NodeType,
         WorkerResult,
     )
-    from hecate.runtime.worker import Worker
+    from hecate_runtime.worker import Worker
 
     class _EchoWorker(Worker):
         async def execute(

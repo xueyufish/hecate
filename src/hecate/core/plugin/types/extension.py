@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from hecate.runtime.guardrail import GuardrailResult
+from hecate_runtime.guardrail import GuardrailResult
 
 
 class ExtensionPluginBase:

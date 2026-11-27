@@ -5,13 +5,13 @@ from __future__ import annotations
 import uuid
 from unittest.mock import AsyncMock
 
+from hecate_runtime.channel import LastValueBehavior
 from hecate_runtime.conflict import (
     ConflictResolver,
     ConflictStrategy,
 )
 
 from hecate.execution.temporal.workflow import DistributedPregelWorkflow
-from hecate.runtime.channel import LastValueBehavior
 
 
 class TestDistributedPregelWorkflow:
@@ -134,10 +134,10 @@ class TestConflictResolverHumanApproval:
 
 class TestConflictResolverWithPregelRuntime:
     async def test_runtime_with_conflict_resolver(self) -> None:
-        from hecate.runtime.checkpoint import CheckpointStore
-        from hecate.runtime.pregel import PregelRuntime
-        from hecate.runtime.types import ChannelDef, ChannelType, CompiledGraph, Edge, StreamMode
-        from hecate.runtime.worker import Worker, WorkerResult
+        from hecate_runtime.checkpoint import CheckpointStore
+        from hecate_runtime.pregel import PregelRuntime
+        from hecate_runtime.types import ChannelDef, ChannelType, CompiledGraph, Edge, StreamMode
+        from hecate_runtime.worker import Worker, WorkerResult
 
         resolver = ConflictResolver()
 
@@ -175,10 +175,10 @@ class TestConflictResolverWithPregelRuntime:
         assert any(e.get("type") == "values" for e in results)
 
     async def test_runtime_without_conflict_resolver(self) -> None:
-        from hecate.runtime.checkpoint import CheckpointStore
-        from hecate.runtime.pregel import PregelRuntime
-        from hecate.runtime.types import ChannelDef, ChannelType, CompiledGraph, Edge, StreamMode
-        from hecate.runtime.worker import Worker, WorkerResult
+        from hecate_runtime.checkpoint import CheckpointStore
+        from hecate_runtime.pregel import PregelRuntime
+        from hecate_runtime.types import ChannelDef, ChannelType, CompiledGraph, Edge, StreamMode
+        from hecate_runtime.worker import Worker, WorkerResult
 
         graph = CompiledGraph(
             name="test",

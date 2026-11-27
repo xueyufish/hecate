@@ -22,26 +22,25 @@ import json
 import uuid
 
 import pytest
-
-from hecate.runtime.dynamic_types import (
+from hecate_runtime.dynamic_types import (
     OrchestrationBudgets,
     TaskDAG,
     TaskNode,
 )
-from hecate.runtime.eventstore import (
+from hecate_runtime.eventstore import (
     CURRENT_LOG_SCHEMA_VERSION,
     Event,
     EventType,
     InMemoryEventStore,
 )
-from hecate.runtime.replay.orchestrator_validator import (
+from hecate_runtime.replay.orchestrator_validator import (
     RosterEntry,
     validate_budgets,
     validate_task_requirements,
 )
-from hecate.runtime.types import WorkerResult
-from hecate.runtime.worker import Worker
-from hecate.runtime.workers import CoordinatorWorker
+from hecate_runtime.types import WorkerResult
+from hecate_runtime.worker import Worker
+from hecate_runtime.workers import CoordinatorWorker
 
 # ---------------------------------------------------------------------------
 # Shared fixtures
@@ -271,8 +270,8 @@ async def test_max_total_tasks_budget_capped() -> None:
 async def test_fail_closed_validation_emits_verification_failed() -> None:
     """9.5 — invalid DAG (cycle) is rejected without dispatching the sub-graph."""
     # Construct a DAG with a self-cycle via the validator's topology helper.
-    from hecate.runtime.dynamic_types import TaskDAGValidationError
-    from hecate.runtime.replay.orchestrator_validator import _topological_levels
+    from hecate_runtime.dynamic_types import TaskDAGValidationError
+    from hecate_runtime.replay.orchestrator_validator import _topological_levels
 
     cyclic = TaskDAG(
         goal="cycle",
@@ -394,7 +393,7 @@ async def test_sub_session_id_isolated_from_parent() -> None:
 
 def test_evaluator_unknown_verdict_falls_back_to_stalled() -> None:
     """Spec §EventTypes: unknown verdict values demote to 'stalled'."""
-    from hecate.runtime.workers.coordinator_worker import (
+    from hecate_runtime.workers.coordinator_worker import (
         _coerce_evaluator_output,
     )
 
@@ -408,7 +407,7 @@ def test_planner_unparseable_response_emits_verification_failed_marker() -> None
     """The error path raises PlannerResponseError; CoordinatorWorker
     handles it by emitting an ORCHESTRATOR_DECISION with dag=None and
     a verification_failed reasoning string."""
-    from hecate.runtime.workers.coordinator_worker import (
+    from hecate_runtime.workers.coordinator_worker import (
         PlannerResponseError,
         _coerce_planner_output,
     )
@@ -464,7 +463,7 @@ def test_validator_capability_requirement_caught() -> None:
 
 def test_validator_verifier_must_be_in_roster() -> None:
     """Task with a verifier_agent_id not in the roster is rejected."""
-    from hecate.runtime.dynamic_types import VerifyConfig
+    from hecate_runtime.dynamic_types import VerifyConfig
 
     dag = TaskDAG(
         goal="verify",

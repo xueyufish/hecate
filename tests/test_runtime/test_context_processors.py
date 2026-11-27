@@ -8,8 +8,8 @@ golden path (default chain vs the pre-chain pipeline behavior).
 
 from __future__ import annotations
 
-from hecate.runtime.context import InMemoryContextEngine
-from hecate.runtime.context_processors import (
+from hecate_runtime.context import InMemoryContextEngine
+from hecate_runtime.context_processors import (
     AnchorTokenEstimator,
     BudgetWarnProcessor,
     ChainContext,
@@ -268,8 +268,8 @@ class TestCompression:
 
     async def test_surface_replacement_delegates_to_durable_backend(self) -> None:
         """The surface backend routes through the compaction machinery (ADR-033)."""
-        from hecate.runtime.compaction import CompactionLedgerState, CompactionSummarizer
-        from hecate.runtime.eventstore import InMemoryEventStore
+        from hecate_runtime.compaction import CompactionLedgerState, CompactionSummarizer
+        from hecate_runtime.eventstore import InMemoryEventStore
 
         class _NoopSummarizer(CompactionSummarizer):
             async def summarize(self, messages):

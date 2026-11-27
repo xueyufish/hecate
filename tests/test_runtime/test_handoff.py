@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import pytest
-
-from hecate.runtime.compiler import GraphCompiler
-from hecate.runtime.handoff import (
+from hecate_runtime.compiler import GraphCompiler
+from hecate_runtime.handoff import (
     build_handoff_channel_updates,
     filter_messages_for_handoff,
 )
-from hecate.runtime.types import ChannelDef, ChannelType, CompiledGraph, Edge, NodeConfig, NodeType
+from hecate_runtime.types import ChannelDef, ChannelType, CompiledGraph, Edge, NodeConfig, NodeType
+
 from hecate.studio.agents.handoff import (
     build_handoff_tool_schema,
     create_handoff_worker_result,

@@ -136,12 +136,13 @@ async def test_explicit_pin_reads_its_own_published_snapshot(db_session, monkeyp
 
 
 async def test_saved_and_published_controller_workflow_resolves_scoped_evidence(db_session, monkeypatch):
+    from hecate_runtime.errors import GraphValidationError
+    from hecate_runtime.eventstore import EventType, InMemoryEventStore
+    from hecate_runtime.intent.cache import fingerprint
+    from hecate_runtime.ports import StubRuntimePort
+
     from hecate.core import database
     from hecate.models.workflow import WorkflowCreateSchema, WorkflowUpdateSchema
-    from hecate.runtime.errors import GraphValidationError
-    from hecate.runtime.eventstore import EventType, InMemoryEventStore
-    from hecate.runtime.intent.cache import fingerprint
-    from hecate.runtime.ports import StubRuntimePort
     from hecate.studio.workflows.execution_service import WorkflowExecutionService
     from hecate.studio.workflows.service import WorkflowService
     from tests.conftest import test_session_factory

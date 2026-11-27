@@ -14,8 +14,7 @@ carry the attribute — never a fresh per-call store.
 from __future__ import annotations
 
 from fastapi import Request
-
-from hecate.runtime.eventstore import EventStore
+from hecate_runtime.eventstore import EventStore
 
 
 def get_event_store(request: Request) -> EventStore:

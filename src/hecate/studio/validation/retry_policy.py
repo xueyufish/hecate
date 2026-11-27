@@ -16,13 +16,13 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
-from hecate.runtime.errors import (
+from hecate_runtime.errors import (
     ChannelError,
     EngineError,
     ErrorCategory,
     SecurityError,
 )
-from hecate.runtime.retry import RetryStrategy
+from hecate_runtime.retry import RetryStrategy
 
 # Provider SDK exception types — imported conditionally to avoid hard dependency
 _PROVIDER_EXCEPTIONS: dict[type, ErrorCategory] = {}

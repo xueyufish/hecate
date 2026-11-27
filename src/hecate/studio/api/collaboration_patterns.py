@@ -10,9 +10,9 @@ from __future__ import annotations
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from hecate_runtime.types import GraphConfig
 
 from hecate.core.deps import verify_api_key
-from hecate.runtime.types import GraphConfig
 from hecate.studio.workflows.patterns import (
     PATTERN_DEFINITIONS,
     CollaborationPattern,

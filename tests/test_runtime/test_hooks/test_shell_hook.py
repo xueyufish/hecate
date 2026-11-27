@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from hecate.runtime.guardrail import GuardrailAction
-from hecate.runtime.session_hooks import HookAction
+from hecate_runtime.guardrail import GuardrailAction
+from hecate_runtime.session_hooks import HookAction
+
 from hecate.tools.tool.shell_hook import ShellCommandHook
 
 

@@ -12,17 +12,17 @@ import uuid
 from typing import Any
 
 import pytest
-
-from hecate.runtime.channel import ChannelManager
-from hecate.runtime.compiler import GraphCompiler
-from hecate.runtime.eventstore import (
+from hecate_runtime.channel import ChannelManager
+from hecate_runtime.compiler import GraphCompiler
+from hecate_runtime.eventstore import (
     CURRENT_LOG_SCHEMA_VERSION,
     Event,
     EventType,
     InMemoryEventStore,
 )
-from hecate.runtime.types import ChannelDef, ChannelType, Edge, GraphConfig, NodeConfig, NodeType
-from hecate.runtime.worker import Worker, WorkerResult
+from hecate_runtime.types import ChannelDef, ChannelType, Edge, GraphConfig, NodeConfig, NodeType
+from hecate_runtime.worker import Worker, WorkerResult
+
 from hecate.studio.workflows.execution_service import (
     InvalidForkAnchorError,
     InvalidStateChannelError,
@@ -291,7 +291,7 @@ async def test_fork_from_interrupt_anchor_with_updates_runs_child():
     # Child log is self-contained: fold reproduces executed state.
     cm = ChannelManager()
     cm.register("messages", ChannelDef(type=ChannelType.TOPIC, default=[]))
-    from hecate.runtime.replay.logfold import fold_session
+    from hecate_runtime.replay.logfold import fold_session
 
     fold_session(cm, iter(child_events))
     assert "c" in list(cm.read("messages"))

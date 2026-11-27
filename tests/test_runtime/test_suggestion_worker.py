@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from unittest.mock import AsyncMock, MagicMock
 
-from hecate.runtime.workers.suggestion_worker import SuggestionWorker
+from hecate_runtime.workers.suggestion_worker import SuggestionWorker
 
 
 @dataclass

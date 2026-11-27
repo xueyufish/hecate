@@ -13,11 +13,10 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 import pytest
+from hecate_runtime import context_processors as cp_mod
 from hecate_runtime import memory as mem_mod
 from hecate_runtime.config import kernel_config
-
-from hecate.runtime import context_processors as cp_mod
-from hecate.runtime.context_processors import (
+from hecate_runtime.context_processors import (
     _ESCALATION_LAST_HINT,
     ChainContext,
     ContextUnit,
@@ -33,7 +32,7 @@ _AGENT = str(uuid.uuid4())
 
 
 def _ctx(**overrides: Any) -> ChainContext:
-    from hecate.runtime.context_processors import HeuristicTokenEstimator
+    from hecate_runtime.context_processors import HeuristicTokenEstimator
 
     defaults: dict[str, Any] = {
         "budget": 100_000,
@@ -199,7 +198,7 @@ class TestDefaultChain:
 
     async def test_flag_off_chain_end_to_end_unchanged(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """With flags off the chain output equals the legacy six-step chain."""
-        from hecate.runtime.context_processors import ContextProcessorChain
+        from hecate_runtime.context_processors import ContextProcessorChain
 
         monkeypatch.setattr("hecate_runtime.config._current", replace(kernel_config(), memory_prefetch_enabled=False))
         legacy = ContextProcessorChain(

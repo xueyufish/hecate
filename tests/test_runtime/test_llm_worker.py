@@ -3,8 +3,8 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
-from hecate.runtime.guardrail import GuardrailAction, GuardrailResult
-from hecate.runtime.workers.llm_worker import LLMWorker
+from hecate_runtime.guardrail import GuardrailAction, GuardrailResult
+from hecate_runtime.workers.llm_worker import LLMWorker
 
 
 def _make_port(tokens: list[str] | None = None) -> MagicMock:
@@ -574,7 +574,7 @@ class TestResumeValueInjection:
     async def test_resume_value_with_pre_llm_block_clears_value(self) -> None:
         """Even when PreLLMHook blocks the call, _resume_value is cleared so it
         does not persist into the next turn."""
-        from hecate.runtime.guardrail import PreLLMHook
+        from hecate_runtime.guardrail import PreLLMHook
 
         class BlockOnceHook(PreLLMHook):
             def __init__(self):
@@ -630,8 +630,8 @@ class TestTokenBudgetGovernance:
     """Degradation ladder + budget snapshot persistence (4.10 + 4.13 chain)."""
 
     async def test_under_budget_is_noop(self) -> None:
-        from hecate.runtime.context import InMemoryContextEngine
-        from hecate.runtime.workers.llm_worker import _run_context_pipeline
+        from hecate_runtime.context import InMemoryContextEngine
+        from hecate_runtime.workers.llm_worker import _run_context_pipeline
 
         messages = [{"role": "user", "content": "hi"}]
         report = await _run_context_pipeline(
@@ -644,15 +644,15 @@ class TestTokenBudgetGovernance:
         assert report.stop_reason is None
 
     async def test_no_context_engine_is_noop(self) -> None:
-        from hecate.runtime.workers.llm_worker import _run_context_pipeline
+        from hecate_runtime.workers.llm_worker import _run_context_pipeline
 
         messages = [{"role": "user", "content": "hi" * 10_000}]
         report = await _run_context_pipeline(messages, {}, {"context_budget": 10})
         assert report.messages == messages
 
     async def test_drop_level_selection(self) -> None:
-        from hecate.runtime.context import InMemoryContextEngine
-        from hecate.runtime.workers.llm_worker import _run_context_pipeline
+        from hecate_runtime.context import InMemoryContextEngine
+        from hecate_runtime.workers.llm_worker import _run_context_pipeline
 
         messages = [{"role": "user", "content": "x" * 200} for _ in range(20)]
         ctx = {"context_budget": 100, "context_engine": InMemoryContextEngine()}
@@ -662,8 +662,8 @@ class TestTokenBudgetGovernance:
         assert "drop" in report.levels
 
     async def test_over_budget_all_levels_terminate_and_snapshot_event(self) -> None:
-        from hecate.runtime.context_processors import STOP_REASON_BUDGET_CAPPED
-        from hecate.runtime.workers.llm_worker import _run_context_pipeline
+        from hecate_runtime.context_processors import STOP_REASON_BUDGET_CAPPED
+        from hecate_runtime.workers.llm_worker import _run_context_pipeline
 
         event_store = _RecordingEventStore()
         messages = [
@@ -694,7 +694,7 @@ class TestTokenBudgetGovernance:
 
     async def test_terminate_keeps_system_and_newest_user(self) -> None:
         """When compression drops pinned messages, termination re-inserts them."""
-        from hecate.runtime.context_processors import (
+        from hecate_runtime.context_processors import (
             ChainContext,
             ContextUnit,
             HeuristicTokenEstimator,

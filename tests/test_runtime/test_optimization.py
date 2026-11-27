@@ -9,9 +9,8 @@ Validates the pluggable optimization contract:
 from __future__ import annotations
 
 import pytest
-
-from hecate.runtime.optimization import DeadNodeElimination, OptimizationPass
-from hecate.runtime.types import ChannelDef, ChannelType, CompiledGraph, Edge, NodeConfig, NodeType
+from hecate_runtime.optimization import DeadNodeElimination, OptimizationPass
+from hecate_runtime.types import ChannelDef, ChannelType, CompiledGraph, Edge, NodeConfig, NodeType
 
 # --- OptimizationPass ABC ---
 

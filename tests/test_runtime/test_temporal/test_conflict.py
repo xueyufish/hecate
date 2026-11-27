@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-from hecate_runtime.conflict import ConflictResolver, ConflictStrategy
-
-from hecate.runtime.channel import (
+from hecate_runtime.channel import (
     AccumulatorBehavior,
     LastValueBehavior,
     TopicBehavior,
 )
+from hecate_runtime.conflict import ConflictResolver, ConflictStrategy
 
 
 class TestConflictResolver:

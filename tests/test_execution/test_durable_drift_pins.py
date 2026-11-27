@@ -11,9 +11,10 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from hecate_runtime.workers.tool_worker import ToolExecutionState
+
 from hecate.contracts.execution.durable import ActionLedgerState, ActionOutcome
 from hecate.contracts.execution.tools import ToolSideEffectClass
-from hecate.runtime.workers.tool_worker import ToolExecutionState
 
 SCHEMA_PATH = (
     Path(__file__).resolve().parents[2]

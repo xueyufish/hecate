@@ -12,6 +12,7 @@ import logging
 import uuid
 from typing import Any
 
+from hecate_runtime.compiler import GraphCompiler
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -25,7 +26,6 @@ from hecate.models.workflow import (
     WorkflowVersionModel,
     WorkflowVersionReadSchema,
 )
-from hecate.runtime.compiler import GraphCompiler
 from hecate.studio.workflows.graph_dsl import GraphValidationError, parse_graph
 
 logger = logging.getLogger(__name__)

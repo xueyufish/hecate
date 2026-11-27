@@ -5,8 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
-
-from hecate.runtime.task_allocator import (
+from hecate_runtime.task_allocator import (
     RoundRobinTaskAllocator,
     SemanticTaskAllocator,
     TaskAllocator,

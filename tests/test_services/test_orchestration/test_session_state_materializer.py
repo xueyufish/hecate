@@ -5,10 +5,9 @@ from __future__ import annotations
 import uuid
 
 import pytest
-
-from hecate.runtime.eventstore import EventStore, InMemoryEventStore
-from hecate.runtime.session_state import InMemorySessionStateStore
-from hecate.runtime.session_state_materializer import (
+from hecate_runtime.eventstore import EventStore, InMemoryEventStore
+from hecate_runtime.session_state import InMemorySessionStateStore
+from hecate_runtime.session_state_materializer import (
     SessionStateMaterializer,
     _bounded_retain,
     _project_channel_state,

@@ -6,11 +6,11 @@ import asyncio
 import uuid
 
 import pytest
+from hecate_runtime.eventstore import InMemoryEventStore
 
 from hecate.execution.entry_events import RunEventMapper
 from hecate.execution.entry_service import CorrelationInput, EntryExecutionService
 from hecate.models.evidence import EvidenceModel
-from hecate.runtime.eventstore import InMemoryEventStore
 from tests.test_execution.conftest import validate_against_schema
 from tests.test_execution.test_entry_contract_closure import _agent_with_deployment
 

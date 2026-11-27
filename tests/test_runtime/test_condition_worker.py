@@ -1,8 +1,7 @@
 from __future__ import annotations
 
 import pytest
-
-from hecate.runtime.workers.condition_worker import ConditionWorker
+from hecate_runtime.workers.condition_worker import ConditionWorker
 
 
 @pytest.fixture

@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import pytest
-
-from hecate.runtime.channel import ChannelManager
-from hecate.runtime.errors import (
+from hecate_runtime.channel import ChannelManager
+from hecate_runtime.errors import (
     ChannelError,
     ChannelNotFoundError,
     EngineError,
@@ -16,7 +15,8 @@ from hecate.runtime.errors import (
     MaxSuperstepsError,
     SecurityError,
 )
-from hecate.runtime.types import ChannelDef, ChannelType
+from hecate_runtime.types import ChannelDef, ChannelType
+
 from hecate.studio.validation.retry_policy import ErrorClassifier
 
 # --- Exception hierarchy tests ---

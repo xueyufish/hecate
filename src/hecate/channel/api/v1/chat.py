@@ -28,6 +28,10 @@ if TYPE_CHECKING:
     from hecate.tools.tool.registry import ToolRegistry
 
 from hecate_governance.claims import OutcomeUnknownError
+from hecate_runtime.eventstore import EventStore
+from hecate_runtime.guardrail import GuardrailAction
+from hecate_runtime.middleware import Phase
+from hecate_runtime.session_state import SessionStateStore
 
 from hecate.core.auth_context import AuthContext
 from hecate.core.composition.entry_assembly import (
@@ -45,10 +49,6 @@ from hecate.core.deps_workspace import get_auth_context
 from hecate.core.output_schema import check_output_schema, output_schema_error
 from hecate.models.agent import AgentModel
 from hecate.models.model_provider import ModelProviderModel, ModelRegistryModel
-from hecate.runtime.eventstore import EventStore
-from hecate.runtime.guardrail import GuardrailAction
-from hecate.runtime.middleware import Phase
-from hecate.runtime.session_state import SessionStateStore
 
 logger = logging.getLogger(__name__)
 
@@ -1300,7 +1300,7 @@ async def _execute_tool_calls(
     Returns:
         List of result dicts with tool_call_id, result, and is_error.
     """
-    from hecate.runtime.tool_access import AccessDecision
+    from hecate_runtime.tool_access import AccessDecision
 
     risk_overrides = risk_overrides or {}
 

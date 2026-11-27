@@ -5,13 +5,12 @@ from __future__ import annotations
 import uuid
 
 import pytest
-
-from hecate.runtime.eventstore import CURRENT_LOG_SCHEMA_VERSION, Event, EventType
-from hecate.runtime.replay import (
+from hecate_runtime.eventstore import CURRENT_LOG_SCHEMA_VERSION, Event, EventType
+from hecate_runtime.replay import (
     loginvariants_t2,  # noqa: F401  side-effect
     loginvariants_t3,  # noqa: F401  side-effect
 )
-from hecate.runtime.replay.loginvariants import InvariantViolationError, run_all
+from hecate_runtime.replay.loginvariants import InvariantViolationError, run_all
 
 
 def _ev(sid, ss, etype, **payload):
@@ -23,8 +22,8 @@ def test_channel_write_rejected_emitted_and_fold_skipped():
     """T3.5 — a CHANNEL_WRITE_REJECTED event is appended by the worker; the
     fold path does NOT apply it to channel state.
     """
-    from hecate.runtime.channel import ChannelDef, ChannelManager, ChannelType
-    from hecate.runtime.replay.logfold import fold_session
+    from hecate_runtime.channel import ChannelDef, ChannelManager, ChannelType
+    from hecate_runtime.replay.logfold import fold_session
 
     cm = ChannelManager()
     cm.register("messages", ChannelDef(type=ChannelType.TOPIC, default=[]))

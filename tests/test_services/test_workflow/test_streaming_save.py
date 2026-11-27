@@ -22,9 +22,9 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from hecate_runtime.session_state import InMemorySessionStateStore, SessionState, SessionStateStore
+from hecate_runtime.types import StreamMode
 
-from hecate.runtime.session_state import InMemorySessionStateStore, SessionState, SessionStateStore
-from hecate.runtime.types import StreamMode
 from hecate.studio.state.state import AgentState
 from hecate.studio.workflows.execution_service import WorkflowExecutionService
 

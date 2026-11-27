@@ -74,6 +74,8 @@ class _EntryStack:
 
 @pytest.fixture
 async def entry_stack(tmp_path, monkeypatch) -> AsyncGenerator[_EntryStack, None]:
+    from hecate_runtime.session_state import InMemorySessionStateStore
+
     from hecate.core.composition import entry_assembly
     from hecate.core.composition.entry_assembly import (
         register_shared_event_store,
@@ -81,7 +83,6 @@ async def entry_stack(tmp_path, monkeypatch) -> AsyncGenerator[_EntryStack, None
         register_shared_session_state_store,
     )
     from hecate.main import app
-    from hecate.runtime.session_state import InMemorySessionStateStore
     from tests.conftest import Base
 
     cleanup: Any = None
@@ -139,7 +140,7 @@ async def entry_stack(tmp_path, monkeypatch) -> AsyncGenerator[_EntryStack, None
             return None
 
         cleanup = _noop
-        from hecate.runtime.eventstore import InMemoryEventStore
+        from hecate_runtime.eventstore import InMemoryEventStore
 
         store = InMemoryEventStore()
 
@@ -560,7 +561,7 @@ async def test_real_tcp_disconnect_unrecoverable_content_stops_for_reconciliatio
     # messages-channel writes, so removing the tool messages from the
     # checkpoint alone no longer creates the gap. Delete just the channel
     # writes containing the content; keep TOOL_CALL/TOOL_RESULT receipts.
-    from hecate.runtime.eventstore import EventType
+    from hecate_runtime.eventstore import EventType
 
     original_events = await entry_stack.store.get_events(session_id)
     dropped_calls = {"call_1", "call_2"}

@@ -34,11 +34,11 @@ from collections.abc import AsyncGenerator, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from typing import Any
 
+from hecate_runtime.eventstore import Event, EventStore, EventVersionConflictError
 from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from hecate.runtime.eventstore import Event, EventStore, EventVersionConflictError
 from hecate.studio.event_state.models import EventModel
 
 logger = logging.getLogger(__name__)
@@ -341,7 +341,7 @@ def _row_to_event(row: EventModel) -> Event:
     unknown string values fall back to ``EventType.CUSTOM`` so future event
     types do not break reads of historical rows.
     """
-    from hecate.runtime.eventstore import EventType
+    from hecate_runtime.eventstore import EventType
 
     try:
         event_type = EventType(row.event_type)

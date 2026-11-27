@@ -5,13 +5,12 @@ from __future__ import annotations
 import uuid
 
 import pytest
-
-from hecate.runtime.compiler import GraphCompiler
-from hecate.runtime.errors import GraphValidationError
-from hecate.runtime.eventstore import EventType, InMemoryEventStore
-from hecate.runtime.intent.types import EvidencePayload
-from hecate.runtime.types import ChannelDef, ChannelType, Edge, GraphConfig, NodeConfig, NodeType
-from hecate.runtime.workers.controller_worker import INTENT_STATE_KEY, ControllerWorker
+from hecate_runtime.compiler import GraphCompiler
+from hecate_runtime.errors import GraphValidationError
+from hecate_runtime.eventstore import EventType, InMemoryEventStore
+from hecate_runtime.intent.types import EvidencePayload
+from hecate_runtime.types import ChannelDef, ChannelType, Edge, GraphConfig, NodeConfig, NodeType
+from hecate_runtime.workers.controller_worker import INTENT_STATE_KEY, ControllerWorker
 
 SESSION_ID = uuid.uuid4()
 
@@ -44,7 +43,7 @@ class StubEvidencePort:
 
 
 def _evidence() -> EvidencePayload:
-    from hecate.runtime.intent.types import EvidenceCategory
+    from hecate_runtime.intent.types import EvidenceCategory
 
     return EvidencePayload(
         package_id=uuid.uuid4(),

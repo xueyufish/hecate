@@ -21,8 +21,9 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
+from hecate_runtime.eventstore import EventStore, EventType
+
 from hecate.ops.evaluation.types import EvalInput
-from hecate.runtime.eventstore import EventStore, EventType
 
 logger = logging.getLogger(__name__)
 

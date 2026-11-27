@@ -124,7 +124,7 @@ def _resolve_scanner() -> Any | None:
     code-side and always on).
     """
     try:
-        from hecate.runtime.security.llm_guard import LLMGuardScanner
+        from hecate_runtime.security.llm_guard import LLMGuardScanner
     except ImportError:
         logger.warning("LLMGuardScanner unavailable; reflection engine runs without prompt scan")
         return None

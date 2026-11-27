@@ -16,8 +16,8 @@ from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 
 import pytest
+from hecate_runtime.session_state import SessionState, SessionSummary
 
-from hecate.runtime.session_state import SessionState, SessionSummary
 from hecate.studio.session_state.tiered_store import TieredSessionStateStore
 
 

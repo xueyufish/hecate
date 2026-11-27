@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import pytest
-
-from hecate.runtime.types import (
+from hecate_runtime.types import (
     ChannelDef,
     ChannelType,
     Edge,
@@ -12,6 +11,7 @@ from hecate.runtime.types import (
     NodeConfig,
     NodeType,
 )
+
 from hecate.studio.workflows.patterns import (
     PATTERN_DEFINITIONS,
     CollaborationPattern,

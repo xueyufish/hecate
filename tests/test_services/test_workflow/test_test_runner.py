@@ -46,7 +46,8 @@ async def _create_workflow_with_dsl(db: AsyncSession, dsl: dict) -> uuid.UUID:
     wf = WorkflowModel(id=wf_id, name=dsl["name"], current_version=1)
     db.add(wf)
 
-    from hecate.runtime.compiler import GraphCompiler
+    from hecate_runtime.compiler import GraphCompiler
+
     from hecate.studio.workflows.graph_dsl import parse_graph
 
     graph_config = parse_graph(dsl)

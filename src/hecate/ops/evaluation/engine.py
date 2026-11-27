@@ -538,9 +538,10 @@ class EvaluationEngine:
             Exception: Any recognition failure propagates so the caller can
                 record per-item error scores.
         """
+        from hecate_runtime.intent.engine import IntentRecognitionEngine, resolve_evidence
+        from hecate_runtime.intent.types import IntentRequest
+
         from hecate.core.composition.intent_evidence import create_intent_evidence_port
-        from hecate.runtime.intent.engine import IntentRecognitionEngine, resolve_evidence
-        from hecate.runtime.intent.types import IntentRequest
 
         package_id = uuid.UUID(str(intent_package.get("package_id")))
         pin = intent_package.get("version_id")

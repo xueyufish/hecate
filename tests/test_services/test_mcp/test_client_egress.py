@@ -8,6 +8,12 @@ from __future__ import annotations
 
 from typing import Any
 
+from hecate_runtime.security.egress import (
+    DLPEgressFilter,
+    EgressAction,
+    EgressResult,
+)
+
 from hecate.ops.dlp.policy import (
     DLPPolicyResolver,
     DLPPolicyRule,
@@ -16,11 +22,6 @@ from hecate.ops.dlp.policy import (
 from hecate.ops.dlp.recognizer import DLPRecognizerRegistry
 from hecate.ops.dlp.result import DLPAction, DLPFinding
 from hecate.ops.dlp.scanner import DLPScanner
-from hecate.runtime.security.egress import (
-    DLPEgressFilter,
-    EgressAction,
-    EgressResult,
-)
 from hecate.tools.mcp.client import HecateMCPClient
 
 

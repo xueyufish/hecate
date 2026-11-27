@@ -3,6 +3,12 @@
 from __future__ import annotations
 
 import pytest
+from hecate_runtime.security.egress import (
+    DLPEgressFilter,
+    EgressAction,
+    EgressFilter,
+    EgressResult,
+)
 
 from hecate.ops.dlp.policy import (
     DLPPolicyResolver,
@@ -15,12 +21,6 @@ from hecate.ops.dlp.recognizer import (
 )
 from hecate.ops.dlp.result import DLPAction, DLPFinding
 from hecate.ops.dlp.scanner import DLPScanner
-from hecate.runtime.security.egress import (
-    DLPEgressFilter,
-    EgressAction,
-    EgressFilter,
-    EgressResult,
-)
 
 
 class _StubRecognizer(DLPRecognizer):

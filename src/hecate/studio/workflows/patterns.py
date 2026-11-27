@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from enum import StrEnum
 
-from hecate.runtime.types import (
+from hecate_runtime.types import (
     ChannelDef,
     ChannelType,
     Edge,
@@ -17,6 +17,7 @@ from hecate.runtime.types import (
     NodeConfig,
     NodeType,
 )
+
 from hecate.studio.workflows.templates import (
     build_broadcast_pipeline,
     build_debate_graph,

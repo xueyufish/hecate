@@ -11,10 +11,10 @@ from __future__ import annotations
 
 import uuid
 
-from hecate.runtime.checkpoint import InMemoryCheckpointStore
-from hecate.runtime.pregel import PregelRuntime
-from hecate.runtime.scheduler import SchedulerStrategy
-from hecate.runtime.types import (
+from hecate_runtime.checkpoint import InMemoryCheckpointStore
+from hecate_runtime.pregel import PregelRuntime
+from hecate_runtime.scheduler import SchedulerStrategy
+from hecate_runtime.types import (
     ChannelDef,
     ChannelType,
     CompiledGraph,
@@ -23,7 +23,7 @@ from hecate.runtime.types import (
     NodeType,
     WorkerResult,
 )
-from hecate.runtime.worker import Worker
+from hecate_runtime.worker import Worker
 
 
 class SimpleWorker(Worker):

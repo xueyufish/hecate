@@ -1,7 +1,7 @@
 """Regex-based DLP recognizer.
 
 Ports the five PII patterns previously hard-coded in
-:mod:`hecate.runtime.security.anonymizer` (email, phone, credit_card,
+:mod:`hecate_runtime.security.anonymizer` (email, phone, credit_card,
 ssn, ip_address), adds Luhn checksum validation for credit cards so we
 don't false-positive on arbitrary 16-digit sequences, and adds a
 Chinese national ID card pattern that the original module did not

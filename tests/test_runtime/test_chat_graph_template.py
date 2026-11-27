@@ -6,7 +6,8 @@ for both the basic and suggestion-enabled variants.
 
 from __future__ import annotations
 
-from hecate.runtime.types import ChannelType, NodeType
+from hecate_runtime.types import ChannelType, NodeType
+
 from hecate.studio.workflows.templates import build_chat_graph
 
 
@@ -145,7 +146,7 @@ class TestChatGraphToolLoopE2E:
     def _scripted_llm_port(self, scripts):
         from collections.abc import AsyncGenerator
 
-        from hecate.runtime.ports import RuntimePort
+        from hecate_runtime.ports import RuntimePort
 
         class _ScriptedPort(RuntimePort):
             def __init__(self, scripts: list[list[dict]]) -> None:
@@ -196,13 +197,13 @@ class TestChatGraphToolLoopE2E:
     async def test_tool_loop_runs_until_no_tool_call(self) -> None:
         import uuid as _uuid
 
-        from hecate.runtime.checkpoint import InMemoryCheckpointStore
-        from hecate.runtime.compiler import GraphCompiler
-        from hecate.runtime.pregel import PregelRuntime
-        from hecate.runtime.types import StreamMode, WorkerResult
-        from hecate.runtime.worker import Worker
-        from hecate.runtime.workers.condition_worker import ConditionWorker
-        from hecate.runtime.workers.llm_worker import LLMWorker
+        from hecate_runtime.checkpoint import InMemoryCheckpointStore
+        from hecate_runtime.compiler import GraphCompiler
+        from hecate_runtime.pregel import PregelRuntime
+        from hecate_runtime.types import StreamMode, WorkerResult
+        from hecate_runtime.worker import Worker
+        from hecate_runtime.workers.condition_worker import ConditionWorker
+        from hecate_runtime.workers.llm_worker import LLMWorker
 
         class _StubToolCallWorker(Worker):
             async def execute(self, node_id, node_config, channel_snapshot, execution_context=None):

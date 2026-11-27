@@ -13,7 +13,8 @@ from __future__ import annotations
 
 import uuid
 
-from hecate.runtime.eventstore import EventType
+from hecate_runtime.eventstore import EventType
+
 from tests.scenarios.conftest import (
     SCENARIO_TOOL,
     agent_chat_url,

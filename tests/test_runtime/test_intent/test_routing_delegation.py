@@ -5,12 +5,11 @@ from __future__ import annotations
 import uuid
 
 import pytest
-
-from hecate.runtime import routing
-from hecate.runtime.compiler import GraphCompiler
-from hecate.runtime.errors import GraphValidationError
-from hecate.runtime.routing import evaluate_routing
-from hecate.runtime.types import ChannelDef, ChannelType, Edge, GraphConfig, NodeConfig, NodeType
+from hecate_runtime import routing
+from hecate_runtime.compiler import GraphCompiler
+from hecate_runtime.errors import GraphValidationError
+from hecate_runtime.routing import evaluate_routing
+from hecate_runtime.types import ChannelDef, ChannelType, Edge, GraphConfig, NodeConfig, NodeType
 
 
 @pytest.fixture(autouse=True)
@@ -48,7 +47,7 @@ class StubEvidencePort:
 
 
 def _evidence():
-    from hecate.runtime.intent.types import EvidenceCategory, EvidencePayload
+    from hecate_runtime.intent.types import EvidenceCategory, EvidencePayload
 
     return EvidencePayload(
         package_id=uuid.uuid4(),

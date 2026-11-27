@@ -347,10 +347,11 @@ def start_recall_indexer() -> None:
 
 def start_tool_decision_pipeline() -> None:
     """Wire the structured tool-decision event pipeline."""
+    from hecate_runtime.decision_sink import decision_emitter
+
     from hecate.core.config import settings
     from hecate.ops.api.tool_decisions import set_tool_decision_service
     from hecate.ops.tool_decisions import ToolDecisionService
-    from hecate.runtime.decision_sink import decision_emitter
 
     if not settings.AGENT_ENV_DECISION_ENABLED:
         return
