@@ -153,6 +153,8 @@ class ControllerEntryEngine:
         port: Any,
         db: Any = None,
         action_hook: Any = None,
+        pre_tool_hook: Any = None,
+        post_tool_hook: Any = None,
         suggestion_service: Any = None,
         checkpoint_store: Any = None,
         event_store: Any = None,
@@ -162,10 +164,13 @@ class ControllerEntryEngine:
         middleware_chains: dict | None = None,
         denial_tracker: Any = None,
         durable_store: Any = None,
+        context_chain_factory: Any = None,
     ) -> None:
         self._port = port
         self._db = db
         self._action_hook = action_hook
+        self._pre_tool_hook = pre_tool_hook
+        self._post_tool_hook = post_tool_hook
         self._checkpoint_store = checkpoint_store
         self._event_store = event_store
         self._access_policy = access_policy
@@ -174,6 +179,7 @@ class ControllerEntryEngine:
         self._middleware_chains = middleware_chains
         self._denial_tracker = denial_tracker
         self._durable_store = durable_store
+        self._context_chain_factory = context_chain_factory
 
     async def execute(
         self,
@@ -239,6 +245,7 @@ class ControllerEntryEngine:
             max_iterations=max_iterations,
             run_ref=run_ref,
             ownership=ownership,
+            session_uuid=session_uuid,
         )
         if stream:
             return self._stream(driver, stream_queue, session_uuid)
@@ -336,9 +343,12 @@ class ControllerEntryEngine:
         max_iterations: int,
         run_ref: dict[str, str] | None,
         ownership: Any = None,
+        session_uuid: uuid.UUID | None = None,
     ) -> tuple[ControllerExecutionDriver, asyncio.Queue[tuple[str, Any]]]:
         """Build the controller over the delta-teeing port and shared driver seam."""
         from hecate_durable.runtime_hook import InMemoryAcceptedDecisionStore, SqlAcceptedDecisionStore
+        from hecate_runtime.context_policy import ContextChainFactory
+        from hecate_runtime.harness_turn import HarnessTurnPipeline
         from hecate_runtime.tool_call_executor import ToolCallExecutor
 
         tool_definitions = {
@@ -353,15 +363,32 @@ class ControllerEntryEngine:
         port: RuntimePort = _StreamTee(self._port, stream_queue)
         executor = ToolCallExecutor(
             port=port,
+            pre_tool_hook=self._pre_tool_hook,
+            post_tool_hook=self._post_tool_hook,
             action_hook=self._action_hook,
             access_policy=self._access_policy,
             approval_callback=self._approval_callback,
+            event_store=self._event_store,
+            tool_rules=self._tool_policy_rules,
+            middleware_chains=self._middleware_chains,
+            denial_tracker=self._denial_tracker,
+        )
+        # Per-turn harness pipeline — the same semantic order the controller
+        # dispatch applies: pre-call guard chains, the context chain's
+        # projection, provider shaping, and output governance.
+        turn_pipeline = HarnessTurnPipeline(
+            context_chain=self._context_chain_factory or ContextChainFactory(),
+            middleware_chains=self._middleware_chains,
+            port=port,
+            session_id=str(session_uuid if session_uuid is not None else identity.run_id),
+            model=model,
         )
         source = PortTurnResponderSource(
             port,
             config={"model": model},
             tool_definitions=tool_definitions,
             base_refs={"definition": "controller-entry/1", "model": model},
+            pipeline=turn_pipeline,
         )
         initial_refs = {**source.frozen_refs(), "controller": CONTROLLER_LOOP_MARKER, "turn": 1}
         store = (
