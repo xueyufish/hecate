@@ -50,7 +50,7 @@ class _FakeWorkflowService:
 
 @pytest.fixture
 def fake_service(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
-    monkeypatch.setattr("hecate.studio.workflows.execution_service.WorkflowExecutionService", _FakeWorkflowService)
+    monkeypatch.setattr("hecate.execution.controller_entry.ControllerEntryEngine", _FakeWorkflowService)
     return _FakeWorkflowService.script
 
 

@@ -53,10 +53,10 @@ class StubExecService:
 @pytest.fixture(autouse=True)
 def _stub_exec(monkeypatch):
     """Patch the lazy sibling-domain import target for every test."""
-    import hecate.studio.workflows.execution_service as exec_module
+    import hecate.execution.controller_entry as exec_module
 
     StubExecService.instances.clear()
-    monkeypatch.setattr(exec_module, "WorkflowExecutionService", StubExecService)
+    monkeypatch.setattr(exec_module, "ControllerEntryEngine", StubExecService)
 
 
 @pytest.fixture

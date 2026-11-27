@@ -28,7 +28,7 @@ def entry_script(monkeypatch):
         async def execute(self, **kwargs):
             return script["result"]
 
-    monkeypatch.setattr("hecate.studio.workflows.execution_service.WorkflowExecutionService", StubWorkflowService)
+    monkeypatch.setattr("hecate.execution.controller_entry.ControllerEntryEngine", StubWorkflowService)
     return script
 
 

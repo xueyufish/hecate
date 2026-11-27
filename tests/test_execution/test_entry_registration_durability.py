@@ -58,7 +58,7 @@ async def _seed_agent(factory, workspace_id: uuid.UUID) -> uuid.UUID:
 async def test_registration_and_failure_survive_caller_rollback(durability_engines, monkeypatch, default_workspace):
     from tests.test_execution.test_entry_contract_closure import _FakeWorkflowService
 
-    monkeypatch.setattr("hecate.studio.workflows.execution_service.WorkflowExecutionService", _FakeWorkflowService)
+    monkeypatch.setattr("hecate.execution.controller_entry.ControllerEntryEngine", _FakeWorkflowService)
     factory = durability_engines
     await _seed_workspace_parents(factory)
     agent_id = await _seed_agent(factory, default_workspace.id)
@@ -144,7 +144,7 @@ async def test_registry_failure_reports_missing_with_factory_wired(durability_en
     independent-session path too — no fabricated correlation."""
     from tests.test_execution.test_entry_contract_closure import _FakeWorkflowService
 
-    monkeypatch.setattr("hecate.studio.workflows.execution_service.WorkflowExecutionService", _FakeWorkflowService)
+    monkeypatch.setattr("hecate.execution.controller_entry.ControllerEntryEngine", _FakeWorkflowService)
     factory = durability_engines
     await _seed_workspace_parents(factory)
     agent_id = await _seed_agent(factory, default_workspace.id)
