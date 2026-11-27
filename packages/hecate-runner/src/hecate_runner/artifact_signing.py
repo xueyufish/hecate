@@ -86,6 +86,45 @@ class VerifiedArtifact:
     manifest_sha256: str
 
 
+# M1-T2: versioned execution identities for artifact admission. The
+# controller entry is the graph-free identity new artifacts declare; the
+# legacy ``pregel``/``0.1`` pair stays compatible only in the
+# provably-equivalent class — the read-only linear preview the remaining
+# startup gates enforce (write/approval tools and foreign capabilities
+# still refuse). Every other identity declares graph-era semantics that no
+# entry can execute and refuses before serving. Signed content and
+# digests are never rewritten for legacy artifacts.
+CONTROLLER_BACKEND_TYPE = "agent-controller"
+CONTROLLER_COMPAT_VERSION = "1"
+LEGACY_GRAPH_BACKEND_TYPE = "pregel"
+LEGACY_GRAPH_COMPAT_VERSION = "0.1"
+GRAPH_ARTIFACT_RETIRED = "graph_artifact_retired"
+
+
+def manifest_backend_compat_error(manifest: object) -> str | None:
+    """Return the stable refusal reason for an unsupported execution identity.
+
+    ``None`` means the manifest declares an identity an entry executes:
+    the graph-free controller entry (new artifacts) or the legacy
+    read-only linear preview class (provably equivalent, still admitted).
+    """
+    backend_type = getattr(manifest, "backend_type", None)
+    compat_version = getattr(manifest, "backend_compat_version", None)
+    if backend_type == CONTROLLER_BACKEND_TYPE:
+        if compat_version != CONTROLLER_COMPAT_VERSION:
+            return (
+                f"unsupported backend_compat_version {compat_version!r} for the controller entry "
+                f"(expected {CONTROLLER_COMPAT_VERSION!r}; reason: {GRAPH_ARTIFACT_RETIRED})"
+            )
+        return None
+    if backend_type == LEGACY_GRAPH_BACKEND_TYPE and compat_version == LEGACY_GRAPH_COMPAT_VERSION:
+        return None
+    return (
+        f"artifact declares {backend_type!r}/{compat_version!r}, executable only on the "
+        f"retired graph stack (reason: {GRAPH_ARTIFACT_RETIRED})"
+    )
+
+
 def _valid_identifier(value: object) -> bool:
     return (
         isinstance(value, str)

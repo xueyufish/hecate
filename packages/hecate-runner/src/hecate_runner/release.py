@@ -23,6 +23,7 @@ from .artifact_signing import (
     ArtifactAdmissionError,
     ArtifactTrustPolicy,
     canonical_manifest_bytes,
+    manifest_backend_compat_error,
     read_artifact_json,
     resolve_signature_path,
     verify_artifact_admission,
@@ -216,8 +217,9 @@ def verify_manifest_compat(manifest: object) -> None:
 
     if not isinstance(manifest, ArtifactManifest):
         raise ReleaseError("compatibility check requires a parsed manifest")
-    if manifest.backend_type != "pregel" or manifest.backend_compat_version != "0.1":
-        raise ReleaseError("preview supports only backend_type='pregel' with backend_compat_version='0.1'")
+    compat_error = manifest_backend_compat_error(manifest)
+    if compat_error is not None:
+        raise ReleaseError(compat_error)
     if manifest.contract_version != "0.1":
         raise ReleaseError("preview supports only contract_version='0.1'")
     supported = {"submit", "read_events_cursor", "cancel", "local_evidence"}

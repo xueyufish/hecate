@@ -18,7 +18,15 @@ ENTRY_NAME = "agents/summary/main.json"
 ENTRY_CONTENT = b'{"kind": "entry", "tools": ["query_inventory"]}'
 
 
-def _write_profile(tmp_path: Path, *, tools: list[dict] | None = None, allowlist: list[str] | None = None) -> Path:
+def _write_profile(
+    tmp_path: Path,
+    *,
+    tools: list[dict] | None = None,
+    allowlist: list[str] | None = None,
+    backend_type: str = "pregel",
+    backend_compat_version: str = "0.1",
+    config_extra: dict | None = None,
+) -> Path:
     profile = tmp_path / "profile"
     (profile / "files" / "agents/summary").mkdir(parents=True, exist_ok=True)
     (profile / "files" / ENTRY_NAME).write_bytes(ENTRY_CONTENT)
@@ -26,8 +34,8 @@ def _write_profile(tmp_path: Path, *, tools: list[dict] | None = None, allowlist
     manifest = {
         "manifest_version": "1",
         "contract_version": "0.1",
-        "backend_type": "pregel",
-        "backend_compat_version": "0.1",
+        "backend_type": backend_type,
+        "backend_compat_version": backend_compat_version,
         "entry": ENTRY_NAME,
         "files": [{"path": ENTRY_NAME, "sha256": sha256_hex(ENTRY_CONTENT), "size": len(ENTRY_CONTENT)}],
     }
@@ -35,19 +43,17 @@ def _write_profile(tmp_path: Path, *, tools: list[dict] | None = None, allowlist
         manifest["tools"] = tools
     (profile / "agent-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
-    (profile / "runner.json").write_text(
-        json.dumps(
-            {
-                "host": "127.0.0.1",
-                "port": 0,
-                "evidence_dir": "evidence",
-                "model": {"backend": "stub"},
-                "tool_allowlist": allowlist if allowlist is not None else ["query_inventory"],
-                "shutdown_token_ref": "env:RUNNER_SHUTDOWN_TOKEN",
-            }
-        ),
-        encoding="utf-8",
-    )
+    config = {
+        "host": "127.0.0.1",
+        "port": 0,
+        "evidence_dir": "evidence",
+        "model": {"backend": "stub"},
+        "tool_allowlist": allowlist if allowlist is not None else ["query_inventory"],
+        "shutdown_token_ref": "env:RUNNER_SHUTDOWN_TOKEN",
+    }
+    if config_extra is not None:
+        config.update(config_extra)
+    (profile / "runner.json").write_text(json.dumps(config), encoding="utf-8")
 
     (profile / "identity.json").write_text(
         json.dumps(
@@ -177,6 +183,38 @@ def test_unsupported_manifest_fails_at_startup(tmp_path, _shutdown_env, field, v
     path.write_text(json.dumps(manifest), encoding="utf-8")
     with pytest.raises(ProfileError):
         load_profile(profile_dir)
+
+
+class TestControllerEntryIdentity:
+    """M1-T2: the graph-free controller entry is the versioned identity."""
+
+    def test_controller_identity_admits_with_durable_loop_binding(self, tmp_path, _shutdown_env):
+        profile = load_profile(
+            _write_profile(
+                tmp_path,
+                backend_type="agent-controller",
+                backend_compat_version="1",
+                config_extra={
+                    "controller_loop": True,
+                    "durable": {"database_url": f"sqlite:///{tmp_path / 'controller.db'}", "workspace": "ws-a"},
+                },
+            )
+        )
+        assert profile.manifest.backend_type == "agent-controller"
+        assert profile.manifest.backend_compat_version == "1"
+
+    def test_controller_identity_requires_the_loop_binding(self, tmp_path, _shutdown_env):
+        with pytest.raises(ProfileError, match="controller loop binding"):
+            load_profile(_write_profile(tmp_path, backend_type="agent-controller", backend_compat_version="1"))
+
+    def test_controller_identity_rejects_foreign_compat_version(self, tmp_path, _shutdown_env):
+        with pytest.raises(ProfileError, match="graph_artifact_retired"):
+            load_profile(_write_profile(tmp_path, backend_type="agent-controller", backend_compat_version="99"))
+
+    def test_legacy_graph_artifacts_retire_with_a_stable_reason(self, tmp_path, _shutdown_env):
+        for backend_type, compat_version in (("pregel", "99"), ("foreign-runtime", "0.1")):
+            with pytest.raises(ProfileError, match="graph_artifact_retired"):
+                load_profile(_write_profile(tmp_path, backend_type=backend_type, backend_compat_version=compat_version))
 
 
 @pytest.mark.parametrize(
