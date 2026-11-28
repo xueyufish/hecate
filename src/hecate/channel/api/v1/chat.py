@@ -47,7 +47,6 @@ from hecate.core.deps_event_store import get_event_store
 from hecate.core.deps_state_store import get_session_state_store
 from hecate.core.deps_workspace import get_auth_context
 from hecate.core.output_schema import check_output_schema, output_schema_error
-from hecate.execution.controller_entry import RetiredFeatureError
 from hecate.models.agent import AgentModel
 from hecate.models.model_provider import ModelProviderModel, ModelRegistryModel
 
@@ -331,6 +330,8 @@ async def _process_chat(
             yield _format_done_chunk(result["model"])
 
         return StreamingResponse(_stop_safe_stream(validated_stream()), media_type="text/event-stream")
+    from hecate.execution.controller_entry import RetiredFeatureError
+
     try:
         return await _process_chat_impl(
             request,
@@ -1183,6 +1184,8 @@ class _LoopStopError(ExecutionStoppedError):
 
 
 def _as_loop_stop(exc: Exception) -> _LoopStopError:
+    from hecate.execution.controller_entry import RetiredFeatureError
+
     if isinstance(exc, ExecutionStoppedError):
         stop = _LoopStopError(exc.reason_category, exc.detail, exc.action_ref)
     elif isinstance(exc, BudgetRefusedError):
@@ -1200,6 +1203,8 @@ def _as_loop_stop(exc: Exception) -> _LoopStopError:
 
 
 async def _stop_safe_stream(source):
+    from hecate.execution.controller_entry import RetiredFeatureError
+
     try:
         async for chunk in source:
             yield chunk

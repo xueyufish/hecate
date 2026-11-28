@@ -519,7 +519,17 @@ async def test_real_tcp_midstream_disconnect_zero_duplicate_and_recovery(
     assert len(executor.calls) == 2, "succeeded tools must not re-execute on recovery"
     assert "5" in recovery.json()["choices"][0]["message"]["content"]
     receipts = [m for m in provider.inputs[-1] if m.get("role") == "tool"]
-    assert [(m["tool_call_id"], m["content"]) for m in receipts] == [("call_1", "5"), ("call_2", "5")]
+    # Tool-call identity is server-assigned per decision (kernel contract,
+    # documented G2 boundary): the pinned properties are the pairing with
+    # the assistant's tool calls and the real recorded content.
+    assert [m["content"] for m in receipts] == ["5", "5"]
+    assistant_calls = [
+        call["id"]
+        for m in provider.inputs[-1]
+        if isinstance(m, dict) and m.get("role") == "assistant"
+        for call in (m.get("tool_calls") or [])
+    ]
+    assert [m["tool_call_id"] for m in receipts] == assistant_calls
     assert "reconciliation" not in json.dumps(provider.inputs)
 
 

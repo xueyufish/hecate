@@ -133,17 +133,17 @@ async def test_multi_action_turn_projects_paired_messages() -> None:
 
     projected = project_turn_messages(outcome)
 
-    first_id = tool_call_id_for_action(run_ref, "step-1", "key-0")
-    second_id = tool_call_id_for_action(run_ref, "step-1", "key-1")
     assistant, first_tool, second_tool = projected
     assert assistant["role"] == "assistant"
     assert assistant["content"] == "go"
-    assert [call["id"] for call in assistant["tool_calls"]] == [first_id, second_id]
+    # Model-facing identity: the conversation echoes the decision's action
+    # keys (the derived receipt identities stay internal to validation).
+    assert [call["id"] for call in assistant["tool_calls"]] == ["key-0", "key-1"]
     assert [call["function"]["name"] for call in assistant["tool_calls"]] == ["biz_tool", "web_search"]
     assert json.loads(assistant["tool_calls"][0]["function"]["arguments"]) == {"q": 1}
     assert (first_tool, second_tool) == (
-        {"role": "tool", "tool_call_id": first_id, "content": "governed-result"},
-        {"role": "tool", "tool_call_id": second_id, "content": "governed-result"},
+        {"role": "tool", "tool_call_id": "key-0", "content": "governed-result"},
+        {"role": "tool", "tool_call_id": "key-1", "content": "governed-result"},
     )
 
 
@@ -160,7 +160,7 @@ async def test_governed_placeholder_is_projected_verbatim() -> None:
 
     projected = project_turn_messages(outcome)
 
-    assert projected[1] == {"role": "tool", "tool_call_id": governed["tool_call_id"], "content": governed["content"]}
+    assert projected[1] == {"role": "tool", "tool_call_id": "key-0", "content": governed["content"]}
     assert "raw" not in json.dumps(projected)
 
 
@@ -382,7 +382,7 @@ async def test_two_chained_turns_deliver_projected_results_to_second_call() -> N
     results = [message for message in received[1:]]
     assert [message["role"] for message in results] == ["tool", "tool"]
     for message, action in zip(results, outcome_1.record.actions, strict=True):
-        assert message["tool_call_id"] == tool_call_id_for_action(run_ref, "step-1", action.action_key)
+        assert message["tool_call_id"] == action.action_key
         assert message["content"] == str({"ok": True, "by": action.tool})
     assert len(tool_port.calls) == 2  # the second turn dispatched nothing
 
@@ -581,5 +581,5 @@ def test_projection_preserves_governed_content_and_drops_unrelated_metadata(cont
     assert outcomes[0].result is not None
     result = {**outcomes[0].result, "is_error": False, "raw_result": "DO-NOT-EXPOSE"}
     projected = project_turn_messages(_turn_outcome(record, (replace(outcomes[0], result=result),)))
-    assert projected[1] == {"role": "tool", "tool_call_id": result["tool_call_id"], "content": content}
+    assert projected[1] == {"role": "tool", "tool_call_id": record.actions[0].action_key, "content": content}
     assert "DO-NOT-EXPOSE" not in json.dumps(projected)

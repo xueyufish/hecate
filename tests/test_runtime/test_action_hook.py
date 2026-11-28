@@ -414,7 +414,6 @@ async def test_platform_assembly_wires_sql_ledger_and_backfills_real_result(tmp_
     ownership = DecisionOwnership(lease_key=handle.lease_key, fence_token=handle.fencing_token, holder=handle.holder)
     session_id = uuid.uuid4()
     ports: list[_ScriptedPort] = []
-    seen_call_ids: list[str] = []
     try:
         for _ in range(2):
             port = _ScriptedPort()
@@ -451,13 +450,22 @@ async def test_platform_assembly_wires_sql_ledger_and_backfills_real_result(tmp_
             content = tool_views[-1]["content"]
             assert not content.startswith("["), content
             assert content in (str({"executed": True}), json.dumps({"executed": True}))
-            seen_call_ids.append(tool_views[-1]["tool_call_id"])
+            # Model-facing call identity is server-assigned per decision
+            # (kernel contract): pin the pairing with the assistant's tool
+            # calls in the same view.
+            visible = tool_views[-1]["tool_call_id"]
+            assistant_calls = [
+                call["id"]
+                for m in port.model_views[-1]
+                if isinstance(m, dict) and m.get("role") == "assistant"
+                for call in (m.get("tool_calls") or [])
+            ]
+            assert visible in assistant_calls
         # One dispatch across both assemblies: the retry resolves the receipt.
         assert sum(len(p.calls) for p in ports) == 1
         actions = durable.list_run_actions(run)
         assert len(actions) == 1
-        # The recorded action is the call identity both assemblies answered under.
-        assert seen_call_ids and all(cid == actions[0]["tool_call_id"] for cid in seen_call_ids)
+        assert actions[0]["tool_call_id"]
         assert actions[0]["result_payload"] == {"executed": True}
     finally:
         durable.dispose()

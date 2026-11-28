@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import logging
 import uuid
 from collections.abc import AsyncIterator
@@ -37,6 +38,7 @@ from hecate_runtime.action_ledger import (
     ActionLedgerHook,
     ToolExecutionResolution,
     ToolExecutionState,
+    stable_execution_id,
 )
 from hecate_runtime.agent_controller import (
     CONTROLLER_LOOP_MARKER,
@@ -332,6 +334,12 @@ class ControllerEntryEngine:
             run_ref=run_ref,
             ownership=ownership,
             session_uuid=session_uuid,
+            execution_context={
+                "session_id": str(session_uuid),
+                **({"agent_id": str(agent_id)} if agent_id is not None else {}),
+                **({"workspace_id": str(workspace_id)} if workspace_id is not None else {}),
+                **({"user_id": str(user_id)} if user_id is not None else {}),
+            },
         )
         if stream:
             return self._stream(driver, stream_queue, session_uuid, tee=tee, user_id=user_id, agent_id=agent_id)
@@ -405,6 +413,7 @@ class ControllerEntryEngine:
             async with self._checkpoint_store.acquire_session_lock(user_uuid, user_uuid, session_uuid):
                 existing = await self._checkpoint_store.load(user_uuid, user_uuid, session_uuid)
                 base = existing or SessionState()
+                previous = (base.channel_state or {}).get("messages") or []
                 snapshot = base.model_copy(
                     update={
                         "channel_state": {**(base.channel_state or {}), "messages": stored},
@@ -416,6 +425,84 @@ class ControllerEntryEngine:
             raise
         except Exception:  # noqa: BLE001 — best-effort persistence
             logger.warning("session_state_persist_failed", exc_info=True)
+            return
+        new_messages = stored[len(previous) :] if stored[: len(previous)] == previous else []
+        with contextlib.suppress(Exception, asyncio.CancelledError):
+            await self._append_chat_events(session_uuid, new_messages, superstep=len(previous))
+
+    async def _append_chat_events(
+        self, session_uuid: uuid.UUID, new_messages: list[dict[str, Any]], *, superstep: int
+    ) -> None:
+        """Append the turn's session-log events (M1-T2 log-as-truth).
+
+        The chat session's event log carries, per tool exchange, a
+        TOOL_CALL/TOOL_RESULT receipt pair (digest-bearing, never content)
+        and one ``messages``-channel write with the new message slice —
+        the receipt replay's content source and the history readers'
+        feed. Tool-call identity is the conversation's (server-assigned
+        per decision).
+        """
+        if self._event_store is None or not new_messages:
+            return
+        from hecate_runtime.eventstore import CURRENT_LOG_SCHEMA_VERSION, Event, EventType
+
+        tool_names: dict[str, str] = {}
+        for message in new_messages:
+            for call in message.get("tool_calls") or []:
+                if isinstance(call, dict) and call.get("id"):
+                    function = call.get("function") or {}
+                    tool_names[str(call["id"])] = str(function.get("name") or "unknown")
+        events: list[Event] = []
+        for message in new_messages:
+            if not isinstance(message, dict) or message.get("role") != "tool":
+                continue
+            call_id = str(message.get("tool_call_id") or "")
+            content = message.get("content") if isinstance(message.get("content"), str) else ""
+            execution_id = stable_execution_id(str(session_uuid), call_id)
+            events.append(
+                Event(
+                    session_id=session_uuid,
+                    superstep=superstep,
+                    event_type=EventType.TOOL_CALL,
+                    node_id=None,
+                    payload={
+                        "execution_id": execution_id,
+                        "tool_call_id": call_id,
+                        "tool_name": tool_names.get(call_id, "unknown"),
+                        "schema_version": CURRENT_LOG_SCHEMA_VERSION,
+                    },
+                )
+            )
+            events.append(
+                Event(
+                    session_id=session_uuid,
+                    superstep=superstep,
+                    event_type=EventType.TOOL_RESULT,
+                    node_id=None,
+                    payload={
+                        "execution_id": execution_id,
+                        "tool_call_id": call_id,
+                        "tool_name": tool_names.get(call_id, "unknown"),
+                        "status": "succeeded",
+                        # Receipts carry digests only: the content lives in
+                        # the messages-channel write below, and a run whose
+                        # content is unrecoverable must stop for
+                        # reconciliation instead of fabricating one.
+                        "result_digest": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+                        "schema_version": CURRENT_LOG_SCHEMA_VERSION,
+                    },
+                )
+            )
+        events.append(
+            Event(
+                session_id=session_uuid,
+                superstep=superstep,
+                event_type=EventType.CHANNEL_WRITE,
+                node_id=None,
+                payload={"channel": "messages", "value": new_messages, "source": "controller-entry"},
+            )
+        )
+        await self._event_store.append_batch(events)
 
     # -- admission -----------------------------------------------------------
 
@@ -512,6 +599,7 @@ class ControllerEntryEngine:
         run_ref: dict[str, str] | None,
         ownership: Any = None,
         session_uuid: uuid.UUID | None = None,
+        execution_context: dict[str, Any] | None = None,
     ) -> tuple[ControllerExecutionDriver, asyncio.Queue[tuple[str, Any]], _StreamTee]:
         """Build the controller over the delta-teeing port and shared driver seam."""
         from hecate_durable.runtime_hook import InMemoryAcceptedDecisionStore, SqlAcceptedDecisionStore
@@ -573,6 +661,7 @@ class ControllerEntryEngine:
             run_ref=identity,
             base_messages=base_messages,
             ownership=ownership,
+            execution_context=execution_context,
             limits=ControllerLimits(max_turns=max_iterations),
         )
         return ControllerExecutionDriver(controller, spec), stream_queue, tee
@@ -631,35 +720,45 @@ class ControllerEntryEngine:
         user_id: Any = None,
         agent_id: Any = None,
     ) -> dict[str, Any]:
-        """Non-streaming run: drain the stream and assemble the contract dict."""
+        """Non-streaming run: drain the stream and assemble the contract dict.
+
+        The session snapshot is persisted on completion AND on teardown
+        (cancellation, failure) — a cancelled run's committed exchange is
+        factual history the next turn must see, exactly like the streaming
+        path's disconnect contract.
+        """
         engine_events: list[dict[str, Any]] = []
         outcome: dict[str, Any] | None = None
-        async for kind, item in self._pump(driver, stream_queue, session_uuid):
-            if kind == "delta":
-                continue
-            event = dict(item)
-            engine_events.append(event)
-            if event.get("type") in _TERMINAL_TYPES and isinstance(event.get("outcome"), dict):
-                outcome = event["outcome"]
-        if outcome is None:
-            raise ExecutionStoppedError("execution_failed", "controller stream ended without a terminal outcome")
-        if outcome.get("state") == "stopped":
-            reason = outcome.get("reason") or "unknown"
-            if reason == "turn_limit":
-                raise MaxSuperstepsError(f"controller turn limit reached: {reason}")
-            raise ExecutionStoppedError(reason, f"controller stopped: {reason}")
-        content = outcome.get("final_text") if isinstance(outcome.get("final_text"), str) else ""
-        await self._persist_chat_state(
-            session_uuid, self._conversation_from(tee, content), user_id=user_id, agent_id=agent_id
-        )
-        result: dict[str, Any] = {
-            "content": content,
-            "model": model,
-            "usage": {},
-            "finish_reason": "stop",
-        }
-        result["_engine_events"] = engine_events
-        return result
+        final_text = ""
+        try:
+            async for kind, item in self._pump(driver, stream_queue, session_uuid):
+                if kind == "delta":
+                    continue
+                event = dict(item)
+                engine_events.append(event)
+                if event.get("type") in _TERMINAL_TYPES and isinstance(event.get("outcome"), dict):
+                    outcome = event["outcome"]
+            if outcome is None:
+                raise ExecutionStoppedError("execution_failed", "controller stream ended without a terminal outcome")
+            if outcome.get("state") == "stopped":
+                reason = outcome.get("reason") or "unknown"
+                if reason == "turn_limit":
+                    raise MaxSuperstepsError(f"controller turn limit reached: {reason}")
+                raise ExecutionStoppedError(reason, f"controller stopped: {reason}")
+            final_text = outcome.get("final_text") if isinstance(outcome.get("final_text"), str) else ""
+            result: dict[str, Any] = {
+                "content": final_text,
+                "model": model,
+                "usage": {},
+                "finish_reason": "stop",
+            }
+            result["_engine_events"] = engine_events
+            return result
+        finally:
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                await self._persist_chat_state(
+                    session_uuid, self._conversation_from(tee, final_text), user_id=user_id, agent_id=agent_id
+                )
 
     async def _stream(
         self,
