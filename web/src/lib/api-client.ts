@@ -362,103 +362,6 @@ export const api = new ApiClient();
 
 // Execution replay (8.20) types and methods.
 
-export interface ReplayEvent {
-  event_type: string;
-  superstep: number;
-  node_id: string | null;
-  timestamp: string;
-  version: number;
-  payload: Record<string, unknown>;
-}
-
-export interface ReplayTraceSegment {
-  trace_id: string;
-  event_count: number;
-  first_version: number;
-  events: ReplayEvent[];
-}
-
-export interface ReplayTraceEnrichment {
-  status?: string;
-  usage?: Record<string, unknown> | null;
-  total_latency_ms?: number | null;
-  ttft_ms?: number | null;
-  span_name?: string;
-}
-
-export interface ReplayGuardrailBlock {
-  version: number;
-  node_id: string | null;
-  superstep: number;
-  reason: string;
-  block_type: string;
-}
-
-export interface CitationBadge {
-  cited: string[];
-  unresolved: string[];
-}
-
-export interface ReplayTimelineResponse {
-  traces: ReplayTraceSegment[];
-  unattributed: ReplayEvent[];
-  next_cursor: number | null;
-  payload_truncated: boolean;
-  guardrail_blocks: ReplayGuardrailBlock[];
-  message_bodies: Record<string, unknown[]>;
-  citation_badges: Record<string, CitationBadge>;
-  trace_enrichment: Record<string, ReplayTraceEnrichment>;
-  payload_preview_chars: number;
-}
-
-export interface ReplayStateResponse {
-  effective_version: number;
-  requested_version: number;
-  channel_state: Record<string, unknown>;
-  messages: unknown[];
-  commit_points: number[];
-  fell_back: boolean;
-}
-
-export interface SessionDetail {
-  id: string;
-  agent_id: string;
-  status: string;
-  log_version: number;
-  [k: string]: unknown;
-}
-
-export interface ReplayApi {
-  getReplayTimeline(
-    sessionId: string,
-    opts?: { fromVersion?: number; limit?: number; detail?: boolean }
-  ): Promise<ReplayTimelineResponse>;
-  getReplayState(sessionId: string, atVersion: number): Promise<ReplayStateResponse>;
-  getSession(sessionId: string): Promise<SessionDetail>;
-}
-
-export const replayApi: ReplayApi = {
-  async getReplayTimeline(sessionId, opts = {}) {
-    const params = new URLSearchParams();
-    if (opts.fromVersion !== undefined) params.set("from_version", String(opts.fromVersion));
-    if (opts.limit !== undefined) params.set("limit", String(opts.limit));
-    if (opts.detail) params.set("detail", "true");
-    const qs = params.toString();
-    return api.get<ReplayTimelineResponse>(
-      `/api/sessions/${sessionId}/replay${qs ? `?${qs}` : ""}`
-    );
-  },
-  async getReplayState(sessionId, atVersion) {
-    return api.get<ReplayStateResponse>(
-      `/api/sessions/${sessionId}/replay/state?at_version=${atVersion}`
-    );
-  },
-  async getSession(sessionId) {
-    return api.get<SessionDetail>(`/api/sessions/${sessionId}`);
-  },
-};
-
-// Evaluation report dashboard (7.2e) types and methods.
 
 export interface OverviewReport {
   window_start: string;
@@ -749,15 +652,6 @@ export interface EvaluationItem {
   created_at: string;
 }
 
-export interface EvaluationGateConfig {
-  mode: "off" | "warn" | "require";
-  min_pass_rate?: number | null;
-  block_on_regression?: boolean;
-  block_on_drift?: boolean;
-  require_run?: boolean;
-  require_dataset_version?: boolean;
-}
-
 export interface EvaluationApi {
   getOverview(window?: { start_date?: string; end_date?: string }): Promise<OverviewReport>;
   getTrends(params: {
@@ -842,13 +736,6 @@ export interface EvaluationApi {
     itemId: string,
     payload: { known_bad: boolean; known_bad_reason?: string | null; known_bad_expires_at?: string | null }
   ): Promise<EvaluationItem>;
-  // 7.3a: publish evaluation gate
-  updateWorkflowGate(workflowId: string, gate: EvaluationGateConfig | null): Promise<unknown>;
-  publishWorkflowVersion(
-    workflowId: string,
-    version: number,
-    body?: { force?: boolean }
-  ): Promise<unknown>;
 }
 
 export const evaluationApi: EvaluationApi = {
@@ -990,16 +877,6 @@ export const evaluationApi: EvaluationApi = {
     return api.patch<EvaluationItem>(
       `/api/evaluation/datasets/${datasetId}/items/${itemId}`,
       payload,
-    );
-  },
-  // 7.3a: publish evaluation gate
-  async updateWorkflowGate(workflowId, gate) {
-    return api.put<unknown>(`/api/workflows/${workflowId}`, { evaluation_gate: gate });
-  },
-  async publishWorkflowVersion(workflowId, version, body) {
-    return api.post<unknown>(
-      `/api/workflows/${workflowId}/publish/${version}`,
-      body,
     );
   },
 };
