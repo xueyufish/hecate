@@ -175,18 +175,22 @@ async def _agent_with_tool(
     )
     db_session.add(agent)
     await db_session.flush()
-    db_session.add(
-        ToolModel(
-            name=TOOL_NAME,
-            description="Deterministic stub calculator",
-            parameters={
-                "type": "object",
-                "properties": {"a": {"type": "number"}, "b": {"type": "number"}},
-                "required": ["a", "b"],
-            },
-            source="builtin",
+    # The tool is a workspace-level resource shared by its agents: same-named
+    # duplicate rows make the name-keyed registry lookup ambiguous.
+    existing_tool = (await db_session.execute(select(ToolModel).where(ToolModel.name == TOOL_NAME))).scalars().first()
+    if existing_tool is None:
+        db_session.add(
+            ToolModel(
+                name=TOOL_NAME,
+                description="Deterministic stub calculator",
+                parameters={
+                    "type": "object",
+                    "properties": {"a": {"type": "number"}, "b": {"type": "number"}},
+                    "required": ["a", "b"],
+                },
+                source="builtin",
+            )
         )
-    )
     if with_deployment:
         version = AgentVersionModel(
             agent_id=agent.id, version=1, config_snapshot={"model": "stub-model"}, content_hash="a" * 64
@@ -382,6 +386,7 @@ async def test_multi_agent_scope_resolves_default_deployment(
     default_workspace,
     a2a_scope,
     llm: StubLLMService,
+    tool_executor: StubToolExecutor,
 ) -> None:
     """step5d closure: multiple agents resolve through the default deployment."""
     deployed = await _agent_with_tool(db_session, default_workspace.id, with_deployment=True)

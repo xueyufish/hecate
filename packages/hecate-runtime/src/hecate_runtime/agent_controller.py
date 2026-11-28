@@ -960,7 +960,17 @@ class AgentController:
             # loop's own classification for action turns.
             stop = should_stop() or self._turn_stop_reason(outcome)
             if stop is not None:
-                yield self._terminal(_STOPPED, committed, turn_index, reason=stop)
+                stop_detail = next(
+                    (item.stop_detail for item in reversed(outcome.report.outcomes) if item.stop_detail),
+                    None,
+                )
+                stop_action_ref = next(
+                    (item.stop_action_ref for item in reversed(outcome.report.outcomes) if item.stop_action_ref),
+                    None,
+                )
+                yield self._terminal(
+                    _STOPPED, committed, turn_index, reason=stop, detail=stop_detail, action_ref=stop_action_ref
+                )
                 return
             # Validate the complete, identity-bound report before any
             # observation can classify the turn as a no-progress stop.
@@ -1105,6 +1115,7 @@ class AgentController:
         *,
         reason: str,
         detail: str | None = None,
+        action_ref: str | None = None,
         no_progress: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         outcome = AgentControllerOutcome(
@@ -1118,6 +1129,8 @@ class AgentController:
         event: dict[str, Any] = {"type": event_type, "reason": reason, "outcome": outcome.to_dict()}
         if detail is not None:
             event["detail"] = detail
+        if action_ref is not None:
+            event["action_ref"] = action_ref
         return event
 
 

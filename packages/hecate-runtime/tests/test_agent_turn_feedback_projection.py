@@ -382,7 +382,7 @@ async def test_two_chained_turns_deliver_projected_results_to_second_call() -> N
     results = [message for message in received[1:]]
     assert [message["role"] for message in results] == ["tool", "tool"]
     for message, action in zip(results, outcome_1.record.actions, strict=True):
-        assert message["tool_call_id"] == action.action_key
+        assert message["tool_call_id"] == (action.origin_call_id or action.action_key)
         assert message["content"] == str({"ok": True, "by": action.tool})
     assert len(tool_port.calls) == 2  # the second turn dispatched nothing
 

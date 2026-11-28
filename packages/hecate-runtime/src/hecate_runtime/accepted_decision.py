@@ -122,22 +122,36 @@ class AcceptedAction:
     tool: str
     arguments: dict[str, Any]
     side_effect_class: str = "unknown"
+    origin_call_id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        """Return a detached JSON representation."""
-        return _copy(
-            {
-                "action_key": self.action_key,
-                "tool": self.tool,
-                "arguments": self.arguments,
-                "side_effect_class": self.side_effect_class,
-            }
-        )
+        """Return a detached JSON representation.
+
+        ``origin_call_id`` — the model's own tool-call id — rides only when
+        present, so the content digest of records without one stays
+        byte-identical to the pre-M1-T2 derivation and old records replay
+        unchanged.
+        """
+        payload: dict[str, Any] = {
+            "action_key": self.action_key,
+            "tool": self.tool,
+            "arguments": self.arguments,
+            "side_effect_class": self.side_effect_class,
+        }
+        if self.origin_call_id:
+            payload["origin_call_id"] = self.origin_call_id
+        return _copy(payload)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AcceptedAction:
         """Restore action intent without silently repairing malformed data."""
-        return cls(data["action_key"], data["tool"], _copy(data["arguments"]), data.get("side_effect_class", "unknown"))
+        return cls(
+            data["action_key"],
+            data["tool"],
+            _copy(data["arguments"]),
+            data.get("side_effect_class", "unknown"),
+            data.get("origin_call_id", ""),
+        )
 
 
 @dataclass(frozen=True)

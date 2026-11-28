@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import json
 import logging
 import uuid
 from collections.abc import AsyncIterator
@@ -39,6 +40,7 @@ from hecate_runtime.action_ledger import (
     ToolExecutionResolution,
     ToolExecutionState,
     stable_execution_id,
+    tool_arguments_digest,
 )
 from hecate_runtime.agent_controller import (
     CONTROLLER_LOOP_MARKER,
@@ -447,11 +449,19 @@ class ControllerEntryEngine:
         from hecate_runtime.eventstore import CURRENT_LOG_SCHEMA_VERSION, Event, EventType
 
         tool_names: dict[str, str] = {}
+        tool_digests: dict[str, str] = {}
         for message in new_messages:
             for call in message.get("tool_calls") or []:
                 if isinstance(call, dict) and call.get("id"):
                     function = call.get("function") or {}
-                    tool_names[str(call["id"])] = str(function.get("name") or "unknown")
+                    call_id = str(call["id"])
+                    tool_names[call_id] = str(function.get("name") or "unknown")
+                    raw_args = function.get("arguments")
+                    try:
+                        args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                        tool_digests[call_id] = tool_arguments_digest(args if isinstance(args, dict) else {})
+                    except Exception:  # noqa: BLE001 — digest is recovery metadata, not a gate
+                        tool_digests[call_id] = ""
         events: list[Event] = []
         for message in new_messages:
             if not isinstance(message, dict) or message.get("role") != "tool":
@@ -469,6 +479,7 @@ class ControllerEntryEngine:
                         "execution_id": execution_id,
                         "tool_call_id": call_id,
                         "tool_name": tool_names.get(call_id, "unknown"),
+                        "arguments_digest": tool_digests.get(call_id, ""),
                         "schema_version": CURRENT_LOG_SCHEMA_VERSION,
                     },
                 )
@@ -483,6 +494,7 @@ class ControllerEntryEngine:
                         "execution_id": execution_id,
                         "tool_call_id": call_id,
                         "tool_name": tool_names.get(call_id, "unknown"),
+                        "arguments_digest": tool_digests.get(call_id, ""),
                         "status": "succeeded",
                         # Receipts carry digests only: the content lives in
                         # the messages-channel write below, and a run whose
@@ -729,6 +741,8 @@ class ControllerEntryEngine:
         """
         engine_events: list[dict[str, Any]] = []
         outcome: dict[str, Any] | None = None
+        stop_detail: Any = None
+        stop_action_ref: Any = None
         final_text = ""
         try:
             async for kind, item in self._pump(driver, stream_queue, session_uuid):
@@ -738,13 +752,19 @@ class ControllerEntryEngine:
                 engine_events.append(event)
                 if event.get("type") in _TERMINAL_TYPES and isinstance(event.get("outcome"), dict):
                     outcome = event["outcome"]
+                    stop_detail = event.get("detail")
+                    stop_action_ref = event.get("action_ref")
             if outcome is None:
                 raise ExecutionStoppedError("execution_failed", "controller stream ended without a terminal outcome")
             if outcome.get("state") == "stopped":
                 reason = outcome.get("reason") or "unknown"
                 if reason == "turn_limit":
                     raise MaxSuperstepsError(f"controller turn limit reached: {reason}")
-                raise ExecutionStoppedError(reason, f"controller stopped: {reason}")
+                raise ExecutionStoppedError(
+                    reason,
+                    stop_detail or outcome.get("detail") or f"controller stopped: {reason}",
+                    action_ref=stop_action_ref or outcome.get("action_ref"),
+                )
             final_text = outcome.get("final_text") if isinstance(outcome.get("final_text"), str) else ""
             result: dict[str, Any] = {
                 "content": final_text,
@@ -777,6 +797,8 @@ class ControllerEntryEngine:
         first-class contract: the next turn must see this one's exchange.
         """
         outcome: dict[str, Any] | None = None
+        stop_detail: Any = None
+        stop_action_ref: Any = None
         final_text = ""
         try:
             async for kind, item in self._pump(driver, stream_queue, session_uuid):
@@ -787,13 +809,19 @@ class ControllerEntryEngine:
                 yield event
                 if event.get("type") in _TERMINAL_TYPES and isinstance(event.get("outcome"), dict):
                     outcome = event["outcome"]
+                    stop_detail = event.get("detail")
+                    stop_action_ref = event.get("action_ref")
             if outcome is None:
                 raise ExecutionStoppedError("execution_failed", "controller stream ended without a terminal outcome")
             if outcome.get("state") == "stopped":
                 reason = outcome.get("reason") or "unknown"
                 if reason == "turn_limit":
                     raise MaxSuperstepsError(f"controller turn limit reached: {reason}")
-                raise ExecutionStoppedError(reason, f"controller stopped: {reason}")
+                raise ExecutionStoppedError(
+                    reason,
+                    stop_detail or outcome.get("detail") or f"controller stopped: {reason}",
+                    action_ref=stop_action_ref or outcome.get("action_ref"),
+                )
             final_text = outcome.get("final_text") if isinstance(outcome.get("final_text"), str) else ""
             yield {
                 "type": "values",

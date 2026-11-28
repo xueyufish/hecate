@@ -118,10 +118,11 @@ def project_turn_messages(
                 f"recorded for call {expected_call_id}"
             )
         governed_contents.append(result["content"])
-        # Model-facing identity: the conversation echoes the decision's own
-        # action keys (the model's call ids), never the internal ledger
-        # derivation — receipt validation above stays derived.
-        visible_ids.append(action.action_key)
+        # Model-facing identity: the conversation echoes the model's own
+        # call id when the decision carries one, else the decision's action
+        # key — never the internal ledger derivation. Receipt validation
+        # above stays derived.
+        visible_ids.append(action.origin_call_id or action.action_key)
 
     text = record.accepted_output.get("text")
     assistant_message = {
@@ -129,7 +130,7 @@ def project_turn_messages(
         "content": text if isinstance(text, str) else "",
         "tool_calls": [
             {
-                "id": action.action_key,
+                "id": action.origin_call_id or action.action_key,
                 "type": "function",
                 "function": {"name": action.tool, "arguments": canonical_json(action.arguments)},
             }
@@ -230,10 +231,11 @@ def project_turn_feedback(
                 f"action {position} ({action.action_key}) succeeded result must be the governed tool message"
             )
         projected_contents.append(result["content"])
-        # Model-facing identity: the conversation echoes the decision's own
-        # action keys (the model's call ids), never the internal ledger
-        # derivation — receipt validation above stays derived.
-        visible_ids.append(action.action_key)
+        # Model-facing identity: the conversation echoes the model's own
+        # call id when the decision carries one, else the decision's action
+        # key — never the internal ledger derivation. Receipt validation
+        # above stays derived.
+        visible_ids.append(action.origin_call_id or action.action_key)
 
     text = record.accepted_output.get("text")
     assistant_message = {
@@ -241,7 +243,7 @@ def project_turn_feedback(
         "content": text if isinstance(text, str) else "",
         "tool_calls": [
             {
-                "id": action.action_key,
+                "id": action.origin_call_id or action.action_key,
                 "type": "function",
                 "function": {"name": action.tool, "arguments": canonical_json(action.arguments)},
             }

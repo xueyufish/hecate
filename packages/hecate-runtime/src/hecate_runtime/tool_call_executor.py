@@ -21,9 +21,11 @@ own label). No new extension point: concrete class, injected deps only.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import time
+import uuid
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -908,6 +910,49 @@ class ToolCallExecutor:
                 recovery, name=name, tc_id=tc_id, execution_id=execution_id, base_context=context
             )
             return recovery
+
+        # Cross-run receipt recovery under the caller's own session
+        # (M1-T2 log-as-truth): a later run re-requesting the same logical
+        # call resolves from the session log — backfill the recorded result
+        # when its content is recoverable, stop with an explicit
+        # reconciliation/review category when it is not, never re-execute.
+        if execution_context:
+            log_session = execution_context.get("log_session_id")
+            origin_id = execution_context.get("origin_call_id")
+            if log_session and origin_id:
+                # The log namespace is the caller's session identity: UUID
+                # when the entry threads one (the writer's event keys are
+                # UUIDs), the raw value otherwise.
+                lookup_session = log_session
+                if not isinstance(lookup_session, uuid.UUID):
+                    with contextlib.suppress(ValueError, AttributeError, TypeError):
+                        lookup_session = uuid.UUID(str(lookup_session))
+                session_recovery = await self._recovery_outcome(
+                    session_key=lookup_session,
+                    execution_id=stable_execution_id(str(log_session), str(origin_id)),
+                    tc_id=str(origin_id),
+                    arguments_digest=arguments_digest,
+                    classification=side_effect_class,
+                    messages=messages,
+                    claim=False,
+                    tool_name=name,
+                    arguments=arguments,
+                    accepted=accepted,
+                )
+                if session_recovery is not None:
+                    if accepted is not None and not session_recovery.get("is_error"):
+                        accepted.status = "succeeded"
+                    session_recovery = await self._maybe_govern_recovery(
+                        session_recovery,
+                        name=name,
+                        tc_id=str(origin_id),
+                        execution_id=execution_id,
+                        base_context=context,
+                    )
+                    # The projected identity stays the dispatch's own call id;
+                    # the origin id is the log/recovery key, not the receipt
+                    # validation identity.
+                    return {**session_recovery, "tool_call_id": tc_id}
 
         approval_ref = None
         context = dict(context or {})
