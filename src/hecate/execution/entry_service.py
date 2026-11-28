@@ -25,6 +25,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from anyio import CancelScope
+from hecate_runtime.accepted_decision import DecisionOwnership
 from hecate_runtime.errors import ApprovalWaitSignal
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -128,7 +129,7 @@ class EntryExecutionService:
             get_shared_registry_session_factory,
             get_shared_session_state_store,
         )
-        from hecate.execution.controller_entry import ControllerEntryEngine
+        from hecate.execution.controller_entry import ControllerEntryEngine, InProcessActionLedger
 
         self._db = db
         self._entry_name = entry_name
@@ -151,7 +152,7 @@ class EntryExecutionService:
             middleware_chains=middleware_chains,
             denial_tracker=denial_tracker,
             suggestion_service=suggestion_service,
-            action_hook=action_hook,
+            action_hook=action_hook if action_hook is not None else InProcessActionLedger(),
         )
 
     async def execute(
@@ -202,6 +203,20 @@ class EntryExecutionService:
                     "issuer_domain": correlation_result.run_ref.issuer_domain,
                     "run_id": correlation_result.run_ref.id,
                 },
+            )
+        if execute_kwargs.get("ownership") is None:
+            # Interactive entries run without durable leases. Fence the
+            # accepted tool actions in-process under the run identity (the
+            # builtin backend's contract) so the kernel's fail-closed
+            # dispatch rule holds without fabricating a durable lease.
+            # Durable callers (task dispatch) pass their lease-backed
+            # ownership together with the fenced SQL ledger and are
+            # unaffected.
+            identity = execute_kwargs.get("run_ref")
+            owner_id = identity.get("run_id") if isinstance(identity, dict) else None
+            owner_id = owner_id or str(session_id)
+            execute_kwargs["ownership"] = DecisionOwnership(
+                lease_key=f"entry:{owner_id}", fence_token=1, holder=f"entry:{owner_id}"
             )
         try:
             result = await self._service.execute(**execute_kwargs)

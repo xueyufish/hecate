@@ -347,8 +347,45 @@ def hook_digest_for(arguments: dict) -> str:
 
 
 async def test_platform_assembly_wires_sql_ledger_and_backfills_real_result(tmp_path) -> None:
+    """Platform assembly wires the SQL action ledger under accepted tool dispatch.
+
+    The lease-backed accepted path is the production contract: two entry
+    assemblies over the same durable ledger execute the logical call once —
+    the retry resolves the recorded receipt and backfills the real result
+    instead of re-running the side effect.
+    """
+
+    class _ScriptedPort(_StubPort):
+        """One ``write_file`` call then a final answer; records each model view."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.model_views: list[list[dict]] = []
+
+        async def llm_invoke_structured(self, messages, config):  # type: ignore[no-untyped-def]
+            self.model_views.append(list(messages))
+            if not any(isinstance(m, dict) and m.get("role") == "tool" for m in messages):
+                yield {
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call-1",
+                            "type": "function",
+                            "function": {"name": "write_file", "arguments": json.dumps({"path": "f", "content": "x"})},
+                        }
+                    ],
+                }
+                return
+            yield {"content": "done", "tool_calls": None}
+
+    from datetime import UTC, datetime
+
+    from hecate_durable.contracts.durable import TaskLifecycleState
     from hecate_durable.runtime_hook import SqlActionLedgerHook
     from hecate_durable.storage import SqlDurableStore
+    from hecate_durable.storage.lease import task_dispatch_lease_key
+    from hecate_durable.storage.models import TaskStateRow
+    from hecate_runtime.accepted_decision import DecisionOwnership
 
     from hecate.contracts.execution.references import run_ref, task_ref
     from hecate.execution.entry_service import EntryExecutionService
@@ -356,28 +393,71 @@ async def test_platform_assembly_wires_sql_ledger_and_backfills_real_result(tmp_
     durable = SqlDurableStore(f"sqlite:///{tmp_path / 'actions.db'}")
     durable.create_schema()
     task, run = task_ref("platform", "task"), run_ref("platform", "run")
+    now = datetime.now(UTC).isoformat()
+    with durable.session_factory() as session, session.begin():
+        session.add(
+            TaskStateRow(
+                task_issuer=task.issuer_domain,
+                task_id=task.id,
+                lifecycle_state=TaskLifecycleState.QUEUED.value,
+                revision=0,
+                recorded_at=now,
+                writer_source="test",
+                run_issuer=run.issuer_domain,
+                run_id=run.id,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+    handle = durable.leases.acquire(task_dispatch_lease_key(task.issuer_domain, task.id), "host", 60.0)
+    assert handle is not None
+    ownership = DecisionOwnership(lease_key=handle.lease_key, fence_token=handle.fencing_token, holder=handle.holder)
     session_id = uuid.uuid4()
-    port = _StubPort()
+    ports: list[_ScriptedPort] = []
+    seen_call_ids: list[str] = []
     try:
         for _ in range(2):
-            hook = SqlActionLedgerHook(durable, task_ref=task, run_ref=run)
+            port = _ScriptedPort()
+            ports.append(port)
+            hook = SqlActionLedgerHook(durable, task_ref=task, run_ref=run, holder=handle.holder, lease=handle)
             entry = EntryExecutionService(
                 port=port, entry_name="task-control", event_store=InMemoryEventStore(), action_hook=hook
             )
-            worker = entry._service._create_composite_worker()
-            result = await worker.execute(
-                "tools",
-                {"_node_type": "tool-call"},
-                _payload("call-1", "write_file", {"path": "f", "content": "x"}),
-                _execution_context(session_id),
+            outcome = await entry.execute(
+                agent_mode="chat",
+                messages=[{"role": "user", "content": "go"}],
+                tools=[
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "write_file",
+                            "description": "write a file",
+                            "parameters": {
+                                "type": "object",
+                                "required": ["path", "content"],
+                                "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+                            },
+                        },
+                    }
+                ],
+                max_iterations=3,
+                session_id=session_id,
+                run_ref={"issuer_domain": run.issuer_domain, "run_id": run.id},
+                ownership=ownership,
             )
-            content = _last_result(result)["content"]
+            assert outcome.result["content"] == "done"
+            tool_views = [m for m in port.model_views[-1] if isinstance(m, dict) and m.get("role") == "tool"]
+            assert tool_views, "the follow-up model turn sees the tool result"
+            content = tool_views[-1]["content"]
             assert not content.startswith("["), content
             assert content in (str({"executed": True}), json.dumps({"executed": True}))
-        assert len(port.calls) == 1
+            seen_call_ids.append(tool_views[-1]["tool_call_id"])
+        # One dispatch across both assemblies: the retry resolves the receipt.
+        assert sum(len(p.calls) for p in ports) == 1
         actions = durable.list_run_actions(run)
         assert len(actions) == 1
-        assert actions[0]["tool_call_id"] == "call-1"
+        # The recorded action is the call identity both assemblies answered under.
+        assert seen_call_ids and all(cid == actions[0]["tool_call_id"] for cid in seen_call_ids)
         assert actions[0]["result_payload"] == {"executed": True}
     finally:
         durable.dispose()

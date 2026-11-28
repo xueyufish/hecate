@@ -37,13 +37,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 
-from hecate_runtime.accepted_decision import DecisionOwnership, DecisionValidationError
-from hecate_runtime.action_ledger import (
-    ActionClaimVerdict,
-    ActionLedgerHook,
-    ToolExecutionResolution,
-    ToolExecutionState,
-)
+from hecate_runtime.accepted_decision import DecisionOwnership
 from hecate_runtime.errors import ApprovalWaitSignal
 
 from hecate.contracts.execution.capabilities import (
@@ -71,6 +65,7 @@ from hecate.execution.backend import (
     backend_error,
 )
 from hecate.execution.controller_entry import ControllerEntryEngine
+from hecate.execution.controller_entry import InProcessActionLedger as _InProcessActionLedger
 
 logger = logging.getLogger(__name__)
 
@@ -99,62 +94,6 @@ class _BuiltinDeps:
     denial_tracker: Any | None = None
     suggestion_service: Any | None = None
     controller_evidence_port: Any | None = None
-
-
-class _InProcessActionLedger(ActionLedgerHook):
-    """In-process receipts matching the builtin backend's non-durable contract.
-
-    Intent/claim/outcome live in this instance's memory (like run records
-    and events): at most one claim per execution id, and the recorded
-    outcome lets in-process recovery backfill without re-executing a
-    write. Process restarts lose the receipts — durable receipts are the
-    ``SqlActionLedgerHook`` on the platform path.
-    """
-
-    def __init__(self) -> None:
-        self._states: dict[str, ToolExecutionResolution] = {}
-
-    async def validate_accepted_dispatch(self, *, run_ref: Any, ownership: Any, execution_id: str) -> None:
-        if ownership is None:
-            raise DecisionValidationError("accepted actions require fenced ownership")
-
-    async def resolve(self, *, session_id: str, execution_id: str) -> ToolExecutionResolution:
-        return self._states.get(execution_id, ToolExecutionResolution(ToolExecutionState.NEVER_STARTED))
-
-    async def record_claim(
-        self,
-        *,
-        session_id: str,
-        execution_id: str,
-        tool_call_id: str,
-        tool_name: str,
-        arguments: dict,
-        arguments_digest: str,
-        side_effect_class: str,
-    ) -> ActionClaimVerdict:
-        existing = self._states.get(execution_id)
-        if existing is not None:
-            return ActionClaimVerdict(claimed=False, resolution=existing)
-        self._states[execution_id] = ToolExecutionResolution(
-            ToolExecutionState.CLAIMED, arguments_digest=arguments_digest, tool_name=tool_name
-        )
-        return ActionClaimVerdict(claimed=True)
-
-    async def record_outcome(
-        self,
-        *,
-        session_id: str,
-        execution_id: str,
-        tool_call_id: str,
-        tool_name: str,
-        arguments_digest: str,
-        status: str,
-        result: Any = None,
-        **kwargs: Any,
-    ) -> None:
-        self._states[execution_id] = ToolExecutionResolution(
-            ToolExecutionState.OUTCOME_UNKNOWN if status == "unknown" else ToolExecutionState(status)
-        )
 
 
 @dataclass

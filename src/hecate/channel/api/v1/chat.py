@@ -47,6 +47,7 @@ from hecate.core.deps_event_store import get_event_store
 from hecate.core.deps_state_store import get_session_state_store
 from hecate.core.deps_workspace import get_auth_context
 from hecate.core.output_schema import check_output_schema, output_schema_error
+from hecate.execution.controller_entry import RetiredFeatureError
 from hecate.models.agent import AgentModel
 from hecate.models.model_provider import ModelProviderModel, ModelRegistryModel
 
@@ -342,7 +343,7 @@ async def _process_chat(
             preloaded_agent=preloaded_agent,
             cancel_check=cancel_check,
         )
-    except (ExecutionStoppedError, BudgetRefusedError, MaxSuperstepsError) as exc:
+    except (ExecutionStoppedError, BudgetRefusedError, MaxSuperstepsError, RetiredFeatureError) as exc:
         return _stopped_response(_as_loop_stop(exc))
 
 
@@ -1186,6 +1187,10 @@ def _as_loop_stop(exc: Exception) -> _LoopStopError:
         stop = _LoopStopError(exc.reason_category, exc.detail, exc.action_ref)
     elif isinstance(exc, BudgetRefusedError):
         stop = _LoopStopError("budget_exhausted", str(exc))
+    elif isinstance(exc, RetiredFeatureError):
+        # Graph-era admission refusals render as their stable, auditable
+        # reason (never as a generic iteration limit).
+        stop = _LoopStopError(exc.reason, str(exc))
     else:
         stop = _LoopStopError("iteration_limit", str(exc))
     correlation = getattr(exc, "platform_correlation", None)
@@ -1198,7 +1203,7 @@ async def _stop_safe_stream(source):
     try:
         async for chunk in source:
             yield chunk
-    except (ExecutionStoppedError, BudgetRefusedError, MaxSuperstepsError) as exc:
+    except (ExecutionStoppedError, BudgetRefusedError, MaxSuperstepsError, RetiredFeatureError) as exc:
         stop = _as_loop_stop(exc)
         payload: dict[str, Any] = {
             "error": {

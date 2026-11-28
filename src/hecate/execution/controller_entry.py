@@ -31,7 +31,13 @@ import uuid
 from collections.abc import AsyncIterator
 from typing import Any
 
-from hecate_runtime.accepted_decision import RunRef
+from hecate_runtime.accepted_decision import DecisionValidationError, RunRef
+from hecate_runtime.action_ledger import (
+    ActionClaimVerdict,
+    ActionLedgerHook,
+    ToolExecutionResolution,
+    ToolExecutionState,
+)
 from hecate_runtime.agent_controller import (
     CONTROLLER_LOOP_MARKER,
     AgentController,
@@ -50,6 +56,20 @@ logger = logging.getLogger(__name__)
 # Stable refusal reasons: records and callers can key on these strings.
 GRAPH_MODE_RETIRED = "graph_workflow_retired"
 FEATURE_PENDING_HANDLER = "feature_pending_handler_binding"
+
+
+class RetiredFeatureError(ValueError):
+    """Stable refusal for graph-only modes and features.
+
+    Still a ``ValueError`` (the admission contract), with the auditable
+    ``reason`` token attached so protocol adapters can render the refusal
+    machine-readably without parsing the message.
+    """
+
+    def __init__(self, message: str, reason: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+
 
 _RETIRED_MODES = ("three_layer", "workflow")
 _FEATURE_FLAGS = ("kb_ids", "citation_provenance", "grounding_scoring", "enable_suggestions", "generate_opening")
@@ -84,6 +104,64 @@ class _LocalFence:
             raise StaleDecisionFenceError("entry-local-fence", -1, -1)
 
 
+class InProcessActionLedger(ActionLedgerHook):
+    """In-process receipts for entries without durable stores (M1-T2).
+
+    Intent/claim/outcome live in this instance's memory: at most one claim
+    per execution id, and the recorded outcome lets in-process recovery
+    backfill without re-executing a write. Process restarts lose the
+    receipts — durable receipts are the ``SqlActionLedgerHook`` on the
+    platform path. The entry assembly wires this when a caller supplies no
+    ledger, so accepted tool actions keep their fenced dispatch contract
+    in non-durable contexts.
+    """
+
+    def __init__(self) -> None:
+        self._states: dict[str, ToolExecutionResolution] = {}
+
+    async def validate_accepted_dispatch(self, *, run_ref: Any, ownership: Any, execution_id: str) -> None:
+        if ownership is None:
+            raise DecisionValidationError("accepted actions require fenced ownership")
+
+    async def resolve(self, *, session_id: str, execution_id: str) -> ToolExecutionResolution:
+        return self._states.get(execution_id, ToolExecutionResolution(ToolExecutionState.NEVER_STARTED))
+
+    async def record_claim(
+        self,
+        *,
+        session_id: str,
+        execution_id: str,
+        tool_call_id: str,
+        tool_name: str,
+        arguments: dict,
+        arguments_digest: str,
+        side_effect_class: str,
+    ) -> ActionClaimVerdict:
+        existing = self._states.get(execution_id)
+        if existing is not None:
+            return ActionClaimVerdict(claimed=False, resolution=existing)
+        self._states[execution_id] = ToolExecutionResolution(
+            ToolExecutionState.CLAIMED, arguments_digest=arguments_digest, tool_name=tool_name
+        )
+        return ActionClaimVerdict(claimed=True)
+
+    async def record_outcome(
+        self,
+        *,
+        session_id: str,
+        execution_id: str,
+        tool_call_id: str,
+        tool_name: str,
+        arguments_digest: str,
+        status: str,
+        result: Any = None,
+        **kwargs: Any,
+    ) -> None:
+        self._states[execution_id] = ToolExecutionResolution(
+            ToolExecutionState.OUTCOME_UNKNOWN if status == "unknown" else ToolExecutionState(status)
+        )
+
+
 class _StreamTee(RuntimePort):
     """Forward a port unchanged while copying text deltas to the stream queue.
 
@@ -97,11 +175,17 @@ class _StreamTee(RuntimePort):
     def __init__(self, inner: RuntimePort, stream_queue: asyncio.Queue[tuple[str, Any]]) -> None:
         self._inner = inner
         self._queue = stream_queue
+        self.last_model_messages: list[dict[str, Any]] | None = None
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
 
     async def llm_invoke_structured(self, *args: Any, **kwargs: Any):
+        # The latest model view is the run's accumulated conversation —
+        # the graph channel snapshot's replacement for session history.
+        view = kwargs.get("messages") if "messages" in kwargs else (args[0] if args else None)
+        if isinstance(view, list):
+            self.last_model_messages = [dict(m) if isinstance(m, dict) else m for m in view]
         async for chunk in self._inner.llm_invoke_structured(*args, **kwargs):
             if isinstance(chunk, dict):
                 content = chunk.get("content")
@@ -233,11 +317,13 @@ class ControllerEntryEngine:
             raise ValueError("input_data requires workflow mode and a channel mapping")
         messages = messages or []
         session_uuid = session_id if isinstance(session_id, uuid.UUID) else uuid.UUID(str(session_id or uuid.uuid4()))
+        if not resume_interrupted:
+            messages = await self._restore_chat_history(session_uuid, messages, user_id=user_id, agent_id=agent_id)
 
         system_prompt = await self._resolve_system_prompt(
             system_prompt, agent_id, agent_version, skill_ref_manifest, agent_persona
         )
-        driver, stream_queue = self._assemble(
+        driver, stream_queue, tee = self._assemble(
             messages=messages,
             system_prompt=system_prompt,
             model=model,
@@ -248,8 +334,88 @@ class ControllerEntryEngine:
             session_uuid=session_uuid,
         )
         if stream:
-            return self._stream(driver, stream_queue, session_uuid)
-        return await self._run_to_completion(driver, stream_queue, session_uuid, model=model)
+            return self._stream(driver, stream_queue, session_uuid, tee=tee, user_id=user_id, agent_id=agent_id)
+        return await self._run_to_completion(
+            driver, stream_queue, session_uuid, tee=tee, model=model, user_id=user_id, agent_id=agent_id
+        )
+
+    # -- session history ----------------------------------------------------
+
+    async def _restore_chat_history(
+        self, session_uuid: uuid.UUID, messages: list[dict[str, Any]], *, user_id: Any, agent_id: Any
+    ) -> list[dict[str, Any]]:
+        """Merge the new turn into a verified user's same-agent logged history.
+
+        The graph runtime's channel snapshot is gone with M1-T2: this engine
+        persists the conversation as the session snapshot's ``messages``
+        channel value (:meth:`_persist_chat_state`) and restores it here
+        with the graph-era merge semantics — explicit client history wins,
+        and an exact repeated suffix is not duplicated.
+        """
+        if not (user_id and agent_id and self._checkpoint_store is not None):
+            return messages
+        try:
+            user_uuid = uuid.UUID(str(user_id))
+            existing = await self._checkpoint_store.load(user_uuid, user_uuid, session_uuid)
+        except Exception:  # noqa: BLE001 — best-effort history, never blocks chat
+            logger.warning("chat_history_restore_failed", exc_info=True)
+            return messages
+        if existing is None or existing.metadata.get("chat_agent_id") != str(agent_id):
+            return messages
+        # Explicit client history can include normalized assistant output;
+        # preserve that contract instead of appending a conflicting copy.
+        if (
+            any(m.get("role") in ("assistant", "tool") for m in messages)
+            or sum(m.get("role") == "user" for m in messages) > 1
+        ):
+            return messages
+        previous = (existing.channel_state or {}).get("messages") or []
+        if not previous or messages[: len(previous)] == previous:
+            return messages
+        incoming = list(messages)
+        if incoming and incoming[0].get("role") == "system" and incoming[0] == previous[0]:
+            incoming = incoming[1:]
+        # Avoid duplicating an exact suffix when a delta repeats the last turn.
+        overlap = 0
+        for size in range(1, min(len(previous), len(incoming)) + 1):
+            if previous[-size:] == incoming[:size]:
+                overlap = size
+        return [*previous, *incoming[overlap:]]
+
+    async def _persist_chat_state(
+        self, session_uuid: uuid.UUID, conversation: list[dict[str, Any]], *, user_id: Any, agent_id: Any
+    ) -> None:
+        """Merge the run's conversation into the session snapshot (best-effort).
+
+        Replaces the graph-era channel snapshot with this engine's own
+        conversation record so the next turn can restore it. System prompts
+        are re-derived per run and never stored. A lock-acquisition
+        conflict propagates (fail fast); any other failure is swallowed —
+        persistence must not take chat down.
+        """
+        if self._checkpoint_store is None or not (user_id and agent_id):
+            return
+        stored = [m for m in conversation if isinstance(m, dict) and m.get("role") != "system"]
+        if not stored:
+            return
+        from hecate_runtime.session_state import SessionState, SessionStateConflictError
+
+        user_uuid = uuid.UUID(str(user_id))
+        try:
+            async with self._checkpoint_store.acquire_session_lock(user_uuid, user_uuid, session_uuid):
+                existing = await self._checkpoint_store.load(user_uuid, user_uuid, session_uuid)
+                base = existing or SessionState()
+                snapshot = base.model_copy(
+                    update={
+                        "channel_state": {**(base.channel_state or {}), "messages": stored},
+                        "metadata": {**(base.metadata or {}), "chat_agent_id": str(agent_id)},
+                    }
+                )
+                await self._checkpoint_store.save(user_uuid, user_uuid, session_uuid, snapshot)
+        except SessionStateConflictError:
+            raise
+        except Exception:  # noqa: BLE001 — best-effort persistence
+            logger.warning("session_state_persist_failed", exc_info=True)
 
     # -- admission -----------------------------------------------------------
 
@@ -264,9 +430,10 @@ class ControllerEntryEngine:
     ) -> None:
         """Stable, auditable refusal for graph-only modes and features."""
         if agent_mode in _RETIRED_MODES:
-            raise ValueError(
+            raise RetiredFeatureError(
                 f"agent_mode {agent_mode!r} executed only on the retired graph stack "
-                f"(reason: {GRAPH_MODE_RETIRED}); bind a versioned handler for fixed processes"
+                f"(reason: {GRAPH_MODE_RETIRED}); bind a versioned handler for fixed processes",
+                GRAPH_MODE_RETIRED,
             )
         if agent_mode != "chat":
             raise ValueError(f"Unknown agent mode: {agent_mode}")
@@ -279,9 +446,10 @@ class ControllerEntryEngine:
         }
         pending = [name for name in _FEATURE_FLAGS if flags[name]]
         if pending:
-            raise ValueError(
+            raise RetiredFeatureError(
                 f"features {pending} were graph-template nodes (reason: {FEATURE_PENDING_HANDLER}); "
-                "bind versioned handlers before re-enabling"
+                "bind versioned handlers before re-enabling",
+                FEATURE_PENDING_HANDLER,
             )
 
     async def _resolve_system_prompt(
@@ -344,7 +512,7 @@ class ControllerEntryEngine:
         run_ref: dict[str, str] | None,
         ownership: Any = None,
         session_uuid: uuid.UUID | None = None,
-    ) -> tuple[ControllerExecutionDriver, asyncio.Queue[tuple[str, Any]]]:
+    ) -> tuple[ControllerExecutionDriver, asyncio.Queue[tuple[str, Any]], _StreamTee]:
         """Build the controller over the delta-teeing port and shared driver seam."""
         from hecate_durable.runtime_hook import InMemoryAcceptedDecisionStore, SqlAcceptedDecisionStore
         from hecate_runtime.context_policy import ContextChainFactory
@@ -360,7 +528,8 @@ class ControllerEntryEngine:
         identity = RunRef.from_dict(run_ref) if run_ref is not None else RunRef("hecate-entry", str(uuid.uuid4()))
 
         stream_queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
-        port: RuntimePort = _StreamTee(self._port, stream_queue)
+        tee = _StreamTee(self._port, stream_queue)
+        port: RuntimePort = tee
         executor = ToolCallExecutor(
             port=port,
             pre_tool_hook=self._pre_tool_hook,
@@ -406,7 +575,7 @@ class ControllerEntryEngine:
             ownership=ownership,
             limits=ControllerLimits(max_turns=max_iterations),
         )
-        return ControllerExecutionDriver(controller, spec), stream_queue
+        return ControllerExecutionDriver(controller, spec), stream_queue, tee
 
     # -- execution -----------------------------------------------------------
 
@@ -458,6 +627,9 @@ class ControllerEntryEngine:
         session_uuid: uuid.UUID,
         *,
         model: str,
+        tee: Any = None,
+        user_id: Any = None,
+        agent_id: Any = None,
     ) -> dict[str, Any]:
         """Non-streaming run: drain the stream and assemble the contract dict."""
         engine_events: list[dict[str, Any]] = []
@@ -477,6 +649,9 @@ class ControllerEntryEngine:
                 raise MaxSuperstepsError(f"controller turn limit reached: {reason}")
             raise ExecutionStoppedError(reason, f"controller stopped: {reason}")
         content = outcome.get("final_text") if isinstance(outcome.get("final_text"), str) else ""
+        await self._persist_chat_state(
+            session_uuid, self._conversation_from(tee, content), user_id=user_id, agent_id=agent_id
+        )
         result: dict[str, Any] = {
             "content": content,
             "model": model,
@@ -491,26 +666,57 @@ class ControllerEntryEngine:
         driver: ControllerExecutionDriver,
         stream_queue: asyncio.Queue[tuple[str, Any]],
         session_uuid: uuid.UUID,
+        *,
+        tee: Any = None,
+        user_id: Any = None,
+        agent_id: Any = None,
     ) -> AsyncIterator[dict[str, Any]]:
-        """Streaming run: yield message deltas and the terminal values view."""
+        """Streaming run: yield message deltas and the terminal values view.
+
+        The session snapshot is persisted when the stream ends OR is torn
+        down (client disconnect, cancellation) — the disconnect path is a
+        first-class contract: the next turn must see this one's exchange.
+        """
         outcome: dict[str, Any] | None = None
-        async for kind, item in self._pump(driver, stream_queue, session_uuid):
-            if kind == "delta":
-                yield {"type": "message", "content": item}
-                continue
-            event = dict(item)
-            yield event
-            if event.get("type") in _TERMINAL_TYPES and isinstance(event.get("outcome"), dict):
-                outcome = event["outcome"]
-        if outcome is None:
-            raise ExecutionStoppedError("execution_failed", "controller stream ended without a terminal outcome")
-        if outcome.get("state") == "stopped":
-            reason = outcome.get("reason") or "unknown"
-            if reason == "turn_limit":
-                raise MaxSuperstepsError(f"controller turn limit reached: {reason}")
-            raise ExecutionStoppedError(reason, f"controller stopped: {reason}")
-        final_text = outcome.get("final_text") if isinstance(outcome.get("final_text"), str) else ""
-        yield {
-            "type": "values",
-            "state": {"messages": [{"role": "assistant", "content": final_text}]},
-        }
+        final_text = ""
+        try:
+            async for kind, item in self._pump(driver, stream_queue, session_uuid):
+                if kind == "delta":
+                    yield {"type": "message", "content": item}
+                    continue
+                event = dict(item)
+                yield event
+                if event.get("type") in _TERMINAL_TYPES and isinstance(event.get("outcome"), dict):
+                    outcome = event["outcome"]
+            if outcome is None:
+                raise ExecutionStoppedError("execution_failed", "controller stream ended without a terminal outcome")
+            if outcome.get("state") == "stopped":
+                reason = outcome.get("reason") or "unknown"
+                if reason == "turn_limit":
+                    raise MaxSuperstepsError(f"controller turn limit reached: {reason}")
+                raise ExecutionStoppedError(reason, f"controller stopped: {reason}")
+            final_text = outcome.get("final_text") if isinstance(outcome.get("final_text"), str) else ""
+            yield {
+                "type": "values",
+                "state": {"messages": self._conversation_from(tee, final_text)},
+            }
+        finally:
+            # Best-effort even while unwinding: shielded callers (the entry
+            # service's stream finalizer) make this awaitable on disconnect.
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                await self._persist_chat_state(
+                    session_uuid, self._conversation_from(tee, final_text), user_id=user_id, agent_id=agent_id
+                )
+
+    @staticmethod
+    def _conversation_from(tee: Any, final_text: str) -> list[dict[str, Any]]:
+        """The run's conversation: the last model view plus the final answer.
+
+        The model view is the accumulated exchange the controller projected
+        (the graph channel snapshot's replacement); the final answer is the
+        last model call's output and never appears inside its own input.
+        """
+        conversation = list(getattr(tee, "last_model_messages", None) or [])
+        if final_text or not conversation:
+            conversation.append({"role": "assistant", "content": final_text})
+        return conversation

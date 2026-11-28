@@ -76,7 +76,7 @@ def test_chat_message_suggested_questions_default():
 @pytest.mark.asyncio
 async def test_create_chat_completion_passes_opening_flags(client: AsyncClient):
     """Test that create_chat_completion passes generate_opening and generate_suggestions through the engine."""
-    with patch("hecate.studio.workflows.execution_service.WorkflowExecutionService") as mock_cls:
+    with patch("hecate.execution.controller_entry.ControllerEntryEngine") as mock_cls:
         mock_service = MagicMock()
         mock_service.execute = AsyncMock(
             return_value={
@@ -104,7 +104,7 @@ async def test_create_chat_completion_passes_opening_flags(client: AsyncClient):
 @pytest.mark.asyncio
 async def test_non_streaming_response_with_suggested_questions(client: AsyncClient):
     """Test that non-streaming response includes suggested_questions in ChatMessage."""
-    with patch("hecate.studio.workflows.execution_service.WorkflowExecutionService") as mock_cls:
+    with patch("hecate.execution.controller_entry.ControllerEntryEngine") as mock_cls:
         mock_service = MagicMock()
         mock_service.execute = AsyncMock(
             return_value={
@@ -135,7 +135,7 @@ async def test_non_streaming_response_with_suggested_questions(client: AsyncClie
 @pytest.mark.asyncio
 async def test_non_streaming_response_without_suggested_questions(client: AsyncClient):
     """Test that non-streaming response without suggestions has null suggested_questions."""
-    with patch("hecate.studio.workflows.execution_service.WorkflowExecutionService") as mock_cls:
+    with patch("hecate.execution.controller_entry.ControllerEntryEngine") as mock_cls:
         mock_service = MagicMock()
         mock_service.execute = AsyncMock(
             return_value={
@@ -163,8 +163,13 @@ async def test_non_streaming_response_without_suggested_questions(client: AsyncC
 
 
 @pytest.mark.asyncio
-async def test_streaming_response_with_suggestions_event(client: AsyncClient):
-    """Test that streaming with generate_opening is accepted by the API."""
+async def test_streaming_with_generate_opening_refused_with_stable_reason(client: AsyncClient):
+    """generate_opening rides the stream as a stable, auditable refusal.
+
+    The feature only ever executed as a graph-template node (M1-T2): the
+    stream carries the machine-readable stop envelope with the stable
+    reason until a versioned handler is bound.
+    """
     with patch("hecate.core.composition.runtime_port_adapter.create_runtime_port") as mock_create_port:
         mock_port = MagicMock()
 
@@ -188,6 +193,7 @@ async def test_streaming_response_with_suggestions_event(client: AsyncClient):
             },
         )
         assert response.status_code == 200
+        assert "feature_pending_handler_binding" in response.text
 
 
 @pytest.mark.asyncio
