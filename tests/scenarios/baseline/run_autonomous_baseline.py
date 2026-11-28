@@ -442,13 +442,18 @@ async def run_case(path: str, case: str, model_name: str, completion: Any = None
             content = result.content or ""
         else:
             port = create_runtime_port(None, checked, tool_registry=registry, governance=governance)
-            from hecate_runtime.tool_access import RuleAction, ToolRule
+            from hecate_runtime.tool_access import RuleAction, ToolAccessPolicy, ToolRule
 
             entry = EntryExecutionService(
                 port=port,
                 entry_name="real-model-baseline",
                 event_store=event_store,
                 checkpoint_store=InMemorySessionStateStore(),
+                # The access policy drives the ask-first flow exactly as the
+                # production chat bundle wires it: without it the executor
+                # never asks and the governed floor rejects the un-approved
+                # binding before any human decision exists.
+                access_policy=ToolAccessPolicy(),
                 approval_callback=approval_authority,
                 tool_policy_rules=[ToolRule(action=RuleAction.ASK, pattern="create_test_ticket", priority=10)]
                 if approval_authority is not None

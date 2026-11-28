@@ -148,6 +148,10 @@ class AcceptedActionStep:
             "tool_call_id": call_id,
             "invocation_id": execution_id,
         }
+        if "log_session_id" in call_context:
+            # Governance scope anchors (approval bindings) follow the
+            # caller's stable session, never the per-attempt run namespace.
+            tool_context["log_session_id"] = call_context["log_session_id"]
         try:
             outcome = await self._executor.execute_accepted_call(
                 {"id": call_id, "function": {"name": action.tool, "arguments": action.arguments}},
