@@ -318,6 +318,10 @@ class ExecutionEngine:
             self._durable.execution_definition = self._definition_digest
         self._lock = asyncio.Lock()
         self._runs: dict[str, RunState] = {}
+        # M1-T2: the preview entry no longer drives the compiled graph
+        # (``_run_preview_pipeline`` is its entry); the managed fixed-plan
+        # dispatch still compiles and runs it until its own migration round
+        # ports the waits/restart/receipt semantics to the pipeline shape.
         self._graph = self._compile_graph()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._tasks: set[asyncio.Task] = set()
@@ -1459,37 +1463,57 @@ class ExecutionEngine:
                         self._persist_wait(state, run_id)
                     return
 
-                def observe(event: dict) -> RuntimeEventDecision:
-                    self._append_event(state, event)
-                    if state.needs_reconciliation or state.dispatch_denied:
-                        return RuntimeEventDecision.STOP_UNKNOWN
-                    if state.wait_request is not None:
-                        # step6c: the dispatch boundary requested a persistent
-                        # wait — stop the graph instead of running further
-                        # nodes; _execute parks the task below.
-                        return RuntimeEventDecision.STOP_UNKNOWN
-                    return RuntimeEventDecision.CONTINUE
+                if state.task_ref is None:
+                    # Safe preview (M1-T2): the fixed tool plan as an explicit
+                    # graph-free process (``preview-pipeline/1``) — the
+                    # compiled linear graph retires from the preview entry;
+                    # the preview workers' node semantics run verbatim in
+                    # the pipeline.
+                    final_status = await self._run_preview_pipeline(state, run_id, run_input)
+                    if state.dispatch_denied:
+                        final_status = "failed"
+                    if final_status == "failed":
+                        if state.trust_refusal is None and state.error is None:
+                            state.error = "execution failed; inspect local service logs"
+                        logger.warning("Runner execution %s failed: %s", run_id, state.error)
+                else:
+                    # Managed fixed-plan dispatch: the graph-backed entry
+                    # remains for the durable fixed tool plan until its own
+                    # migration round (waits, restarts and receipt recovery
+                    # are pinned across test_durable/test_waiting_wake); the
+                    # preview pipeline above is the graph-free reference
+                    # shape that migration ports to.
+                    def observe(event: dict) -> RuntimeEventDecision:
+                        self._append_event(state, event)
+                        if state.needs_reconciliation or state.dispatch_denied:
+                            return RuntimeEventDecision.STOP_UNKNOWN
+                        if state.wait_request is not None:
+                            # step6c: the dispatch boundary requested a
+                            # persistent wait — stop the graph instead of
+                            # running further nodes; _execute parks below.
+                            return RuntimeEventDecision.STOP_UNKNOWN
+                        return RuntimeEventDecision.CONTINUE
 
-                result = await runtime_execution_service.execute(
-                    RuntimeExecutionRequest(
-                        runtime=self._assemble_runtime(state),
-                        session_id=session_id,
-                        initial_input={"input": run_input},
-                        observer=observe,
-                        should_cancel=lambda: state.cancel_requested,
-                        resume_value=resume_value,
+                    result = await runtime_execution_service.execute(
+                        RuntimeExecutionRequest(
+                            runtime=self._assemble_runtime(state),
+                            session_id=session_id,
+                            initial_input={"input": run_input},
+                            observer=observe,
+                            should_cancel=lambda: state.cancel_requested,
+                            resume_value=resume_value,
+                        )
                     )
-                )
-                if state.wait_request is not None:
-                    self._persist_wait(state, run_id)
-                    return
-                final_status = result.state.value
-                if state.dispatch_denied:
-                    final_status = "failed"
-                if result.state.value == "failed":
-                    if state.trust_refusal is None:
-                        state.error = "execution failed; inspect local service logs"
-                    logger.warning("Runner execution %s failed: %s", run_id, result.error)
+                    if state.wait_request is not None:
+                        self._persist_wait(state, run_id)
+                        return
+                    final_status = result.state.value
+                    if state.dispatch_denied:
+                        final_status = "failed"
+                    if result.state.value == "failed":
+                        if state.trust_refusal is None:
+                            state.error = "execution failed; inspect local service logs"
+                        logger.warning("Runner execution %s failed: %s", run_id, result.error)
             except RuntimeScheduleCancelledError:
                 final_status = "unknown"
                 state.error = "runner shut down; outcome is not established"
@@ -2146,6 +2170,64 @@ class ExecutionEngine:
             ControllerInputRevision(row["revision_id"], dict(row["content"]), int(row["effective_turn"]))
             for row in rows
         )
+
+    async def _run_preview_pipeline(self, state: RunState, run_id: str, run_input: dict) -> str:
+        """Graph-free safe-preview entry: the fixed preview pipeline.
+
+        ``preview-pipeline/1`` — the manifest's fixed tool plan (one model
+        call, then every allowlisted read tool in manifest order) as an
+        explicit straight-line process, replacing the compiled linear
+        graph (M1-T2). Node semantics are the preview workers' own — trust
+        re-checks, model budget reservation and settlement, governed tool
+        dispatch through ``_dispatch_tool`` — so events, evidence and
+        side-effect safety land exactly where the graph entry put them;
+        model-driven tool selection is outside this preview by contract.
+        """
+
+        from hecate_runtime.execution_service import (
+            CooperativeCancellationError,
+            RuntimeExecutionResult,
+            RuntimeExecutionState,
+        )
+
+        fanout = _FanOutWorker(self, state)
+        channels: dict[str, Any] = {"input": dict(run_input), "plan": {}, "tool_results": {}}
+        model_source = self._profile.config.model_backend
+        try:
+            plan = await fanout.execute(
+                "model",
+                {"model": model_source, "model_source": model_source},
+                dict(channels),
+            )
+            if plan.error is not None:
+                return "failed"
+            channels.update(plan.channel_updates or {})
+            self._append_event(state, {"type": "values", "state": dict(channels)})
+            for index, tool_name in enumerate(self._profile.config.tool_allowlist):
+                outcome = await fanout.execute(f"tool_{index}", {"tool_name": tool_name}, dict(channels))
+                if outcome.error is not None:
+                    return "failed"
+                updates = dict(outcome.channel_updates or {})
+                tool_results = updates.pop("tool_results", None)
+                if isinstance(tool_results, dict):
+                    # Topic-style accumulation: every tool's result stays
+                    # visible in the state the events carry.
+                    channels["tool_results"] = {**channels.get("tool_results", {}), **tool_results}
+                channels.update(updates)
+                self._append_event(state, {"type": "values", "state": dict(channels)})
+            return "succeeded"
+        except CooperativeCancellationError:
+            state.error = "execution cancelled before completion"
+            return "cancelled"
+        except asyncio.CancelledError as exc:
+            raise RuntimeScheduleCancelledError(
+                RuntimeExecutionResult(state=RuntimeExecutionState.UNKNOWN, error="runner shut down")
+            ) from exc
+        except Exception as exc:  # noqa: BLE001 — a node failure is a run fact
+            # The specific cause stays in the logs; the run state keeps the
+            # generic message so endpoint addresses never leak into it.
+            logger.warning("Runner preview node failed for %s: %s", run_id, exc)
+            return "failed"
 
     def _assemble_runtime(self, state: RunState) -> PregelExecutionDriver:
         from hecate_runtime.pregel import PregelRuntime
