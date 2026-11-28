@@ -390,7 +390,7 @@ async def metrics() -> PlainTextResponse:
     Returns:
         PlainTextResponse: Metrics in Prometheus text format.
     """
-    from hecate_ops.metrics import MetricsCollector
+    from hecate.ops.metrics import MetricsCollector
 
     collector = MetricsCollector()
     return PlainTextResponse(
@@ -458,11 +458,11 @@ except ImportError:
     logger.debug("hecate-memory not installed; skipping memory + knowledge routers")
 
 # Monitoring routes moved to hecate-ops in PR3b. hecate-ops is a required
-# dependency of core (orchestration imports hecate_ops.span_adapter at module
+# dependency of core (orchestration imports hecate.ops.span_adapter at module
 # level), so this import should always succeed; the guard keeps the router
 # mount failure-mode identical to the other extracted-package mounts.
 try:
-    from hecate_ops.api.monitoring import router as monitoring_router
+    from hecate.ops.api.monitoring import router as monitoring_router
 
     app.include_router(monitoring_router, prefix="/api", tags=["monitoring"])
 except ImportError:

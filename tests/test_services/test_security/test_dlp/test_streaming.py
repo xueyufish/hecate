@@ -15,19 +15,18 @@ Covers spec §dlp-streaming requirements:
 from __future__ import annotations
 
 import pytest
-
-from hecate.ops.dlp.policy import (
+from hecate_governance.dlp.policy import (
     DLPPolicyResolver,
     DLPPolicyRule,
     PolicyScope,
 )
-from hecate.ops.dlp.recognizer import (
+from hecate_governance.dlp.recognizer import (
     DLPRecognizer,
     DLPRecognizerRegistry,
 )
-from hecate.ops.dlp.result import DLPAction, DLPFinding
-from hecate.ops.dlp.scanner import DLPScanner
-from hecate.ops.dlp.streaming import StreamingDLPWrapper
+from hecate_governance.dlp.result import DLPAction, DLPFinding
+from hecate_governance.dlp.scanner import DLPScanner
+from hecate_governance.dlp.streaming import StreamingDLPWrapper
 
 
 class _StubRecognizer(DLPRecognizer):

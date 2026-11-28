@@ -11,6 +11,11 @@ import uuid
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from hecate_governance.dlp.service import (
+    DLPService,
+    known_entity_types,
+    supported_directions,
+)
 from pydantic import BaseModel as _PydanticBase
 from pydantic import Field as _Field
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -29,11 +34,6 @@ from hecate.models.dlp import (
     DLPPolicyModel,
     DLPPolicyReadSchema,
     DLPPolicyUpdateSchema,
-)
-from hecate.ops.dlp.service import (
-    DLPService,
-    known_entity_types,
-    supported_directions,
 )
 
 

@@ -972,8 +972,9 @@ async def test_direct_primary_key_links_without_otel_markers_remain_readable(env
 
 async def test_real_otel_bridge_tree_is_readable(env, monkeypatch: pytest.MonkeyPatch) -> None:
     """Real SDK spans survive bridge persistence and sparse-child authorization."""
-    from hecate_ops.span_processor import HecateTraceSpanProcessor
     from opentelemetry.sdk.trace import TracerProvider
+
+    from hecate.ops.span_processor import HecateTraceSpanProcessor
 
     processor = HecateTraceSpanProcessor(db_session_factory=shared_session_factory)
     monkeypatch.setattr(processor, "_ensure_consumer", lambda: None)

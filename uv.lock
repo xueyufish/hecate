@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.12"
 resolution-markers = [
     "python_full_version >= '3.15'",
@@ -21,7 +21,6 @@ members = [
     "hecate-governance",
     "hecate-llm",
     "hecate-memory",
-    "hecate-ops",
     "hecate-runner",
     "hecate-runtime",
     "hecate-sandbox",
@@ -2240,7 +2239,6 @@ dependencies = [
     { name = "hecate-durable" },
     { name = "hecate-governance" },
     { name = "hecate-llm" },
-    { name = "hecate-ops" },
     { name = "hecate-runtime" },
     { name = "hecate-sandbox" },
     { name = "httpx" },
@@ -2378,7 +2376,6 @@ requires-dist = [
     { name = "hecate-durable", editable = "packages/hecate-durable" },
     { name = "hecate-governance", editable = "packages/hecate-governance" },
     { name = "hecate-llm", editable = "packages/hecate-llm" },
-    { name = "hecate-ops", editable = "packages/hecate-ops" },
     { name = "hecate-runtime", editable = "packages/hecate-runtime" },
     { name = "hecate-sandbox", editable = "packages/hecate-sandbox" },
     { name = "httpx", specifier = ">=0.28.0" },
@@ -2605,40 +2602,6 @@ requires-dist = [
     { name = "weaviate-client", marker = "extra == 'rag'", specifier = ">=4.0" },
 ]
 provides-extras = ["rag"]
-
-[[package]]
-name = "hecate-ops"
-version = "0.1.0"
-source = { editable = "packages/hecate-ops" }
-dependencies = [
-    { name = "hecate" },
-]
-
-[package.optional-dependencies]
-otel = [
-    { name = "aiosmtplib" },
-    { name = "opentelemetry-api" },
-    { name = "opentelemetry-exporter-otlp-proto-http" },
-    { name = "opentelemetry-instrumentation" },
-    { name = "opentelemetry-instrumentation-fastapi" },
-    { name = "opentelemetry-sdk" },
-    { name = "opentelemetry-semantic-conventions" },
-    { name = "wrapt" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "aiosmtplib", marker = "extra == 'otel'", specifier = ">=3.0.0" },
-    { name = "hecate", editable = "." },
-    { name = "opentelemetry-api", marker = "extra == 'otel'", specifier = ">=1.20.0" },
-    { name = "opentelemetry-exporter-otlp-proto-http", marker = "extra == 'otel'", specifier = ">=1.20.0" },
-    { name = "opentelemetry-instrumentation", marker = "extra == 'otel'", specifier = ">=0.41b0" },
-    { name = "opentelemetry-instrumentation-fastapi", marker = "extra == 'otel'", specifier = ">=0.41b0" },
-    { name = "opentelemetry-sdk", marker = "extra == 'otel'", specifier = ">=1.20.0" },
-    { name = "opentelemetry-semantic-conventions", marker = "extra == 'otel'", specifier = ">=0.65b0" },
-    { name = "wrapt", marker = "extra == 'otel'", specifier = ">=1.13.0" },
-]
-provides-extras = ["otel"]
 
 [[package]]
 name = "hecate-runner"

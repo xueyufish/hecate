@@ -49,7 +49,6 @@ dependencies = [
     "hecate-runtime",
     "hecate-governance",
     "hecate-durable",
-    "hecate-ops",
     "hecate-llm",
     "hecate-sandbox",
 ]
@@ -83,7 +82,6 @@ hecate = { workspace = true }
 hecate-runtime = { workspace = true }
 hecate-governance = { workspace = true }
 hecate-durable = { workspace = true }
-hecate-ops = { workspace = true }
 hecate-llm = { workspace = true }
 hecate-sandbox = { workspace = true }
 
@@ -232,7 +230,7 @@ update_changelog_on_bump = true
 
 [tool.mypy]
 python_version = "3.12"
-mypy_path = "src:packages/hecate-durable/src:packages/hecate-governance/src:packages/hecate-enterprise/src:packages/hecate-memory/src:packages/hecate-ops/src:packages/hecate-llm/src:packages/hecate-sandbox/src:packages/channels/hecate-channel-slack/src:packages/channels/hecate-channel-feishu/src"
+mypy_path = "src:packages/hecate-durable/src:packages/hecate-governance/src:packages/hecate-enterprise/src:packages/hecate-memory/src:packages/hecate-llm/src:packages/hecate-sandbox/src:packages/channels/hecate-channel-slack/src:packages/channels/hecate-channel-feishu/src"
 explicit_package_bases = true
 strict = true
 warn_return_any = true

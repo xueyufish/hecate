@@ -14,8 +14,7 @@ from __future__ import annotations
 import dataclasses
 
 import pytest
-
-from hecate.ops.dlp.result import DLPAction, DLPFinding, DLPResult
+from hecate_governance.dlp.result import DLPAction, DLPFinding, DLPResult
 
 
 class TestDLPAction:

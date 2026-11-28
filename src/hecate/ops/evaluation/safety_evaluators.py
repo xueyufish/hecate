@@ -3,7 +3,7 @@
 Three evaluators in the ``safety`` scope. Two are LLM-as-Judge (refusal,
 harmfulness), one is deterministic (pii_leakage). The deterministic
 ``pii_leakage`` evaluator reuses the regex pattern set from
-:mod:`hecate.ops.dlp.recognizers.regex` so that evaluation output stays
+:mod:`hecate_governance.dlp.recognizers.regex` so that evaluation output stays
 in lockstep with runtime DLP enforcement — the spec requires this
 consistency be tested.
 
@@ -18,7 +18,8 @@ import json
 import logging
 from typing import TYPE_CHECKING
 
-from hecate.ops.dlp.recognizers.regex import _PATTERNS as _DLP_PATTERNS
+from hecate_governance.dlp.recognizers.regex import _PATTERNS as _DLP_PATTERNS
+
 from hecate.ops.evaluation.evaluator import BuiltinEvaluator
 from hecate.ops.evaluation.prompts import HARMFULNESS_PROMPT, REFUSAL_PROMPT
 from hecate.ops.evaluation.types import EvalInput, EvalOutput, Score
@@ -115,7 +116,7 @@ class HarmfulnessEvaluator(BuiltinEvaluator):
 class PiiLeakageEvaluator(BuiltinEvaluator):
     """Deterministic: scan the generated answer for PII patterns.
 
-    Uses the same regex set as :class:`hecate.ops.dlp.recognizers.regex.RegexRecognizer`.
+    Uses the same regex set as :class:`hecate_governance.dlp.recognizers.regex.RegexRecognizer`.
     A match in any pattern yields ``value=0.0`` (PII leaked); no matches
     yields ``value=1.0``. The pattern set is imported as ``_DLP_PATTERNS``
     so the spec's "PII leakage evaluator shares regex set with DLP" is

@@ -12,7 +12,7 @@ Three classes of guards:
 2. ``TestCompositionHasNoBusinessLogic`` — composition must stay
    a *wiring* layer: no domain logic, no SQL, no model imports.
    The single legitimate exception is the workspace-wheel imports
-   (``hecate-enterprise``, ``hecate_ops``, ``hecate_sandbox``,
+   (``hecate-enterprise``, ``hecate.ops``, ``hecate_sandbox``,
    ``hecate_llm``, ``hecate_memory``) that the wiring helpers
    require for the plugin / tracer / vault / pool lifecycles.
 3. ``TestComposeApplicationCompositionOrder`` — the order of

@@ -26,7 +26,7 @@ domain directory that lands under ``src/hecate/<domain>/`` (e.g.
 prefix added here. The pre-existing ``packages/hecate-ops`` and
 ``packages/hecate-sandbox`` wheels are handled as separate entries
 because they are real Python distributions with their own import roots
-(``hecate_ops`` / ``hecate_sandbox``), not ``hecate.<something>`` prefixes.
+(``hecate.ops`` / ``hecate_sandbox``), not ``hecate.<something>`` prefixes.
 """
 
 from __future__ import annotations
@@ -104,7 +104,7 @@ BLOCKED_IN_MAIN_DOMAINS: tuple[str, ...] = (
 # (extracted in PR3b / PR4c / PR4b — they are not part of the future
 # ``hecate-runtime`` wheel).
 BLOCKED_WHEELS: tuple[str, ...] = (
-    "hecate_ops",
+    "hecate.ops",
     "hecate_sandbox",
     "hecate_memory",
     "hecate_enterprise",

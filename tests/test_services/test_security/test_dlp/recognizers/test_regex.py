@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from hecate.ops.dlp.recognizers.regex import (
+from hecate_governance.dlp.recognizers.regex import (
     RegexRecognizer,
     _luhn_check,
 )
-from hecate.ops.dlp.result import DLPFinding
+from hecate_governance.dlp.result import DLPFinding
 
 
 class TestLuhnCheck:

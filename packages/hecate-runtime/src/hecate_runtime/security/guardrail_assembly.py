@@ -73,6 +73,7 @@ async def assemble_guardrails(
     session_id: uuid.UUID | None = None,
     dlp_scanner: Any = None,
     finding_writer: Any | None = None,
+    output_scanners: Any = None,
     workspace_id: uuid.UUID | None = None,
     agent_id: uuid.UUID | None = None,
 ) -> GuardrailBundle:
@@ -101,7 +102,12 @@ async def assemble_guardrails(
         ``GuardrailBundle`` ready to inject into ``ToolWorker``,
         ``LLMWorker``, and the chat path-A tool loop.
     """
-    hooks = create_security_hooks(guardrail_config, dlp_scanner=dlp_scanner, finding_writer=finding_writer)
+    hooks = create_security_hooks(
+        guardrail_config,
+        dlp_scanner=dlp_scanner,
+        finding_writer=finding_writer,
+        output_scanners=output_scanners,
+    )
 
     # T2.6: when the wiring is present, the assembly produces the durable
     # audit-pair-emitting callback; otherwise it falls back to the

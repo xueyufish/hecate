@@ -199,6 +199,38 @@ class TestRuntimeDomainNeverImportsBlockedPrefixes:
         )
 
 
+class TestRuntimeWheelsNeverImportTheApplication:
+    """Standalone runtime/Runner wheels never reach into the main app.
+
+    The acceptance scan covers static, in-function and TYPE_CHECKING
+    imports: any ``hecate.<module>`` reference is the application package
+    (including the retired ``hecate.runtime`` shim). Sibling wheels
+    (``hecate_governance``, ``hecate_durable``, ...) are underscore names,
+    not ``hecate.`` modules.
+    """
+
+    def test_runtime_and_runner_wheels_have_no_app_imports(self) -> None:
+        import ast
+
+        bad: list[str] = []
+        for root in ("packages/hecate-runtime/src", "packages/hecate-runner/src"):
+            for path in _iter_py(REPO_ROOT / root):
+                tree = ast.parse(path.read_text(encoding="utf-8"))
+                for node in ast.walk(tree):
+                    module: str | None = None
+                    if isinstance(node, ast.ImportFrom):
+                        module = node.module or ""
+                    elif isinstance(node, ast.Import):
+                        module = node.names[0].name
+                    if module is not None and (module == "hecate" or module.startswith("hecate.")):
+                        rel = path.relative_to(REPO_ROOT)
+                        bad.append(f"{rel}:line {node.lineno}: {module}")
+        assert not bad, (
+            "the runtime and runner wheels must never import the application "
+            "package (static, in-function or TYPE_CHECKING); found:\n" + "\n".join(bad)
+        )
+
+
 class TestSiblingPackagesAndOtherDomainsNeverImportTools:
     """Workspace wheels must not import tools/ directly.
 
@@ -259,7 +291,7 @@ class TestSiblingPackagesAndOtherDomainsNeverImportEnterprise:
     The rule here is the *inverse* of tools/: workspace wheels *may*
     import the enterprise/ domain, but only ``hecate_enterprise`` (the
     protocol-implementer). Other workspace packages
-    (``hecate_ops``, ``hecate_llm``, ``hecate_memory``, channel plugins,
+    (``hecate.ops``, ``hecate_llm``, ``hecate_memory``, channel plugins,
     etc.) have no business reaching into the enterprise/ domain and
     must stay out.
     """

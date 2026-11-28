@@ -117,11 +117,12 @@ def attach_dlp_scanner(app: FastAPI) -> None:
     don't need DB-backed config; per-request DB-backed rules are
     layered on by DLPService at request time.
     """
+    from hecate_governance.dlp.policy import DLPPolicyResolver
+    from hecate_governance.dlp.recognizer import DLPRecognizerRegistry
+    from hecate_governance.dlp.recognizers.regex import RegexRecognizer
+    from hecate_governance.dlp.scanner import DLPScanner
+
     from hecate.core.config import settings
-    from hecate.ops.dlp.policy import DLPPolicyResolver
-    from hecate.ops.dlp.recognizer import DLPRecognizerRegistry
-    from hecate.ops.dlp.recognizers.regex import RegexRecognizer
-    from hecate.ops.dlp.scanner import DLPScanner
 
     if not settings.DLP_ENABLED:
         app.state.dlp_scanner = None
@@ -293,7 +294,7 @@ def configure_tracing(app: FastAPI) -> None:
     """
     app.state.tracing_provider = None
     try:
-        from hecate_ops.otel_setup import configure_tracing as _configure
+        from hecate.ops.otel_setup import configure_tracing as _configure
 
         app.state.tracing_provider = _configure(app)
     except ImportError:
@@ -302,7 +303,7 @@ def configure_tracing(app: FastAPI) -> None:
 
 def start_monitoring() -> None:
     """Start the OTel-backed monitoring service (WebSocket push)."""
-    from hecate_ops.api.monitoring import get_monitoring_service
+    from hecate.ops.api.monitoring import get_monitoring_service
 
     monitoring_svc = get_monitoring_service()
     monitoring_svc.start()
@@ -539,6 +540,15 @@ async def compose_application(app: FastAPI) -> AsyncIterator[None]:
 
     install_runtime_kernel_services()
     attach_dlp_scanner(app)
+    # Composition-root injection: the runtime's remote A2A tool needs the
+    # channel domain's client types; a standalone runtime without the app
+    # reports the missing wiring instead of importing the application.
+    from hecate_runtime.agent_tool import register_a2a_types
+
+    from hecate.channel.a2a.client.client import A2AClient
+    from hecate.channel.a2a.types import Message as A2AMessage
+
+    register_a2a_types(A2AClient, A2AMessage)
     await discover_plugins()
     await replay_agent_plugin_mcp()
     await start_meta_agents(app)

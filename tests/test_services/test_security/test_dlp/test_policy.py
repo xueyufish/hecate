@@ -10,12 +10,12 @@ Covers spec §dlp-policy-management requirements:
 
 from __future__ import annotations
 
-from hecate.ops.dlp.policy import (
+from hecate_governance.dlp.policy import (
     DLPPolicyResolver,
     DLPPolicyRule,
     PolicyScope,
 )
-from hecate.ops.dlp.result import DLPAction
+from hecate_governance.dlp.result import DLPAction
 
 
 def rule(

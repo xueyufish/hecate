@@ -576,9 +576,9 @@ class AgentExecutionPort(RuntimePort):
         attributes: dict[str, Any] | None = None,
     ) -> SpanContext | None:
         """Create an observability span via the shared OTel adapter."""
-        # Lazy: hecate_ops is a workspace wheel — a module-level import
+        # Lazy: hecate.ops is a workspace wheel — a module-level import
         # would break runtime self-sufficiency (the hecate-runtime wheel).
-        from hecate_ops.span_adapter import create_otel_span
+        from hecate.ops.span_adapter import create_otel_span
 
         return create_otel_span(name, parent_id=parent_id, attributes=attributes)
 
@@ -589,6 +589,6 @@ class AgentExecutionPort(RuntimePort):
         usage: dict[str, int] | None = None,
     ) -> None:
         """End an observability span via the shared OTel adapter."""
-        from hecate_ops.span_adapter import end_otel_span
+        from hecate.ops.span_adapter import end_otel_span
 
         end_otel_span(span_id, output_data=output_data, usage=usage)

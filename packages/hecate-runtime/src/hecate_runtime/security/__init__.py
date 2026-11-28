@@ -25,7 +25,7 @@ Out of scope (recorded for follow-up)
   stream_deanonymizer / tool_result_security) all stay in
   ``services/security/`` until PR-D.2.b. Reason: they depend on
   ``services.security.dlp.scanner`` (a DLP package member that
-  becomes ``ops/dlp/`` in PR-D.2.b), and
+  becomes ``hecate_governance/dlp`` in M1-T2), and
   ``services.security.finding_writer`` (becomes ``ops/security/`` in
   PR-D.2.b). Once those targets exist, the remaining files
   relocate in a single follow-up PR.

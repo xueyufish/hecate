@@ -22,7 +22,6 @@ WORKSPACE_PACKAGES = (
     "hecate",
     "hecate-enterprise",
     "hecate-memory",
-    "hecate-ops",
     "hecate-llm",
     "hecate-sandbox",
     "hecate-channel-slack",

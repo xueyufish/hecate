@@ -12,15 +12,15 @@ from collections.abc import AsyncGenerator
 from typing import Any
 from uuid import UUID
 
-from hecate_ops.span_adapter import (
-    create_otel_span,
-    end_otel_span,
-)
 from hecate_runtime.ports import RuntimePort, SpanContext
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from hecate.core.composition.agent_execution_port import AgentExecutionPort
 from hecate.core.composition.governance import PlatformGovernance
+from hecate.ops.span_adapter import (
+    create_otel_span,
+    end_otel_span,
+)
 
 logger = logging.getLogger(__name__)
 

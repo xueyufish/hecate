@@ -17,6 +17,19 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 from uuid import UUID
 
+# Remote A2A execution needs the channel domain's client and message
+# types. They are injected by the application composition root so the
+# runtime wheel never imports the main application (a standalone runtime
+# without the app reports the missing wiring instead of an ImportError).
+_A2A_TYPES: tuple[Any, Any] | None = None
+
+
+def register_a2a_types(client_cls: Any, message_cls: Any) -> None:
+    """Register the A2A client/message classes for remote agent calls."""
+    global _A2A_TYPES
+    _A2A_TYPES = (client_cls, message_cls)
+
+
 logger = logging.getLogger(__name__)
 
 
@@ -194,14 +207,18 @@ class AgentTool:
         Returns:
             The remote agent's response, or an error dict.
         """
-        from hecate.channel.a2a.client.client import A2AClient
-        from hecate.channel.a2a.types import Message
+        if _A2A_TYPES is None:
+            return {
+                "error": "remote A2A agent execution is not wired: the application "
+                "composition root has not registered the A2A client"
+            }
+        client_cls, message_cls = _A2A_TYPES
 
         task = args.get("task", args.get("input", ""))
-        message = Message(role="user", parts=[{"text": task}])
+        message = message_cls(role="user", parts=[{"text": task}])
 
         try:
-            client = A2AClient(agent_url=remote_url, api_key=api_key)
+            client = client_cls(agent_url=remote_url, api_key=api_key)
             result_task = await client.send_message(message)
             response_text = ""
             if result_task.status.message and result_task.status.message.parts:

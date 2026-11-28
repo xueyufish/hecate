@@ -14,22 +14,22 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
+from hecate_governance.dlp.defaults import DEFAULT_RULES
+from hecate_governance.dlp.policy import (
+    DLPPolicyResolver,
+    DLPPolicyRule,
+    PolicyScope,
+)
+from hecate_governance.dlp.recognizer import DLPRecognizerRegistry
+from hecate_governance.dlp.recognizers.regex import RegexRecognizer
+from hecate_governance.dlp.result import DLPAction
+from hecate_governance.dlp.scanner import DLPScanner
 from hecate_runtime.guardrail import GuardrailAction
 from hecate_runtime.security.egress import DLPEgressFilter
 from hecate_runtime.security.hooks.tool_result_security import (
     ToolResultSecurityHook,
 )
 
-from hecate.ops.dlp.defaults import DEFAULT_RULES
-from hecate.ops.dlp.policy import (
-    DLPPolicyResolver,
-    DLPPolicyRule,
-    PolicyScope,
-)
-from hecate.ops.dlp.recognizer import DLPRecognizerRegistry
-from hecate.ops.dlp.recognizers.regex import RegexRecognizer
-from hecate.ops.dlp.result import DLPAction
-from hecate.ops.dlp.scanner import DLPScanner
 from hecate.tools.mcp.client import HecateMCPClient
 
 
