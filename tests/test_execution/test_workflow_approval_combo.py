@@ -620,36 +620,6 @@ async def test_rejected_child_callback_retries_after_projection(harness, monkeyp
     }
 
 
-@pytest.mark.parametrize("owner", ["system", "human", "missing", "partial"])
-async def test_production_snapshot_save_ownership(owner):
-    """The production save uses the same key, preserving human ownership."""
-    from hecate_runtime.ports import StubRuntimePort
-    from hecate_runtime.session_state import InMemorySessionStateStore
-
-    from hecate.studio.state.state import AgentState
-    from hecate.studio.workflows.execution_service import WorkflowExecutionService
-
-    store = InMemorySessionStateStore()
-    service = WorkflowExecutionService(port=StubRuntimePort(), db=None, checkpoint_store=store)
-    agent = uuid.uuid4() if owner != "missing" else None
-    human = uuid.uuid4() if owner in ("human", "partial") else None
-    session = uuid.uuid4()
-    await service._persist_session_state(
-        agent_state=AgentState(summary="saved"),
-        session_id=session,
-        agent_id=agent,
-        org_id=human if owner == "human" else None,
-        user_id=human,
-    )
-    tenant = human if owner in ("human", "partial") else system_execution_tenant(agent)
-    if tenant is not None:
-        saved = await store.load(tenant, tenant, session)
-        assert (saved is not None) is (owner in ("system", "human"))
-    if owner == "partial":
-        derived = system_execution_tenant(agent)
-        assert await store.load(derived, derived, session) is None
-
-
 @pytest.mark.parametrize("policy,expected", [("fail", "failed"), ("await", "reconciliation_required")])
 async def test_invalid_child_output_after_approval_never_advances(harness, policy, expected):
     """A resumed child may finish yet violate its declared output contract."""

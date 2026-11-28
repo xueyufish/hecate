@@ -56,14 +56,13 @@ def _builtin_request_factory() -> tuple[AgentExecutionBackend, object]:
     """Builtin backend + request factory pre-loaded with a resolvable config.
 
     The builtin backend rejects requests without ``backend_config_ns["builtin"]``
-    (definitions are the platform adapter's job), so its factory injects a
-    chat-graph config and session id the shared assembly can execute against
-    the stub port.
+    (definitions are the platform adapter's job), so its factory injects the
+    graph-free resolved definition (model/tools/session id) the controller
+    entry engine executes against the stub port.
     """
     import uuid as uuid_mod
 
     from hecate.execution.builtin import HecateExecutionBackend
-    from hecate.studio.workflows.templates import build_chat_graph
     from tests.test_execution.test_builtin_backend import _make_port
 
     backend = HecateExecutionBackend(port=_make_port())
@@ -74,7 +73,7 @@ def _builtin_request_factory() -> tuple[AgentExecutionBackend, object]:
         data["input"] = {"messages": [{"role": "user", "content": "Hi"}]}
         data["backend_config_ns"] = {
             "builtin": {
-                "graph_config": build_chat_graph(model="gpt-4o"),
+                "model": "gpt-4o",
                 # Retries retain their resolved definition; a fresh session
                 # would be a different execution request.
                 "session_id": str(uuid_mod.uuid5(uuid_mod.NAMESPACE_URL, f"builtin-contract:{key}")),

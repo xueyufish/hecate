@@ -82,15 +82,11 @@ from hecate.studio.api.agent_templates import router as agent_templates_router
 from hecate.studio.api.agent_versions import router as agent_versions_router
 from hecate.studio.api.agents import router as agents_router
 from hecate.studio.api.channels import router as studio_channels_router
-from hecate.studio.api.collaboration_patterns import router as collaboration_patterns_router
 from hecate.studio.api.conversations import router as conversations_router
 from hecate.studio.api.memory_governance import router as memory_governance_router
-from hecate.studio.api.orchestration_templates import router as orchestration_templates_router
 from hecate.studio.api.plugins import router as plugins_router
 from hecate.studio.api.prompts import router as prompts_router
-from hecate.studio.api.replay import router as replay_router
 from hecate.studio.api.sessions import router as sessions_router
-from hecate.studio.api.workflows import router as workflows_router
 from hecate.tools.api.gateway import router as gateway_router
 from hecate.tools.api.mcp import router as mcp_router
 from hecate.tools.api.skill_registry import router as skill_registry_router
@@ -441,15 +437,11 @@ app.include_router(agents_router, prefix="/api", tags=["agents"])
 app.include_router(agent_versions_router, prefix="/api", tags=["agents"])
 app.include_router(studio_channels_router, prefix="/api", tags=["channels"])
 app.include_router(memory_governance_router, prefix="/api", tags=["memory-governance"])
-app.include_router(replay_router, prefix="/api", tags=["replay"])
 app.include_router(sessions_router, prefix="/api", tags=["sessions"])
 app.include_router(tools_router, prefix="/api", tags=["tools"])
 app.include_router(skills_router, prefix="/api", tags=["skills"])
 app.include_router(skill_versions_router, prefix="/api", tags=["skill-versions"])
 app.include_router(conversations_router, prefix="/api", tags=["conversations"])
-app.include_router(workflows_router, prefix="/api", tags=["workflows"])
-app.include_router(orchestration_templates_router, prefix="/api", tags=["orchestration-templates"])
-app.include_router(collaboration_patterns_router, prefix="/api", tags=["collaboration-patterns"])
 app.include_router(agent_templates_router, prefix="/api", tags=["agent-templates"])
 app.include_router(prompts_router, prefix="/api", tags=["prompts"])
 app.include_router(model_providers_router, prefix="/api", tags=["model-providers"])

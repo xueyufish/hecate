@@ -316,54 +316,6 @@ async def test_agent_worker_missing_agent_id():
 
 
 @pytest.mark.asyncio
-async def test_compiler_validates_invocation_mode():
-    """GraphCompiler rejects invalid invocation_mode values."""
-    from hecate_runtime.compiler import GraphCompiler
-    from hecate_runtime.types import GraphConfig, NodeConfig, NodeType
-
-    from hecate.studio.workflows.graph_dsl import GraphValidationError
-
-    config = GraphConfig(
-        entry="agent_1",
-        nodes={
-            "agent_1": NodeConfig(
-                id="agent_1",
-                type=NodeType.AGENT,
-                config={"agent_id": str(uuid.uuid4()), "invocation_mode": "invalid"},
-            ),
-        },
-        edges=[],
-    )
-
-    compiler = GraphCompiler()
-    with pytest.raises(GraphValidationError, match="invalid invocation_mode"):
-        compiler.compile(config)
-
-
-@pytest.mark.asyncio
-async def test_compiler_accepts_valid_invocation_mode():
-    """GraphCompiler accepts valid invocation_mode values."""
-    from hecate_runtime.compiler import GraphCompiler
-    from hecate_runtime.types import GraphConfig, NodeConfig, NodeType
-
-    config = GraphConfig(
-        entry="agent_1",
-        nodes={
-            "agent_1": NodeConfig(
-                id="agent_1",
-                type=NodeType.AGENT,
-                config={"agent_id": str(uuid.uuid4()), "invocation_mode": "tool"},
-            ),
-        },
-        edges=[],
-    )
-
-    compiler = GraphCompiler()
-    compiled = compiler.compile(config)
-    assert compiled.nodes["agent_1"].config["invocation_mode"] == "tool"
-
-
-@pytest.mark.asyncio
 async def test_agent_execute_injects_handoff_tool(db_session):
     """AgentExecutionPort injects handoff tool when handoff_targets present."""
     agent = _make_agent(tools=["web_search"])

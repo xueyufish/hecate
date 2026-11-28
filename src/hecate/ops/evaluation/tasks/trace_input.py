@@ -100,7 +100,7 @@ async def _windowed_messages(
     per the studio-layering convention) and slices by ``created_at`` —
     the derivation already dedupes and orders by ``(superstep, version)``.
     """
-    from hecate.studio.replay.assembler import derive_session_messages
+    from hecate.studio.session_history import derive_session_messages
 
     all_messages = await derive_session_messages(session_id, event_store)
 

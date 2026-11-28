@@ -57,7 +57,7 @@ async def project_conversation_messages(
 
     # Lazy: studio is a sibling domain — cross-domain access is
     # function-level only (no module-level structural coupling).
-    from hecate.studio.replay.assembler import derive_session_messages
+    from hecate.studio.session_history import derive_session_messages
 
     messages: list[dict] = []
     for session in session_rows:
