@@ -318,11 +318,10 @@ class ExecutionEngine:
             self._durable.execution_definition = self._definition_digest
         self._lock = asyncio.Lock()
         self._runs: dict[str, RunState] = {}
-        # M1-T2: the preview entry no longer drives the compiled graph
-        # (``_run_preview_pipeline`` is its entry); the managed fixed-plan
-        # dispatch still compiles and runs it until its own migration round
-        # ports the waits/restart/receipt semantics to the pipeline shape.
-        self._graph = self._compile_graph()
+        # M1-T2: every entry runs graph-free (``_run_fixed_plan`` or the
+        # controller); ``_compile_graph``/``_assemble_runtime`` stay defined
+        # but unreferenced until the Phase 3 deletion round.
+        self._graph = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._tasks: set[asyncio.Task] = set()
         self._closing = False
@@ -1440,20 +1439,9 @@ class ExecutionEngine:
                 # submission moves QUEUED→RUNNING here, never inside submit.
                 self._durable.begin_run(state.task_ref)
             # The recovery session is stable within one attempt; each new
-            # attempt has its own session, so persisted checkpoints carry
-            # across restart-driven resumes. The in-flight run id keeps
-            # action-key identity per attempt.
-            session_id = (
-                self._checkpoint_session(state.task_ref, state.run_ref)
-                if state.task_ref is not None
-                else uuid.uuid5(uuid.NAMESPACE_URL, f"runner-run:{run_id}")
-            )
-            # step6d: a resumed interrupted attempt continues from the last
-            # persisted superstep instead of replaying the graph from the
-            # top; the ledger still arbitrates every action.
-            resume_value = (
-                f"resume:{run_id}" if (resume and self._resume_from_checkpoint(state.task_ref, state.run_ref)) else None
-            )
+            # attempt has its own session, so the action ledger's receipts
+            # carry across restart-driven resumes (decided actions backfill
+            # from their recorded outcomes, claimed ones stop).
             try:
                 if self._controller_loop and state.task_ref is not None:
                     # Opt-in execution binding: the shared graph-free
@@ -1463,57 +1451,21 @@ class ExecutionEngine:
                         self._persist_wait(state, run_id)
                     return
 
-                if state.task_ref is None:
-                    # Safe preview (M1-T2): the fixed tool plan as an explicit
-                    # graph-free process (``preview-pipeline/1``) — the
-                    # compiled linear graph retires from the preview entry;
-                    # the preview workers' node semantics run verbatim in
-                    # the pipeline.
-                    final_status = await self._run_preview_pipeline(state, run_id, run_input)
-                    if state.dispatch_denied:
-                        final_status = "failed"
-                    if final_status == "failed":
-                        if state.trust_refusal is None and state.error is None:
-                            state.error = "execution failed; inspect local service logs"
-                        logger.warning("Runner execution %s failed: %s", run_id, state.error)
-                else:
-                    # Managed fixed-plan dispatch: the graph-backed entry
-                    # remains for the durable fixed tool plan until its own
-                    # migration round (waits, restarts and receipt recovery
-                    # are pinned across test_durable/test_waiting_wake); the
-                    # preview pipeline above is the graph-free reference
-                    # shape that migration ports to.
-                    def observe(event: dict) -> RuntimeEventDecision:
-                        self._append_event(state, event)
-                        if state.needs_reconciliation or state.dispatch_denied:
-                            return RuntimeEventDecision.STOP_UNKNOWN
-                        if state.wait_request is not None:
-                            # step6c: the dispatch boundary requested a
-                            # persistent wait — stop the graph instead of
-                            # running further nodes; _execute parks below.
-                            return RuntimeEventDecision.STOP_UNKNOWN
-                        return RuntimeEventDecision.CONTINUE
-
-                    result = await runtime_execution_service.execute(
-                        RuntimeExecutionRequest(
-                            runtime=self._assemble_runtime(state),
-                            session_id=session_id,
-                            initial_input={"input": run_input},
-                            observer=observe,
-                            should_cancel=lambda: state.cancel_requested,
-                            resume_value=resume_value,
-                        )
-                    )
-                    if state.wait_request is not None:
-                        self._persist_wait(state, run_id)
-                        return
-                    final_status = result.state.value
-                    if state.dispatch_denied:
-                        final_status = "failed"
-                    if result.state.value == "failed":
-                        if state.trust_refusal is None:
-                            state.error = "execution failed; inspect local service logs"
-                        logger.warning("Runner execution %s failed: %s", run_id, result.error)
+                # Fixed tool plan (M1-T2): the graph-free ``fixed-pipeline/1``
+                # entry for BOTH the safe preview and the managed fixed-plan
+                # dispatch. The compiled linear graph is retired from every
+                # entry (``_compile_graph``/``_assemble_runtime`` stay
+                # defined but unreferenced until the Phase 3 deletion).
+                final_status = await self._run_fixed_plan(state, run_id, run_input)
+                if state.wait_request is not None:
+                    self._persist_wait(state, run_id)
+                    return
+                if state.dispatch_denied:
+                    final_status = "failed"
+                if final_status == "failed":
+                    if state.trust_refusal is None and state.error is None:
+                        state.error = "execution failed; inspect local service logs"
+                    logger.warning("Runner execution %s failed: %s", run_id, state.error)
             except RuntimeScheduleCancelledError:
                 final_status = "unknown"
                 state.error = "runner shut down; outcome is not established"
@@ -2171,17 +2123,23 @@ class ExecutionEngine:
             for row in rows
         )
 
-    async def _run_preview_pipeline(self, state: RunState, run_id: str, run_input: dict) -> str:
-        """Graph-free safe-preview entry: the fixed preview pipeline.
+    async def _run_fixed_plan(self, state: RunState, run_id: str, run_input: dict) -> str:
+        """Graph-free fixed tool plan — ``fixed-pipeline/1`` — for every entry.
 
-        ``preview-pipeline/1`` — the manifest's fixed tool plan (one model
-        call, then every allowlisted read tool in manifest order) as an
-        explicit straight-line process, replacing the compiled linear
-        graph (M1-T2). Node semantics are the preview workers' own — trust
+        The manifest's fixed tool plan (one model call, then every
+        allowlisted read tool in manifest order) as an explicit
+        straight-line process, replacing the compiled linear graph
+        (M1-T2). Node semantics are the preview workers' own — trust
         re-checks, model budget reservation and settlement, governed tool
-        dispatch through ``_dispatch_tool`` — so events, evidence and
-        side-effect safety land exactly where the graph entry put them;
-        model-driven tool selection is outside this preview by contract.
+        dispatch through ``_dispatch_tool`` — so events, evidence, waits
+        and side-effect safety land exactly where the graph entry put
+        them. Durable runs additionally park at node boundaries on
+        ``state.wait_request`` and stop on reconciliation/denial flags,
+        mirroring the graph observer's unknown-outcome stop; the action
+        ledger arbitrates every recovery replay (decided actions backfill
+        from their receipts, claimed ones stop) so restarts never
+        re-execute a business call. Model-driven tool selection is
+        outside the fixed-plan contract by design.
         """
 
         from hecate_runtime.execution_service import (
@@ -2204,6 +2162,15 @@ class ExecutionEngine:
             channels.update(plan.channel_updates or {})
             self._append_event(state, {"type": "values", "state": dict(channels)})
             for index, tool_name in enumerate(self._profile.config.tool_allowlist):
+                if state.cancel_requested:
+                    # Cooperative boundary: a cancel converges here exactly
+                    # like the graph's per-event ``should_cancel`` check.
+                    raise CooperativeCancellationError
+                if state.wait_request is not None or state.needs_reconciliation or state.dispatch_denied:
+                    # Unknown-outcome boundary stop: the tail parks the wait
+                    # or converges the reconciliation — never a fabricated
+                    # terminal success.
+                    return "unknown"
                 outcome = await fanout.execute(f"tool_{index}", {"tool_name": tool_name}, dict(channels))
                 if outcome.error is not None:
                     return "failed"
@@ -2215,6 +2182,10 @@ class ExecutionEngine:
                     channels["tool_results"] = {**channels.get("tool_results", {}), **tool_results}
                 channels.update(updates)
                 self._append_event(state, {"type": "values", "state": dict(channels)})
+            if state.cancel_requested:
+                raise CooperativeCancellationError
+            if state.wait_request is not None or state.needs_reconciliation or state.dispatch_denied:
+                return "unknown"
             return "succeeded"
         except CooperativeCancellationError:
             state.error = "execution cancelled before completion"
@@ -2226,7 +2197,7 @@ class ExecutionEngine:
         except Exception as exc:  # noqa: BLE001 — a node failure is a run fact
             # The specific cause stays in the logs; the run state keeps the
             # generic message so endpoint addresses never leak into it.
-            logger.warning("Runner preview node failed for %s: %s", run_id, exc)
+            logger.warning("Runner fixed-plan node failed for %s: %s", run_id, exc)
             return "failed"
 
     def _assemble_runtime(self, state: RunState) -> PregelExecutionDriver:

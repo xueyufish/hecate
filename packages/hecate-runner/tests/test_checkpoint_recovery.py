@@ -288,13 +288,20 @@ async def test_session_is_task_stable_across_processes(tmp_path: Path):
     await _wait_task_state(harness.store, task_ref, "succeeded")
     session_id = harness.engine._session_for_task(task_ref)
     assert session_id == uuid.uuid5(uuid.NAMESPACE_URL, f"runner-task:{task_ref.id}")
-    assert harness.engine._resume_from_checkpoint(task_ref) is True
+    # M1-T2: the durable execution facts now live in the action ledger
+    # (the graph checkpoint is retired); the run's recorded outcome is the
+    # surviving resumable record.
+    actions = harness.durable.run_actions(run_ref)
+    read_actions = [a for a in actions if (a.get("intent") or {}).get("action_name") == "query_inventory"]
+    assert read_actions and read_actions[0].get("last_outcome") is not None
     harness.close()
 
     restarted = _Harness(profile_dir, api=api, database_url=database_url)
     try:
         assert restarted.engine._session_for_task(task_ref) == session_id
-        assert restarted.engine._resume_from_checkpoint(task_ref) is True
+        actions = restarted.durable.run_actions(run_ref)
+        read_actions = [a for a in actions if (a.get("intent") or {}).get("action_name") == "query_inventory"]
+        assert read_actions and read_actions[0].get("last_outcome") is not None
     finally:
         restarted.close()
 
