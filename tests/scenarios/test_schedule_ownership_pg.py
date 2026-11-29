@@ -22,9 +22,12 @@ import asyncio
 import contextlib
 import os
 import uuid
+from datetime import UTC, datetime
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
+from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
@@ -189,6 +192,8 @@ async def test_blue_green_overlap_delivers_once_and_the_follower_takes_over(owne
         assert {call["task_id"] for call in stack["executor"].calls} == {task.id}
 
         # An UPDATE through the non-owner takes effect on the owner's job.
+        owner_scheduler = owner._manager._get_scheduler()  # noqa: SLF001
+        next_fire = owner_scheduler.get_job(str(task.id)).next_run_time
         async with stack["factory"]() as db:
             row = await db.get(ScheduledTaskModel, task.id)
             row.name = f"overlap-renamed-{uuid.uuid4().hex[:6]}"
@@ -197,14 +202,14 @@ async def test_blue_green_overlap_delivers_once_and_the_follower_takes_over(owne
         updated = False
         renamed = ""
         while not updated and loop.time() < deadline:
-            owner_jobs = owner._manager._get_scheduler().get_jobs()  # noqa: SLF001
-            job = next((j for j in owner_jobs if j.id == str(task.id)), None)
+            job = owner_scheduler.get_job(str(task.id))
             # the reconciled job carries the UPDATED name
             renamed = str(job.name) if job is not None else ""
             updated = renamed.startswith("overlap-renamed-")
             if not updated:
                 await asyncio.sleep(1.0)
         assert updated, "a non-owner's schedule update never reached the owner's scheduler"
+        assert job.next_run_time == next_fire, "renaming must preserve the persisted cron cursor"
 
         # Owner exit: the follower takes over the shared job store and the
         # job continues.
@@ -227,3 +232,43 @@ async def test_blue_green_overlap_delivers_once_and_the_follower_takes_over(owne
             if not task_handle.done():
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(task_handle, timeout=10)
+
+
+async def test_disconnected_owner_cannot_reconnect_to_the_job_store(ownership_stack, monkeypatch) -> None:
+    """Losing only the advisory-lock session fences a still-running scheduler."""
+    stack = ownership_stack
+    owner_manager = ScheduleManager(database_url=stack["jobstore_url"])
+    owner = ScheduleOwnership(owner_manager, poll_interval=30)
+    follower = ScheduleOwnership(ScheduleManager(database_url=stack["jobstore_url"]), poll_interval=0.1)
+    owner_task = asyncio.create_task(owner.run())
+    follower_task = None
+    try:
+        async with asyncio.timeout(10):
+            while not owner.owns:
+                await asyncio.sleep(0.01)
+        old_scheduler = owner_manager._get_scheduler()  # noqa: SLF001
+        async with stack["engine"].begin() as connection:
+            assert await connection.scalar(
+                text(
+                    "SELECT pg_terminate_backend(pid, 5000) "
+                    "FROM pg_locks WHERE locktype = 'advisory' AND granted "
+                    "AND database = (SELECT oid FROM pg_database WHERE datname = current_database())"
+                )
+            )
+        follower_task = asyncio.create_task(follower.run())
+        async with asyncio.timeout(10):
+            while not follower.owns:
+                await asyncio.sleep(0.01)
+        assert old_scheduler.running and not owner_task.done()
+        with pytest.raises(ConnectionError, match="lost its ownership session"):
+            old_scheduler.get_jobs()
+        execute_task = AsyncMock()
+        monkeypatch.setattr(owner_manager, "_execute_task", execute_task)
+        await owner_manager._dispatch_cron_fire(uuid.uuid4(), datetime.now(UTC))  # noqa: SLF001
+        execute_task.assert_not_awaited()
+    finally:
+        await owner.stop()
+        await follower.stop()
+        await owner_task
+        if follower_task is not None:
+            await follower_task

@@ -86,7 +86,7 @@ def sync_environment(*, check: bool = False, profile: str = "dev") -> int:
     else:
         command.extend(("--extra", "dev"))
         if profile == "postgres":
-            command.extend(("--extra", "postgres"))
+            command.extend(("--extra", "postgres", "--extra", "scheduling"))
         for package in WORKSPACE_PACKAGES:
             command.extend(("--package", package))
     if check:
