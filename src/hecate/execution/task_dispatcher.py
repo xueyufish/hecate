@@ -1877,6 +1877,12 @@ class PlatformTaskDispatcher:
             middleware_chains=bundle.middleware_chains if bundle else None,
             denial_tracker=bundle.denial_tracker if bundle else None,
             action_hook=action_hook,
+            # Durable dispatch carries the fenced SQL action hook: the
+            # accepted-decision chain must land in the SAME durable store,
+            # or an approval wake/crash recovery finds no committed turn
+            # to replay (re-running the model) and the resume gate sees
+            # protected actions without a decision chain.
+            durable_store=self._store if action_hook is not None else None,
         )
         correlation = CorrelationInput(
             workspace_id=context.workspace_id,
@@ -1898,6 +1904,15 @@ class PlatformTaskDispatcher:
             await db.commit()
         from hecate_runtime.accepted_decision import DecisionOwnership
 
+        # The approval wake's authority reference is control data the
+        # approval consumer resolves (see task_control's wake merge): it
+        # must never surface as model-visible input. Keeping the resumed
+        # turn's base input IDENTICAL is what lets its committed decision
+        # replay (``base_input`` is pinned in the decision's input_refs)
+        # instead of conflicting with a re-run under different input.
+        provided_visible: Any = context.provided
+        if isinstance(provided_visible, dict):
+            provided_visible = {k: v for k, v in provided_visible.items() if k != "approval_ref"}
         outcome = await entry.execute(
             resume_interrupted=resume_interrupted,
             # M1-T2: the task's run is the controller chain identity, so a
@@ -1919,8 +1934,8 @@ class PlatformTaskDispatcher:
                 ),
                 *context.messages,
                 *(
-                    [{"role": "user", "content": json.dumps({"provided_input": context.provided}, ensure_ascii=False)}]
-                    if context.provided is not None
+                    [{"role": "user", "content": json.dumps({"provided_input": provided_visible}, ensure_ascii=False)}]
+                    if context.provided is not None and provided_visible != {}
                     else []
                 ),
             ],

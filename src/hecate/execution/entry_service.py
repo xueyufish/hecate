@@ -120,6 +120,7 @@ class EntryExecutionService:
         denial_tracker: Any | None = None,
         suggestion_service: Any | None = None,
         action_hook: Any | None = None,
+        durable_store: Any | None = None,
         registry_session_factory: Any | None = None,
     ) -> None:
         # Lazy sibling-domain import: the execution domain must not import
@@ -153,6 +154,7 @@ class EntryExecutionService:
             denial_tracker=denial_tracker,
             suggestion_service=suggestion_service,
             action_hook=action_hook if action_hook is not None else InProcessActionLedger(),
+            durable_store=durable_store,
         )
 
     async def execute(
