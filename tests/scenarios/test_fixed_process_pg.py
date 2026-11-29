@@ -826,6 +826,36 @@ async def test_enqueued_fire_restores_history_before_next_due_and_holds_quota(fi
     assert stack["store"].submission_for_key(f"schedule:{schedule_id}:{fire_two.isoformat()}") is None
 
 
+async def test_trigger_recovery_ignores_untrusted_submission_rows(fixed_stack) -> None:
+    """Only a host submission in the schedule's workspace can restore history."""
+    from datetime import UTC, datetime
+
+    from hecate_durable.contracts.durable import IdempotencyKey
+
+    stack = fixed_stack
+    schedule_id, _ = await _seed_schedule(stack, max_concurrent_runs=1)
+    first = datetime(2026, 1, 1, 6, 0, tzinfo=UTC)
+    second = datetime(2026, 1, 2, 6, 0, tzinfo=UTC)
+    third = datetime(2026, 1, 3, 6, 0, tzinfo=UTC)
+    for fire, subject, workspace in (
+        (first, "anonymous", uuid.uuid4()),
+        (second, str(stack["user_id"]), stack["ws_id"]),
+    ):
+        stack["store"].submit_task(
+            key=IdempotencyKey(f"schedule:{schedule_id}:{fire.isoformat()}", subject, str(workspace), "fixture"),
+            task_ref=make_task_ref("hecate", str(uuid.uuid4())),
+            run_ref=run_ref("hecate", str(uuid.uuid4())),
+            input_payload={},
+        )
+
+    await _manager_fire(stack, schedule_id, third)
+
+    rows = await _history_rows(stack, schedule_id)
+    assert len(rows) == 1
+    assert rows[0].result_summary["result"]["fired_at"] == third.isoformat()
+    assert not rows[0].result_summary.get("restored")
+
+
 async def test_manager_entry_serializes_concurrent_fires_against_the_same_quota(fixed_stack, monkeypatch) -> None:
     """Two callbacks on distinct connections share the same schedule quota."""
     from datetime import UTC, datetime

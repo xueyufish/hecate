@@ -407,6 +407,7 @@ class WorkflowExecutor(TaskExecutor):
                     "schedule_trigger": {"schedule_id": str(task_id), "fired_at": fire_at},
                 },
                 idempotency_key=f"schedule:{task_id}:{fire_at}",
+                _verified_schedule_trigger=True,
             )
         return {
             "content": f"durable trigger {fire_at} submitted for {recorded['handler']} v{recorded['handler_version']}",

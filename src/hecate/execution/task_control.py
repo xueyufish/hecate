@@ -323,6 +323,7 @@ class TaskControlService:
         result_delivery: str | None = None,
         _verified_agent_child: bool = False,
         _verified_workflow_step: bool = False,
+        _verified_schedule_trigger: bool = False,
         dispatch_lease: Any = None,
         dispatch_parent_ref: BackendRef | None = None,
         dispatch_step_index: int | None = None,
@@ -385,6 +386,8 @@ class TaskControlService:
             raise TaskControlValidationError("workflow_parent and workflow_step are reserved for the host adapter")
         if not _verified_workflow_step and idempotency_key and idempotency_key.startswith("workflow:"):
             raise TaskControlValidationError("workflow submission keys are reserved for the host adapter")
+        if idempotency_key and idempotency_key.startswith("schedule:") and not _verified_schedule_trigger:
+            raise TaskControlValidationError("schedule submission keys are reserved for the host scheduler")
         workflow_step = input.get("workflow_step")
         workflow_controller_step = (
             _verified_workflow_step and isinstance(workflow_step, dict) and workflow_step.get("mode") == "controller"

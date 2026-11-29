@@ -104,6 +104,22 @@ async def _cron_job(task_id: uuid.UUID) -> uuid.UUID:
     return task_id
 
 
+def business_jobstore_url() -> str:
+    """The persistent business database as the scheduler's job store.
+
+    The job source must survive APP-INSTANCE REPLACEMENT: a blue-green
+    deploy migrates the business database, never a container-local file.
+    Registering on the business database hands every registered job to
+    the next instance's scheduler — which, as the process's single owner,
+    is the only consumer of that store.
+    """
+
+    from hecate.core.composition.durable_platform import to_sync_database_url
+    from hecate.core.config import settings
+
+    return to_sync_database_url(settings.DATABASE_URL)
+
+
 class ScheduleManager:
     """Manage cron-based task scheduling with APScheduler.
 
@@ -135,7 +151,7 @@ class ScheduleManager:
             ) from err
 
         jobstores: dict[str, object] = {
-            "default": SQLAlchemyJobStore(url=self._database_url or "sqlite:///jobs.sqlite")
+            "default": SQLAlchemyJobStore(url=self._database_url or business_jobstore_url())
         }
         scheduler = AsyncIOScheduler(jobstores=jobstores)
         scheduler.add_listener(self._on_cron_executed, EVENT_JOB_EXECUTED)
@@ -343,7 +359,7 @@ class ScheduleManager:
             # history row never committed (crash between enqueue and the
             # history write): the trigger ledger recovers to the SAME
             # durable Task/Run before the quota counts.
-            if await self._recover_trigger_ledger(session, task_id, fire_at):
+            if await self._recover_trigger_ledger(session, task, fire_at):
                 logger.info("Task %s fire %s already has its durable Task/Run; not re-dispatching", task_id, fire_at)
                 await session.commit()
                 return
@@ -499,7 +515,7 @@ class ScheduleManager:
         return due if due <= datetime.now(UTC) else None
 
     @staticmethod
-    async def _recover_trigger_ledger(session: AsyncSession, task_id: uuid.UUID, fire_at: datetime) -> bool:
+    async def _recover_trigger_ledger(session: AsyncSession, task: ScheduledTaskModel, fire_at: datetime) -> bool:
         """Restore history rows lost between enqueue and the history write.
 
         The submission registry is the durable anchor for every fire: a
@@ -515,20 +531,19 @@ class ScheduleManager:
         # domain at module level (tests/test_layering_domain.py).
         from hecate.core.composition.durable_platform import get_durable_suite
 
-        current_key = f"schedule:{task_id}:{fire_at.isoformat()}"
-        try:
-            store = get_durable_suite().store
-            lookup = getattr(store, "submission_for_key", None)
-            if lookup is None:
-                return False
-            already = await asyncio.to_thread(lookup, current_key) is not None
-            if getattr(store, "session_factory", None) is None:
-                return already
-            rows = await asyncio.to_thread(ScheduleManager._submission_rows, store, task_id)
-        except Exception:  # noqa: BLE001 — no durable suite: nothing to recover
+        task_id = task.id
+        if task.workspace_id is None:
             return False
+        prefix = f"schedule:{task_id}:"
+        current_key = f"{prefix}{fire_at.isoformat()}"
+        store = get_durable_suite().store
+        if getattr(store, "session_factory", None) is None:
+            lookup = getattr(store, "submission_for_key", None)
+            return lookup is not None and await asyncio.to_thread(lookup, current_key) is not None
+        rows = await asyncio.to_thread(ScheduleManager._submission_rows, store, prefix, task.workspace_id)
         if not rows:
-            return already
+            return False
+        already = False
         known: set[str] = set()
         for record in (
             await session.execute(
@@ -538,8 +553,9 @@ class ScheduleManager:
             ref = ((record.result_summary or {}).get("durable") or {}).get("task_ref")
             if ref:
                 known.add(str(ref))
-        prefix = f"schedule:{task_id}:"
         for key, task_ref, run_ref in rows:
+            if not key.startswith(prefix):
+                continue
             if key == current_key:
                 already = True
             if task_ref in known:
@@ -548,7 +564,7 @@ class ScheduleManager:
             try:
                 started = datetime.fromisoformat(fired_at)
             except ValueError:
-                started = datetime.now(UTC)
+                continue
             session.add(
                 ScheduledTaskExecutionModel(
                     task_id=task_id,
@@ -567,18 +583,17 @@ class ScheduleManager:
         return already
 
     @staticmethod
-    def _submission_rows(store: Any, task_id: uuid.UUID) -> list[tuple[str, str, str]]:
+    def _submission_rows(store: Any, prefix: str, workspace_id: uuid.UUID) -> list[tuple[str, str, str]]:
         """The schedule's enqueued fires from the submission registry."""
-
-        from sqlalchemy import text
 
         with store.session_factory() as session:
             result = session.execute(
                 text(
                     "SELECT key, task_issuer, task_id, run_issuer, run_id "
-                    "FROM durable_submission WHERE key LIKE :prefix ORDER BY key"
+                    "FROM durable_submission WHERE key LIKE :prefix AND workspace = :workspace "
+                    "AND subject = 'anonymous' ORDER BY key"
                 ),
-                {"prefix": f"schedule:{task_id}:%"},
+                {"prefix": f"{prefix}%", "workspace": str(workspace_id)},
             )
             return [
                 (row.key, f"{row.task_issuer}/{row.task_id}", f"{row.run_issuer}/{row.run_id}")

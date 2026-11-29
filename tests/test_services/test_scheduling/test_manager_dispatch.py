@@ -397,6 +397,7 @@ async def test_app_lifecycle_owns_one_scheduler_and_recovers_persisted_jobs(disp
     from fastapi import FastAPI
 
     from hecate.core.composition.wiring import start_schedule_runtime, stop_schedule_runtime
+    from hecate.core.config import settings
     from hecate.models.agent import AgentModel
     from hecate.models.organization import OrganizationModel
     from hecate.models.user import UserModel
@@ -419,7 +420,13 @@ async def test_app_lifecycle_owns_one_scheduler_and_recovers_persisted_jobs(disp
         db.add(AgentModel(id=agent_id, workspace_id=ws_id, name="sched-api-agent"))
         await db.commit()
 
-    manager = ScheduleManager(database_url=f"sqlite:///{tmp_path / 'jobs.sqlite'}")
+    # Release configuration: the job store is the BUSINESS database — the
+    # source that survives app-instance replacement (blue-green deploys
+    # migrate the business DB, never a container-local file).
+    original_db_url = settings.DATABASE_URL
+    settings.DATABASE_URL = f"sqlite+aiosqlite:///{tmp_path / 'business.db'}"
+
+    manager = ScheduleManager()  # release configuration: business-DB job store
     set_shared_schedule_manager(manager)
     app = FastAPI()
     try:
@@ -451,17 +458,50 @@ async def test_app_lifecycle_owns_one_scheduler_and_recovers_persisted_jobs(disp
         assert executor.calls, "the running scheduler never consumed its REST-registered job"
         first_count = len(executor.calls)
 
-        # Restart: the persistent job store hands the job back — API
-        # registration, persisted-job recovery and the running scheduler
-        # share the one owner.
+        # Replace the APP INSTANCE: a fresh owner (a new container) on the
+        # same business database — the registered job survives the deploy
+        # because the job store IS the business database.
         await stop_schedule_runtime(app)
+        set_shared_schedule_manager(ScheduleManager())  # the replacement instance
         await start_schedule_runtime(app)
         deadline = loop.time() + 75
         while len(executor.calls) <= first_count and loop.time() < deadline:
             await asyncio.sleep(1.0)
-        assert len(executor.calls) > first_count, "the persisted job did not continue after restart"
+        assert len(executor.calls) > first_count, "the persisted job did not continue after app-instance replacement"
         assert {call["task_id"] for call in executor.calls} == {task.id}
+        # one Task/Run per real fire, across the replacement
+        assert len(store.submissions) == len(executor.calls)
     finally:
         await stop_schedule_runtime(app)
         set_shared_schedule_manager(None)
         set_executor_registry(None)
+        settings.DATABASE_URL = original_db_url
+
+
+def test_release_jobstore_is_the_business_database_not_a_local_file(tmp_path):
+    """Release configuration derives the job store from the business DB."""
+
+    from hecate.core.composition.durable_platform import to_sync_database_url
+    from hecate.core.config import settings
+    from hecate.ops.scheduling.manager import ScheduleManager, business_jobstore_url
+
+    original = settings.DATABASE_URL
+    settings.DATABASE_URL = f"sqlite+aiosqlite:///{tmp_path / 'business.db'}"
+    try:
+        derived = business_jobstore_url()
+        assert derived == to_sync_database_url(f"sqlite+aiosqlite:///{tmp_path / 'business.db'}")
+        assert "jobs.sqlite" not in derived  # never a container-local file
+        manager = ScheduleManager()
+        jobstore = manager._get_scheduler()._jobstores["default"]  # noqa: SLF001
+        assert jobstore.engine.url.render_as_string(hide_password=False).startswith("sqlite")
+    finally:
+        settings.DATABASE_URL = original
+
+
+def test_image_installs_the_scheduling_extra():
+    """The app image must carry the scheduling dependencies (apscheduler, croniter)."""
+
+    from pathlib import Path
+
+    dockerfile = (Path(__file__).resolve().parents[3] / "Dockerfile").read_text(encoding="utf-8")
+    assert ".[dev,scheduling]" in dockerfile, "the image install must include the scheduling extra"
