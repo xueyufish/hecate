@@ -1006,7 +1006,7 @@ async def test_approval_action_identity_matches_tool_dispatch() -> None:
     from types import SimpleNamespace
 
     from hecate_runtime.tool_access import AccessDecision, ApprovalDecision
-    from hecate_runtime.workers.tool_worker import ToolWorker
+    from hecate_runtime.tool_worker import ToolWorker
 
     seen = []
 

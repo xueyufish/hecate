@@ -27,6 +27,31 @@ from hecate_runtime.accepted_decision import (
 from hecate_runtime.execution_driver import ExecutionDriver
 from hecate_runtime.types import StreamMode
 
+_SYSTEM_TENANT_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_URL, "hecate:system-execution-tenant")
+
+
+def system_execution_tenant(agent_id: str | uuid.UUID | None) -> uuid.UUID | None:
+    """Deterministic tenant key for system-initiated executions (step5e).
+
+    Migrated from the retired graph assembly (M1-T2). Executions without a
+    human user (workflow child tasks the platform submitted) persist their
+    engine snapshots under a key derived from the server-verified agent
+    attribution carried by the task's persisted payload — never a fabricated
+    human user id, never request-controlled input. Save and restore derive
+    the SAME key from the SAME persisted fact, so an authorized resume can
+    load the parked attempt's snapshot. The key is a storage address only: it
+    confers no authorization, which stays with the approval binding and the
+    wake gate.
+    """
+
+    if agent_id is None:
+        return None
+    try:
+        principal_id = uuid.UUID(str(agent_id))
+    except ValueError:
+        return None
+    return uuid.uuid5(_SYSTEM_TENANT_NAMESPACE, f"agent-principal:{principal_id}")
+
 
 class RuntimeExecutionState(StrEnum):
     """Adapter-neutral outcome of one runtime invocation."""

@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from hecate_runtime.workers.tool_worker import ToolExecutionState
+from hecate_runtime.tool_worker import ToolExecutionState
 
 from hecate.contracts.execution.durable import ActionLedgerState, ActionOutcome
 from hecate.contracts.execution.tools import ToolSideEffectClass

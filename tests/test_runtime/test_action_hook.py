@@ -25,7 +25,7 @@ from hecate_runtime.action_ledger import (
 )
 from hecate_runtime.errors import ExecutionStoppedError
 from hecate_runtime.eventstore import EventType, InMemoryEventStore
-from hecate_runtime.workers.tool_worker import ToolWorker
+from hecate_runtime.tool_worker import ToolWorker
 
 
 class _StubPort:

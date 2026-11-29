@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from hecate_runtime.monotonic_denials import MonotonicDenialTracker
 from hecate_runtime.tool_access import RuleAction, ToolAccessPolicy, ToolRule
-from hecate_runtime.workers.tool_worker import ToolWorker
+from hecate_runtime.tool_worker import ToolWorker
 
 
 class _StubPort:

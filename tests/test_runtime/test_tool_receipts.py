@@ -23,7 +23,7 @@ from hecate_runtime.tool_side_effects import (
     classify,
     should_auto_retry,
 )
-from hecate_runtime.workers.tool_worker import ToolWorker, get_tool_receipt
+from hecate_runtime.tool_worker import ToolWorker, get_tool_receipt
 
 from hecate.execution.temporal.run_worker import main as run_worker_main
 from hecate.execution.temporal.worker_pool import TemporalWorkerPool

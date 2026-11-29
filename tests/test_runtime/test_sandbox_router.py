@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from hecate_runtime.tool_access import AccessDecision
-from hecate_runtime.workers.sandbox_router import (
+from hecate_runtime.sandbox_router import (
     SandboxEnforcementRouter,
     is_shell_tool,
 )
+from hecate_runtime.tool_access import AccessDecision
 
 
 class TestIsShellTool:

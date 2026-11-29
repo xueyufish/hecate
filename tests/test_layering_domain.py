@@ -560,8 +560,9 @@ class TestDeploymentRegistryTablesAreExecutionOwned:
 class TestSharedExecutionAssemblyBoundary:
     """The shared execution assembly (step5a) must stay platform-agnostic.
 
-    ``hecate_runtime/execution_assembly.py`` is the assembly home in the
-    standalone ``hecate-runtime`` wheel (plan step5b), so unlike the
+    ``hecate_runtime/execution_service.py`` is the shared assembly home in
+    the standalone ``hecate-runtime`` wheel (the graph-era
+    ``execution_assembly`` retired with the stack in M1-T2), so unlike the
     domain-level rules above — which only police module-level imports —
     this boundary scans EVERY import site in the file, including
     function-local lazy imports. Studio, the ORM models, and SQLAlchemy
@@ -569,7 +570,7 @@ class TestSharedExecutionAssemblyBoundary:
     resolution belongs to the platform adapter.
     """
 
-    ASSEMBLY_MODULE = PACKAGES_ROOT / "hecate-runtime" / "src" / "hecate_runtime" / "execution_assembly.py"
+    ASSEMBLY_MODULE = PACKAGES_ROOT / "hecate-runtime" / "src" / "hecate_runtime" / "execution_service.py"
     FORBIDDEN_PREFIXES = ("hecate.studio", "hecate.models", "sqlalchemy")
 
     def _all_import_modules(self, path: Path) -> list[tuple[int, str]]:
@@ -589,7 +590,7 @@ class TestSharedExecutionAssemblyBoundary:
             if any(module == p or module.startswith(p + ".") for p in self.FORBIDDEN_PREFIXES):
                 bad.append(f"line {lineno}: {module}")
         assert not bad, (
-            "runtime/execution_assembly.py must not import studio, ORM models, "
+            "the shared execution assembly must not import studio, ORM models, "
             "or sqlalchemy at ANY import site (plan step5a: platform queries "
             "stay in the platform adapter); found:\n" + "\n".join(bad)
         )
@@ -624,3 +625,37 @@ class TestLegacyRuntimeNamespaceRemoved:
         import importlib.util
 
         assert importlib.util.find_spec("hecate.runtime") is None, "hecate.runtime must not resolve after shim removal"
+
+    def test_graph_kernel_modules_are_gone(self) -> None:
+        """The graph execution stack left the runtime wheel source (M1-T2)."""
+        retired = (
+            "pregel",
+            "compiler",
+            "channel",
+            "checkpoint",
+            "scheduler",
+            "optimization",
+            "node_cache",
+            "routing",
+            "worker",
+            "workers",
+            "replay",
+            "dynamic_orchestration",
+            "dynamic_types",
+            "workflow_tool",
+            "eventbus",
+            "conflict",
+            "execution_assembly",
+        )
+        runtime_root = PACKAGES_ROOT / "hecate-runtime" / "src" / "hecate_runtime"
+        present = [name for name in retired if (runtime_root / f"{name}.py").exists() or (runtime_root / name).is_dir()]
+        assert not present, f"graph kernel modules still in the runtime wheel: {present}"
+
+    def test_graph_dsl_schema_is_gone(self) -> None:
+        """Both Graph DSL schema copies are removed with the DSL."""
+        candidates = [
+            PACKAGES_ROOT / "hecate-runtime" / "src" / "hecate_runtime" / "graph-dsl.schema.json",
+            REPO_ROOT / "schemas" / "graph-dsl.schema.json",
+        ]
+        left = [str(path.relative_to(REPO_ROOT)) for path in candidates if path.exists()]
+        assert not left, f"Graph DSL schema still present: {left}"

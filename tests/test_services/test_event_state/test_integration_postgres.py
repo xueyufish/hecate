@@ -15,7 +15,7 @@ import uuid
 import pytest
 import pytest_asyncio
 from hecate_runtime.eventstore import Event, EventType
-from hecate_runtime.workers.tool_worker import ToolWorker
+from hecate_runtime.tool_worker import ToolWorker
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 

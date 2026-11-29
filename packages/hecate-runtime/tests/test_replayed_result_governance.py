@@ -44,7 +44,7 @@ from hecate_runtime.middleware import Chain, Phase, StageDecision
 from hecate_runtime.ports import StubRuntimePort
 from hecate_runtime.tool_access import AccessDecision, ApprovalDecision
 from hecate_runtime.tool_call_executor import ToolCallExecutor
-from hecate_runtime.workers.tool_worker import ToolWorker
+from hecate_runtime.tool_worker import ToolWorker
 
 RAW_RESULT = "SECRET-VALUE classified payload"
 

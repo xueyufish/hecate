@@ -53,14 +53,9 @@ CORE_RUNTIME_MODULES: tuple[str, ...] = (
     "hecate_runtime.sandbox_router",
     "hecate_runtime.eventstore",
     "hecate_runtime.context",
-    "hecate_runtime.pregel",
-    "hecate_runtime.compiler",
-    "hecate_runtime.execution_assembly",
     "hecate_runtime.memory",
     "hecate_runtime.config",
     "hecate_runtime.capabilities_status",
-    "hecate_runtime.dynamic_types",
-    "hecate_runtime.channel",
     "hecate_runtime.tool_access",
     "hecate_runtime.tool_gate",
     "hecate_runtime.tool_matcher",
@@ -69,12 +64,8 @@ CORE_RUNTIME_MODULES: tuple[str, ...] = (
     "hecate_runtime.retry",
     "hecate_runtime.environment_volumes",
     "hecate_runtime.handoff",
-    "hecate_runtime.worker",
-    "hecate_runtime.scheduler",
     "hecate_runtime.eviction",
-    "hecate_runtime.optimization",
     "hecate_runtime.monotonic_denials",
-    "hecate_runtime.routing",
     "hecate_runtime.task_allocator",
     "hecate_runtime.command",
     "hecate_runtime.errors",
@@ -86,6 +77,12 @@ CORE_RUNTIME_MODULES: tuple[str, ...] = (
     # runtime-boundary-pluggability and no longer needs this exemption.)
     "hecate_runtime.security.egress",
     "hecate_runtime.security.hooks.output_security",
+    # Migrated shared contracts (from the retired graph kernel):
+    "hecate_runtime.execution_service",
+    "hecate_runtime.execution_driver",
+    "hecate_runtime.session_state",
+    "hecate_runtime.logpolicy",
+    "hecate_runtime.tool_worker",
 )
 
 # Optional in-main-package domains whose import is forbidden in the runtime

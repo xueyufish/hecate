@@ -35,6 +35,28 @@ def main() -> int:
             print(f"FAIL: kernel import pulled in main-application module: {banned}", file=sys.stderr)
             return 2
 
+    # The retired graph stack must be gone from the wheel (M1-T2).
+    import importlib
+
+    for retired in (
+        "hecate_runtime.pregel",
+        "hecate_runtime.compiler",
+        "hecate_runtime.channel",
+        "hecate_runtime.checkpoint",
+        "hecate_runtime.worker",
+        "hecate_runtime.workers",
+        "hecate_runtime.replay",
+        "hecate_runtime.execution_assembly",
+        "hecate_runtime.workflow_tool",
+        "hecate.runtime",
+    ):
+        try:
+            importlib.import_module(retired)
+        except ImportError:
+            continue
+        print(f"FAIL: retired module still importable: {retired}", file=sys.stderr)
+        return 3
+
     async def _turn() -> None:
         port = StubRuntimePort()
 

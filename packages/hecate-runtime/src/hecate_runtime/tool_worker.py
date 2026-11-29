@@ -37,6 +37,7 @@ from hecate_runtime.guardrail import (
 )
 from hecate_runtime.ports import RuntimePort
 from hecate_runtime.provenance_policy import resolve_citation_policy
+from hecate_runtime.sandbox_router import SandboxEnforcementRouter
 from hecate_runtime.tool_access import (
     ApprovalCallback,
     ToolAccessPolicy,
@@ -48,9 +49,7 @@ from hecate_runtime.tool_call_executor import (  # noqa: F401 - compatibility re
     _merge_resolutions,
     get_tool_receipt,
 )
-from hecate_runtime.types import WorkerResult
-from hecate_runtime.worker import Worker
-from hecate_runtime.workers.sandbox_router import SandboxEnforcementRouter
+from hecate_runtime.types import Worker, WorkerResult
 
 __all__ = [
     "ActionClaimVerdict",

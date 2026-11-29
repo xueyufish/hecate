@@ -1,12 +1,12 @@
 """Shared runtime execution-service behavior.
 
-Covers three layers of the execution-driver seam:
+Covers two layers of the execution-driver seam:
 
 - Service behavior over a stub driver (outcome classification, cancel paths).
-- A blocked-import environment test: with ``hecate_runtime.pregel`` unimportable,
-  the service still loads and drives a non-graph stub — the seam's reason to exist.
-- Driver contract tests parametrized over the production Pregel driver and the
-  stub (event forwarding, early close, opaque resume passthrough).
+- A retirement probe: with the graph kernel modules gone (M1-T2), the seam
+  modules import and drive a non-graph stub — the seam's reason to exist.
+- The stub driver contract (event forwarding, early close, opaque resume
+  passthrough); the production Pregel driver contract retired with the stack.
 """
 
 from __future__ import annotations
@@ -18,9 +18,7 @@ import uuid
 from typing import Any
 
 import pytest
-from hecate_runtime.checkpoint import InMemoryCheckpointStore
-from hecate_runtime.compiler import CompiledGraph
-from hecate_runtime.execution_driver import ExecutionDriver, PregelExecutionDriver
+from hecate_runtime.execution_driver import ExecutionDriver
 from hecate_runtime.execution_service import (
     RuntimeEventDecision,
     RuntimeExecutionRequest,
@@ -28,9 +26,6 @@ from hecate_runtime.execution_service import (
     RuntimeScheduleCancelledError,
     runtime_execution_service,
 )
-from hecate_runtime.pregel import PregelRuntime
-from hecate_runtime.types import ChannelDef, ChannelType, Edge, NodeConfig, NodeType
-from hecate_runtime.worker import Worker, WorkerResult
 
 
 class _StubDriver(ExecutionDriver):
@@ -243,92 +238,6 @@ def test_service_loads_and_drives_stub_without_pregel() -> None:
         )
     finally:
         _restore_modules(saved)
-
-
-# --- Driver contract: production Pregel driver and stub behave alike ---
-
-
-class _EchoWorker(Worker):
-    """Pass-through worker echoing the node id, mirroring test_pregel's stub."""
-
-    async def execute(
-        self, node_id: str, node_config: dict, channel_snapshot: dict, execution_context: dict | None = None
-    ) -> WorkerResult:
-        return WorkerResult(node_id=node_id, channel_updates={"messages": [f"{node_id}_output"]})
-
-
-class _RecordingPregel(PregelRuntime):
-    """Test double recording execute() kwargs — passthrough evidence only."""
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self.calls: list[dict[str, Any]] = []
-
-    def execute(self, *args: Any, **kwargs: Any):
-        self.calls.append(kwargs)
-        return super().execute(*args, **kwargs)
-
-
-def _linear_graph() -> CompiledGraph:
-    return CompiledGraph(
-        nodes={
-            "A": NodeConfig(id="A", type=NodeType.CONVERSATION, config={"model": "test", "system_prompt": "A"}),
-            "B": NodeConfig(id="B", type=NodeType.CONVERSATION, config={"model": "test", "system_prompt": "B"}),
-        },
-        edges=[Edge(source="A", target="B"), Edge(source="B", target="__end__")],
-        channels={"messages": ChannelDef(type=ChannelType.TOPIC, default=[])},
-        entry_point="A",
-        name="driver-contract-linear",
-    )
-
-
-def _make_pregel(cls: type[PregelRuntime] = PregelRuntime) -> PregelRuntime:
-    return cls(
-        _linear_graph(),
-        _EchoWorker(),
-        InMemoryCheckpointStore(),
-    )
-
-
-async def test_pregel_driver_forwards_events_identically() -> None:
-    """The driver must not alter the event stream the service observes."""
-    direct = [event async for event in _make_pregel().execute(uuid.uuid4(), initial_input={"messages": ["init"]})]
-    result = await runtime_execution_service.execute(
-        _request(PregelExecutionDriver(_make_pregel()), initial_input={"messages": ["init"]})
-    )
-    assert result.state is RuntimeExecutionState.SUCCEEDED
-    assert result.events == tuple(direct)
-
-
-async def test_pregel_driver_stream_closes_without_background_work() -> None:
-    """Early aclose() terminates the underlying generator (no pending execution)."""
-    stream = PregelExecutionDriver(_make_pregel()).execute(uuid.uuid4(), initial_input={"messages": ["init"]})
-    first = await stream.__anext__()
-    assert isinstance(first, dict)
-    await stream.aclose()
-    with pytest.raises(StopAsyncIteration):
-        await stream.__anext__()
-    # No orphaned tasks from the closed stream besides this test's own.
-    assert [t for t in asyncio.all_tasks() if t is not asyncio.current_task()] == []
-
-
-async def test_pregel_driver_passes_resume_value_opaquely() -> None:
-    """The contract treats resume payloads as opaque: verbatim passthrough."""
-    runtime = _make_pregel(_RecordingPregel)
-    driver = PregelExecutionDriver(runtime)
-    resume = {"resumed": "interrupted_attempt", "channel_state": {"messages": ["x"]}}
-    stream = driver.execute(
-        uuid.uuid4(),
-        initial_input={"messages": ["init"]},
-        execution_mode="conversational",
-        resume_value=resume,
-    )
-    await stream.__anext__()
-    await stream.aclose()
-    assert runtime.calls, "driver never invoked the wrapped runtime"
-    recorded = runtime.calls[0]
-    assert recorded["resume_value"] is resume
-    assert recorded["execution_mode"] == "conversational"
 
 
 async def test_stub_driver_passes_resume_value_opaquely() -> None:

@@ -31,9 +31,7 @@ from hecate_durable.contracts.references import BackendRef
 from hecate_durable.contracts.tools import ToolSideEffectClass
 from hecate_durable.storage.lease import LeaseHandle
 from hecate_runtime.action_ledger import ActionLedgerHook, tool_arguments_digest
-from hecate_runtime.checkpoint import InMemoryCheckpointStore
 from hecate_runtime.errors import ApprovalWaitSignal
-from hecate_runtime.execution_driver import PregelExecutionDriver
 from hecate_runtime.execution_service import (
     CooperativeCancellationError,
     RuntimeEventDecision,
@@ -41,18 +39,7 @@ from hecate_runtime.execution_service import (
     RuntimeScheduleCancelledError,
     runtime_execution_service,
 )
-from hecate_runtime.types import (
-    ChannelDef,
-    ChannelType,
-    Edge,
-    NodeConfig,
-    NodeType,
-    WorkerResult,
-)
-from hecate_runtime.types import (
-    CompiledGraph as CompiledGraphT,
-)
-from hecate_runtime.worker import Worker
+from hecate_runtime.types import Worker, WorkerResult
 from jsonschema import Draft202012Validator, SchemaError
 
 from .durable import (
@@ -318,10 +305,6 @@ class ExecutionEngine:
             self._durable.execution_definition = self._definition_digest
         self._lock = asyncio.Lock()
         self._runs: dict[str, RunState] = {}
-        # M1-T2: every entry runs graph-free (``_run_fixed_plan`` or the
-        # controller); ``_compile_graph``/``_assemble_runtime`` stay defined
-        # but unreferenced until the Phase 3 deletion round.
-        self._graph = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._tasks: set[asyncio.Task] = set()
         self._closing = False
@@ -333,10 +316,15 @@ class ExecutionEngine:
         self._loop = loop
 
     def _build_checkpoint_store(self):
-        """Persistent checkpoints when durable, in-memory otherwise."""
+        """Persistent checkpoint cache when durable; none otherwise.
+
+        M1-T2: the graph checkpoint store retired — the durable profile's
+        adapter is the only checkpoint cache left, and non-durable runs
+        recover from the action ledger alone.
+        """
 
         if self._durable is None:
-            return InMemoryCheckpointStore()
+            return None
         return self._durable.async_checkpoints
 
     @staticmethod
@@ -941,36 +929,6 @@ class ExecutionEngine:
 
         if outcome.get("status") in {"needs_review", "reconciliation_required", "conflict", "store_unavailable"}:
             state.needs_reconciliation = True
-
-    def _compile_graph(self) -> CompiledGraphT:
-        allowlist = list(self._profile.config.tool_allowlist)
-        model_source = self._profile.config.model_backend
-        nodes = {
-            "model": NodeConfig(
-                id="model",
-                type=NodeType.CONVERSATION,
-                config={"model": model_source, "model_source": model_source},
-            ),
-        }
-        edges = []
-        previous = "model"
-        for index, tool_name in enumerate(allowlist):
-            node_id = f"tool_{index}"
-            nodes[node_id] = NodeConfig(id=node_id, type=NodeType.TOOL_CALL, config={"tool_name": tool_name})
-            edges.append(Edge(source=previous, target=node_id))
-            previous = node_id
-        edges.append(Edge(source=previous, target="__end__"))
-        return CompiledGraphT(
-            nodes=nodes,
-            edges=edges,
-            channels={
-                "input": ChannelDef(type=ChannelType.LAST_VALUE, default={}),
-                "plan": ChannelDef(type=ChannelType.LAST_VALUE, default={}),
-                "tool_results": ChannelDef(type=ChannelType.TOPIC, default=[]),
-            },
-            entry_point="model",
-            name="runner-preview",
-        )
 
     @property
     def busy(self) -> bool:
@@ -2199,11 +2157,6 @@ class ExecutionEngine:
             # generic message so endpoint addresses never leak into it.
             logger.warning("Runner fixed-plan node failed for %s: %s", run_id, exc)
             return "failed"
-
-    def _assemble_runtime(self, state: RunState) -> PregelExecutionDriver:
-        from hecate_runtime.pregel import PregelRuntime
-
-        return PregelExecutionDriver(PregelRuntime(self._graph, _FanOutWorker(self, state), self._checkpoint_store))
 
 
 class _ControllerApprovalPolicy:

@@ -2,12 +2,12 @@
 
 The shared execution application service drives one assembled execution without
 knowing which mechanism produces the event stream. ``ExecutionDriver`` is the
-minimal contract covering exactly that consumed face; the built-in Agent
-Controller (pending delivery) and the Workflow/Pregel driver are its consumers.
-This seam is internal to the runtime domain — it is deliberately not an
-external-runtime plugin framework. ``resume_value`` is opaque here: each driver
-interprets its own recovery semantics (the Pregel driver restores channel
-state from it).
+minimal contract covering exactly that consumed face; the Agent Controller
+driver is its consumer (the Workflow/Pregel driver retired with the graph
+stack in M1-T2). This seam is internal to the runtime domain — it is
+deliberately not an external-runtime plugin framework. ``resume_value`` is
+opaque here: each driver interprets its own recovery semantics (the
+controller replays its accepted-decision chain).
 """
 
 from __future__ import annotations
@@ -15,12 +15,9 @@ from __future__ import annotations
 import abc
 import uuid
 from collections.abc import AsyncIterator
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from hecate_runtime.types import StreamMode
-
-if TYPE_CHECKING:
-    from hecate_runtime.pregel import PregelRuntime
 
 
 class ExecutionDriver(abc.ABC):
@@ -43,31 +40,3 @@ class ExecutionDriver(abc.ABC):
         resume_value: Any = None,
     ) -> AsyncIterator[Any]:
         """Yield engine events for one execution of the assembled mechanism."""
-
-
-class PregelExecutionDriver(ExecutionDriver):
-    """Drive an assembled Pregel graph runtime and forward its event stream.
-
-    Composition (not inheritance) keeps the driver's public face limited to
-    the contract; the wrapped runtime is passed through unwrapped so the
-    service's early ``aclose()`` reaches the engine's cleanup untouched.
-    """
-
-    def __init__(self, runtime: PregelRuntime) -> None:
-        self._runtime = runtime
-
-    def execute(
-        self,
-        session_id: uuid.UUID,
-        initial_input: dict[str, Any] | None = None,
-        execution_mode: str = "conversational",
-        stream_mode: StreamMode = StreamMode.VALUES,
-        resume_value: Any = None,
-    ) -> AsyncIterator[Any]:
-        return self._runtime.execute(
-            session_id=session_id,
-            initial_input=initial_input,
-            stream_mode=stream_mode,
-            resume_value=resume_value,
-            execution_mode=execution_mode,
-        )

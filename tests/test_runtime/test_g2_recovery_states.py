@@ -17,7 +17,7 @@ from contextlib import asynccontextmanager
 import pytest
 from hecate_runtime.errors import ExecutionStoppedError
 from hecate_runtime.eventstore import Event, EventType, InMemoryEventStore
-from hecate_runtime.workers.tool_worker import (
+from hecate_runtime.tool_worker import (
     ToolExecutionState,
     ToolWorker,
     resolve_tool_execution_state,

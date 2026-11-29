@@ -234,21 +234,11 @@ class AgentTool:
         port: Any,
         workflow_id: Any,
     ) -> dict[str, Any]:
-        """Execute a workflow as a tool.
-
-        Args:
-            args: Tool arguments (workflow input data).
-            port: RuntimePort-like object with workflow_execute().
-            workflow_id: UUID of the workflow to execute.
-
-        Returns:
-            The workflow execution result, or an error dict.
+        """Retired with the graph stack (M1-T2): workflow execution ran on
+        the graph kernel. Re-dispatch is refused with the auditable stable
+        reason; bind a versioned handler for fixed processes instead.
         """
-        from hecate_runtime.workflow_tool import WorkflowTool
-
-        tool = WorkflowTool(
-            workflow_id=workflow_id,
-            name=self._agent_name or f"workflow_{workflow_id}",
-            description=self._definition.description,
-        )
-        return await tool.execute(args, port)
+        return {
+            "error": "workflow execution ran only on the retired graph stack "
+            "(reason: graph_workflow_retired); bind a versioned handler for fixed processes"
+        }

@@ -20,7 +20,7 @@ import uuid
 import pytest
 from hecate_runtime.errors import ExecutionStoppedError
 from hecate_runtime.eventstore import InMemoryEventStore
-from hecate_runtime.workers.tool_worker import ToolExecutionState, resolve_tool_execution_state
+from hecate_runtime.tool_worker import ToolExecutionState, resolve_tool_execution_state
 
 from tests.scenarios.tools.receipt_harness import (
     ScenarioToolPort,

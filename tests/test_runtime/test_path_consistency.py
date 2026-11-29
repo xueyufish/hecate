@@ -21,7 +21,7 @@ from hecate_runtime.tool_access import (
     ToolAccessPolicy,
     ToolRule,
 )
-from hecate_runtime.workers.tool_worker import ToolWorker
+from hecate_runtime.tool_worker import ToolWorker
 
 from hecate.channel.api.v1.chat import _execute_tool_calls
 

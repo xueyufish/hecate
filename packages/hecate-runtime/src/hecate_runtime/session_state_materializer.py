@@ -19,9 +19,8 @@ import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from hecate_runtime.checkpoint import CheckpointStore
 from hecate_runtime.eventstore import EventStore
-from hecate_runtime.session_state import SessionState, SessionStateStore
+from hecate_runtime.session_state import CheckpointStore, SessionState, SessionStateStore
 
 logger = logging.getLogger(__name__)
 
@@ -57,7 +56,7 @@ def _project_channel_state(channel_state: dict[str, Any]) -> dict[str, Any]:
     cache desynchronizes cache+tail restore from the full-log fold and trips
     the projection-equivalence check on resume.
     """
-    from hecate_runtime.replay.logpolicy import should_log_channel
+    from hecate_runtime.logpolicy import should_log_channel
 
     projected: dict[str, Any] = {}
     for name, value in channel_state.items():

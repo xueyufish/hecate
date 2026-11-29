@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 from hecate_runtime.errors import ApprovalWaitSignal
-from hecate_runtime.execution_assembly import system_execution_tenant
+from hecate_runtime.execution_service import system_execution_tenant
 from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 

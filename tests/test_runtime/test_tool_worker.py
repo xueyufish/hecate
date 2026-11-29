@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 from hecate_runtime.evidence import EvidenceTracker
 from hecate_runtime.guardrail import GuardrailAction, GuardrailResult
-from hecate_runtime.workers.tool_worker import ToolWorker
+from hecate_runtime.tool_worker import ToolWorker
 
 
 def _make_port(tool_result: str = "tool output") -> MagicMock:

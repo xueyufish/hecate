@@ -20,8 +20,8 @@ from hecate_runtime.tool_access import (
     ToolAccessPolicy,
     ToolRule,
 )
-from hecate_runtime.worker import WorkerResult
-from hecate_runtime.workers.tool_worker import ToolWorker
+from hecate_runtime.tool_worker import ToolWorker
+from hecate_runtime.types import WorkerResult
 
 
 class _AllowPort(RuntimePort):
