@@ -33,6 +33,7 @@ import pytest
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+import hecate.models.scheduled_task  # noqa: F401  (metadata registration for schedule rows)
 from hecate.contracts.execution.durable import CommandState, ControlCommandKind
 from hecate.contracts.execution.references import run_ref
 from hecate.contracts.execution.references import task_ref as make_task_ref
@@ -222,13 +223,15 @@ def _spawn_worker(stack: dict[str, Any]) -> subprocess.Popen:
     # Import the worker under its canonical module path (not ``-m``'s
     # ``__main__``) so the pinned handler binding digest — which folds in
     # ``func.__module__`` — is identical in every process.
-    process = subprocess.Popen(
-        [sys.executable, "-c", "from tests.scenarios.fixed_process_worker import main; raise SystemExit(main())"],
-        cwd=str(_REPO),
-        env=_child_env(stack),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-    )
+    log = Path(stack["counter_file"]).with_name(f"worker-{len(stack['workers'])}.log")
+    with log.open("wb") as output:
+        process = subprocess.Popen(
+            [sys.executable, "-c", "from tests.scenarios.fixed_process_worker import main; raise SystemExit(main())"],
+            cwd=str(_REPO),
+            env=_child_env(stack),
+            stdout=output,
+            stderr=subprocess.STDOUT,
+        )
     stack["workers"].append(process)
     return process
 
@@ -242,10 +245,16 @@ async def _poll_task_state(stack: dict[str, Any], task_uuid: uuid.UUID, *states:
         last = record
         if record is not None and record.lifecycle_state.value in states:
             return record
+        if stack["workers"] and stack["workers"][-1].poll() is not None:
+            break
         await asyncio.sleep(0.5)
+    worker_log = ""
+    if stack["workers"]:
+        log = Path(stack["counter_file"]).with_name(f"worker-{len(stack['workers']) - 1}.log")
+        worker_log = "\nworker output:\n" + log.read_text(encoding="utf-8", errors="replace")[-4000:]
     raise AssertionError(
         f"task never reached {states}; last={last.lifecycle_state.value if last else None} "
-        f"extra={getattr(last, 'extra', None)}"
+        f"extra={getattr(last, 'extra', None)}{worker_log}"
     )
 
 
@@ -278,7 +287,7 @@ def _counter_lines(stack: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 async def _wait_contract(stack: dict[str, Any], task_uuid: uuid.UUID) -> dict[str, Any]:
-    record = await _poll_task_state(stack, task_uuid, "waiting_approval", "failed", timeout=150.0)
+    record = await _poll_task_state(stack, task_uuid, "waiting_approval", "failed", "reconciliation_required")
     assert record.lifecycle_state.value == "waiting_approval", record.extra
     wait = (record.extra or {}).get("wait") or {}
     assert wait.get("consumed") is False
@@ -451,7 +460,7 @@ async def test_deny_converges_with_approval_rejected_and_no_write(fixed_stack) -
     assert [a for a in actions if a["intent"]["action_name"] == "stub_ticket"] == []
 
 
-async def test_fail_and_cancel_converge_with_stable_outcomes(fixed_stack) -> None:
+async def test_fail_and_cancel_converge_with_stable_outcomes(fixed_stack, monkeypatch) -> None:
     """失败 + 取消: handler failure and cancel converge with their stable
     outcomes on the real PG durable store (in-process fleet driver)."""
 
@@ -459,12 +468,14 @@ async def test_fail_and_cancel_converge_with_stable_outcomes(fixed_stack) -> Non
     from hecate_durable.worker import DurableWorker
 
     import hecate.execution.task_control as task_control
-    from hecate.core.composition.entry_assembly import register_shared_event_store
+    from hecate.core.composition import entry_assembly
     from hecate.execution.task_dispatcher import PlatformTaskDispatcher
     from hecate.studio.event_state.postgres_store import PostgresEventStore
 
-    task_control._spawn_background = lambda coroutine: coroutine.close()
-    register_shared_event_store(PostgresEventStore(async_session_factory=stack["factory"]))
+    monkeypatch.setattr(task_control, "_spawn_background", lambda coroutine: coroutine.close())
+    monkeypatch.setattr(
+        entry_assembly, "_shared_event_store", PostgresEventStore(async_session_factory=stack["factory"])
+    )
     dispatcher = PlatformTaskDispatcher(stack["store"], stack["factory"])
     worker = DurableWorker(stack["store"], dispatcher, leases=stack["store"].leases, poll_interval=0.1)
 
@@ -516,3 +527,159 @@ async def test_fail_and_cancel_converge_with_stable_outcomes(fixed_stack) -> Non
     await worker.dispatch_once(make_task_ref("hecate", str(task_uuid)))
     record = await _poll_task_state(stack, task_uuid, "succeeded", "failed", "cancelled", "reconciliation_required")
     assert record.lifecycle_state.value == "cancelled", record.extra
+
+
+# --- schedule triggers: durable per-trigger identities (review P1) --------------
+
+
+def _schedule_patches(stack: dict[str, Any]):
+    """Route the schedule submission at this stack; queue-only dispatch."""
+
+    from unittest.mock import patch
+
+    import hecate.execution.task_control as task_control
+    from hecate.core.composition.durable_platform import DurableSuite
+
+    suite = DurableSuite(
+        store=stack["store"], recorder=stack["store"], ledger=stack["store"], backend="postgres", ledger_source="core"
+    )
+    return (
+        patch("hecate.core.database.async_session_factory", stack["factory"]),
+        patch("hecate.core.composition.durable_platform.get_durable_suite", lambda: suite),
+        patch.object(task_control, "_spawn_background", lambda coro: coro.close()),
+    )
+
+
+async def _seed_schedule(stack: dict[str, Any]) -> tuple[uuid.UUID, dict[str, Any]]:
+    """A handler-bound schedule row (the migrated form) with a dispatch agent."""
+
+    from hecate.models.scheduled_task import ScheduledTaskModel
+    from tests.scenarios.fixed_process_worker import BINDING
+
+    facts = BINDING.to_dict()
+    config = {
+        "handler": {
+            "name": facts["handler"],
+            "version": facts["handler_version"],
+            "digest": facts["handler_digest"],
+            "inputs": {"title": "fix the ladder"},
+        }
+    }
+    async with stack["factory"]() as db:
+        schedule = ScheduledTaskModel(
+            org_id=uuid.UUID(int=11),
+            workspace_id=stack["ws_id"],
+            name=f"sched-{uuid.uuid4().hex[:6]}",
+            cron_expression="0 6 * * *",
+            workflow_id=uuid.uuid4(),
+            agent_id=stack["agent_id"],
+            execution_config=config,
+        )
+        db.add(schedule)
+        await db.commit()
+        return schedule.id, config
+
+
+async def _fire_trigger(stack: dict[str, Any], schedule_id: uuid.UUID, config: dict[str, Any], fired_at) -> dict:
+    from hecate.ops.scheduling.executors import WorkflowExecutor
+
+    patches = _schedule_patches(stack)
+    with patches[0], patches[1], patches[2]:
+        return await WorkflowExecutor().execute(
+            schedule_id,
+            dict(config),
+            workspace_id=stack["ws_id"],
+            agent_id=stack["agent_id"],
+            triggered_at=fired_at,
+        )
+
+
+async def test_schedule_trigger_survives_approval_wait_exit_and_resubmission(fixed_stack) -> None:
+    """The scheduling process may exit at the approval wait: the trigger's
+    durable identity survives, and re-submitting the same fire is idempotent.
+    """
+    from datetime import UTC, datetime
+
+    from hecate.enterprise.governance_ledgers import SqlApprovalLedger
+
+    stack = fixed_stack
+    schedule_id, config = await _seed_schedule(stack)
+    fire_one = datetime(2026, 1, 1, 6, 0, tzinfo=UTC)
+
+    first = await _fire_trigger(stack, schedule_id, config, fire_one)
+    assert first["status"] == "success", first
+    assert first["result"]["replayed"] is False
+    task_uuid = uuid.UUID(first["result"]["task_ref"].split("/")[-1])
+    run_id = first["result"]["run_ref"].split("/")[-1]
+
+    worker_a = _spawn_worker(stack)
+    wait = await _wait_contract(stack, task_uuid)
+    approval_ref = wait["contract_ref"]["approval_ref"]
+    worker_a.kill()  # the process exits while the trigger awaits approval
+
+    again = await _fire_trigger(stack, schedule_id, config, fire_one)
+    assert again["result"]["replayed"] is True, again
+    assert again["result"]["task_ref"] == first["result"]["task_ref"]
+
+    await _decide(stack, approval_ref, approved=True)
+    issued = await _resume(stack, task_uuid, wait["wait_token"], approval_ref)
+    assert issued.record.state is CommandState.APPLIED, issued.detail
+    _spawn_worker(stack)
+    record = await _poll_task_state(stack, task_uuid, "succeeded", "failed", "reconciliation_required")
+    assert record.lifecycle_state.value == "succeeded", record.extra
+
+    executions = _counter_lines(stack)
+    assert len(executions) == 1, executions
+    actions = stack["store"].list_run_actions(run_ref("hecate", str(run_id)))
+    assert len(actions) == 1, actions
+    assert actions[0]["intent"]["action_name"] == "stub_ticket"
+    async with stack["factory"]() as db:
+        approval = await SqlApprovalLedger(db).get(approval_ref)
+    assert approval.consumed_by_invocation_id
+
+
+async def test_schedule_trigger_replays_receipt_after_post_write_exit(fixed_stack) -> None:
+    """The next cron fire is a NEW trigger identity; a process exit between
+    the external write and the result commit replays from the ledger receipt
+    and never produces a second write.
+    """
+    from datetime import UTC, datetime
+
+    stack = fixed_stack
+    schedule_id, config = await _seed_schedule(stack)
+    fire_two = datetime(2026, 1, 2, 6, 0, tzinfo=UTC)
+
+    submitted = await _fire_trigger(stack, schedule_id, config, fire_two)
+    assert submitted["status"] == "success", submitted
+    assert submitted["result"]["replayed"] is False
+    task_uuid = uuid.UUID(submitted["result"]["task_ref"].split("/")[-1])
+    run_id = submitted["result"]["run_ref"].split("/")[-1]
+
+    worker_a = _spawn_worker(stack)
+    wait = await _wait_contract(stack, task_uuid)
+    approval_ref = wait["contract_ref"]["approval_ref"]
+    worker_a.kill()  # the process exits at the approval wait, before any write
+    await _decide(stack, approval_ref, approved=True)
+    await _resume(stack, task_uuid, wait["wait_token"], approval_ref)
+
+    os.environ["HECATE_E2E_CRASH_AFTER_WRITE"] = "1"
+    try:
+        worker_b = _spawn_worker(stack)
+        deadline = asyncio.get_running_loop().time() + 120
+        while not _counter_lines(stack):
+            assert asyncio.get_running_loop().time() < deadline, "the write never landed"
+            await asyncio.sleep(0.2)
+        await asyncio.to_thread(worker_b.wait, 60)  # dies after the write, before the result
+    finally:
+        os.environ.pop("HECATE_E2E_CRASH_AFTER_WRITE", None)
+    assert worker_b.returncode == 7, worker_b.returncode
+    assert len(_counter_lines(stack)) == 1
+
+    _spawn_worker(stack)  # fleet recovery replays the recorded receipt
+    record = await _poll_task_state(stack, task_uuid, "succeeded", "failed", "reconciliation_required")
+    assert record.lifecycle_state.value == "succeeded", record.extra
+
+    executions = _counter_lines(stack)
+    assert len(executions) == 1, executions
+    actions = stack["store"].list_run_actions(run_ref("hecate", str(run_id)))
+    assert len(actions) == 1, actions

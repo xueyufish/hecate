@@ -32,6 +32,7 @@ from hecate.models.scheduled_task import (
 from hecate.models.workflow import WorkflowModel
 from hecate.models.workspace import WorkspaceModel
 from hecate.ops.scheduling.manager import ScheduleManager
+from hecate.ops.scheduling.retirement import GRAPH_SCHEDULE_RETIRED
 
 logger = logging.getLogger(__name__)
 
@@ -39,7 +40,9 @@ logger = logging.getLogger(__name__)
 # ``workflow_id`` in execution_config as target-selection fallbacks, so
 # caller-supplied JSON must never carry them — the schedule row's own
 # columns are the only target identity for REST-managed schedules.
-RESERVED_EXECUTION_CONFIG_KEYS = frozenset({"org_id", "workspace_id", "agent_id", "workflow_id"})
+RESERVED_EXECUTION_CONFIG_KEYS = frozenset(
+    {"org_id", "workspace_id", "agent_id", "workflow_id", "retired", "migrated_from_graph_schedule"}
+)
 
 TARGET_UNAVAILABLE_MESSAGE = "target binding is not available in this workspace"
 
@@ -111,6 +114,11 @@ class ScheduledTaskService:
         reserved = RESERVED_EXECUTION_CONFIG_KEYS.intersection(execution_config)
         if reserved:
             raise ExecutionConfigError(sorted(reserved))
+
+    @staticmethod
+    def _assert_not_retired(task: ScheduledTaskModel) -> None:
+        if (task.execution_config or {}).get("retired") is not None:
+            raise ScheduleTargetError(GRAPH_SCHEDULE_RETIRED)
 
     async def _assert_binding_alive(
         self,
@@ -255,6 +263,7 @@ class ScheduledTaskService:
             return None
         if workspace_id is not None:
             self._reject_reserved_config(kwargs.get("execution_config"))
+        self._assert_not_retired(task)
         await self._assert_binding_alive(
             workspace_id=task.workspace_id, agent_id=task.agent_id, workflow_id=task.workflow_id
         )
@@ -328,6 +337,7 @@ class ScheduledTaskService:
         task = await self._resolve_visible(task_id, workspace_id=workspace_id)
         if task is None:
             return None
+        self._assert_not_retired(task)
         await self._assert_binding_alive(
             workspace_id=task.workspace_id, agent_id=task.agent_id, workflow_id=task.workflow_id
         )
@@ -388,6 +398,7 @@ class ScheduledTaskService:
         task = await self._resolve_visible(task_id, workspace_id=workspace_id)
         if task is None:
             return None
+        self._assert_not_retired(task)
         await self._assert_binding_alive(
             workspace_id=task.workspace_id, agent_id=task.agent_id, workflow_id=task.workflow_id
         )

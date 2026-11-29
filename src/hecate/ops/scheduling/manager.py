@@ -162,7 +162,12 @@ class ScheduleManager:
             task: The task model with cron expression and execution config.
         """
         config = task.execution_config or {}
-        if not task.enabled or task.state != ScheduleState.ACTIVE.value or config.get("retired") is not None:
+        if (
+            task.deleted
+            or not task.enabled
+            or task.state != ScheduleState.ACTIVE.value
+            or config.get("retired") is not None
+        ):
             # M1-T2 graph retirement: a deactivated (or retired) row must
             # never re-register — revival attempts cannot re-dispatch it.
             logger.debug("Not scheduling task %s — disabled, inactive or retired", task.id)
@@ -233,7 +238,9 @@ class ScheduleManager:
             # Load task
             result = await session.execute(select(ScheduledTaskModel).where(ScheduledTaskModel.id == task_id))
             task = result.scalar_one_or_none()
-            if task is None or not task.enabled:
+            if task is None or task.deleted or not task.enabled or task.state != ScheduleState.ACTIVE.value:
+                return
+            if (task.execution_config or {}).get("retired") is not None:
                 return
 
             # Check max_concurrent_runs
@@ -284,10 +291,15 @@ class ScheduleManager:
                 # runs it through the platform entry service (real
                 # execution + Task/Run correlation), never a stub success.
                 registry = _get_executor_registry()
-                if task.agent_id is not None:
-                    executor_type = "agent"
-                elif task.workflow_id is not None:
+                if (task.execution_config or {}).get("handler") is not None or task.workflow_id is not None:
+                    # A pinned handler binding routes to the fixed-process
+                    # executor regardless of row bindings: the upgrade
+                    # mapping stamps a dispatch agent onto migrated rows,
+                    # and the fixed-process submission confirms the
+                    # deployment and tenant at the durable dispatch.
                     executor_type = "workflow"
+                elif task.agent_id is not None:
+                    executor_type = "agent"
                 else:
                     raise ValueError("scheduled task has neither agent_id nor workflow_id; cannot resolve executor")
                 executor = registry.get(executor_type)
@@ -299,9 +311,13 @@ class ScheduleManager:
                     workspace_id=task.workspace_id,
                     agent_id=task.agent_id,
                     workflow_id=task.workflow_id,
+                    # The due fire time is the trigger's durable identity:
+                    # re-dispatching the same fire reuses one execution.
+                    triggered_at=task.next_run_at or started,
                 )
                 success = isinstance(executor_result, dict) and executor_result.get("status") == "success"
                 execution.status = ExecutionStatus.SUCCESS.value if success else ExecutionStatus.FAILED.value
+                execution.completed_at = datetime.now(UTC)
                 execution.result_summary = executor_result if isinstance(executor_result, dict) else None
                 if not success:
                     error = executor_result.get("error") if isinstance(executor_result, dict) else None
@@ -344,6 +360,7 @@ class ScheduleManager:
             except Exception as e:
                 logger.error("Scheduled task %s execution failed: %s", task_id, e)
                 execution.status = ExecutionStatus.FAILED.value
+                execution.completed_at = datetime.now(UTC)
                 execution.error_message = str(e)
                 await session.commit()
             finally:

@@ -45,6 +45,7 @@ class RecordingExecutor(TaskExecutor):
         workspace_id: uuid.UUID | None = None,
         agent_id: uuid.UUID | str | None = None,
         workflow_id: uuid.UUID | None = None,
+        triggered_at: Any = None,
     ) -> dict[str, Any]:
         self.calls.append(
             {
@@ -53,6 +54,7 @@ class RecordingExecutor(TaskExecutor):
                 "workspace_id": workspace_id,
                 "agent_id": agent_id,
                 "workflow_id": workflow_id,
+                "triggered_at": triggered_at,
             }
         )
         return self.outcome
@@ -128,8 +130,9 @@ async def test_dispatch_runs_agent_executor_and_records_success(dispatch_db):
 
     task_id = await _seed_task(dispatch_db, agent_id=agent_id, config={"message": "hello"})
     await ScheduleManager()._execute_task(task_id)
+    await ScheduleManager()._execute_task(task_id)
 
-    assert len(executor.calls) == 1
+    assert len(executor.calls) == 2
     call = executor.calls[0]
     assert call["task_id"] == task_id
     assert call["agent_id"] == agent_id
@@ -137,6 +140,7 @@ async def test_dispatch_runs_agent_executor_and_records_success(dispatch_db):
 
     row = await _execution_row(dispatch_db, task_id)
     assert row.status == ExecutionStatus.SUCCESS.value
+    assert row.completed_at is not None
     assert row.result_summary == {"status": "success", "result": "done"}
 
 
@@ -151,6 +155,7 @@ async def test_dispatch_maps_executor_failure(dispatch_db):
 
     row = await _execution_row(dispatch_db, task_id)
     assert row.status == ExecutionStatus.FAILED.value
+    assert row.completed_at is not None
     assert "agent missing" in (row.error_message or "")
 
 

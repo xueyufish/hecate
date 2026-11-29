@@ -30,6 +30,10 @@ async def pg_fixed_handler(inputs: dict, context) -> dict:
 
     title = str(inputs.get("title") or "fix the ladder")
     result = await context.execute_tool("stub_ticket", {"title": title}, "create-1")
+    if os.environ.get("HECATE_E2E_CRASH_AFTER_WRITE") == "1":
+        # The external write and its ledger outcome are durable; die before
+        # the run's result commits (the review's crash window).
+        os._exit(7)
     return {"content": f"ticket:{result.get('content', '')}"}
 
 
@@ -82,7 +86,9 @@ async def _serve() -> None:
         store,
         dispatcher,
         leases=store.leases,
-        lease_ttl=float(os.environ.get("HECATE_E2E_LEASE_TTL", "5")),
+        # This scenario tests replay across an approval park. Leave enough
+        # time for cold imports on slower checkouts before that park.
+        lease_ttl=float(os.environ.get("HECATE_E2E_LEASE_TTL", "45")),
         poll_interval=0.2,
         max_attempts=3,
     )

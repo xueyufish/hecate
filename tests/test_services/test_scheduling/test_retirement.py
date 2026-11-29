@@ -12,6 +12,7 @@ run, and retired rows cannot re-register with the scheduler.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from typing import Any
 
@@ -32,6 +33,7 @@ from hecate.models.workflow import WorkflowModel
 from hecate.ops.scheduling.executors import ExecutorRegistry, TaskExecutor
 from hecate.ops.scheduling.manager import ScheduleManager, set_executor_registry
 from hecate.ops.scheduling.retirement import GRAPH_SCHEDULE_RETIRED, migrate_graph_schedules
+from hecate.ops.scheduling.service import ScheduledTaskService, ScheduleTargetError
 
 WS = uuid.UUID("00000000-0000-0000-0000-000000000040")
 ORG = uuid.UUID("00000000-0000-0000-0000-000000000041")
@@ -96,7 +98,9 @@ class _RetiringExecutor(TaskExecutor):
     def __init__(self) -> None:
         self.calls = 0
 
-    async def execute(self, task_id, task_config, *, workspace_id=None, agent_id=None, workflow_id=None):
+    async def execute(
+        self, task_id, task_config, *, workspace_id=None, agent_id=None, workflow_id=None, triggered_at=None
+    ):
         self.calls += 1
         return {
             "status": "failed",
@@ -156,6 +160,23 @@ async def test_migration_keeps_already_pinned_schedules_untouched(dispatch_db):
     assert (row.execution_config or {})["handler"] == binding
     assert row.enabled is True
     assert (row.execution_config or {}).get("retired") is None
+
+
+async def test_retired_schedule_cannot_be_changed_resumed_or_manually_triggered(dispatch_db):
+    task_id = await _seed_legacy_schedule(dispatch_db)
+    async with dispatch_db() as db:
+        await migrate_graph_schedules(db)
+        service = ScheduledTaskService(db)
+        with pytest.raises(ScheduleTargetError, match=GRAPH_SCHEDULE_RETIRED):
+            await service.update_task(task_id, enabled=True, execution_config={})
+        with pytest.raises(ScheduleTargetError, match=GRAPH_SCHEDULE_RETIRED):
+            await service.resume_task(task_id)
+        with pytest.raises(ScheduleTargetError, match=GRAPH_SCHEDULE_RETIRED):
+            await service.trigger_manual_run(task_id)
+        row = await service.get_task(task_id)
+        assert row is not None and row.state == ScheduleState.PAUSED
+        assert row.execution_config["retired"]["reason"] == GRAPH_SCHEDULE_RETIRED
+        assert await service.list_executions(task_id) == ([], 0)
 
 
 # --- runtime: stable refusal deactivates and stops re-dispatching ----------------
@@ -221,3 +242,111 @@ async def test_retired_rows_never_register_with_the_scheduler(dispatch_db):
         assert scheduler.added == []
     finally:
         ScheduleManager._get_scheduler = original  # type: ignore[method-assign]
+
+
+# --- the executable upgrade entry (review P1-2) ---------------------------------
+
+
+async def _write_manifest(tmp_path, manifest: dict[str, Any]) -> str:
+    import json
+
+    path = tmp_path / "mapping.json"
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    return str(path)
+
+
+async def test_upgrade_entry_migrates_and_deactivates_over_mapping_manifest(dispatch_db, tmp_path):
+    """The actual upgrade entry runs the batch disposal over the manifest."""
+
+    from hecate.ops.scheduling.upgrade import main
+
+    mapped_wf = uuid.uuid4()
+    mapped_task = await _seed_legacy_schedule(dispatch_db, workflow_id=mapped_wf, config={"input_data": {"x": 1}})
+    unbound_task = await _seed_legacy_schedule(dispatch_db)
+    manifest_path = await _write_manifest(
+        tmp_path,
+        {
+            str(mapped_wf): {
+                "handler": {"name": "ticket_flow", "version": 1, "digest": "decl-approved", "inputs": {}},
+                "agent_id": "00000000-0000-0000-0000-000000000042",
+            }
+        },
+    )
+    assert await asyncio.to_thread(main, ["--mapping", manifest_path], session_factory=dispatch_db) == 0
+
+    async with dispatch_db() as db:
+        migrated = await db.get(ScheduledTaskModel, mapped_task)
+        assert (migrated.execution_config or {})["handler"]["name"] == "ticket_flow"
+        assert str(migrated.agent_id) == "00000000-0000-0000-0000-000000000042"
+        deactivated = await db.get(ScheduledTaskModel, unbound_task)
+        assert deactivated.enabled is False
+        assert (deactivated.execution_config or {})["retired"]["reason"] == GRAPH_SCHEDULE_RETIRED
+
+
+async def test_upgrade_entry_is_restart_and_repeat_safe(dispatch_db, tmp_path):
+    """Re-running the entry keeps pinned rows exactly as pinned (idempotent)."""
+
+    from hecate.ops.scheduling.upgrade import main
+
+    mapped_wf = uuid.uuid4()
+    mapped_task = await _seed_legacy_schedule(dispatch_db, workflow_id=mapped_wf)
+    manifest_path = await _write_manifest(
+        tmp_path,
+        {str(mapped_wf): {"handler": {"name": "ticket_flow", "version": 1, "digest": "decl-approved", "inputs": {}}}},
+    )
+    assert await asyncio.to_thread(main, ["--mapping", manifest_path], session_factory=dispatch_db) == 0
+    async with dispatch_db() as db:
+        first_pin = dict((await db.get(ScheduledTaskModel, mapped_task)).execution_config or {})
+    assert await asyncio.to_thread(main, ["--mapping", manifest_path], session_factory=dispatch_db) == 0
+    async with dispatch_db() as db:
+        second_pin = dict((await db.get(ScheduledTaskModel, mapped_task)).execution_config or {})
+    assert second_pin == first_pin
+    assert second_pin["handler"]["digest"] == "decl-approved"
+
+
+async def test_upgrade_entry_preserves_history_reads(dispatch_db, tmp_path):
+    """Execution history rows survive the upgrade untouched and readable."""
+
+    from hecate.ops.scheduling.upgrade import main
+
+    mapped_wf = uuid.uuid4()
+    task_id = await _seed_legacy_schedule(dispatch_db, workflow_id=mapped_wf)
+    history_id = uuid.uuid4()
+    async with dispatch_db() as db:
+        db.add(
+            ScheduledTaskExecutionModel(
+                id=history_id,
+                task_id=task_id,
+                status="success",
+                triggered_by="cron",
+                result_summary={"legacy": True},
+            )
+        )
+        await db.commit()
+    manifest_path = await _write_manifest(
+        tmp_path,
+        {str(mapped_wf): {"handler": {"name": "ticket_flow", "version": 1, "digest": "decl-approved", "inputs": {}}}},
+    )
+    assert await asyncio.to_thread(main, ["--mapping", manifest_path], session_factory=dispatch_db) == 0
+    async with dispatch_db() as db:
+        history = await db.get(ScheduledTaskExecutionModel, history_id)
+        assert history is not None
+        assert history.result_summary == {"legacy": True}
+        existing = select(ScheduledTaskExecutionModel).where(ScheduledTaskExecutionModel.task_id == task_id)
+        rows = (await db.execute(existing)).scalars().all()
+        assert [r.id for r in rows] == [history_id]
+
+
+async def test_upgrade_entry_rejects_a_malformed_manifest_without_touching_rows(dispatch_db, tmp_path):
+    """A malformed manifest upgrades nothing — validation precedes any write."""
+
+    from hecate.ops.scheduling.upgrade import main
+
+    task_id = await _seed_legacy_schedule(dispatch_db)
+    manifest_path = await _write_manifest(tmp_path, {"not-a-uuid": {"handler": {"name": "x"}}})
+    with pytest.raises(ValueError):
+        main(["--mapping", manifest_path], session_factory=dispatch_db)
+    async with dispatch_db() as db:
+        untouched = await db.get(ScheduledTaskModel, task_id)
+        assert untouched.enabled is True
+        assert (untouched.execution_config or {}).get("retired") is None

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
@@ -35,6 +36,111 @@ def _session_factory(session: AsyncSession):
         yield session
 
     return _factory
+
+
+_FIRE_ONE = datetime(2026, 1, 1, 6, 0, tzinfo=UTC)
+_FIRE_TWO = datetime(2026, 1, 2, 6, 0, tzinfo=UTC)
+
+
+async def _durable_harness(tmp_path, db_session: AsyncSession, workspace_id: uuid.UUID) -> SimpleNamespace:
+    """One sqlite file with app + durable tables, seeded tenant and dispatch agent.
+
+    Mirrors the task-control harness: the async engine and the seam store
+    share the file so submissions see their own rows.
+    """
+
+    from hecate_durable.storage import SqlDurableStore
+    from sqlalchemy import event
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from hecate.core.composition.durable_platform import DurableSuite
+    from hecate.models.agent_deployment import AccessMode, AgentDeploymentModel, BackendType
+    from hecate.models.agent_principal import AgentPrincipalModel
+    from hecate.models.agent_version import AgentVersionModel
+    from hecate.models.organization import OrganizationModel
+    from hecate.models.user import UserModel
+    from hecate.models.workspace import WorkspaceModel
+    from tests.conftest import Base
+
+    del db_session  # the harness owns its own file-backed database
+    db_file = tmp_path / "sched_dispatch.db"
+    async_engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}")
+
+    @event.listens_for(async_engine.sync_engine, "connect")
+    def _wal_async(dbapi_conn, _record):  # noqa: ANN001
+        dbapi_conn.execute("PRAGMA journal_mode=WAL")
+
+    store = SqlDurableStore(f"sqlite:///{db_file}", source="platform")
+    store.create_schema()
+
+    @event.listens_for(store.engine, "connect")
+    def _wal_sync(dbapi_conn, _record):  # noqa: ANN001
+        dbapi_conn.execute("PRAGMA journal_mode=WAL")
+
+    async with async_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = async_sessionmaker(async_engine, class_=AsyncSession, expire_on_commit=False)
+    suite = DurableSuite(store=store, recorder=store, ledger=store, backend="postgres", ledger_source="core")
+
+    org_id, owner_id, agent_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    async with session_factory() as db:
+        db.add(OrganizationModel(id=org_id, name="sched-org", slug=f"org-{org_id.hex[:12]}", owner_id=owner_id))
+        db.add(WorkspaceModel(id=workspace_id, org_id=org_id, name="sched-ws", slug=f"ws-{workspace_id.hex[:12]}"))
+        db.add(UserModel(id=owner_id, email="sched@example.com", hashed_password=uuid.uuid4().hex))
+        db.add(AgentModel(id=agent_id, workspace_id=workspace_id, name="sched-dispatch-agent"))
+        await db.flush()
+        version = AgentVersionModel(
+            agent_id=agent_id, version=1, config_snapshot={"model": "stub"}, content_hash="a" * 64
+        )
+        db.add(version)
+        await db.flush()
+        db.add(
+            AgentPrincipalModel(
+                id=agent_id,
+                agent_id=agent_id,
+                workspace_id=workspace_id,
+                organization_id=org_id,
+                owner_user_id=owner_id,
+            )
+        )
+        db.add(
+            AgentDeploymentModel(
+                agent_id=agent_id,
+                agent_version_id=version.id,
+                workspace_id=workspace_id,
+                backend_type=BackendType.BUILTIN,
+                access_mode=AccessMode.IN_PROCESS,
+                issuer_domain="hecate",
+                capability_snapshot={},
+                axes_harness="hecate",
+                axes_environment="none",
+                axes_tool_execution="hecate_gateway",
+                is_default=True,
+            )
+        )
+        await db.commit()
+    return SimpleNamespace(store=store, suite=suite, agent_id=agent_id, session_factory=session_factory)
+
+
+@contextmanager
+def _dispatch_patches(harness):
+    """Route the submission's DB access and durable suite; queue-only dispatch.
+
+    ``task_control._spawn_background`` is disabled so the durable worker
+    fleet owns every dispatch — the scheduling process only submits.
+    """
+
+    import hecate.execution.task_control as task_control
+
+    def _suite():
+        return harness.suite
+
+    with (
+        patch("hecate.core.database.async_session_factory", harness.session_factory),
+        patch("hecate.core.composition.durable_platform.get_durable_suite", _suite),
+        patch.object(task_control, "_spawn_background", lambda coro: coro.close()),
+    ):
+        yield
 
 
 class _StubLLMService:
@@ -210,8 +316,15 @@ class TestWorkflowExecutor:
         assert result["status"] == "failed"
         assert result["reason"] == "handler_binding_unresolved"
 
-    async def test_pinned_fixed_process_runs_handler(self, db_session: AsyncSession, default_workspace) -> None:
-        """The pinned handler executes; the recorded binding facts travel to the run record."""
+    async def test_pinned_fixed_process_submits_durable_trigger(
+        self, db_session: AsyncSession, default_workspace, tmp_path
+    ) -> None:
+        """The pinned handler enters the durable Task/Run dispatch per trigger.
+
+        The submission carries the pinned binding and a stable per-trigger
+        idempotency key, and the durable worker fleet — not the scheduling
+        process — executes it with the fenced SQL Action Ledger.
+        """
         from hecate.execution.versioned_handlers import default_handler_registry
 
         name = f"greet-{uuid.uuid4().hex}"
@@ -220,21 +333,116 @@ class TestWorkflowExecutor:
             return {"content": f"hello {inputs['topic']}"}
 
         binding = default_handler_registry.register(name, 1, handler, digest="decl-v1")
+        harness = await _durable_harness(tmp_path, db_session, default_workspace.id)
         task = await _scheduled_row(
             db_session,
             default_workspace.id,
             {"handler": {"name": name, "version": 1, "digest": binding.digest, "inputs": {"topic": "x"}}},
         )
-        with patch("hecate.core.database.async_session_factory", _session_factory(db_session)):
+        with _dispatch_patches(harness):
             result = await WorkflowExecutor().execute(
-                task.id, dict(task.execution_config), workspace_id=default_workspace.id
+                task.id,
+                dict(task.execution_config),
+                workspace_id=default_workspace.id,
+                agent_id=harness.agent_id,
+                triggered_at=_FIRE_ONE,
             )
         assert result["status"] == "success"
-        assert result["result"]["content"] == "hello x"
+        assert result["submitted"] is True
         assert result["handler_binding"] == binding.to_dict()
+        assert result["result"]["replayed"] is False
+        submitted = harness.store.submission_for_key(f"schedule:{task.id}:{_FIRE_ONE.isoformat()}")
+        assert submitted is not None
+
+    async def test_same_trigger_resubmit_is_idempotent(
+        self, db_session: AsyncSession, default_workspace, tmp_path
+    ) -> None:
+        """Re-submitting the same fire replays one task — one execution identity."""
+        from hecate.execution.versioned_handlers import default_handler_registry
+
+        name = f"retry-{uuid.uuid4().hex}"
+
+        async def handler(inputs: dict[str, Any], context: Any) -> dict[str, str]:
+            return {"content": "ok"}
+
+        binding = default_handler_registry.register(name, 1, handler, digest="decl-v1")
+        harness = await _durable_harness(tmp_path, db_session, default_workspace.id)
+        task = await _scheduled_row(
+            db_session,
+            default_workspace.id,
+            {"handler": {"name": name, "version": 1, "digest": binding.digest}},
+        )
+        with _dispatch_patches(harness):
+            first = await WorkflowExecutor().execute(
+                task.id,
+                dict(task.execution_config),
+                workspace_id=default_workspace.id,
+                agent_id=harness.agent_id,
+                triggered_at=_FIRE_ONE,
+            )
+            second = await WorkflowExecutor().execute(
+                task.id,
+                dict(task.execution_config),
+                workspace_id=default_workspace.id,
+                agent_id=harness.agent_id,
+                triggered_at=_FIRE_ONE,
+            )
+        assert first["result"]["replayed"] is False
+        assert second["result"]["replayed"] is True
+        assert second["result"]["task_ref"] == first["result"]["task_ref"]
+
+    async def test_next_fire_submits_a_new_task(self, db_session: AsyncSession, default_workspace, tmp_path) -> None:
+        """The next normal cron fire is a NEW trigger identity."""
+        from hecate.execution.versioned_handlers import default_handler_registry
+
+        name = f"cron-{uuid.uuid4().hex}"
+
+        async def handler(inputs: dict[str, Any], context: Any) -> dict[str, str]:
+            return {"content": "ok"}
+
+        binding = default_handler_registry.register(name, 1, handler, digest="decl-v1")
+        harness = await _durable_harness(tmp_path, db_session, default_workspace.id)
+        task = await _scheduled_row(
+            db_session,
+            default_workspace.id,
+            {"handler": {"name": name, "version": 1, "digest": binding.digest}},
+        )
+        with _dispatch_patches(harness):
+            first = await WorkflowExecutor().execute(
+                task.id,
+                dict(task.execution_config),
+                workspace_id=default_workspace.id,
+                agent_id=harness.agent_id,
+                triggered_at=_FIRE_ONE,
+            )
+            second = await WorkflowExecutor().execute(
+                task.id,
+                dict(task.execution_config),
+                workspace_id=default_workspace.id,
+                agent_id=harness.agent_id,
+                triggered_at=_FIRE_TWO,
+            )
+        assert second["result"]["replayed"] is False
+        assert second["result"]["task_ref"] != first["result"]["task_ref"]
+
+    async def test_missing_dispatch_identity_fails_closed(self) -> None:
+        """Without a confirmed tenant/agent binding nothing is submitted."""
+        from hecate.execution.versioned_handlers import default_handler_registry
+
+        name = f"unbound-{uuid.uuid4().hex}"
+
+        async def handler(inputs: dict[str, Any], context: Any) -> dict[str, str]:
+            return {"content": "ok"}
+
+        binding = default_handler_registry.register(name, 1, handler, digest="decl-v1")
+        result = await WorkflowExecutor().execute(
+            uuid.uuid4(), {"handler": {"name": name, "version": 1, "digest": binding.digest}}
+        )
+        assert result["status"] == "failed"
+        assert result["reason"] == "fixed_process_dispatch_identity_unconfirmed"
 
     async def test_new_handler_version_never_rebinds_pinned_schedule(
-        self, db_session: AsyncSession, default_workspace
+        self, db_session: AsyncSession, default_workspace, tmp_path
     ) -> None:
         """Publishing v2 never re-binds a schedule pinned to v1."""
         from hecate.execution.versioned_handlers import default_handler_registry
@@ -249,40 +457,22 @@ class TestWorkflowExecutor:
 
         binding_v1 = default_handler_registry.register(name, 1, handler_v1, digest="decl-v1")
         default_handler_registry.register(name, 2, handler_v2, digest="decl-v2")
+        harness = await _durable_harness(tmp_path, db_session, default_workspace.id)
         task = await _scheduled_row(
             db_session,
             default_workspace.id,
             {"handler": {"name": name, "version": 1, "digest": binding_v1.digest}},
         )
-        with patch("hecate.core.database.async_session_factory", _session_factory(db_session)):
+        with _dispatch_patches(harness):
             result = await WorkflowExecutor().execute(
-                task.id, dict(task.execution_config), workspace_id=default_workspace.id
+                task.id,
+                dict(task.execution_config),
+                workspace_id=default_workspace.id,
+                agent_id=harness.agent_id,
+                triggered_at=_FIRE_ONE,
             )
         assert result["status"] == "success"
-        assert result["result"]["content"] == "v1"
         assert result["handler_binding"]["handler_version"] == 1
-
-    async def test_handler_failure_maps_to_failed(self, db_session: AsyncSession, default_workspace) -> None:
-        from hecate.execution.versioned_handlers import default_handler_registry
-
-        name = f"broken-{uuid.uuid4().hex}"
-
-        async def handler(inputs: dict[str, Any], context: Any) -> dict[str, str]:
-            raise RuntimeError("entry exploded")
-
-        binding = default_handler_registry.register(name, 1, handler, digest="decl-v1")
-        task = await _scheduled_row(
-            db_session,
-            default_workspace.id,
-            {"handler": {"name": name, "version": 1, "digest": binding.digest}},
-        )
-        with patch("hecate.core.database.async_session_factory", _session_factory(db_session)):
-            result = await WorkflowExecutor().execute(
-                task.id, dict(task.execution_config), workspace_id=default_workspace.id
-            )
-        assert result["status"] == "failed"
-        assert "entry exploded" in result["error"]
-        assert result["handler_binding"] == binding.to_dict()
 
 
 async def _scheduled_row(db_session: AsyncSession, workspace_id: uuid.UUID, config: dict[str, Any]):

@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 import uuid
 from abc import ABC, abstractmethod
+from datetime import UTC, datetime
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -39,6 +40,7 @@ class TaskExecutor(ABC):
         workspace_id: uuid.UUID | None = None,
         agent_id: uuid.UUID | str | None = None,
         workflow_id: uuid.UUID | str | None = None,
+        triggered_at: datetime | None = None,
     ) -> dict[str, Any]:
         """Execute a scheduled task.
 
@@ -50,6 +52,10 @@ class TaskExecutor(ABC):
                 (overrides ``task_config``-derived values).
             agent_id: Agent binding of the scheduled-task row, if any.
             workflow_id: Workflow binding of the scheduled-task row, if any.
+            triggered_at: The scheduled fire time of THIS trigger (the
+                row's due ``next_run_at``). It is the trigger's durable
+                identity: re-dispatching the same fire reuses the same
+                execution identity instead of minting a second one.
 
         Returns:
             Dict with execution result (at minimum ``{"status": "success"}``).
@@ -81,9 +87,10 @@ class AgentExecutor(TaskExecutor):
         workspace_id: uuid.UUID | None = None,
         agent_id: uuid.UUID | str | None = None,
         workflow_id: uuid.UUID | str | None = None,
+        triggered_at: datetime | None = None,
     ) -> dict[str, Any]:
         """Run an agent with the configured message."""
-        del workflow_id  # agent executor has no workflow binding
+        del workflow_id, triggered_at  # agent executor has no trigger identity
         resolved_agent_id = agent_id or task_config.get("agent_id")
         message = task_config.get("message", "")
 
@@ -212,18 +219,20 @@ class AgentExecutor(TaskExecutor):
 
 
 class WorkflowExecutor(TaskExecutor):
-    """Execute a handler-bound fixed process; refuse graph-era targets.
+    """Submit a handler-bound fixed process to the durable dispatch.
 
     M1-T2 graph retirement: this executor NEVER submits the refused
     ``workflow`` mode — the graph stack is gone. A schedule whose
     ``execution_config`` pins a versioned handler binding (``handler:
-    {"name", "version", "digest", "inputs"}``) executes that pinned
-    fixed process in-process: the recorded name/version/digest resolve
-    through the registry, so publishing a newer handler version never
-    re-binds a schedule pinned to an older one, and a redefined or
-    withdrawn pin fails closed instead of silently reinterpreting it.
-    External writes flow through the same governed tool pipeline as
-    agent runs (policies and the Action Ledger) with in-process fencing.
+    {"name", "version", "digest", "inputs"}``) submits that pinned fixed
+    process as a durable Task per trigger (unique, retryable execution
+    identity under the trigger's idempotency key): the recorded
+    name/version/digest resolve through the registry, so publishing a
+    newer handler version never re-binds a schedule pinned to an older
+    one, and a redefined or withdrawn pin fails closed instead of
+    silently reinterpreting it. External writes flow through the durable
+    worker fleet's governed tool pipeline (policies, the fenced SQL Action
+    Ledger, durable approval waits and receipt replay).
 
     Any other graph-era target (a workflow binding with no pinned
     handler — baseline-generated legacy records) is refused with the
@@ -235,6 +244,8 @@ class WorkflowExecutor(TaskExecutor):
     Expected task_config keys:
 
     - ``handler`` (dict): the pinned versioned handler binding.
+    - ``agent_id`` (str, optional): dispatch agent fallback for the
+      durable Task/Run identity when the row carries none.
     - ``workflow_id`` (str, optional): legacy graph-era target — refused
       unless a handler binding is pinned.
     """
@@ -247,9 +258,20 @@ class WorkflowExecutor(TaskExecutor):
         workspace_id: uuid.UUID | None = None,
         agent_id: uuid.UUID | str | None = None,
         workflow_id: uuid.UUID | str | None = None,
+        triggered_at: datetime | None = None,
     ) -> dict[str, Any]:
-        """Run the pinned fixed process, or refuse a graph-era target."""
-        del agent_id, workflow_id
+        """Submit the pinned fixed process to the durable Task/Run dispatch.
+
+        Each trigger submits ONE durable task under a stable per-trigger
+        idempotency key (schedule id + scheduled fire time): the durable
+        worker fleet executes it through the platform's fixed-process
+        dispatch (pinned binding freeze, fenced SQL Action Ledger, durable
+        approval waits and receipt replay), so a scheduling-process crash
+        at an approval wait or after an external write leaves the trigger
+        recoverable by any other process, and re-submitting the same fire
+        never mints a second execution identity or a second external write.
+        """
+        del workflow_id
         from hecate.execution.fixed_process import normalize_handler_declaration
         from hecate.ops.scheduling.retirement import GRAPH_SCHEDULE_RETIRED
 
@@ -286,124 +308,104 @@ class WorkflowExecutor(TaskExecutor):
             }
 
         workspace = uuid.UUID(str(workspace_id)) if workspace_id is not None else None
+        resolved_agent = agent_id or task_config.get("agent_id")
+        if resolved_agent is None or workspace is None:
+            # The durable dispatch confirms the deployment and tenant
+            # binding at submission; without both there is no confirmed
+            # identity to submit under, so fail closed instead of
+            # fabricating a schedule-local run identity.
+            return {
+                "status": "failed",
+                "reason": "fixed_process_dispatch_identity_unconfirmed",
+                "error": (
+                    "scheduled fixed process needs a workspace and dispatch agent binding "
+                    "for the durable Task/Run dispatch (bind one in the upgrade mapping)"
+                ),
+                "handler_binding": recorded,
+            }
         try:
-            outcome = await self._run_fixed_process(task_id, workspace, declared, recorded)
+            outcome = await self._submit_fixed_process_trigger(
+                task_id, workspace, resolved_agent, declared, recorded, triggered_at
+            )
         except Exception as e:
             logger.error("WorkflowExecutor failed for task %s: %s", task_id, e)
             return {"status": "failed", "error": str(e), "handler_binding": recorded}
-        ok = outcome.get("status") == "succeeded"
         logger.info(
-            "WorkflowExecutor fixed process %s v%s for task %s: %s",
+            "WorkflowExecutor submitted fixed process %s v%s for task %s (trigger %s)",
             recorded["handler"],
             recorded["handler_version"],
             task_id,
-            outcome.get("status"),
+            outcome.get("fired_at"),
         )
         return {
-            "status": "success" if ok else "failed",
-            "result": {"content": str(outcome.get("content", "") or "")[:2000], "status": outcome.get("status")},
+            "status": "success",
+            "result": outcome,
             "handler_binding": recorded,
-            **({} if ok else {"error": outcome.get("error") or f"fixed process {outcome.get('status')}"}),
+            "submitted": True,
         }
 
-    async def _run_fixed_process(
+    async def _submit_fixed_process_trigger(
         self,
         task_id: uuid.UUID,
-        workspace_id: uuid.UUID | None,
+        workspace_id: uuid.UUID,
+        agent_id: Any,
         declared: dict[str, Any],
         recorded: dict[str, Any],
+        triggered_at: datetime | None,
     ) -> dict[str, Any]:
-        """Run the pinned handler over the governed write seam (in-process fencing)."""
+        """One idempotent durable Task submission per scheduled trigger.
 
-        from hecate_llm.service import llm_service
-        from hecate_runtime.accepted_decision import DecisionOwnership, RunRef
-        from hecate_runtime.tool_call_executor import ToolCallExecutor
+        The submission enters the platform's persistent Task/Run dispatch
+        (``TaskControlService.submit``): the durable worker fleet executes
+        the pinned fixed process with the fenced SQL Action Ledger,
+        durable approval waits and receipt replay. ``idempotency_key`` is
+        the trigger's retryable identity — re-submitting the same fire
+        replays the same task instead of minting a second one.
+        """
 
-        from hecate.core.composition.entry_assembly import build_tool_registry, get_shared_event_store
-        from hecate.core.composition.guardrail_platform import assemble_guardrails
-        from hecate.core.composition.runtime_port_adapter import create_runtime_port
+        from hecate.core.composition.durable_platform import get_durable_suite
         from hecate.core.database import async_session_factory
-        from hecate.execution.controller_entry import InProcessActionLedger
-        from hecate.execution.fixed_process import (
-            FixedProcessContext,
-            FixedProcessError,
-            default_fixed_process_registry,
-            execute_fixed_process,
-        )
+        from hecate.execution.task_control import TaskControlService
 
+        fire_at = (triggered_at or datetime.now(UTC)).isoformat()
+        suite = get_durable_suite()
         async with async_session_factory() as db:
-            event_store = get_shared_event_store()
-            bundle = await assemble_guardrails(
+            service = TaskControlService(
                 db,
+                store=suite.store,
+                recorder=suite.recorder,
+                backend=suite.backend,
+                ledger_source=suite.ledger_source,
+                session_factory=async_session_factory,
+            )
+            result = await service.submit(
                 workspace_id=workspace_id,
-                agent_id=None,
-                guardrail_config=None,
-                event_store=event_store,
+                user_id=None,
+                goal=f"scheduled fixed process {recorded['handler']} v{recorded['handler_version']}",
+                agent_id=uuid.UUID(str(agent_id)),
+                input={
+                    "handler": {
+                        "name": declared["name"],
+                        "version": declared["version"],
+                        "digest": declared["digest"],
+                        "inputs": dict(declared.get("inputs") or {}),
+                    },
+                    # Policy-required approvals park durably (the step5e
+                    # opt-in): a scheduling-process exit at the approval
+                    # wait leaves a recoverable wait, never an inline ask.
+                    "approval_wait": True,
+                    "schedule_trigger": {"schedule_id": str(task_id), "fired_at": fire_at},
+                },
+                idempotency_key=f"schedule:{task_id}:{fire_at}",
             )
-            port = create_runtime_port(
-                db,
-                llm_service,
-                tool_registry=build_tool_registry(db, workspace_id=workspace_id),
-                workspace_id=workspace_id,
-                agent_id=None,
-                identity={"actor": f"schedule:{task_id}", "agent_principal": f"schedule:{task_id}"},
-            )
-            executor = ToolCallExecutor(
-                port=port,
-                access_policy=bundle.access_policy,
-                approval_callback=bundle.approval_callback,
-                event_store=event_store,
-                tool_rules=bundle.rules,
-                middleware_chains=bundle.middleware_chains,
-                denial_tracker=bundle.denial_tracker,
-                action_hook=InProcessActionLedger(),
-            )
-            # Scheduled fixed processes run without a durable lease: the
-            # in-process fence is the entry default. Durable task-dispatched
-            # fixed processes use the lease-backed SQL ledger instead.
-            ownership = DecisionOwnership(lease_key=f"schedule:{task_id}", fence_token=1, holder=f"schedule:{task_id}")
-            run_ref = RunRef("hecate-schedule", str(task_id))
-
-            async def execute_tool(name: str, arguments: dict[str, Any], call_id: str) -> Any:
-                if not isinstance(call_id, str) or not call_id.strip():
-                    raise FixedProcessError("fixed-process tool calls need a stable business call id")
-                outcome = await executor.execute_accepted_call(
-                    {"id": call_id, "function": {"name": name, "arguments": dict(arguments)}},
-                    {},
-                    {"session_id": f"schedule:{task_id}", "workspace_id": str(workspace_id or "")},
-                    run_ref=run_ref,
-                    ownership=ownership,
-                )
-                return outcome.result
-
-            async def should_cancel() -> bool:
-                return await self._cancelled(task_id)
-
-            handler_context = FixedProcessContext(
-                inputs=dict(declared.get("inputs") or {}),
-                task_ref=task_id,
-                run_ref=run_ref,
-                workspace_id=workspace_id,
-                execute_tool=execute_tool,
-                should_cancel=should_cancel,
-            )
-            return await execute_fixed_process(
-                default_fixed_process_registry,
-                recorded,
-                handler_context.inputs,
-                handler_context,
-            )
-
-    @staticmethod
-    async def _cancelled(task_id: uuid.UUID) -> bool:
-        """A disabled/removed schedule cancels its running process cooperatively."""
-
-        from hecate.core.database import async_session_factory
-        from hecate.models.scheduled_task import ScheduledTaskModel
-
-        async with async_session_factory() as db:
-            row = await db.get(ScheduledTaskModel, task_id)
-            return row is None or not row.enabled
+        return {
+            "content": f"durable trigger {fire_at} submitted for {recorded['handler']} v{recorded['handler_version']}",
+            "fired_at": fire_at,
+            "task_ref": f"{result.task_ref.issuer_domain}/{result.task_ref.id}",
+            "run_ref": f"{result.run_ref.issuer_domain}/{result.run_ref.id}",
+            "lifecycle_state": result.lifecycle_state,
+            "replayed": result.replayed,
+        }
 
 
 class ExecutorRegistry:

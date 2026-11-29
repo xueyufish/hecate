@@ -181,7 +181,7 @@ async def wf_stack(tmp_path: Path):
         "counter_file": str(counter_file),
         "trace_file": str(trace_file),
         "cleanups": [],
-        "lease_ttl": "5",
+        "lease_ttl": os.environ.get("HECATE_E2E_LEASE_TTL", "5"),
     }
     try:
         yield state

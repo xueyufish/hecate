@@ -25,6 +25,7 @@ positive integer version and a nonblank digest.
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
@@ -79,12 +80,14 @@ async def migrate_graph_schedules(
 
     Args:
         db: The migration session (commits the report's writes).
-        bindings: Declared equivalent fixed processes keyed by workflow id
-            (``uuid.UUID`` or its string form) → handler declaration
-            (``{"name", "version", "digest", "inputs"}``). A migrated
-            schedule keeps running at the DECLARED version — the pin is
-            persisted on the row, so a later handler publication never
-            re-binds it.
+        bindings: The equivalence mapping manifest keyed by workflow id
+            (``uuid.UUID`` or its string form) → either a bare handler
+            declaration (``{"name", "version", "digest", "inputs"}``) or
+            the mapping wrapper ``{"handler": {...}, "agent_id": ...}`` —
+            the dispatch agent whose confirmed deployment and tenant the
+            durable Task/Run submission binds to. A migrated schedule
+            keeps running at the DECLARED version — the pin is persisted
+            on the row, so a later handler publication never re-binds it.
         now: Clock injection for deterministic records.
 
     Returns:
@@ -99,8 +102,15 @@ async def migrate_graph_schedules(
     from hecate.execution.fixed_process import normalize_handler_declaration
 
     normalized_bindings: dict[str, dict[str, Any]] = {}
+    binding_agents: dict[str, uuid.UUID | None] = {}
     for key, raw in (bindings or {}).items():
-        normalized_bindings[str(key)] = normalize_handler_declaration(raw, source=f"binding {key}")
+        handler_raw: Any = raw
+        agent_raw: Any = None
+        if isinstance(raw, Mapping) and "handler" in raw and "name" not in raw:
+            handler_raw = raw.get("handler")
+            agent_raw = raw.get("agent_id")
+        normalized_bindings[str(key)] = normalize_handler_declaration(handler_raw, source=f"binding {key}")
+        binding_agents[str(key)] = uuid.UUID(str(agent_raw)) if agent_raw else None
 
     result = await db.execute(
         select(ScheduledTaskModel).where(
@@ -124,7 +134,19 @@ async def migrate_graph_schedules(
             config["handler"] = declared
             config.setdefault("migrated_from_graph_schedule", {"workflow_id": str(task.workflow_id), "at": stamp})
             task.execution_config = config
-            report["migrated"].append({"id": str(task.id), "handler": _pinned_facts(declared)})
+            agent_for = binding_agents.get(str(task.workflow_id))
+            if agent_for is not None:
+                # The mapping's dispatch agent binds the migrated trigger
+                # to the durable Task/Run submission (confirmed deployment
+                # and tenant at submit time).
+                task.agent_id = agent_for
+            report["migrated"].append(
+                {
+                    "id": str(task.id),
+                    "handler": _pinned_facts(declared),
+                    **({"agent_id": str(agent_for)} if agent_for is not None else {}),
+                }
+            )
             continue
         config["retired"] = retired_schedule_mark(task, now=now)
         task.execution_config = config
