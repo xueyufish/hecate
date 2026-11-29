@@ -2320,6 +2320,7 @@ redis = [
 scheduling = [
     { name = "apscheduler" },
     { name = "croniter" },
+    { name = "psycopg", extra = ["binary"] },
 ]
 security = [
     { name = "authlib" },
@@ -2407,6 +2408,7 @@ requires-dist = [
     { name = "presidio-anonymizer", marker = "extra == 'security'", specifier = ">=2.2" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'postgres'", specifier = ">=3.2" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'redis'", specifier = ">=3.1.0" },
+    { name = "psycopg", extras = ["binary"], marker = "extra == 'scheduling'", specifier = ">=3.2" },
     { name = "pydantic", specifier = ">=2.10.0" },
     { name = "pydantic-settings", specifier = ">=2.6.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0,<9" },

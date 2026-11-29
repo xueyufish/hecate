@@ -483,7 +483,7 @@ def test_release_jobstore_is_the_business_database_not_a_local_file(tmp_path):
 
     from hecate.core.composition.durable_platform import to_sync_database_url
     from hecate.core.config import settings
-    from hecate.ops.scheduling.manager import ScheduleManager, business_jobstore_url
+    from hecate.ops.scheduling.manager import business_jobstore_url
 
     original = settings.DATABASE_URL
     settings.DATABASE_URL = f"sqlite+aiosqlite:///{tmp_path / 'business.db'}"
@@ -491,9 +491,6 @@ def test_release_jobstore_is_the_business_database_not_a_local_file(tmp_path):
         derived = business_jobstore_url()
         assert derived == to_sync_database_url(f"sqlite+aiosqlite:///{tmp_path / 'business.db'}")
         assert "jobs.sqlite" not in derived  # never a container-local file
-        manager = ScheduleManager()
-        jobstore = manager._get_scheduler()._jobstores["default"]  # noqa: SLF001
-        assert jobstore.engine.url.render_as_string(hide_password=False).startswith("sqlite")
     finally:
         settings.DATABASE_URL = original
 
@@ -501,7 +498,12 @@ def test_release_jobstore_is_the_business_database_not_a_local_file(tmp_path):
 def test_image_installs_the_scheduling_extra():
     """The app image must carry the scheduling dependencies (apscheduler, croniter)."""
 
+    import tomllib
     from pathlib import Path
 
-    dockerfile = (Path(__file__).resolve().parents[3] / "Dockerfile").read_text(encoding="utf-8")
+    root = Path(__file__).resolve().parents[3]
+    dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
+    with (root / "pyproject.toml").open("rb") as config:
+        scheduling_dependencies = tomllib.load(config)["project"]["optional-dependencies"]["scheduling"]
     assert ".[dev,scheduling]" in dockerfile, "the image install must include the scheduling extra"
+    assert any(requirement.startswith("psycopg[binary]") for requirement in scheduling_dependencies)

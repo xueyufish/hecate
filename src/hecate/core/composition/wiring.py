@@ -415,28 +415,38 @@ async def start_online_evaluation_worker(app: FastAPI) -> None:
 
 
 async def start_schedule_runtime(app: FastAPI) -> None:
-    """Start the process's single scheduler owner (M1-T2 review P1).
+    """Start the process's scheduler runtime under the deploy lease (M1-T2).
 
-    The APScheduler persistent job store is owned by exactly one
-    scheduler: jobs registered through the REST API and jobs restored
-    from the store at startup are consumed by THIS running scheduler.
+    Blue-green deploys run several instances against one business
+    database; ``ScheduleOwnership`` elects the ONE instance that runs the
+    scheduler (a held advisory lock releases when the owner dies, a
+    follower takes over) and reconciles the shared schedule rows into the
+    owned scheduler, so registrations from any instance take effect.
     """
 
-    from hecate.ops.scheduling.manager import get_shared_schedule_manager
+    from hecate.ops.scheduling.manager import ScheduleOwnership, get_shared_schedule_manager
 
     manager = get_shared_schedule_manager()
-    await manager.start()
+    ownership = ScheduleOwnership(manager)
     app.state.schedule_manager = manager
-    logger.info("Schedule runtime started (single scheduler owner)")
+    app.state.schedule_runtime = ownership
+    app.state.schedule_runtime_task = asyncio.create_task(ownership.run())
+    logger.info("Schedule runtime started (deploy-level unique consumer)")
 
 
 async def stop_schedule_runtime(app: FastAPI) -> None:
-    """Stop the process's scheduler owner, draining in-flight cron fires."""
+    """Stop the schedule runtime: release the lease, stop the owned scheduler."""
 
-    manager = getattr(app.state, "schedule_manager", None)
-    if manager is not None:
-        await manager.stop()
-        app.state.schedule_manager = None
+    ownership = getattr(app.state, "schedule_runtime", None)
+    task = getattr(app.state, "schedule_runtime_task", None)
+    if ownership is not None:
+        await ownership.stop()
+    if task is not None:
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    app.state.schedule_runtime = None
+    app.state.schedule_runtime_task = None
+    app.state.schedule_manager = None
 
 
 async def start_durable_worker(app: FastAPI) -> None:

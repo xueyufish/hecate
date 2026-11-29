@@ -15,6 +15,7 @@ Provides cron-based scheduling with:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import logging
 import uuid
@@ -84,6 +85,133 @@ def set_shared_schedule_manager(manager: ScheduleManager | None) -> None:
     _shared_manager = manager
 
 
+class ScheduleOwnership:
+    """Deploy-level unique consumer for the shared scheduler job store.
+
+    Blue-green deploys run several app instances against one business
+    database, and APScheduler delivers a shared job store's due jobs to
+    EVERY running scheduler — so exactly one instance may run it. The
+    ownership lease is a PostgreSQL advisory lock held on a dedicated
+    connection: it releases the moment the owner dies, followers poll to
+    take over, and the successor's scheduler restores the persisted
+    jobs. A SQLite profile has no competing node and owns outright.
+
+    The owner also RECONCILES the scheduler against the shared schedule
+    rows every cycle: registrations submitted through any instance land
+    in the business database first (REST create/update/delete writes the
+    row), and this path projects them into the one owned scheduler —
+    additions, updates and deletions included.
+    """
+
+    # Stable across deployments ("HECASCH"): every instance computes the
+    # same key, so exactly one of them can hold the advisory lock.
+    _LOCK_ID = 0x48454341534348
+
+    def __init__(
+        self,
+        manager: ScheduleManager,
+        *,
+        poll_interval: float = 15.0,
+    ) -> None:
+        self._manager = manager
+        self._poll_interval = poll_interval
+        self._stop = asyncio.Event()
+        self._lock_connection: Any = None
+        self._lock_engine: Any = None
+        self._owns = False
+
+    @property
+    def owns(self) -> bool:
+        """Whether this instance is the active scheduler consumer."""
+
+        return self._owns
+
+    async def run(self) -> None:
+        """Own the scheduler while this instance holds the lease."""
+
+        while not self._stop.is_set():
+            try:
+                if not self._owns and await self._try_acquire():
+                    await self._manager.start()
+                    self._owns = True
+                    logger.info("Schedule runtime acquired the deploy ownership lease")
+                if self._owns:
+                    await self._manager.reconcile_schedules()
+            except Exception:  # noqa: BLE001 — one bad cycle never stops the lease loop
+                logger.exception("scheduler ownership cycle failed")
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=self._poll_interval)
+            except TimeoutError:
+                continue
+        await self._release()
+        await self._manager.stop()
+        self._owns = False
+
+    async def stop(self) -> None:
+        """Ask the loop to release the lease and stop the owned scheduler."""
+
+        self._stop.set()
+
+    async def _try_acquire(self) -> bool:
+        """Take the deploy lease: one held advisory connection on the job store.
+
+        The lease guards exactly the shared job store (the contended
+        resource): the business database in release configuration.
+        """
+
+        from hecate.core.composition.durable_platform import create_sync_engine
+
+        try:
+            engine = create_sync_engine(self._manager.jobstore_url)
+        except Exception:  # noqa: BLE001 — an unbuildable store is not owned
+            return False
+        if engine.dialect.name != "postgresql":
+            # A single-node profile has no competing consumer.
+            engine.dispose()
+            return True
+
+        def _lock() -> Any:
+            connection = engine.connect()
+            acquired = bool(
+                connection.execute(
+                    text("SELECT pg_try_advisory_lock(:lock_id)"), {"lock_id": self._LOCK_ID}
+                ).scalar_one()
+            )
+            if not acquired:
+                connection.close()
+            return connection if acquired else None
+
+        try:
+            connection = await asyncio.to_thread(_lock)
+        except Exception:  # noqa: BLE001 — an unverifiable lease is not owned
+            with contextlib.suppress(Exception):
+                engine.dispose()
+            return False
+        if connection is None:
+            engine.dispose()
+            return False
+        # HOLD the connection: the session-level advisory lock lives on it
+        # and releases the moment this process dies — the follower's next
+        # poll then takes over the shared job store.
+        self._lock_connection = connection
+        self._lock_engine = engine
+        return True
+
+    async def _release(self) -> None:
+        connection, engine = self._lock_connection, self._lock_engine
+        self._lock_connection, self._lock_engine = None, None
+        if connection is not None:
+
+            def _unlock() -> None:
+                with contextlib.suppress(Exception):
+                    connection.execute(text("SELECT pg_advisory_unlock(:lock_id)"), {"lock_id": self._LOCK_ID})
+                connection.close()
+                if engine is not None:
+                    engine.dispose()
+
+            await asyncio.to_thread(_unlock)
+
+
 def _get_croniter() -> object:
     """Lazy import of croniter."""
     global _croniter  # noqa: PLW0603
@@ -136,6 +264,12 @@ class ScheduleManager:
         self._cron_dispatches: set[asyncio.Task[None]] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
 
+    @property
+    def jobstore_url(self) -> str:
+        """The persistent job store's URL — the business DB in release config."""
+
+        return self._database_url or business_jobstore_url()
+
     def _get_scheduler(self) -> object:
         """Lazily create and return the APScheduler instance."""
         if self._scheduler is not None:
@@ -150,9 +284,7 @@ class ScheduleManager:
                 "apscheduler is required for scheduling. Install with: pip install hecate[scheduling]"
             ) from err
 
-        jobstores: dict[str, object] = {
-            "default": SQLAlchemyJobStore(url=self._database_url or business_jobstore_url())
-        }
+        jobstores: dict[str, object] = {"default": SQLAlchemyJobStore(url=self.jobstore_url)}
         scheduler = AsyncIOScheduler(jobstores=jobstores)
         scheduler.add_listener(self._on_cron_executed, EVENT_JOB_EXECUTED)
         self._scheduler = scheduler
@@ -238,6 +370,39 @@ class ScheduleManager:
         now = datetime.now(UTC)
         cron = croniter_cls(cron_expression, now)
         return cron.get_next(datetime)
+
+    async def reconcile_schedules(self) -> None:
+        """Project the shared schedule ROWS into the owned scheduler.
+
+        Registrations from ANY instance land in the business database
+        first (REST create/update/delete writes the row); this path is
+        the synchronization into the one owned scheduler — additions,
+        cron updates and deletions included. Runs on the ownership cycle:
+        a non-owner's ``add_schedule`` only queues in ITS process, so the
+        rows are the shared truth.
+        """
+
+        async with async_session_factory() as session:
+            rows = (
+                (await session.execute(select(ScheduledTaskModel).where(ScheduledTaskModel.deleted.is_(False))))
+                .scalars()
+                .all()
+            )
+        wanted = {
+            str(row.id): row
+            for row in rows
+            if row.enabled
+            and row.state == ScheduleState.ACTIVE.value
+            and (row.execution_config or {}).get("retired") is None
+        }
+        if self._scheduler is None:
+            return
+        current = {job.id for job in self._scheduler.get_jobs()}
+        for job_id in current - set(wanted):
+            with contextlib.suppress(Exception):
+                self._scheduler.remove_job(job_id)
+        for row in wanted.values():
+            await self.add_schedule(row)
 
     async def add_schedule(self, task: ScheduledTaskModel) -> None:
         """Add a scheduled task to APScheduler.

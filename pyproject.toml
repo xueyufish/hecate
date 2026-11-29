@@ -149,6 +149,7 @@ mysql = [
 scheduling = [
     "apscheduler~=3.10",
     "croniter~=2.0",
+    "psycopg[binary]>=3.2",
 ]
 dev = [
     # <9: pytest-xdist has no official pytest 9 support; the 3.8+9.0 combo
