@@ -1,0 +1,518 @@
+"""Fixed processes on REAL PostgreSQL (M1-T2 review P1 matrix).
+
+Covers the review's durable matrix for versioned-handler fixed processes
+against one real PostgreSQL:
+
+- approval ALLOW: the protected external write executes exactly once,
+  after a REAL cross-process wake (process A parks and dies, process B
+  consumes the approved binding);
+- approval DENY: the task converges with the stable ``approval_rejected``
+  category and the external write count stays zero;
+- DUPLICATE approval receipts (a repeated resume command) never duplicate
+  the external write;
+- FAIL and CANCEL converge with their stable outcomes.
+
+Every case asserts the Action Ledger (exactly one recorded action for the
+allow path) and the external write count from a counter file shared
+across process boundaries. Without ``HECATE_STEP6_POSTGRES_URL`` this
+module reports an explicit skip — a skip is never counted as a pass.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import subprocess
+import sys
+import uuid
+from pathlib import Path
+from typing import Any
+
+import pytest
+from sqlalchemy.engine import make_url
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+from hecate.contracts.execution.durable import CommandState, ControlCommandKind
+from hecate.contracts.execution.references import run_ref
+from hecate.contracts.execution.references import task_ref as make_task_ref
+
+PG_URL = os.environ.get("HECATE_STEP6_POSTGRES_URL")
+
+pytestmark = [
+    pytest.mark.skipif(
+        not PG_URL, reason="HECATE_STEP6_POSTGRES_URL not configured; fixed-process matrix reports skip"
+    ),
+    pytest.mark.timeout(420),
+]
+
+_REPO = Path(__file__).resolve().parents[2]
+
+
+async def _create_database(base_url: str, name: str) -> str:
+    admin_url = (
+        make_url(base_url).set(drivername="postgresql", database="postgres").render_as_string(hide_password=False)
+    )
+    import psycopg
+
+    def _create() -> None:
+        with psycopg.connect(admin_url, autocommit=True) as conn:
+            conn.execute(psycopg.sql.SQL("CREATE DATABASE {}").format(psycopg.sql.Identifier(name)))
+
+    await asyncio.to_thread(_create)
+    return make_url(base_url).set(database=name).render_as_string(hide_password=False)
+
+
+@pytest.fixture
+async def fixed_stack(tmp_path: Path):
+    """Unique database + durable store + seeded tenant/agent/policy rows."""
+
+    db_name = "e2e_fixed_" + uuid.uuid4().hex[:10]
+    async_url = await _create_database(PG_URL.replace("+psycopg", "+asyncpg"), db_name)
+    sync_url = async_url.replace("+asyncpg", "+psycopg")
+
+    from hecate_durable.storage import SqlDurableStore
+
+    store = SqlDurableStore(sync_url, source="platform")
+    store.create_schema()
+
+    engine = create_async_engine(async_url)
+    from hecate.studio.event_state import models as event_state_models  # noqa: F401
+    from hecate.studio.session_state import models as session_state_models  # noqa: F401
+    from tests.conftest import Base
+
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+    from hecate.models.agent import AgentModel
+    from hecate.models.agent_deployment import AccessMode, AgentDeploymentModel, BackendType
+    from hecate.models.agent_principal import AgentPrincipalModel
+    from hecate.models.agent_version import AgentVersionModel
+    from hecate.models.organization import OrganizationModel
+    from hecate.models.tool_policy import ToolPolicyModel
+    from hecate.models.user import UserModel
+    from hecate.models.workspace import WorkspaceModel
+
+    org_id = uuid.UUID(int=11)
+    ws_id = uuid.UUID(int=12)
+    user_id = uuid.UUID(int=13)
+    async with factory() as db:
+        db.add(OrganizationModel(id=org_id, name="e2e-fixed-org", slug="e2e-fixed-org", owner_id=user_id))
+        db.add(WorkspaceModel(id=ws_id, org_id=org_id, name="e2e-fixed-ws", slug="e2e-fixed-ws"))
+        db.add(UserModel(id=user_id, email="e2e-fixed@example.com", hashed_password=uuid.uuid4().hex))
+        agent = AgentModel(workspace_id=ws_id, name="fixed-process-e2e-agent")
+        db.add(agent)
+        await db.flush()
+        version = AgentVersionModel(
+            agent_id=agent.id,
+            version=1,
+            config_snapshot={"tools": ["stub_ticket"], "model_config": {"model": "stub-model"}},
+            content_hash="a" * 64,
+        )
+        db.add(version)
+        await db.flush()
+        db.add(
+            AgentPrincipalModel(
+                id=agent.id,
+                agent_id=agent.id,
+                workspace_id=ws_id,
+                organization_id=org_id,
+                owner_user_id=user_id,
+            )
+        )
+        db.add(
+            ToolPolicyModel(
+                workspace_id=ws_id,
+                rule_action="ask",
+                tool_pattern="stub_ticket",
+                priority=10,
+                description="e2e: protected action requires approval",
+            )
+        )
+        db.add(
+            AgentDeploymentModel(
+                agent_id=agent.id,
+                agent_version_id=version.id,
+                workspace_id=ws_id,
+                backend_type=BackendType.BUILTIN,
+                access_mode=AccessMode.IN_PROCESS,
+                issuer_domain="hecate",
+                capability_snapshot={},
+                axes_harness="hecate",
+                axes_environment="none",
+                axes_tool_execution="hecate_gateway",
+                is_default=True,
+            )
+        )
+        await db.commit()
+        agent_id = agent.id
+
+    counter_file = tmp_path / "side_effects.jsonl"
+    counter_file.write_text("", encoding="utf-8")
+    state = {
+        "async_url": async_url,
+        "sync_url": sync_url,
+        "factory": factory,
+        "store": store,
+        "engine": engine,
+        "ws_id": ws_id,
+        "user_id": user_id,
+        "agent_id": agent_id,
+        "counter_file": str(counter_file),
+        "workers": [],
+    }
+    try:
+        yield state
+    finally:
+        for process in state["workers"]:
+            if process.poll() is None:
+                process.kill()
+            await asyncio.to_thread(process.wait, 15)
+        await engine.dispose()
+        store.dispose()
+        sync_admin = (
+            make_url(PG_URL).set(drivername="postgresql", database="postgres").render_as_string(hide_password=False)
+        )
+        import psycopg
+
+        def _drop():
+            with psycopg.connect(sync_admin, autocommit=True) as conn:
+                conn.execute(psycopg.sql.SQL("DROP DATABASE {} WITH (FORCE)").format(psycopg.sql.Identifier(db_name)))
+
+        await asyncio.to_thread(_drop)
+
+
+class _RequeueWorker:
+    """Truthy stand-in: the control plane requeues only, a child executes."""
+
+    async def dispatch_once(self, task_ref) -> bool:
+        return False
+
+
+def _service(stack: dict[str, Any], db: AsyncSession):
+    from hecate.execution.task_control import TaskControlService
+
+    return TaskControlService(
+        db,
+        store=stack["store"],
+        recorder=stack["store"],
+        backend="postgres",
+        ledger_source="core",
+        session_factory=stack["factory"],
+        worker=_RequeueWorker(),
+    )
+
+
+def _child_env(stack: dict[str, Any]) -> dict[str, str]:
+    env = os.environ.copy()
+    env.update(
+        {
+            "DATABASE_URL": stack["async_url"],
+            "HECATE_E2E_DURABLE_DSN": stack["sync_url"],
+            "HECATE_E2E_COUNTER_FILE": stack["counter_file"],
+            "PYTHONPATH": str(_REPO),
+        }
+    )
+    env.pop("HECATE_STEP6_POSTGRES_URL", None)
+    return env
+
+
+def _spawn_worker(stack: dict[str, Any]) -> subprocess.Popen:
+    # Import the worker under its canonical module path (not ``-m``'s
+    # ``__main__``) so the pinned handler binding digest — which folds in
+    # ``func.__module__`` — is identical in every process.
+    process = subprocess.Popen(
+        [sys.executable, "-c", "from tests.scenarios.fixed_process_worker import main; raise SystemExit(main())"],
+        cwd=str(_REPO),
+        env=_child_env(stack),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    stack["workers"].append(process)
+    return process
+
+
+async def _poll_task_state(stack: dict[str, Any], task_uuid: uuid.UUID, *states: str, timeout: float = 150.0):
+    t_ref = make_task_ref("hecate", str(task_uuid))
+    deadline = asyncio.get_running_loop().time() + timeout
+    last = None
+    while asyncio.get_running_loop().time() < deadline:
+        record = await asyncio.to_thread(stack["store"].get_task_state, t_ref)
+        last = record
+        if record is not None and record.lifecycle_state.value in states:
+            return record
+        await asyncio.sleep(0.5)
+    raise AssertionError(
+        f"task never reached {states}; last={last.lifecycle_state.value if last else None} "
+        f"extra={getattr(last, 'extra', None)}"
+    )
+
+
+async def _submit_fixed(
+    stack: dict[str, Any],
+    *,
+    name: str,
+    version: int,
+    digest: str,
+    inputs: dict[str, Any],
+    approval_wait: bool = False,
+) -> uuid.UUID:
+    async with stack["factory"]() as db:
+        result = await _service(stack, db).submit(
+            workspace_id=stack["ws_id"],
+            user_id=stack["user_id"],
+            goal="run the pinned fixed process",
+            agent_id=stack["agent_id"],
+            input={
+                "handler": {"name": name, "version": version, "digest": digest, "inputs": inputs},
+                **({"approval_wait": True} if approval_wait else {}),
+            },
+        )
+    return uuid.UUID(result.task_ref.id)
+
+
+def _counter_lines(stack: dict[str, Any]) -> list[dict[str, Any]]:
+    text = Path(stack["counter_file"]).read_text(encoding="utf-8").strip()
+    return [json.loads(line) for line in text.splitlines() if line.strip()]
+
+
+async def _wait_contract(stack: dict[str, Any], task_uuid: uuid.UUID) -> dict[str, Any]:
+    record = await _poll_task_state(stack, task_uuid, "waiting_approval", "failed", timeout=150.0)
+    assert record.lifecycle_state.value == "waiting_approval", record.extra
+    wait = (record.extra or {}).get("wait") or {}
+    assert wait.get("consumed") is False
+    assert (wait.get("contract_ref") or {}).get("approval_ref")
+    return wait
+
+
+async def _decide(stack: dict[str, Any], approval_ref: str, *, approved: bool) -> None:
+    from hecate.enterprise.governance_ledgers import SqlApprovalLedger
+
+    async with stack["factory"]() as db:
+        await SqlApprovalLedger(db).decide(
+            approval_ref, approved=approved, reason="e2e fixed-process decision", decided_by="tester"
+        )
+        await db.commit()
+
+
+async def _resume(stack: dict[str, Any], task_uuid: uuid.UUID, token: str, approval_ref: str):
+    async with stack["factory"]() as db:
+        return await _service(stack, db).issue_command(
+            workspace_id=stack["ws_id"],
+            task_id=task_uuid,
+            kind=ControlCommandKind.RESUME,
+            issuer="tester",
+            detail_ns={"wait_token": token},
+            payload={"approval_ref": approval_ref},
+            payload_schema_ref="test:fixed-process-resume/0",
+        )
+
+
+def _ledger_actions_note() -> None:  # pragma: no cover — see the tests' direct list_run_actions asserts
+    """Ledger assertions read ``store.list_run_actions(run_ref(...))``."""
+
+
+# --- the durable matrix ---------------------------------------------------------
+
+
+async def test_allow_cross_process_wake_executes_the_write_once(fixed_stack) -> None:
+    """跨进程唤醒 + 允许: process A parks and dies; process B consumes the
+    approved binding and executes the protected write exactly once."""
+
+    stack = fixed_stack
+    from tests.scenarios.fixed_process_worker import BINDING
+
+    worker_a = _spawn_worker(stack)
+    task_uuid = await _submit_fixed(
+        stack,
+        name=BINDING.to_dict()["handler"],
+        version=BINDING.to_dict()["handler_version"],
+        digest=BINDING.to_dict()["handler_digest"],
+        inputs={"title": "fix the ladder"},
+        approval_wait=True,
+    )
+    try:
+        wait = await _wait_contract(stack, task_uuid)
+        await _decide(stack, wait["contract_ref"]["approval_ref"], approved=True)
+        worker_a.kill()  # real process death before the resume is consumed
+        await asyncio.to_thread(worker_a.wait, 15)
+
+        issued = await _resume(stack, task_uuid, wait["wait_token"], wait["contract_ref"]["approval_ref"])
+        assert issued.record.state is CommandState.APPLIED, issued.detail
+
+        _spawn_worker(stack)
+        record = await _poll_task_state(stack, task_uuid, "succeeded", "failed", "reconciliation_required")
+        assert record.lifecycle_state.value == "succeeded", record.extra
+    finally:
+        if worker_a.poll() is None:
+            worker_a.kill()
+
+    # External write count across process boundaries: exactly one.
+    executions = _counter_lines(stack)
+    assert len(executions) == 1, executions
+    assert executions[0]["tool"] == "stub_ticket"
+    assert executions[0]["pid"] != worker_a.pid  # written by process B
+
+    # Action Ledger: exactly one recorded action for the run — and the
+    # authorized wake continued the parked attempt (one run, not two).
+    from sqlalchemy import select
+
+    from hecate.models.run import RunModel
+
+    async with stack["factory"]() as db:
+        runs = (await db.execute(select(RunModel).where(RunModel.task_id == task_uuid))).scalars().all()
+    assert len(runs) == 1, "the cross-process wake continues the parked attempt"
+    actions = stack["store"].list_run_actions(run_ref("hecate", str(runs[0].id)))
+    assert len(actions) == 1, actions
+    assert actions[0]["intent"]["action_name"] == "stub_ticket"
+    assert ((record.extra or {}).get("result") or {}).get("content", "").startswith("ticket:TCK-1")
+
+
+async def test_duplicate_approval_receipts_never_duplicate_the_write(fixed_stack) -> None:
+    """重复审批回执: a repeated resume command never duplicates the write."""
+
+    stack = fixed_stack
+    from tests.scenarios.fixed_process_worker import BINDING
+
+    worker_a = _spawn_worker(stack)
+    task_uuid = await _submit_fixed(
+        stack,
+        name=BINDING.to_dict()["handler"],
+        version=BINDING.to_dict()["handler_version"],
+        digest=BINDING.to_dict()["handler_digest"],
+        inputs={"title": "fix the ladder"},
+        approval_wait=True,
+    )
+    try:
+        wait = await _wait_contract(stack, task_uuid)
+        ref = wait["contract_ref"]["approval_ref"]
+        await _decide(stack, ref, approved=True)
+        worker_a.kill()
+        await asyncio.to_thread(worker_a.wait, 15)
+
+        first = await _resume(stack, task_uuid, wait["wait_token"], ref)
+        assert first.record.state is CommandState.APPLIED, first.detail
+        duplicate = await _resume(stack, task_uuid, wait["wait_token"], ref)
+
+        _spawn_worker(stack)
+        record = await _poll_task_state(stack, task_uuid, "succeeded", "failed", "reconciliation_required")
+        assert record.lifecycle_state.value == "succeeded", record.extra
+    finally:
+        if worker_a.poll() is None:
+            worker_a.kill()
+
+    assert duplicate.record.state is not CommandState.APPLIED or duplicate.record is not first.record
+    executions = _counter_lines(stack)
+    assert len(executions) == 1, f"duplicate approval receipt duplicated the write: {executions}"
+
+
+async def test_deny_converges_with_approval_rejected_and_no_write(fixed_stack) -> None:
+    """拒绝: the task fails with the stable category and never writes."""
+
+    stack = fixed_stack
+    from tests.scenarios.fixed_process_worker import BINDING
+
+    worker_a = _spawn_worker(stack)
+    task_uuid = await _submit_fixed(
+        stack,
+        name=BINDING.to_dict()["handler"],
+        version=BINDING.to_dict()["handler_version"],
+        digest=BINDING.to_dict()["handler_digest"],
+        inputs={"title": "fix the ladder"},
+        approval_wait=True,
+    )
+    try:
+        wait = await _wait_contract(stack, task_uuid)
+        ref = wait["contract_ref"]["approval_ref"]
+        await _decide(stack, ref, approved=False)
+        worker_a.kill()
+        await asyncio.to_thread(worker_a.wait, 15)
+
+        issued = await _resume(stack, task_uuid, wait["wait_token"], ref)
+        assert issued.record.state is CommandState.APPLIED, issued.detail
+
+        _spawn_worker(stack)
+        record = await _poll_task_state(stack, task_uuid, "succeeded", "failed", "reconciliation_required")
+        assert record.lifecycle_state.value == "failed", record.extra
+        assert ((record.extra or {}).get("result") or {}).get("error_category") == "approval_rejected"
+    finally:
+        if worker_a.poll() is None:
+            worker_a.kill()
+
+    assert _counter_lines(stack) == []
+    from sqlalchemy import select
+
+    from hecate.models.run import RunModel
+
+    async with stack["factory"]() as db:
+        runs = (await db.execute(select(RunModel).where(RunModel.task_id == task_uuid))).scalars().all()
+    actions = stack["store"].list_run_actions(run_ref("hecate", str(runs[0].id))) if runs else []
+    assert [a for a in actions if a["intent"]["action_name"] == "stub_ticket"] == []
+
+
+async def test_fail_and_cancel_converge_with_stable_outcomes(fixed_stack) -> None:
+    """失败 + 取消: handler failure and cancel converge with their stable
+    outcomes on the real PG durable store (in-process fleet driver)."""
+
+    stack = fixed_stack
+    from hecate_durable.worker import DurableWorker
+
+    import hecate.execution.task_control as task_control
+    from hecate.core.composition.entry_assembly import register_shared_event_store
+    from hecate.execution.task_dispatcher import PlatformTaskDispatcher
+    from hecate.studio.event_state.postgres_store import PostgresEventStore
+
+    task_control._spawn_background = lambda coroutine: coroutine.close()
+    register_shared_event_store(PostgresEventStore(async_session_factory=stack["factory"]))
+    dispatcher = PlatformTaskDispatcher(stack["store"], stack["factory"])
+    worker = DurableWorker(stack["store"], dispatcher, leases=stack["store"].leases, poll_interval=0.1)
+
+    from hecate.execution.versioned_handlers import default_handler_registry
+
+    async def broken(inputs, context):
+        raise RuntimeError("handler exploded")
+
+    broken_binding = default_handler_registry.register(f"pg_broken_{uuid.uuid4().hex}", 1, broken, digest="decl-broken")
+
+    async def cancelling(inputs, context):
+        if await context.should_cancel():
+            return {"status": "cancelled", "content": ""}
+        return {"content": "ran"}
+
+    cancel_binding = default_handler_registry.register(
+        f"pg_cancel_{uuid.uuid4().hex}", 1, cancelling, digest="decl-cancel"
+    )
+
+    # 失败: the handler's exception is recorded as the run's failure.
+    task_uuid = await _submit_fixed(
+        stack,
+        name=broken_binding.to_dict()["handler"],
+        version=1,
+        digest=broken_binding.to_dict()["handler_digest"],
+        inputs={},
+    )
+    await worker.dispatch_once(make_task_ref("hecate", str(task_uuid)))
+    record = await _poll_task_state(stack, task_uuid, "succeeded", "failed", "cancelled", "reconciliation_required")
+    assert record.lifecycle_state.value == "failed", record.extra
+    assert "handler exploded" in ((record.extra or {}).get("result") or {}).get("error", "")
+
+    # 取消: a cancel observed by the handler converges the run as cancelled.
+    task_uuid = await _submit_fixed(
+        stack,
+        name=cancel_binding.to_dict()["handler"],
+        version=1,
+        digest=cancel_binding.to_dict()["handler_digest"],
+        inputs={},
+    )
+    async with stack["factory"]() as db:
+        issued = await _service(stack, db).issue_command(
+            workspace_id=stack["ws_id"],
+            task_id=task_uuid,
+            kind=ControlCommandKind.CANCEL,
+            issuer="tester",
+        )
+        assert issued.record.state is CommandState.APPLIED, issued.detail
+    await worker.dispatch_once(make_task_ref("hecate", str(task_uuid)))
+    record = await _poll_task_state(stack, task_uuid, "succeeded", "failed", "cancelled", "reconciliation_required")
+    assert record.lifecycle_state.value == "cancelled", record.extra

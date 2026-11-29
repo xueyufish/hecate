@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from hecate.contracts.execution.durable import CommandState, ControlCommandKind
@@ -58,7 +59,9 @@ STEPS = [
 
 
 async def _create_database(base_url: str, name: str) -> str:
-    admin_url = base_url.replace("+asyncpg", "").replace("+psycopg", "").rsplit("/", 1)[0] + "/postgres"
+    admin_url = (
+        make_url(base_url).set(drivername="postgresql", database="postgres").render_as_string(hide_password=False)
+    )
     import psycopg
 
     def _create() -> None:
@@ -67,7 +70,7 @@ async def _create_database(base_url: str, name: str) -> str:
             conn.execute(f'CREATE DATABASE "{name}"')
 
     await asyncio.to_thread(_create)
-    return base_url.rsplit("/", 1)[0] + "/" + name
+    return make_url(base_url).set(database=name).render_as_string(hide_password=False)
 
 
 @pytest.fixture
@@ -194,7 +197,9 @@ async def wf_stack(tmp_path: Path):
             cleanup()
         await engine.dispose()
         store.dispose()
-        admin_url = PG_URL.replace("+psycopg", "").rsplit("/", 1)[0] + "/postgres"
+        admin_url = (
+            make_url(PG_URL).set(drivername="postgresql", database="postgres").render_as_string(hide_password=False)
+        )
         import psycopg
 
         def _drop():

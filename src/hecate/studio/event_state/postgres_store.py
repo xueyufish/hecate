@@ -46,6 +46,18 @@ logger = logging.getLogger(__name__)
 TenantContextProvider = Callable[[], tuple[uuid.UUID, uuid.UUID] | None]
 
 
+def _session_lock_int(session_id: uuid.UUID | str) -> int:
+    """Advisory-lock integer for one session identity.
+
+    Execution contexts carry the session key as its canonical string
+    form (the same identity the append/resolve queries accept); the
+    advisory locks only need that identity's integer.
+    """
+    if not isinstance(session_id, uuid.UUID):
+        session_id = uuid.UUID(str(session_id))
+    return session_id.int
+
+
 @contextmanager
 def _null_span() -> Iterator[None]:
     yield None
@@ -97,7 +109,7 @@ class PostgresEventStore(EventStore):
         """
         if timeout_ms <= 0:
             raise ValueError("timeout_ms must be positive")
-        lock_key = session_id.int & ((1 << 63) - 1)
+        lock_key = _session_lock_int(session_id) & ((1 << 63) - 1)
         async with self._async_session_factory() as session, session.begin():
             await session.execute(
                 text("SELECT set_config('lock_timeout', :timeout, true)"),
@@ -207,7 +219,7 @@ class PostgresEventStore(EventStore):
         # claim keys; append uses another connection inside a claim section.
         await session.execute(
             text("SELECT pg_advisory_xact_lock(:namespace, :session_key)"),
-            {"namespace": 0x48454341, "session_key": session_id.int & ((1 << 31) - 1)},
+            {"namespace": 0x48454341, "session_key": _session_lock_int(session_id) & ((1 << 31) - 1)},
         )
 
     async def append_batch(self, events: list[Event]) -> list[uuid.UUID]:
@@ -258,7 +270,8 @@ class PostgresEventStore(EventStore):
                     async with self._async_session_factory() as session:
                         versions: dict[uuid.UUID, int] = {}
                         session_ids = sorted(
-                            {event.session_id for event in events}, key=lambda sid: sid.int & ((1 << 31) - 1)
+                            {event.session_id for event in events},
+                            key=lambda sid: _session_lock_int(sid) & ((1 << 31) - 1),
                         )
                         for session_id in session_ids:
                             await self._acquire_append_lock(session, session_id)

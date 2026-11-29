@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -180,126 +180,140 @@ class TestAgentExecutor:
 
 
 class TestWorkflowExecutor:
-    async def test_missing_workflow_id(self) -> None:
-        executor = WorkflowExecutor()
-        result = await executor.execute(uuid.uuid4(), {})
-        assert result["status"] == "failed"
-        assert "workflow_id" in result["error"]
+    """M1-T2 graph retirement: pinned fixed processes or stable refusal."""
 
-    async def test_missing_workflow_row_reports_failed(self, db_session: AsyncSession) -> None:
+    async def test_unbound_graph_target_is_retired_not_dispatched(self) -> None:
+        """Baseline-generated legacy rows refuse with the stable reason."""
+        result = await WorkflowExecutor().execute(uuid.uuid4(), {"workflow_id": str(uuid.uuid4())})
+        assert result["status"] == "failed"
+        assert result["retired"] is True
+        assert result["reason"] == "graph_workflow_retired"
+        assert "graph_workflow_retired" in result["error"]
+
+    async def test_empty_config_is_retired(self) -> None:
+        result = await WorkflowExecutor().execute(uuid.uuid4(), {})
+        assert result["status"] == "failed"
+        assert result["retired"] is True
+        assert result["reason"] == "graph_workflow_retired"
+
+    async def test_malformed_binding_fails_closed(self) -> None:
+        result = await WorkflowExecutor().execute(uuid.uuid4(), {"handler": {"name": "x", "version": 0, "digest": "d"}})
+        assert result["status"] == "failed"
+        assert result["reason"] == "handler_binding_unresolved"
+        assert "retired" not in result
+
+    async def test_unregistered_pinned_handler_fails_closed(self) -> None:
+        result = await WorkflowExecutor().execute(
+            uuid.uuid4(),
+            {"handler": {"name": f"ghost-{uuid.uuid4().hex}", "version": 1, "digest": "deadbeef"}},
+        )
+        assert result["status"] == "failed"
+        assert result["reason"] == "handler_binding_unresolved"
+
+    async def test_pinned_fixed_process_runs_handler(self, db_session: AsyncSession, default_workspace) -> None:
+        """The pinned handler executes; the recorded binding facts travel to the run record."""
+        from hecate.execution.versioned_handlers import default_handler_registry
+
+        name = f"greet-{uuid.uuid4().hex}"
+
+        async def handler(inputs: dict[str, Any], context: Any) -> dict[str, str]:
+            return {"content": f"hello {inputs['topic']}"}
+
+        binding = default_handler_registry.register(name, 1, handler, digest="decl-v1")
+        task = await _scheduled_row(
+            db_session,
+            default_workspace.id,
+            {"handler": {"name": name, "version": 1, "digest": binding.digest, "inputs": {"topic": "x"}}},
+        )
         with patch("hecate.core.database.async_session_factory", _session_factory(db_session)):
             result = await WorkflowExecutor().execute(
-                uuid.uuid4(),
-                {"workflow_id": str(uuid.uuid4())},
+                task.id, dict(task.execution_config), workspace_id=default_workspace.id
             )
-        assert result["status"] == "failed"
-        assert "not found" in result["error"]
-
-    async def test_runs_workflow_through_entry_service(self, db_session: AsyncSession) -> None:
-        """step5d closure: the scheduler drives the platform entry service
-        (agent_mode=workflow, creator-workspace correlation) — no test
-        runner on the scheduled path."""
-        from hecate.contracts.execution.references import run_ref as make_run_ref
-        from hecate.execution.entry_service import CorrelationResult
-        from hecate.models.workflow import WorkflowModel
-
-        workflow_id = uuid.uuid4()
-        db_session.add(
-            WorkflowModel(
-                id=workflow_id,
-                workspace_id=uuid.UUID(int=0),
-                name="scheduled wf",
-            )
-        )
-        await db_session.flush()
-
-        captured: dict[str, Any] = {}
-        correlation = CorrelationResult(
-            status="registered",
-            task_ref=None,
-            run_ref=make_run_ref("hecate", str(uuid.uuid4())),
-        )
-
-        class _FakeEntry:
-            def __init__(self, **kwargs: Any) -> None:
-                captured["init"] = kwargs
-
-            async def execute(self, **kwargs: Any):
-                captured["execute"] = kwargs
-                from hecate.execution.entry_service import ExecutionOutcome
-
-                return ExecutionOutcome(
-                    result={"content": "workflow output", "finish_reason": "stop"},
-                    correlation=correlation,
-                )
-
-        with (
-            patch("hecate.core.database.async_session_factory", _session_factory(db_session)),
-            patch("hecate.core.composition.runtime_port_adapter.create_runtime_port", MagicMock(return_value=None)),
-            patch("hecate.execution.entry_service.EntryExecutionService", _FakeEntry),
-        ):
-            result = await WorkflowExecutor().execute(
-                uuid.uuid4(),
-                {"workflow_id": str(workflow_id), "input_data": {"topic": "reorder"}},
-            )
-
         assert result["status"] == "success"
-        assert result["result"]["content"] == "workflow output"
-        assert result["result"]["correlation"]["status"] == "registered"
-        execute_kwargs = captured["execute"]
-        assert execute_kwargs["agent_mode"] == "workflow"
-        assert execute_kwargs["workflow_id"] == workflow_id
-        assert execute_kwargs["input_data"] == {"topic": "reorder"}
-        assert execute_kwargs["workspace_id"] == uuid.UUID(int=0)
-        assert execute_kwargs["correlation"].workspace_id == uuid.UUID(int=0)
-        assert execute_kwargs["session_id"] is not None
-        init_kwargs = captured["init"]
-        assert init_kwargs["entry_name"] == "scheduled-workflow"
+        assert result["result"]["content"] == "hello x"
+        assert result["handler_binding"] == binding.to_dict()
 
-    async def test_entry_failure_maps_to_failed(self, db_session: AsyncSession) -> None:
-        from hecate.models.workflow import WorkflowModel
+    async def test_new_handler_version_never_rebinds_pinned_schedule(
+        self, db_session: AsyncSession, default_workspace
+    ) -> None:
+        """Publishing v2 never re-binds a schedule pinned to v1."""
+        from hecate.execution.versioned_handlers import default_handler_registry
 
-        workflow_id = uuid.uuid4()
-        db_session.add(
-            WorkflowModel(
-                id=workflow_id,
-                workspace_id=uuid.UUID(int=0),
-                name="broken wf",
-            )
+        name = f"versioned-{uuid.uuid4().hex}"
+
+        async def handler_v1(inputs: dict[str, Any], context: Any) -> dict[str, str]:
+            return {"content": "v1"}
+
+        async def handler_v2(inputs: dict[str, Any], context: Any) -> dict[str, str]:
+            return {"content": "v2"}
+
+        binding_v1 = default_handler_registry.register(name, 1, handler_v1, digest="decl-v1")
+        default_handler_registry.register(name, 2, handler_v2, digest="decl-v2")
+        task = await _scheduled_row(
+            db_session,
+            default_workspace.id,
+            {"handler": {"name": name, "version": 1, "digest": binding_v1.digest}},
         )
-        await db_session.flush()
+        with patch("hecate.core.database.async_session_factory", _session_factory(db_session)):
+            result = await WorkflowExecutor().execute(
+                task.id, dict(task.execution_config), workspace_id=default_workspace.id
+            )
+        assert result["status"] == "success"
+        assert result["result"]["content"] == "v1"
+        assert result["handler_binding"]["handler_version"] == 1
 
-        class _BrokenEntry:
-            def __init__(self, **kwargs: Any) -> None:
-                pass
+    async def test_handler_failure_maps_to_failed(self, db_session: AsyncSession, default_workspace) -> None:
+        from hecate.execution.versioned_handlers import default_handler_registry
 
-            async def execute(self, **kwargs: Any):
-                raise RuntimeError("entry exploded")
+        name = f"broken-{uuid.uuid4().hex}"
 
-        with (
-            patch("hecate.core.database.async_session_factory", _session_factory(db_session)),
-            patch("hecate.core.composition.runtime_port_adapter.create_runtime_port", MagicMock(return_value=None)),
-            patch("hecate.execution.entry_service.EntryExecutionService", _BrokenEntry),
-        ):
-            result = await WorkflowExecutor().execute(uuid.uuid4(), {"workflow_id": str(workflow_id)})
+        async def handler(inputs: dict[str, Any], context: Any) -> dict[str, str]:
+            raise RuntimeError("entry exploded")
 
+        binding = default_handler_registry.register(name, 1, handler, digest="decl-v1")
+        task = await _scheduled_row(
+            db_session,
+            default_workspace.id,
+            {"handler": {"name": name, "version": 1, "digest": binding.digest}},
+        )
+        with patch("hecate.core.database.async_session_factory", _session_factory(db_session)):
+            result = await WorkflowExecutor().execute(
+                task.id, dict(task.execution_config), workspace_id=default_workspace.id
+            )
         assert result["status"] == "failed"
         assert "entry exploded" in result["error"]
+        assert result["handler_binding"] == binding.to_dict()
 
 
-async def test_scheduled_workflow_rejects_foreign_workspace_before_dispatch(db_session, default_workspace):
-    """Foreign and nonexistent targets produce the same response, without dispatch."""
+async def _scheduled_row(db_session: AsyncSession, workspace_id: uuid.UUID, config: dict[str, Any]):
+    """A baseline-shaped scheduled row (graph-era targets and migrated pins alike)."""
+
+    from hecate.models.scheduled_task import ScheduledTaskModel
+
+    task = ScheduledTaskModel(
+        org_id=uuid.uuid4(),
+        workspace_id=workspace_id,
+        name=f"sched-{uuid.uuid4().hex[:8]}",
+        cron_expression="0 0 * * *",
+        execution_config=config,
+    )
+    db_session.add(task)
+    await db_session.flush()
+    return task
+
+
+async def test_scheduled_graph_target_refuses_uniformly_without_dispatch(db_session, default_workspace):
+    """Foreign and nonexistent graph targets produce the same stable response, without dispatch."""
     from hecate.models.workflow import WorkflowModel
 
     foreign = WorkflowModel(name="foreign private workflow", workspace_id=uuid.uuid4())
     db_session.add(foreign)
     await db_session.flush()
-    with (
-        patch("hecate.core.database.async_session_factory", _session_factory(db_session)),
-        patch("hecate.execution.entry_service.EntryExecutionService") as entry,
-    ):
+    with patch("hecate.execution.entry_service.EntryExecutionService") as entry:
         result = await WorkflowExecutor().execute(
             uuid.uuid4(), {"workflow_id": str(foreign.id)}, workspace_id=default_workspace.id
         )
-    assert result == {"status": "failed", "error": f"Workflow {foreign.id} not found"}
+    assert result["status"] == "failed"
+    assert result["retired"] is True
+    assert result["reason"] == "graph_workflow_retired"
     entry.assert_not_called()

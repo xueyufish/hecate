@@ -161,6 +161,12 @@ class ScheduleManager:
         Args:
             task: The task model with cron expression and execution config.
         """
+        config = task.execution_config or {}
+        if not task.enabled or task.state != ScheduleState.ACTIVE.value or config.get("retired") is not None:
+            # M1-T2 graph retirement: a deactivated (or retired) row must
+            # never re-register — revival attempts cannot re-dispatch it.
+            logger.debug("Not scheduling task %s — disabled, inactive or retired", task.id)
+            return
         try:
             from apscheduler.triggers.cron import CronTrigger
 
@@ -301,15 +307,32 @@ class ScheduleManager:
                     error = executor_result.get("error") if isinstance(executor_result, dict) else None
                     execution.error_message = str(error or "executor reported a non-success status")
 
-                # Update task last_run_at and next_run_at. The next-run
-                # projection needs croniter (optional extra); without it the
-                # run keeps its previous projection — the executed result
-                # must not be marked failed over a missing calendar helper.
-                task.last_run_at = started
-                try:
-                    task.next_run_at = self.calculate_next_run(task.cron_expression, task.timezone)
-                except ImportError:
-                    logger.debug("croniter not installed; next_run_at left unchanged for task %s", task_id)
+                if isinstance(executor_result, dict) and executor_result.get("retired"):
+                    # Graph-era schedule without a handler binding (M1-T2
+                    # review P1): persist the stable deactivation ONCE and
+                    # never project another run — a retired schedule must
+                    # stop re-dispatching from every trigger entry. History
+                    # rows stay untouched and readable.
+                    from hecate.ops.scheduling.retirement import retired_schedule_mark
+
+                    config = dict(task.execution_config or {})
+                    config.setdefault("retired", retired_schedule_mark(task))
+                    task.execution_config = config
+                    task.enabled = False
+                    task.state = ScheduleState.PAUSED.value
+                    task.next_run_at = None
+                    await self.remove_schedule(task_id)
+                else:
+                    # Update task last_run_at and next_run_at. The next-run
+                    # projection needs croniter (optional extra); without it
+                    # the run keeps its previous projection — the executed
+                    # result must not be marked failed over a missing
+                    # calendar helper.
+                    task.last_run_at = started
+                    try:
+                        task.next_run_at = self.calculate_next_run(task.cron_expression, task.timezone)
+                    except ImportError:
+                        logger.debug("croniter not installed; next_run_at left unchanged for task %s", task_id)
 
                 await session.commit()
                 logger.info(

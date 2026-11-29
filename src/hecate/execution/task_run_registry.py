@@ -246,8 +246,10 @@ class TaskRunRegistry:
         await self._validate_run_identity(IdentityChain.from_dict(run.identity_chain), deployment, require_active=True)
         # step6d: the dispatcher stamps the resolved-definition digest into
         # the run snapshot after admission; it is dispatcher bookkeeping, not
-        # an admission change, so the equality check strips it.
-        bookkeeping = {"definition_digest"}
+        # an admission change, so the equality check strips it. The
+        # fixed-process handler pin (M1-T2) freezes the same way and is
+        # equally bookkeeping.
+        bookkeeping = {"definition_digest", "handler_binding"}
         actual = {k: v for k, v in (run.execution_snapshot or {}).items() if k not in bookkeeping}
         expected = {k: v for k, v in (await self._execution_snapshot(deployment)).items() if k not in bookkeeping}
         if actual != expected:

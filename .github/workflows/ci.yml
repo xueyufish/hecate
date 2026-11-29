@@ -341,6 +341,15 @@ jobs:
         run: pip install uv
       - name: Check execution stack compatibility matrix
         run: python scripts/check_execution_stack_matrix.py
+      - name: Build and install the standalone runtime wheel
+        run: |
+          uv build --package hecate-runtime --wheel --out-dir "$RUNNER_TEMP/runtime-dist"
+          uv venv "$RUNNER_TEMP/runtime-wheel-venv" --python "$(command -v python)"
+          uv pip install --python "$RUNNER_TEMP/runtime-wheel-venv/bin/python" "$RUNNER_TEMP"/runtime-dist/*.whl
+      - name: Run standalone runtime wheel smoke outside the repository
+        working-directory: /tmp
+        run: |
+          "$RUNNER_TEMP/runtime-wheel-venv/bin/python" -I "$GITHUB_WORKSPACE/packages/hecate-runtime/smoke/smoke_run.py"
       - name: Populate the uv cache for the locked Runner workspace
         env:
           UV_CACHE_DIR: ${{ runner.temp }}/runner-uv-cache

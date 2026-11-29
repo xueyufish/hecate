@@ -946,50 +946,28 @@ class EvaluationEngine:
         repetitions: int,
         correlation_task_id: uuid.UUID | None = None,
     ) -> tuple[str, list[dict]]:
-        """Generate an answer by executing the workflow under test.
+        """Refuse graph-era workflow evaluation (M1-T2 graph retirement).
 
-        One non-streaming entry-service execution per repetition; the
-        final repetition's ``content`` is the item's
-        ``generated_answer``. Per-node execution data (node id, type,
-        status, duration, error) is collected into ``trajectory`` rows
-        indexed by ``(item_id, repetition_index)`` so downstream diff /
-        trajectory views can correlate. Executions attach to the run's
-        single internal task when its correlation anchor resolved.
-
-        The execution domain and studio services are imported lazily
-        inside the function so the ops domain stays runtime-clean (per
-        ``tests/test_layering_domain.py``); the runtime request path is
-        never touched.
+        Graph workflows executed only on the retired graph stack: this
+        method never submits the refused ``workflow`` mode to the entry
+        service. The workspace/anchor admissions run first (their
+        validation history stays intact), then the stable refusal fires.
+        Migrated equivalents evaluate their pinned versioned handler.
 
         Args:
             query: The dataset item query.
-            workflow_id: The workflow under test.
-            workflow_version: The locked workflow version (resolved by
-                ``run`` before invocation; ``None`` only when the run row
-                was created without a pinned version — defensive).
-            item_id: Dataset item UUID (used to tag trajectory rows).
-            repetitions: How many times to execute the workflow for this
-                item. ``>=1``.
+            workflow_id: The workflow under test (graph-era record).
+            workflow_version: The locked workflow version.
+            item_id: Dataset item UUID.
+            repetitions: How many times to execute the workflow.
             correlation_task_id: The run's internal task anchor (step5d);
-                ``None`` keeps the execution uncorrelated.
-
-        Returns:
-            Tuple of (generated_answer, trajectory_rows).
+                validated (workspace scope) before the refusal.
 
         Raises:
-            Exception: Any invocation failure propagates so the caller can
-                record per-item error scores.
+            RetiredFeatureError: Always — the graph-era evaluation path is
+                retired (stable reason ``graph_workflow_retired``).
         """
-        from hecate_llm.service import llm_service
-
-        from hecate.core.composition.entry_assembly import (
-            build_tool_registry,
-            get_shared_event_store,
-            get_shared_session_state_store,
-        )
-        from hecate.core.composition.guardrail_platform import assemble_guardrails
-        from hecate.core.composition.runtime_port_adapter import create_runtime_port
-        from hecate.execution.entry_service import CorrelationInput, EntryExecutionService
+        del query, workflow_version, item_id, repetitions
         from hecate.execution.task_run_registry import TaskRunRegistry, TaskRunRegistryError
         from hecate.models.workflow import WorkflowModel
 
@@ -1002,73 +980,18 @@ class EvaluationEngine:
                 await TaskRunRegistry(self.db).get_task(correlation_task_id, workspace_id)
             except TaskRunRegistryError as exc:
                 raise ValueError("evaluation task and workflow must belong to the same workspace") from exc
-        event_store = get_shared_event_store()
-        tool_registry = build_tool_registry(self.db, workspace_id=workspace_id)
-        port = create_runtime_port(self.db, llm_service, tool_registry=tool_registry)
-        bundle = await assemble_guardrails(
-            self.db,
-            workspace_id=workspace_id,
-            agent_id=None,
-            guardrail_config=None,
-            event_store=event_store,
-        )
-        entry = EntryExecutionService(
-            port=port,
-            entry_name="evaluation",
-            db=self.db,
-            event_store=event_store,
-            checkpoint_store=get_shared_session_state_store(),
-            access_policy=bundle.access_policy,
-            approval_callback=bundle.approval_callback,
-            tool_policy_rules=bundle.rules,
-            middleware_chains=bundle.middleware_chains,
-            denial_tracker=bundle.denial_tracker,
-        )
-        correlation = (
-            CorrelationInput(workspace_id=workspace_id, existing_task_id=correlation_task_id)
-            if correlation_task_id is not None
-            else None
-        )
+        # M1-T2 graph retirement: evaluating a graph-era workflow must not
+        # submit the refused ``workflow`` mode to the execution service.
+        # The stable refusal fires after the workspace/anchor admissions so
+        # their validation history stays intact; migrated equivalents
+        # evaluate their pinned versioned handler instead.
+        from hecate.execution.controller_entry import GRAPH_MODE_RETIRED, RetiredFeatureError
 
-        last_content = ""
-        trajectory_rows: list[dict] = []
-
-        for rep in range(1, repetitions + 1):
-            session_id = uuid.uuid4()
-            outcome = await entry.execute(
-                agent_mode="workflow",
-                workflow_id=workflow_id,
-                workflow_version=workflow_version,
-                workspace_id=workspace_id,
-                session_id=session_id,
-                messages=[{"role": "user", "content": query}],
-                stream=False,
-                correlation=correlation,
-            )
-            if correlation is not None and not outcome.correlated:
-                logger.warning(
-                    "Evaluation execution correlation missing (%s); item %s repetition %s",
-                    outcome.correlation.reason,
-                    item_id,
-                    rep,
-                )
-            result = outcome.result
-            content = str((result or {}).get("content") or "").strip()
-            last_content = content
-            trajectory_rows.append(
-                {
-                    "item_id": str(item_id),
-                    "repetition": rep,
-                    "session_id": str(session_id),
-                    "workflow_id": str(workflow_id),
-                    "workflow_version": workflow_version,
-                    "content_length": len(content),
-                    "purpose": "workflow_evaluation",
-                    "correlation": outcome.correlation.to_dict(),
-                }
-            )
-
-        return last_content, trajectory_rows
+        raise RetiredFeatureError(
+            "graph-era workflow evaluation executed only on the retired graph stack "
+            f"(reason: {GRAPH_MODE_RETIRED}); bind a versioned handler for fixed processes",
+            GRAPH_MODE_RETIRED,
+        )
 
     async def _resolve_latest_workflow_version(
         self,
