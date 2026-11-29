@@ -195,3 +195,39 @@ async def execute_fixed_process(
 # schedules and tasks pin bindings against it, and recovery re-resolves
 # from it by the recorded facts.
 default_fixed_process_registry: VersionedHandlerRegistry = default_handler_registry
+
+
+async def confirm_dispatch_identity(db: Any, workspace_id: Any, agent_id: Any) -> str | None:
+    """Confirm the trigger's same-tenant dispatchable identity + default deployment.
+
+    Returns a correctable refusal reason, or ``None`` when the trigger has
+    a confirmed identity to enter the durable Task/Run dispatch under
+    (the same confirmation ``TaskControlService.submit`` enforces). The
+    deployment registry tables are execution-owned, so the confirmation
+    lives here with the dispatch contract.
+    """
+
+    import uuid as _uuid
+
+    from sqlalchemy import select
+
+    from hecate.models.agent import AgentModel
+    from hecate.models.agent_deployment import AgentDeploymentModel
+
+    if agent_id is None:
+        return "mapping_identity_unconfirmed: no dispatch agent on the row or in the manifest"
+    agent = await db.get(AgentModel, _uuid.UUID(str(agent_id)))
+    if agent is None or agent.deleted:
+        return f"mapping_identity_unconfirmed: agent {agent_id} does not resolve"
+    if workspace_id is None or agent.workspace_id != workspace_id:
+        return f"mapping_agent_wrong_tenant: agent {agent_id} is not in the schedule workspace"
+    deployment = await db.scalar(
+        select(AgentDeploymentModel).where(
+            AgentDeploymentModel.agent_id == agent.id,
+            AgentDeploymentModel.is_default.is_(True),
+            AgentDeploymentModel.deleted.is_(False),
+        )
+    )
+    if deployment is None or deployment.backend_type != "builtin" or deployment.access_mode != "in_process":
+        return f"mapping_agent_not_dispatchable: agent {agent_id} has no builtin/in_process default deployment"
+    return None

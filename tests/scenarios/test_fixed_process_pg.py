@@ -574,6 +574,7 @@ async def _seed_schedule(stack: dict[str, Any]) -> tuple[uuid.UUID, dict[str, An
             workflow_id=uuid.uuid4(),
             agent_id=stack["agent_id"],
             execution_config=config,
+            max_concurrent_runs=5,
         )
         db.add(schedule)
         await db.commit()
@@ -607,7 +608,7 @@ async def test_schedule_trigger_survives_approval_wait_exit_and_resubmission(fix
     fire_one = datetime(2026, 1, 1, 6, 0, tzinfo=UTC)
 
     first = await _fire_trigger(stack, schedule_id, config, fire_one)
-    assert first["status"] == "success", first
+    assert first["status"] == "queued", first
     assert first["result"]["replayed"] is False
     task_uuid = uuid.UUID(first["result"]["task_ref"].split("/")[-1])
     run_id = first["result"]["run_ref"].split("/")[-1]
@@ -650,7 +651,7 @@ async def test_schedule_trigger_replays_receipt_after_post_write_exit(fixed_stac
     fire_two = datetime(2026, 1, 2, 6, 0, tzinfo=UTC)
 
     submitted = await _fire_trigger(stack, schedule_id, config, fire_two)
-    assert submitted["status"] == "success", submitted
+    assert submitted["status"] == "queued", submitted
     assert submitted["result"]["replayed"] is False
     task_uuid = uuid.UUID(submitted["result"]["task_ref"].split("/")[-1])
     run_id = submitted["result"]["run_ref"].split("/")[-1]
@@ -683,3 +684,44 @@ async def test_schedule_trigger_replays_receipt_after_post_write_exit(fixed_stac
     assert len(executions) == 1, executions
     actions = stack["store"].list_run_actions(run_ref("hecate", str(run_id)))
     assert len(actions) == 1, actions
+
+
+async def test_manager_entry_one_fire_one_task_until_next_due(fixed_stack) -> None:
+    """From the MANAGER entry on real PostgreSQL: one fire produces one
+    Task/Run — repeated callbacks mint nothing new — and the next Task/Run
+    appears only at the next ACTUAL due fire.
+    """
+    from datetime import UTC, datetime
+
+    import hecate.ops.scheduling.manager as manager_module
+    from hecate.ops.scheduling.executors import ExecutorRegistry, WorkflowExecutor
+    from hecate.ops.scheduling.manager import ScheduleManager, set_executor_registry
+
+    stack = fixed_stack
+    schedule_id, config = await _seed_schedule(stack)
+    fire_one = datetime(2026, 1, 1, 6, 0, tzinfo=UTC)
+    fire_two = datetime(2026, 1, 2, 6, 0, tzinfo=UTC)
+
+    registry = ExecutorRegistry()
+    registry.register("workflow", WorkflowExecutor())
+    set_executor_registry(registry)
+    original = manager_module.async_session_factory
+    manager_module.async_session_factory = stack["factory"]
+    patches = _schedule_patches(stack)
+    first_key = f"schedule:{schedule_id}:{fire_one.isoformat()}"
+    second_key = f"schedule:{schedule_id}:{fire_two.isoformat()}"
+    try:
+        with patches[0], patches[1], patches[2]:
+            await ScheduleManager()._execute_task(schedule_id, scheduled_run_time=fire_one)
+            await ScheduleManager()._execute_task(schedule_id, scheduled_run_time=fire_one)  # repeated callback
+            assert stack["store"].submission_for_key(first_key) is not None
+            assert stack["store"].submission_for_key(second_key) is None  # one fire → one Task/Run
+            await ScheduleManager()._execute_task(schedule_id, scheduled_run_time=fire_two)
+            assert stack["store"].submission_for_key(second_key) is not None  # the next actual due fire
+    finally:
+        manager_module.async_session_factory = original
+        set_executor_registry(None)
+
+    first_submission = stack["store"].submission_for_key(first_key)
+    second_submission = stack["store"].submission_for_key(second_key)
+    assert first_submission != second_submission  # distinct Task/Run per fire

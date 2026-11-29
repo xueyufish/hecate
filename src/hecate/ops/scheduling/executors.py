@@ -338,10 +338,13 @@ class WorkflowExecutor(TaskExecutor):
             outcome.get("fired_at"),
         )
         return {
-            "status": "success",
+            "status": "queued",
             "result": outcome,
             "handler_binding": recorded,
             "submitted": True,
+            # The durable Task/Run association: the schedule execution
+            # projects its terminal state from exactly this run.
+            "durable": {"task_ref": outcome["task_ref"], "run_ref": outcome["run_ref"]},
         }
 
     async def _submit_fixed_process_trigger(
@@ -363,12 +366,19 @@ class WorkflowExecutor(TaskExecutor):
         replays the same task instead of minting a second one.
         """
 
-        from hecate.core.composition.durable_platform import get_durable_suite
+        from hecate.core.composition.durable_platform import POSTGRES_BACKEND, get_durable_suite
         from hecate.core.database import async_session_factory
         from hecate.execution.task_control import TaskControlService
 
-        fire_at = (triggered_at or datetime.now(UTC)).isoformat()
+        fire_time = triggered_at or datetime.now(UTC)
+        if fire_time.tzinfo is None:
+            # SQLite returns timezone-naive UTC timestamps for the same
+            # database field that PostgreSQL returns with an offset.
+            fire_time = fire_time.replace(tzinfo=UTC)
+        fire_at = fire_time.astimezone(UTC).isoformat()
         suite = get_durable_suite()
+        if suite.backend != POSTGRES_BACKEND:
+            raise RuntimeError("scheduled fixed process requires HECATE_DURABLE_BACKEND=postgres")
         async with async_session_factory() as db:
             service = TaskControlService(
                 db,

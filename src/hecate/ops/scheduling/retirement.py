@@ -70,6 +70,20 @@ def _pinned_facts(declaration: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+async def _confirm_dispatch_identity(db: AsyncSession, task: ScheduledTaskModel, agent_id: Any) -> str | None:
+    """Confirm the trigger's same-tenant dispatchable identity (execution-owned).
+
+    Delegates to the execution domain's dispatch contract; returns a
+    correctable refusal reason or ``None`` for a confirmed identity.
+    """
+
+    # Lazy sibling-domain import: the ops domain must not import the
+    # execution domain at module level (tests/test_layering_domain.py).
+    from hecate.execution.fixed_process import confirm_dispatch_identity
+
+    return await confirm_dispatch_identity(db, task.workspace_id, agent_id)
+
+
 async def migrate_graph_schedules(
     db: AsyncSession,
     *,
@@ -91,11 +105,14 @@ async def migrate_graph_schedules(
         now: Clock injection for deterministic records.
 
     Returns:
-        ``{"migrated": [...], "deactivated": [...], "kept": [...]}`` — one
-        entry per touched row with its id and what happened. Rows that
-        already pin a handler binding are kept untouched (their pinned
-        version is preserved); rows without an equivalent binding are
-        deactivated with the stable reason.
+        ``{"migrated": [...], "deactivated": [...], "kept": [...],
+        "needs_identity": [...]}`` — one entry per touched row with its id
+        and what happened. Rows that already pin a handler binding are
+        kept untouched (their pinned version is preserved); rows without
+        an equivalent binding are deactivated with the stable reason. A
+        mapped row without a confirmed same-tenant dispatch identity is
+        NOT pinned — it lands under ``needs_identity`` with a correctable
+        reason so a fixed manifest migrates it on the next run.
     """
     # Lazy sibling-domain import: the ops domain must not import the
     # execution domain at module level (tests/test_layering_domain.py).
@@ -118,7 +135,12 @@ async def migrate_graph_schedules(
             ScheduledTaskModel.deleted.is_(False),
         )
     )
-    report: dict[str, list[dict[str, Any]]] = {"migrated": [], "deactivated": [], "kept": []}
+    report: dict[str, list[dict[str, Any]]] = {
+        "migrated": [],
+        "deactivated": [],
+        "kept": [],
+        "needs_identity": [],
+    }
     stamp = (now or datetime.now(UTC)).isoformat()
     for task in result.scalars().all():
         config = dict(task.execution_config or {})
@@ -131,24 +153,32 @@ async def migrate_graph_schedules(
             continue
         declared = normalized_bindings.get(str(task.workflow_id))
         if declared is not None:
+            agent_for = binding_agents.get(str(task.workflow_id)) or task.agent_id
+            refusal = await _confirm_dispatch_identity(db, task, agent_for)
+            if refusal is not None:
+                # Correctable upgrade conclusion: the row is NOT pinned —
+                # fix the manifest (a same-tenant dispatchable agent with
+                # its default deployment) and re-run the upgrade. The row
+                # stays as-is; if it fires first, the trigger refuses with
+                # the stable retired reason and deactivates it.
+                report["needs_identity"].append({"id": str(task.id), "reason": refusal})
+                continue
             config["handler"] = declared
             config.setdefault("migrated_from_graph_schedule", {"workflow_id": str(task.workflow_id), "at": stamp})
             task.execution_config = config
-            agent_for = binding_agents.get(str(task.workflow_id))
-            if agent_for is not None:
-                # The mapping's dispatch agent binds the migrated trigger
-                # to the durable Task/Run submission (confirmed deployment
-                # and tenant at submit time).
-                task.agent_id = agent_for
+            # The confirmed dispatch agent binds the migrated trigger to
+            # the durable Task/Run submission (deployment and tenant
+            # confirmed at submit time).
+            task.agent_id = agent_for
             report["migrated"].append(
                 {
                     "id": str(task.id),
                     "handler": _pinned_facts(declared),
-                    **({"agent_id": str(agent_for)} if agent_for is not None else {}),
+                    "agent_id": str(agent_for),
                 }
             )
             continue
-        config["retired"] = retired_schedule_mark(task, now=now)
+        config["retired"] = retired_schedule_mark(task, now=now) if config.get("retired") is None else config["retired"]
         task.execution_config = config
         task.enabled = False
         task.state = ScheduleState.PAUSED.value

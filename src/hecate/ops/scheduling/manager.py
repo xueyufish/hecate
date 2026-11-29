@@ -14,12 +14,14 @@ Provides cron-based scheduling with:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import uuid
 from datetime import UTC, datetime
 
 from sqlalchemy import func, select, text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from hecate.core.database import async_session_factory
 from hecate.models.scheduled_task import (
@@ -222,8 +224,8 @@ class ScheduleManager:
         if task.enabled and task.state == ScheduleState.ACTIVE.value:
             await self.add_schedule(task)
 
-    async def _execute_task(self, task_id: uuid.UUID) -> None:
-        """Execute a scheduled task (called by APScheduler).
+    async def _execute_task(self, task_id: uuid.UUID, scheduled_run_time: datetime | None = None) -> None:
+        """Execute one cron fire (called by APScheduler).
 
         Includes advisory lock check for multi-node safety and
         max_concurrent_runs enforcement. The trigger dispatches through the
@@ -231,8 +233,15 @@ class ScheduleManager:
         record reflects the executor's real result — there is no
         record-success-without-executing path.
 
+        ``scheduled_run_time`` is the cron's ACTUAL due time for this
+        callback (APScheduler supplies it): it is the trigger's durable
+        identity, so repeated or delayed callbacks for one fire share one
+        execution identity and a not-yet-due callback never mints one.
+
         Args:
             task_id: UUID of the task to execute.
+            scheduled_run_time: The fire's scheduled time, when the caller
+                is the scheduler (or a probe replaying one fire).
         """
         async with async_session_factory() as session:
             # Load task
@@ -242,6 +251,33 @@ class ScheduleManager:
                 return
             if (task.execution_config or {}).get("retired") is not None:
                 return
+
+            # The cron's actual due time is the trigger's durable identity.
+            # A callback without one (replayed late with an advanced cursor,
+            # or a direct invocation before the fire is due) must not mint
+            # an execution identity — there is no fire to record.
+            fire_at = self._fire_identity(task, scheduled_run_time)
+            if fire_at is None:
+                logger.info(
+                    "Task %s callback carries no due fire (cursor %s); not dispatching",
+                    task_id,
+                    task.next_run_at,
+                )
+                return
+
+            # Repeated or delayed callbacks for a fire whose durable Task is
+            # already enqueued mint nothing new — and after a crash between
+            # enqueue and bookkeeping, the submission registry is exactly
+            # the anchor that remembers the fire. The durable fleet owns
+            # that trigger now.
+            if await self._fire_already_enqueued(task_id, fire_at):
+                logger.info("Task %s fire %s already has its durable Task/Run; not re-dispatching", task_id, fire_at)
+                return
+
+            # Project open executions BEFORE the concurrency count: a
+            # completed durable trigger frees its slot, an unfinished one
+            # keeps occupying it.
+            await self._project_open_executions(session, task_id)
 
             # Check max_concurrent_runs
             active_count = await session.execute(
@@ -281,7 +317,7 @@ class ScheduleManager:
                 execution = ScheduledTaskExecutionModel(
                     task_id=task_id,
                     started_at=started,
-                    status=ExecutionStatus.SUCCESS.value,
+                    status=ExecutionStatus.RUNNING.value,
                     triggered_by=TriggerType.CRON.value,
                 )
                 session.add(execution)
@@ -311,17 +347,27 @@ class ScheduleManager:
                     workspace_id=task.workspace_id,
                     agent_id=task.agent_id,
                     workflow_id=task.workflow_id,
-                    # The due fire time is the trigger's durable identity:
-                    # re-dispatching the same fire reuses one execution.
-                    triggered_at=task.next_run_at or started,
+                    # The cron's actual due time is the trigger's durable
+                    # identity: re-dispatching the same fire reuses one
+                    # execution identity end to end.
+                    triggered_at=fire_at,
                 )
-                success = isinstance(executor_result, dict) and executor_result.get("status") == "success"
-                execution.status = ExecutionStatus.SUCCESS.value if success else ExecutionStatus.FAILED.value
-                execution.completed_at = datetime.now(UTC)
-                execution.result_summary = executor_result if isinstance(executor_result, dict) else None
-                if not success:
-                    error = executor_result.get("error") if isinstance(executor_result, dict) else None
-                    execution.error_message = str(error or "executor reported a non-success status")
+                if isinstance(executor_result, dict) and executor_result.get("submitted"):
+                    # A queued durable execution is NOT a terminal success:
+                    # the row stays open (status running, no completed_at,
+                    # holding its concurrency slot) and closes only on the
+                    # durable Task/Run's real terminal projection.
+                    execution.status = ExecutionStatus.RUNNING.value
+                    execution.completed_at = None
+                    execution.result_summary = executor_result
+                else:
+                    success = isinstance(executor_result, dict) and executor_result.get("status") == "success"
+                    execution.status = ExecutionStatus.SUCCESS.value if success else ExecutionStatus.FAILED.value
+                    execution.completed_at = datetime.now(UTC)
+                    execution.result_summary = executor_result if isinstance(executor_result, dict) else None
+                    if not success:
+                        error = executor_result.get("error") if isinstance(executor_result, dict) else None
+                        execution.error_message = str(error or "executor reported a non-success status")
 
                 if isinstance(executor_result, dict) and executor_result.get("retired"):
                     # Graph-era schedule without a handler binding (M1-T2
@@ -350,7 +396,7 @@ class ScheduleManager:
                     except ImportError:
                         logger.debug("croniter not installed; next_run_at left unchanged for task %s", task_id)
 
-                await session.commit()
+                await session.flush()
                 logger.info(
                     "Executed scheduled task %s via %s executor: %s",
                     task_id,
@@ -362,8 +408,107 @@ class ScheduleManager:
                 execution.status = ExecutionStatus.FAILED.value
                 execution.completed_at = datetime.now(UTC)
                 execution.error_message = str(e)
-                await session.commit()
             finally:
+                # Unlock on the SAME transaction/connection as the lock:
+                # PostgreSQL session advisory locks live on the connection,
+                # so a mid-flow commit would strand the lock on a pooled
+                # connection and block every later fire of the schedule.
                 if lock_id:
                     await session.execute(text("SELECT pg_advisory_unlock(:lock_id)"), {"lock_id": lock_id})
                 await session.commit()
+
+    @staticmethod
+    def _fire_identity(task: ScheduledTaskModel, scheduled_run_time: datetime | None) -> datetime | None:
+        """The cron's actual due time for THIS callback — the trigger identity.
+
+        ``scheduled_run_time`` is what the scheduler knows the fire to be:
+        repeated or delayed callbacks for one fire carry the same value, so
+        one fire keeps one durable execution identity. Direct invocations
+        fall back to the row's due cursor and count as a fire only while
+        that cursor is actually due — a not-yet-due cursor (a previous
+        callback already advanced it) must never mint a second identity,
+        and a missing cursor without a scheduler fire time is not a fire.
+        """
+
+        def _utc(value: datetime) -> datetime:
+            # SQLite returns timezone-naive UTC timestamps where PostgreSQL
+            # returns offsets; both normalize to UTC here.
+            return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+        if scheduled_run_time is not None:
+            return _utc(scheduled_run_time)
+        due = task.next_run_at
+        if due is None:
+            return None
+        due = _utc(due)
+        return due if due <= datetime.now(UTC) else None
+
+    @staticmethod
+    async def _fire_already_enqueued(task_id: uuid.UUID, fire_at: datetime) -> bool:
+        """Whether this fire already has its durable Task/Run (a replay)."""
+
+        # Lazy sibling-domain import: ops must not import the composition
+        # domain at module level (tests/test_layering_domain.py).
+        from hecate.core.composition.durable_platform import get_durable_suite
+
+        try:
+            lookup = getattr(get_durable_suite().store, "submission_for_key", None)
+            if lookup is None:
+                return False
+            key = f"schedule:{task_id}:{fire_at.isoformat()}"
+            return await asyncio.to_thread(lookup, key) is not None
+        except Exception:  # noqa: BLE001 — no durable suite: nothing to dedupe against
+            return False
+
+    async def _project_open_executions(self, session: AsyncSession, task_id: uuid.UUID) -> None:
+        """Close execution rows from their durable Task/Run's terminal state.
+
+        A submitted trigger stays ``running`` (occupying its concurrency
+        slot) until its durable task reaches a terminal projection:
+        queued and waiting-approval runs are NOT success, and this
+        projection is the only path to a completed execution row.
+        """
+
+        # Lazy sibling-domain imports: the ops domain must not import the
+        # execution/durable domains at module level (tests/test_layering_domain.py).
+        from hecate.contracts.execution.references import task_ref as make_task_ref
+        from hecate.core.composition.durable_platform import get_durable_suite
+
+        open_rows = (
+            (
+                await session.execute(
+                    select(ScheduledTaskExecutionModel).where(
+                        ScheduledTaskExecutionModel.task_id == task_id,
+                        ScheduledTaskExecutionModel.started_at.isnot(None),
+                        ScheduledTaskExecutionModel.completed_at.is_(None),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if not open_rows:
+            return
+        store = get_durable_suite().store
+        terminal_status = {
+            "succeeded": ExecutionStatus.SUCCESS.value,
+            "cancelled": ExecutionStatus.CANCELLED.value,
+            "failed": ExecutionStatus.FAILED.value,
+            "reconciliation_required": ExecutionStatus.FAILED.value,
+        }
+        for row in open_rows:
+            summary = row.result_summary or {}
+            durable = summary.get("durable") or {}
+            ref = durable.get("task_ref") or summary.get("task_ref")
+            if not isinstance(ref, str) or "/" not in ref:
+                continue
+            issuer, _, ref_id = ref.partition("/")
+            record = await asyncio.to_thread(store.get_task_state, make_task_ref(issuer, ref_id))
+            state = getattr(getattr(record, "lifecycle_state", None), "value", None)
+            if state in terminal_status:
+                row.status = terminal_status[state]
+                row.completed_at = datetime.now(UTC)
+                if state != "succeeded":
+                    row.error_message = str(
+                        ((record.extra or {}).get("result") or {}).get("error") or f"durable task reached {state}"
+                    )

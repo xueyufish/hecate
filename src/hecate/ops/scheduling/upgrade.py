@@ -22,6 +22,8 @@ handler version (the pin persists on the row, so later publications never
 re-bind it). Every other graph-era record is deactivated with the stable
 ``graph_workflow_retired`` reason. Execution history rows are never
 touched: reads and applicable cancellation survive the upgrade.
+Use an empty JSON object when no legacy workflow has an approved equivalent.
+Fixed-process schedules require ``HECATE_DURABLE_BACKEND=postgres``.
 
 The entry is idempotent and restart-safe: re-running it keeps
 already-pinned rows exactly as pinned and reports them under ``kept``.
@@ -56,8 +58,8 @@ def validate_mapping(raw: Any) -> dict[str, dict[str, Any]]:
     so a malformed manifest upgrades nothing.
     """
 
-    if not isinstance(raw, Mapping) or not raw:
-        raise ValueError("mapping manifest must be a non-empty object")
+    if not isinstance(raw, Mapping):
+        raise ValueError("mapping manifest must be an object")
     validated: dict[str, dict[str, Any]] = {}
     for key, value in raw.items():
         try:
@@ -74,7 +76,10 @@ def validate_mapping(raw: Any) -> dict[str, dict[str, Any]]:
                 entry["agent_id"] = str(uuid.UUID(str(entry["agent_id"])))
             except ValueError as exc:
                 raise ValueError(f"mapping entry for {workflow_id} has a non-UUID agent_id") from exc
-        validated[str(workflow_id)] = entry
+        canonical_id = str(workflow_id)
+        if canonical_id in validated:
+            raise ValueError(f"duplicate workflow UUID {workflow_id} in mapping")
+        validated[canonical_id] = entry
     return validated
 
 

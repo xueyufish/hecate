@@ -5,11 +5,12 @@ from __future__ import annotations
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
+import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -347,15 +348,18 @@ class TestWorkflowExecutor:
                 agent_id=harness.agent_id,
                 triggered_at=_FIRE_ONE,
             )
-        assert result["status"] == "success"
+        assert result["status"] == "queued"
         assert result["submitted"] is True
         assert result["handler_binding"] == binding.to_dict()
         assert result["result"]["replayed"] is False
         submitted = harness.store.submission_for_key(f"schedule:{task.id}:{_FIRE_ONE.isoformat()}")
         assert submitted is not None
 
+    @pytest.mark.parametrize(
+        "retry_time", [_FIRE_ONE.replace(tzinfo=None), _FIRE_ONE.astimezone(timezone(timedelta(hours=8)))]
+    )
     async def test_same_trigger_resubmit_is_idempotent(
-        self, db_session: AsyncSession, default_workspace, tmp_path
+        self, db_session: AsyncSession, default_workspace, tmp_path, retry_time: datetime
     ) -> None:
         """Re-submitting the same fire replays one task — one execution identity."""
         from hecate.execution.versioned_handlers import default_handler_registry
@@ -385,7 +389,7 @@ class TestWorkflowExecutor:
                 dict(task.execution_config),
                 workspace_id=default_workspace.id,
                 agent_id=harness.agent_id,
-                triggered_at=_FIRE_ONE,
+                triggered_at=retry_time,
             )
         assert first["result"]["replayed"] is False
         assert second["result"]["replayed"] is True
@@ -441,6 +445,28 @@ class TestWorkflowExecutor:
         assert result["status"] == "failed"
         assert result["reason"] == "fixed_process_dispatch_identity_unconfirmed"
 
+    async def test_fixed_process_rejects_the_in_memory_backend(self) -> None:
+        """A scheduled trigger requires a store that can recover its receipts."""
+        from hecate.execution.versioned_handlers import default_handler_registry
+
+        async def handler(inputs: dict[str, Any], context: Any) -> dict[str, str]:
+            return {"content": "ok"}
+
+        name = f"stub-backend-{uuid.uuid4().hex}"
+        binding = default_handler_registry.register(name, 1, handler, digest="decl-v1")
+        with patch(
+            "hecate.core.composition.durable_platform.get_durable_suite", return_value=SimpleNamespace(backend="stub")
+        ):
+            result = await WorkflowExecutor().execute(
+                uuid.uuid4(),
+                {"handler": {"name": name, "version": 1, "digest": binding.digest}},
+                workspace_id=uuid.uuid4(),
+                agent_id=uuid.uuid4(),
+                triggered_at=_FIRE_ONE,
+            )
+        assert result["status"] == "failed"
+        assert "HECATE_DURABLE_BACKEND=postgres" in result["error"]
+
     async def test_new_handler_version_never_rebinds_pinned_schedule(
         self, db_session: AsyncSession, default_workspace, tmp_path
     ) -> None:
@@ -471,7 +497,7 @@ class TestWorkflowExecutor:
                 agent_id=harness.agent_id,
                 triggered_at=_FIRE_ONE,
             )
-        assert result["status"] == "success"
+        assert result["status"] == "queued"
         assert result["handler_binding"]["handler_version"] == 1
 
 

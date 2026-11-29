@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -68,6 +69,7 @@ async def _seed_legacy_schedule(
     config: dict[str, Any] | None = None,
     enabled: bool = True,
     state: str = ScheduleState.ACTIVE.value,
+    agent_id: uuid.UUID | None = None,
 ) -> uuid.UUID:
     """A baseline-shaped graph-era row: workflow target, no handler pin."""
 
@@ -83,6 +85,7 @@ async def _seed_legacy_schedule(
             name=f"legacy-{uuid.uuid4().hex[:6]}",
             cron_expression="*/5 * * * *",
             workflow_id=workflow_id,
+            agent_id=agent_id,
             execution_config=config or {},
             state=state,
             enabled=enabled,
@@ -90,6 +93,39 @@ async def _seed_legacy_schedule(
         db.add(task)
         await db.commit()
         return task.id
+
+
+async def _seed_dispatch_agent(factory: async_sessionmaker[AsyncSession], *, workspace_id: uuid.UUID = WS) -> uuid.UUID:
+    """A dispatchable agent (builtin/in_process default deployment) in one tenant."""
+
+    from hecate.models.agent import AgentModel
+    from hecate.models.agent_deployment import AccessMode, AgentDeploymentModel, BackendType
+    from hecate.models.agent_version import AgentVersionModel
+
+    async with factory() as db:
+        agent = AgentModel(workspace_id=workspace_id, name=f"dispatch-agent-{uuid.uuid4().hex[:6]}")
+        db.add(agent)
+        await db.flush()
+        version = AgentVersionModel(agent_id=agent.id, version=1, config_snapshot={}, content_hash="a" * 64)
+        db.add(version)
+        await db.flush()
+        db.add(
+            AgentDeploymentModel(
+                agent_id=agent.id,
+                agent_version_id=version.id,
+                workspace_id=workspace_id,
+                backend_type=BackendType.BUILTIN,
+                access_mode=AccessMode.IN_PROCESS,
+                issuer_domain="hecate",
+                capability_snapshot={},
+                axes_harness="hecate",
+                axes_environment="none",
+                axes_tool_execution="hecate_gateway",
+                is_default=True,
+            )
+        )
+        await db.commit()
+        return agent.id
 
 
 class _RetiringExecutor(TaskExecutor):
@@ -129,11 +165,15 @@ async def test_migration_deactivates_unbound_graph_schedules_with_stable_reason(
 
 async def test_migration_migrates_equivalent_schedules_preserving_bound_version(dispatch_db):
     workflow_id = uuid.uuid4()
+    agent_id = await _seed_dispatch_agent(dispatch_db)
     task_id = await _seed_legacy_schedule(dispatch_db, workflow_id=workflow_id, config={"input_data": {"x": 1}})
     binding = {"name": "suggestions", "version": 2, "digest": "pin-v2", "inputs": {"x": 1}}
     async with dispatch_db() as db:
-        report = await migrate_graph_schedules(db, bindings={workflow_id: binding})
+        report = await migrate_graph_schedules(
+            db, bindings={workflow_id: {"handler": binding, "agent_id": str(agent_id)}}
+        )
     assert [entry["id"] for entry in report["migrated"]] == [str(task_id)]
+    assert report["migrated"][0]["agent_id"] == str(agent_id)
     assert report["migrated"][0]["handler"] == {
         "handler": "suggestions",
         "handler_version": 2,
@@ -189,7 +229,7 @@ async def test_executor_retired_refusal_persists_deactivation_and_stops_next_run
     registry.register("workflow", executor)
     set_executor_registry(registry)
 
-    await ScheduleManager()._execute_task(task_id)
+    await ScheduleManager()._execute_task(task_id, scheduled_run_time=datetime(2026, 1, 1, 6, 0, tzinfo=UTC))
     async with dispatch_db() as db:
         row = await db.get(ScheduledTaskModel, task_id)
         executions = (
@@ -211,7 +251,7 @@ async def test_executor_retired_refusal_persists_deactivation_and_stops_next_run
     assert executions and executions[0].result_summary.get("retired") is True
 
     # A second tick (the job may still fire once) never re-dispatches.
-    await ScheduleManager()._execute_task(task_id)
+    await ScheduleManager()._execute_task(task_id, scheduled_run_time=datetime(2026, 1, 1, 6, 0, tzinfo=UTC))
     assert executor.calls == 1
 
 
@@ -261,6 +301,7 @@ async def test_upgrade_entry_migrates_and_deactivates_over_mapping_manifest(disp
     from hecate.ops.scheduling.upgrade import main
 
     mapped_wf = uuid.uuid4()
+    agent_id = await _seed_dispatch_agent(dispatch_db)
     mapped_task = await _seed_legacy_schedule(dispatch_db, workflow_id=mapped_wf, config={"input_data": {"x": 1}})
     unbound_task = await _seed_legacy_schedule(dispatch_db)
     manifest_path = await _write_manifest(
@@ -268,7 +309,7 @@ async def test_upgrade_entry_migrates_and_deactivates_over_mapping_manifest(disp
         {
             str(mapped_wf): {
                 "handler": {"name": "ticket_flow", "version": 1, "digest": "decl-approved", "inputs": {}},
-                "agent_id": "00000000-0000-0000-0000-000000000042",
+                "agent_id": str(agent_id),
             }
         },
     )
@@ -277,7 +318,7 @@ async def test_upgrade_entry_migrates_and_deactivates_over_mapping_manifest(disp
     async with dispatch_db() as db:
         migrated = await db.get(ScheduledTaskModel, mapped_task)
         assert (migrated.execution_config or {})["handler"]["name"] == "ticket_flow"
-        assert str(migrated.agent_id) == "00000000-0000-0000-0000-000000000042"
+        assert str(migrated.agent_id) == str(agent_id)
         deactivated = await db.get(ScheduledTaskModel, unbound_task)
         assert deactivated.enabled is False
         assert (deactivated.execution_config or {})["retired"]["reason"] == GRAPH_SCHEDULE_RETIRED
@@ -289,10 +330,16 @@ async def test_upgrade_entry_is_restart_and_repeat_safe(dispatch_db, tmp_path):
     from hecate.ops.scheduling.upgrade import main
 
     mapped_wf = uuid.uuid4()
+    agent_id = await _seed_dispatch_agent(dispatch_db)
     mapped_task = await _seed_legacy_schedule(dispatch_db, workflow_id=mapped_wf)
     manifest_path = await _write_manifest(
         tmp_path,
-        {str(mapped_wf): {"handler": {"name": "ticket_flow", "version": 1, "digest": "decl-approved", "inputs": {}}}},
+        {
+            str(mapped_wf): {
+                "handler": {"name": "ticket_flow", "version": 1, "digest": "decl-approved", "inputs": {}},
+                "agent_id": str(agent_id),
+            }
+        },
     )
     assert await asyncio.to_thread(main, ["--mapping", manifest_path], session_factory=dispatch_db) == 0
     async with dispatch_db() as db:
@@ -310,6 +357,7 @@ async def test_upgrade_entry_preserves_history_reads(dispatch_db, tmp_path):
     from hecate.ops.scheduling.upgrade import main
 
     mapped_wf = uuid.uuid4()
+    agent_id = await _seed_dispatch_agent(dispatch_db)
     task_id = await _seed_legacy_schedule(dispatch_db, workflow_id=mapped_wf)
     history_id = uuid.uuid4()
     async with dispatch_db() as db:
@@ -325,7 +373,12 @@ async def test_upgrade_entry_preserves_history_reads(dispatch_db, tmp_path):
         await db.commit()
     manifest_path = await _write_manifest(
         tmp_path,
-        {str(mapped_wf): {"handler": {"name": "ticket_flow", "version": 1, "digest": "decl-approved", "inputs": {}}}},
+        {
+            str(mapped_wf): {
+                "handler": {"name": "ticket_flow", "version": 1, "digest": "decl-approved", "inputs": {}},
+                "agent_id": str(agent_id),
+            }
+        },
     )
     assert await asyncio.to_thread(main, ["--mapping", manifest_path], session_factory=dispatch_db) == 0
     async with dispatch_db() as db:
@@ -335,6 +388,23 @@ async def test_upgrade_entry_preserves_history_reads(dispatch_db, tmp_path):
         existing = select(ScheduledTaskExecutionModel).where(ScheduledTaskExecutionModel.task_id == task_id)
         rows = (await db.execute(existing)).scalars().all()
         assert [r.id for r in rows] == [history_id]
+
+
+async def test_upgrade_entry_without_equivalents_keeps_first_retirement_date(dispatch_db, tmp_path):
+    """An explicit empty mapping retires legacy schedules, preserving the audit timestamp on retry."""
+    from hecate.ops.scheduling.upgrade import main
+
+    task_id = await _seed_legacy_schedule(dispatch_db)
+    manifest_path = await _write_manifest(tmp_path, {})
+    retirements = []
+    for _ in range(2):
+        assert await asyncio.to_thread(main, ["--mapping", manifest_path], session_factory=dispatch_db) == 0
+        async with dispatch_db() as db:
+            task = await db.get(ScheduledTaskModel, task_id)
+            assert task is not None and not task.enabled
+            retirements.append(task.execution_config["retired"])
+    assert retirements[0]["reason"] == GRAPH_SCHEDULE_RETIRED
+    assert retirements[1] == retirements[0]
 
 
 async def test_upgrade_entry_rejects_a_malformed_manifest_without_touching_rows(dispatch_db, tmp_path):
@@ -350,3 +420,71 @@ async def test_upgrade_entry_rejects_a_malformed_manifest_without_touching_rows(
         untouched = await db.get(ScheduledTaskModel, task_id)
         assert untouched.enabled is True
         assert (untouched.execution_config or {}).get("retired") is None
+
+
+# --- dispatch identity confirmation (review P2) ---------------------------------
+
+
+async def test_migration_needs_identity_without_a_dispatch_agent(dispatch_db):
+    """No identity anywhere: the row is NOT pinned — a correctable conclusion."""
+
+    workflow_id = uuid.uuid4()
+    task_id = await _seed_legacy_schedule(dispatch_db, workflow_id=workflow_id)
+    async with dispatch_db() as db:
+        report = await migrate_graph_schedules(
+            db, bindings={workflow_id: {"name": "ticket_flow", "version": 1, "digest": "decl-approved", "inputs": {}}}
+        )
+    assert [entry["id"] for entry in report["needs_identity"]] == [str(task_id)]
+    assert "mapping_identity_unconfirmed" in report["needs_identity"][0]["reason"]
+    async with dispatch_db() as db:
+        row = await db.get(ScheduledTaskModel, task_id)
+    assert (row.execution_config or {}).get("handler") is None
+    assert row.enabled is True
+
+
+async def test_migration_needs_identity_for_a_cross_tenant_agent(dispatch_db):
+    """A foreign-tenant agent is not a confirmed dispatch identity."""
+
+    workflow_id = uuid.uuid4()
+    foreign_agent = await _seed_dispatch_agent(dispatch_db, workspace_id=uuid.uuid4())
+    task_id = await _seed_legacy_schedule(dispatch_db, workflow_id=workflow_id)
+    async with dispatch_db() as db:
+        report = await migrate_graph_schedules(
+            db,
+            bindings={
+                workflow_id: {
+                    "handler": {"name": "ticket_flow", "version": 1, "digest": "decl-approved", "inputs": {}},
+                    "agent_id": str(foreign_agent),
+                }
+            },
+        )
+    assert [entry["id"] for entry in report["needs_identity"]] == [str(task_id)]
+    assert "mapping_agent_wrong_tenant" in report["needs_identity"][0]["reason"]
+    async with dispatch_db() as db:
+        row = await db.get(ScheduledTaskModel, task_id)
+    assert (row.execution_config or {}).get("handler") is None
+    assert row.enabled is True
+
+
+async def test_migration_with_a_valid_mapping_stamps_the_dispatch_agent(dispatch_db):
+    """A same-tenant dispatchable agent confirms the identity and is stamped."""
+
+    workflow_id = uuid.uuid4()
+    agent_id = await _seed_dispatch_agent(dispatch_db)
+    task_id = await _seed_legacy_schedule(dispatch_db, workflow_id=workflow_id)
+    async with dispatch_db() as db:
+        report = await migrate_graph_schedules(
+            db,
+            bindings={
+                workflow_id: {
+                    "handler": {"name": "ticket_flow", "version": 1, "digest": "decl-approved", "inputs": {}},
+                    "agent_id": str(agent_id),
+                }
+            },
+        )
+    assert [entry["id"] for entry in report["migrated"]] == [str(task_id)]
+    assert report["needs_identity"] == []
+    async with dispatch_db() as db:
+        row = await db.get(ScheduledTaskModel, task_id)
+    assert str(row.agent_id) == str(agent_id)
+    assert (row.execution_config or {})["handler"]["name"] == "ticket_flow"
