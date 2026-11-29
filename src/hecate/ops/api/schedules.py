@@ -71,8 +71,16 @@ router = APIRouter(prefix="/schedules", tags=["schedules"])
 
 
 def get_schedule_manager() -> ScheduleManager:
-    """Process scheduler handle for external registrations (DI seam)."""
-    return ScheduleManager()
+    """Process scheduler handle for external registrations (DI seam).
+
+    The process's SINGLE scheduler owner: the APScheduler persistent job
+    store must be owned by exactly one scheduler, so API registration,
+    persisted-job recovery and the running scheduler share this instance
+    and its configuration.
+    """
+    from hecate.ops.scheduling.manager import get_shared_schedule_manager
+
+    return get_shared_schedule_manager()
 
 
 def _workspace_id(ctx: AuthContext) -> uuid.UUID:

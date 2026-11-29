@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from sqlalchemy import select
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
@@ -550,7 +551,7 @@ def _schedule_patches(stack: dict[str, Any]):
     )
 
 
-async def _seed_schedule(stack: dict[str, Any]) -> tuple[uuid.UUID, dict[str, Any]]:
+async def _seed_schedule(stack: dict[str, Any], max_concurrent_runs: int = 5) -> tuple[uuid.UUID, dict[str, Any]]:
     """A handler-bound schedule row (the migrated form) with a dispatch agent."""
 
     from hecate.models.scheduled_task import ScheduledTaskModel
@@ -574,7 +575,7 @@ async def _seed_schedule(stack: dict[str, Any]) -> tuple[uuid.UUID, dict[str, An
             workflow_id=uuid.uuid4(),
             agent_id=stack["agent_id"],
             execution_config=config,
-            max_concurrent_runs=5,
+            max_concurrent_runs=max_concurrent_runs,
         )
         db.add(schedule)
         await db.commit()
@@ -725,3 +726,135 @@ async def test_manager_entry_one_fire_one_task_until_next_due(fixed_stack) -> No
     first_submission = stack["store"].submission_for_key(first_key)
     second_submission = stack["store"].submission_for_key(second_key)
     assert first_submission != second_submission  # distinct Task/Run per fire
+
+
+async def _manager_fire(stack: dict[str, Any], schedule_id: uuid.UUID, fired_at) -> None:
+    """One manager-entry fire over this stack (registry + factory + queue-only)."""
+
+    import hecate.ops.scheduling.manager as manager_module
+    from hecate.ops.scheduling.executors import ExecutorRegistry, WorkflowExecutor
+    from hecate.ops.scheduling.manager import ScheduleManager, set_executor_registry
+
+    registry = ExecutorRegistry()
+    registry.register("workflow", WorkflowExecutor())
+    original = manager_module.async_session_factory
+    manager_module.async_session_factory = stack["factory"]
+    set_executor_registry(registry)
+    patches = _schedule_patches(stack)
+    try:
+        with patches[0], patches[1], patches[2]:
+            await ScheduleManager()._execute_task(schedule_id, scheduled_run_time=fired_at)
+    finally:
+        manager_module.async_session_factory = original
+        set_executor_registry(None)
+
+
+async def _history_rows(stack: dict[str, Any], schedule_id: uuid.UUID) -> list[Any]:
+    from hecate.models.scheduled_task import ScheduledTaskExecutionModel
+
+    async with stack["factory"]() as db:
+        return (
+            (
+                await db.execute(
+                    select(ScheduledTaskExecutionModel).where(ScheduledTaskExecutionModel.task_id == schedule_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+
+async def test_enqueued_fire_restores_history_on_same_fire_resubmit(fixed_stack) -> None:
+    """A crash between enqueue and the history write leaves no row; the SAME
+    fire's re-submit restores it to the SAME durable Task/Run — no second
+    Task, no second write.
+    """
+    from datetime import UTC, datetime
+
+    stack = fixed_stack
+    schedule_id, config = await _seed_schedule(stack)
+    fire_one = datetime(2026, 1, 1, 6, 0, tzinfo=UTC)
+
+    # The crash outcome: the durable Task/Run exists, no history row was
+    # ever written for the fire.
+    submitted = await _fire_trigger(stack, schedule_id, config, fire_one)
+    assert submitted["status"] == "queued", submitted
+    original_ref = submitted["result"]["task_ref"]
+    assert await _history_rows(stack, schedule_id) == []
+
+    await _manager_fire(stack, schedule_id, fire_one)  # the same fire re-dispatched
+
+    rows = await _history_rows(stack, schedule_id)
+    assert len(rows) == 1, [(r.status, r.result_summary) for r in rows]
+    restored = rows[0]
+    assert restored.result_summary["restored"] is True
+    assert restored.result_summary["durable"]["task_ref"] == original_ref  # the SAME Task/Run
+    assert restored.completed_at is None  # open: holds the quota, awaits projection
+    # the replay minted nothing new
+    key = f"schedule:{schedule_id}:{fire_one.isoformat()}"
+    assert stack["store"].submission_for_key(key) is not None
+
+
+async def test_enqueued_fire_restores_history_before_next_due_and_holds_quota(fixed_stack) -> None:
+    """Without any re-submit, the NEXT due fire first restores the prior
+    fire's history row — and refuses to execute while that Task is
+    non-terminal (max_concurrent_runs=1).
+    """
+    from datetime import UTC, datetime
+
+    from hecate.models.scheduled_task import ExecutionStatus
+
+    stack = fixed_stack
+    schedule_id, config = await _seed_schedule(stack, max_concurrent_runs=1)
+    fire_one = datetime(2026, 1, 1, 6, 0, tzinfo=UTC)
+    fire_two = datetime(2026, 1, 2, 6, 0, tzinfo=UTC)
+
+    submitted = await _fire_trigger(stack, schedule_id, config, fire_one)  # the orphan
+    original_ref = submitted["result"]["task_ref"]
+    assert await _history_rows(stack, schedule_id) == []
+
+    await _manager_fire(stack, schedule_id, fire_two)  # the next due, no re-submit
+
+    rows = await _history_rows(stack, schedule_id)
+    restored = [row for row in rows if (row.result_summary or {}).get("restored")]
+    skipped = [row for row in rows if row.status == ExecutionStatus.SKIPPED.value]
+    assert len(restored) == 1, [(r.status, r.result_summary) for r in rows]
+    assert restored[0].result_summary["durable"]["task_ref"] == original_ref
+    assert len(skipped) == 1  # the second execution refused while the first is non-terminal
+    # the original task is kept and no second Task/Run was minted
+    assert stack["store"].submission_for_key(f"schedule:{schedule_id}:{fire_one.isoformat()}") is not None
+    assert stack["store"].submission_for_key(f"schedule:{schedule_id}:{fire_two.isoformat()}") is None
+
+
+async def test_manager_entry_serializes_concurrent_fires_against_the_same_quota(fixed_stack, monkeypatch) -> None:
+    """Two callbacks on distinct connections share the same schedule quota."""
+    from datetime import UTC, datetime
+
+    import hecate.ops.scheduling.manager as manager_module
+    from hecate.models.scheduled_task import ScheduledTaskModel
+    from hecate.ops.scheduling.executors import ExecutorRegistry, WorkflowExecutor
+    from hecate.ops.scheduling.manager import ScheduleManager
+
+    stack = fixed_stack
+    schedule_id, _ = await _seed_schedule(stack)
+    async with stack["factory"]() as db:
+        schedule = await db.get(ScheduledTaskModel, schedule_id)
+        schedule.max_concurrent_runs = 1
+        await db.commit()
+
+    registry = ExecutorRegistry()
+    registry.register("workflow", WorkflowExecutor())
+    monkeypatch.setattr(manager_module, "_executor_registry", registry)
+    monkeypatch.setattr(manager_module, "async_session_factory", stack["factory"])
+    fire_one = datetime(2026, 1, 1, 6, 0, tzinfo=UTC)
+    fire_two = datetime(2026, 1, 2, 6, 0, tzinfo=UTC)
+    patches = _schedule_patches(stack)
+    with patches[0], patches[1], patches[2]:
+        await asyncio.gather(
+            ScheduleManager()._execute_task(schedule_id, scheduled_run_time=fire_one),
+            ScheduleManager()._execute_task(schedule_id, scheduled_run_time=fire_two),
+        )
+    associations = [
+        stack["store"].submission_for_key(f"schedule:{schedule_id}:{fire.isoformat()}") for fire in (fire_one, fire_two)
+    ]
+    assert sum(association is not None for association in associations) == 1

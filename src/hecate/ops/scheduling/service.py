@@ -373,6 +373,7 @@ class ScheduledTaskService:
         if await self._resolve_visible(task_id, workspace_id=workspace_id) is None:
             return None
 
+        await ScheduleManager.project_open_executions(self._db, task_id)
         stmt = select(ScheduledTaskExecutionModel).where(ScheduledTaskExecutionModel.task_id == task_id)
 
         count_stmt = select(func.count()).select_from(stmt.subquery())

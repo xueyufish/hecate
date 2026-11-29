@@ -9,8 +9,9 @@ gate, and execution-record mapping run for real.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
@@ -31,6 +32,7 @@ from hecate.models.scheduled_task import (
 )
 from hecate.ops.scheduling.executors import ExecutorRegistry, TaskExecutor
 from hecate.ops.scheduling.manager import ScheduleManager, set_executor_registry
+from hecate.ops.scheduling.service import ScheduledTaskService
 
 _FIRE = datetime(2026, 1, 1, 6, 0, tzinfo=UTC)
 _NEXT_FIRE = datetime(2026, 1, 2, 6, 0, tzinfo=UTC)
@@ -254,6 +256,29 @@ def _durable_patched(store: _DurableStub):
     return patch("hecate.core.composition.durable_platform.get_durable_suite", _suite)
 
 
+async def test_persisted_apscheduler_job_delivers_its_actual_fire_time(dispatch_db, tmp_path):
+    """The scheduled time arrives from a real APScheduler job execution event."""
+    pytest.importorskip("apscheduler")
+    executor = RecordingExecutor({"status": "success", "result": "done"})
+    registry = ExecutorRegistry()
+    registry.register("agent", executor)
+    set_executor_registry(registry)
+    task_id = await _seed_task(dispatch_db, agent_id=uuid.uuid4())
+    manager = ScheduleManager(f"sqlite:///{tmp_path / 'cron-jobs.db'}")
+    await manager.start()
+    try:
+        async with dispatch_db() as db:
+            await manager.add_schedule(await db.get(ScheduledTaskModel, task_id))
+        due_at = datetime.now(UTC) + timedelta(milliseconds=200)
+        manager._get_scheduler().modify_job(str(task_id), next_run_time=due_at)
+        async with asyncio.timeout(5):
+            while not executor.calls:
+                await asyncio.sleep(0.01)
+    finally:
+        await manager.stop()
+    assert [call["triggered_at"] for call in executor.calls] == [due_at]
+
+
 async def test_repeated_fire_is_not_re_dispatched_and_not_due_is_not_a_fire(dispatch_db):
     """One fire → one dispatch identity; repeats and not-yet-due callbacks mint none."""
 
@@ -328,13 +353,17 @@ async def test_projection_maps_real_terminal_states(dispatch_db, durable_state, 
 
     with _durable_patched(store):
         await ScheduleManager()._execute_task(task_id, scheduled_run_time=_FIRE)
-        row = await _execution_row(dispatch_db, task_id)
         store.state = durable_state
-        await ScheduleManager()._execute_task(task_id, scheduled_run_time=_NEXT_FIRE)
-    async with dispatch_db() as db:
-        closed = await db.get(ScheduledTaskExecutionModel, row.id)
+        store.extra = {"result": {"content": "durable result"}}
+        async with dispatch_db() as db:
+            rows, count = await ScheduledTaskService(db).list_executions(task_id)
+            assert count == 1
+            closed = rows[0]
     assert closed.status == expected
     assert closed.completed_at is not None
+    assert closed.result_summary["status"] == expected
+    assert closed.result_summary["durable"]["lifecycle_state"] == durable_state
+    assert closed.result_summary["result"] == {"content": "durable result"}
 
 
 async def test_unfinished_run_occupies_the_concurrency_quota(dispatch_db):
@@ -355,3 +384,84 @@ async def test_unfinished_run_occupies_the_concurrency_quota(dispatch_db):
         store.state = "succeeded"
         await ScheduleManager()._execute_task(task_id, scheduled_run_time=datetime(2026, 1, 3, 6, 0, tzinfo=UTC))
         assert len(executor.calls) == 2  # the terminal projection freed the slot
+
+
+# --- the app's single scheduler owner (review P1) -------------------------------
+
+
+async def test_app_lifecycle_owns_one_scheduler_and_recovers_persisted_jobs(dispatch_db, tmp_path):
+    """App startup owns the single scheduler: REST-registered jobs fire for
+    real, and the persistent job store hands them back after a restart.
+    """
+
+    from fastapi import FastAPI
+
+    from hecate.core.composition.wiring import start_schedule_runtime, stop_schedule_runtime
+    from hecate.models.agent import AgentModel
+    from hecate.models.organization import OrganizationModel
+    from hecate.models.user import UserModel
+    from hecate.models.workspace import WorkspaceModel
+    from hecate.ops.api.schedules import get_schedule_manager
+    from hecate.ops.scheduling.manager import set_shared_schedule_manager
+    from hecate.ops.scheduling.service import ScheduledTaskService
+
+    store = _DurableStub()
+    executor = _SubmittingExecutor(store, _QUEUED_OUTCOME)
+    registry = ExecutorRegistry()
+    registry.register("agent", executor)
+    set_executor_registry(registry)
+
+    org_id, ws_id, owner_id, agent_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    async with dispatch_db() as db:
+        db.add(OrganizationModel(id=org_id, name="sched-org", slug=f"org-{org_id.hex[:12]}", owner_id=owner_id))
+        db.add(WorkspaceModel(id=ws_id, org_id=org_id, name="sched-ws", slug=f"ws-{ws_id.hex[:12]}"))
+        db.add(UserModel(id=owner_id, email="sched@example.com", hashed_password=uuid.uuid4().hex))
+        db.add(AgentModel(id=agent_id, workspace_id=ws_id, name="sched-api-agent"))
+        await db.commit()
+
+    manager = ScheduleManager(database_url=f"sqlite:///{tmp_path / 'jobs.sqlite'}")
+    set_shared_schedule_manager(manager)
+    app = FastAPI()
+    try:
+        # The REST DI seam resolves the SAME owner the app lifecycle starts.
+        assert get_schedule_manager() is manager
+        await start_schedule_runtime(app)
+        assert app.state.schedule_manager is manager
+
+        # The REST creation path (the route's service call) registers into
+        # the owned persistent job store.
+        async with dispatch_db() as db:
+            service = ScheduledTaskService(db, get_schedule_manager())
+            task = await service.create_task(
+                workspace_id=ws_id,
+                name=f"api-cron-{uuid.uuid4().hex[:6]}",
+                cron_expression="* * * * *",
+                agent_id=agent_id,
+                execution_config={"message": "hello"},
+                max_concurrent_runs=5,
+            )
+            await db.commit()
+
+        # A REAL cron fire lands within the minute and is consumed by the
+        # running scheduler itself.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 75
+        while not executor.calls and loop.time() < deadline:
+            await asyncio.sleep(1.0)
+        assert executor.calls, "the running scheduler never consumed its REST-registered job"
+        first_count = len(executor.calls)
+
+        # Restart: the persistent job store hands the job back — API
+        # registration, persisted-job recovery and the running scheduler
+        # share the one owner.
+        await stop_schedule_runtime(app)
+        await start_schedule_runtime(app)
+        deadline = loop.time() + 75
+        while len(executor.calls) <= first_count and loop.time() < deadline:
+            await asyncio.sleep(1.0)
+        assert len(executor.calls) > first_count, "the persisted job did not continue after restart"
+        assert {call["task_id"] for call in executor.calls} == {task.id}
+    finally:
+        await stop_schedule_runtime(app)
+        set_shared_schedule_manager(None)
+        set_executor_registry(None)

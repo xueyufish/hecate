@@ -414,6 +414,31 @@ async def start_online_evaluation_worker(app: FastAPI) -> None:
 # ---------------------------------------------------------------------------
 
 
+async def start_schedule_runtime(app: FastAPI) -> None:
+    """Start the process's single scheduler owner (M1-T2 review P1).
+
+    The APScheduler persistent job store is owned by exactly one
+    scheduler: jobs registered through the REST API and jobs restored
+    from the store at startup are consumed by THIS running scheduler.
+    """
+
+    from hecate.ops.scheduling.manager import get_shared_schedule_manager
+
+    manager = get_shared_schedule_manager()
+    await manager.start()
+    app.state.schedule_manager = manager
+    logger.info("Schedule runtime started (single scheduler owner)")
+
+
+async def stop_schedule_runtime(app: FastAPI) -> None:
+    """Stop the process's scheduler owner, draining in-flight cron fires."""
+
+    manager = getattr(app.state, "schedule_manager", None)
+    if manager is not None:
+        await manager.stop()
+        app.state.schedule_manager = None
+
+
 async def start_durable_worker(app: FastAPI) -> None:
     """Start the in-process durable dispatch worker + outbox relay.
 
@@ -563,6 +588,7 @@ async def compose_application(app: FastAPI) -> AsyncIterator[None]:
     await start_siem_export(app)
     await start_online_evaluation_worker(app)
     await start_durable_worker(app)
+    await start_schedule_runtime(app)
     start_recall_indexer()
     from hecate.core.composition.consolidation import start_consolidation
 
@@ -616,6 +642,7 @@ async def compose_application(app: FastAPI) -> AsyncIterator[None]:
             await stop_recall_indexer()
         except ImportError:
             pass
+        await stop_schedule_runtime(app)
         await stop_durable_worker(app)
         online_evaluation_worker = getattr(app.state, "online_evaluation_worker", None)
         if online_evaluation_worker is not None:

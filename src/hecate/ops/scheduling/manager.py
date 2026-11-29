@@ -19,6 +19,7 @@ import hashlib
 import logging
 import uuid
 from datetime import UTC, datetime
+from typing import Any
 
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -60,6 +61,29 @@ def set_executor_registry(registry: object) -> None:
     _executor_registry = registry
 
 
+# Process's single scheduler owner. The APScheduler persistent job store
+# must be owned by exactly ONE scheduler instance: API registration,
+# persisted-job recovery and the running scheduler share this instance
+# and its configuration (APScheduler 3 user guide, job stores).
+_shared_manager: ScheduleManager | None = None
+
+
+def get_shared_schedule_manager() -> ScheduleManager:
+    """The process's single scheduler owner (explicit single-instance)."""
+
+    global _shared_manager  # noqa: PLW0603
+    if _shared_manager is None:
+        _shared_manager = ScheduleManager()
+    return _shared_manager
+
+
+def set_shared_schedule_manager(manager: ScheduleManager | None) -> None:
+    """Replace the process's scheduler owner (host/test configuration seam)."""
+
+    global _shared_manager  # noqa: PLW0603
+    _shared_manager = manager
+
+
 def _get_croniter() -> object:
     """Lazy import of croniter."""
     global _croniter  # noqa: PLW0603
@@ -75,6 +99,11 @@ def _get_croniter() -> object:
     return _croniter
 
 
+async def _cron_job(task_id: uuid.UUID) -> uuid.UUID:
+    """Identify the persisted cron job to the scheduler's event listener."""
+    return task_id
+
+
 class ScheduleManager:
     """Manage cron-based task scheduling with APScheduler.
 
@@ -88,6 +117,8 @@ class ScheduleManager:
     def __init__(self, database_url: str | None = None) -> None:
         self._database_url = database_url
         self._scheduler: object | None = None
+        self._cron_dispatches: set[asyncio.Task[None]] = set()
+        self._loop: asyncio.AbstractEventLoop | None = None
 
     def _get_scheduler(self) -> object:
         """Lazily create and return the APScheduler instance."""
@@ -95,6 +126,7 @@ class ScheduleManager:
             return self._scheduler
 
         try:
+            from apscheduler.events import EVENT_JOB_EXECUTED
             from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
             from apscheduler.schedulers.asyncio import AsyncIOScheduler
         except ImportError as err:
@@ -105,13 +137,44 @@ class ScheduleManager:
         jobstores: dict[str, object] = {
             "default": SQLAlchemyJobStore(url=self._database_url or "sqlite:///jobs.sqlite")
         }
-        self._scheduler = AsyncIOScheduler(jobstores=jobstores)
+        scheduler = AsyncIOScheduler(jobstores=jobstores)
+        scheduler.add_listener(self._on_cron_executed, EVENT_JOB_EXECUTED)
+        self._scheduler = scheduler
         return self._scheduler
+
+    def _on_cron_executed(self, event) -> None:
+        # APScheduler 3 exposes the fire time on the execution event, but
+        # notifies listeners off the event loop: marshal the dispatch back
+        # to the loop captured at start() before touching asyncio.
+        task_id = event.retval
+        logger.info("Cron fire observed for job %s (retval %r)", event.job_id, task_id)
+        if not (isinstance(task_id, uuid.UUID) and str(task_id) == event.job_id):
+            return
+        loop = self._loop
+        if loop is None:
+            logger.warning(
+                "Schedule %s fired with no running scheduler loop; fire %s dropped", task_id, event.scheduled_run_time
+            )
+            return
+
+        def _schedule() -> None:
+            dispatch = asyncio.ensure_future(self._dispatch_cron_fire(task_id, event.scheduled_run_time))
+            self._cron_dispatches.add(dispatch)
+            dispatch.add_done_callback(self._cron_dispatches.discard)
+
+        loop.call_soon_threadsafe(_schedule)
+
+    async def _dispatch_cron_fire(self, task_id: uuid.UUID, fire_at: datetime) -> None:
+        try:
+            await self._execute_task(task_id, scheduled_run_time=fire_at)
+        except Exception:
+            logger.exception("Schedule %s failed to record cron fire %s", task_id, fire_at)
 
     async def start(self) -> None:
         """Start the scheduler."""
         try:
             scheduler = self._get_scheduler()
+            self._loop = asyncio.get_running_loop()
             scheduler.start()
             logger.info("ScheduleManager started")
         except ImportError:
@@ -120,8 +183,11 @@ class ScheduleManager:
     async def stop(self) -> None:
         """Shutdown the scheduler gracefully."""
         if self._scheduler is not None:
+            self._scheduler.remove_listener(self._on_cron_executed)
             self._scheduler.shutdown(wait=True)
             self._scheduler = None
+            await asyncio.gather(*self._cron_dispatches)
+            self._loop = None
             logger.info("ScheduleManager stopped")
 
     def validate_cron(self, expression: str) -> bool:
@@ -190,7 +256,7 @@ class ScheduleManager:
             )
 
             scheduler.add_job(
-                self._execute_task,
+                _cron_job,
                 trigger=trigger,
                 id=str(task.id),
                 name=task.name,
@@ -234,7 +300,7 @@ class ScheduleManager:
         record-success-without-executing path.
 
         ``scheduled_run_time`` is the cron's ACTUAL due time for this
-        callback (APScheduler supplies it): it is the trigger's durable
+        callback (forwarded from the APScheduler event): it is the trigger's durable
         identity, so repeated or delayed callbacks for one fire share one
         execution identity and a not-yet-due callback never mints one.
 
@@ -244,6 +310,12 @@ class ScheduleManager:
                 is the scheduler (or a probe replaying one fire).
         """
         async with async_session_factory() as session:
+            # Quota and deduplication must see the rows committed by the
+            # previous callback. The transaction owns the lock until commit
+            # or rollback, including cancellation and database errors.
+            if session.bind is not None and session.bind.dialect.name == "postgresql":
+                lock_id = int.from_bytes(hashlib.sha256(task_id.bytes).digest()[:8], "big", signed=True)
+                await session.execute(text("SELECT pg_advisory_xact_lock(:lock_id)"), {"lock_id": lock_id})
             # Load task
             result = await session.execute(select(ScheduledTaskModel).where(ScheduledTaskModel.id == task_id))
             task = result.scalar_one_or_none()
@@ -266,18 +338,20 @@ class ScheduleManager:
                 return
 
             # Repeated or delayed callbacks for a fire whose durable Task is
-            # already enqueued mint nothing new — and after a crash between
-            # enqueue and bookkeeping, the submission registry is exactly
-            # the anchor that remembers the fire. The durable fleet owns
-            # that trigger now.
-            if await self._fire_already_enqueued(task_id, fire_at):
+            # already enqueued mint nothing new — and the submission
+            # registry is exactly the anchor that remembers a fire whose
+            # history row never committed (crash between enqueue and the
+            # history write): the trigger ledger recovers to the SAME
+            # durable Task/Run before the quota counts.
+            if await self._recover_trigger_ledger(session, task_id, fire_at):
                 logger.info("Task %s fire %s already has its durable Task/Run; not re-dispatching", task_id, fire_at)
+                await session.commit()
                 return
 
             # Project open executions BEFORE the concurrency count: a
             # completed durable trigger frees its slot, an unfinished one
             # keeps occupying it.
-            await self._project_open_executions(session, task_id)
+            await self.project_open_executions(session, task_id)
 
             # Check max_concurrent_runs
             active_count = await session.execute(
@@ -298,18 +372,6 @@ class ScheduleManager:
                 )
                 session.add(execution)
                 await session.commit()
-                return
-
-            # Advisory lock for multi-node safety (PostgreSQL only; a
-            # single-process sqlite profile has no competing node)
-            acquired = True
-            lock_id = 0
-            if session.bind is not None and session.bind.dialect.name == "postgresql":
-                lock_id = int(hashlib.sha256(f"{task_id}:{datetime.now(UTC).date()}".encode()).hexdigest()[:15], 16)
-                lock_result = await session.execute(text("SELECT pg_try_advisory_lock(:lock_id)"), {"lock_id": lock_id})
-                acquired = bool(lock_result.scalar_one())
-            if not acquired:
-                logger.debug("Skipping task %s — another node is executing", task_id)
                 return
 
             try:
@@ -408,14 +470,7 @@ class ScheduleManager:
                 execution.status = ExecutionStatus.FAILED.value
                 execution.completed_at = datetime.now(UTC)
                 execution.error_message = str(e)
-            finally:
-                # Unlock on the SAME transaction/connection as the lock:
-                # PostgreSQL session advisory locks live on the connection,
-                # so a mid-flow commit would strand the lock on a pooled
-                # connection and block every later fire of the schedule.
-                if lock_id:
-                    await session.execute(text("SELECT pg_advisory_unlock(:lock_id)"), {"lock_id": lock_id})
-                await session.commit()
+            await session.commit()
 
     @staticmethod
     def _fire_identity(task: ScheduledTaskModel, scheduled_run_time: datetime | None) -> datetime | None:
@@ -444,23 +499,94 @@ class ScheduleManager:
         return due if due <= datetime.now(UTC) else None
 
     @staticmethod
-    async def _fire_already_enqueued(task_id: uuid.UUID, fire_at: datetime) -> bool:
-        """Whether this fire already has its durable Task/Run (a replay)."""
+    async def _recover_trigger_ledger(session: AsyncSession, task_id: uuid.UUID, fire_at: datetime) -> bool:
+        """Restore history rows lost between enqueue and the history write.
+
+        The submission registry is the durable anchor for every fire: a
+        crash after the durable Task/Run committed but before the history
+        transaction leaves no row — no quota occupation and no projection
+        target. Every enqueued fire of this schedule without a history row
+        is restored to the SAME durable Task/Run (open, holding its
+        concurrency slot) before the quota counts. Returns ``True`` when
+        THIS fire is already enqueued (a replay: nothing new may mint).
+        """
 
         # Lazy sibling-domain import: ops must not import the composition
         # domain at module level (tests/test_layering_domain.py).
         from hecate.core.composition.durable_platform import get_durable_suite
 
+        current_key = f"schedule:{task_id}:{fire_at.isoformat()}"
         try:
-            lookup = getattr(get_durable_suite().store, "submission_for_key", None)
+            store = get_durable_suite().store
+            lookup = getattr(store, "submission_for_key", None)
             if lookup is None:
                 return False
-            key = f"schedule:{task_id}:{fire_at.isoformat()}"
-            return await asyncio.to_thread(lookup, key) is not None
-        except Exception:  # noqa: BLE001 — no durable suite: nothing to dedupe against
+            already = await asyncio.to_thread(lookup, current_key) is not None
+            if getattr(store, "session_factory", None) is None:
+                return already
+            rows = await asyncio.to_thread(ScheduleManager._submission_rows, store, task_id)
+        except Exception:  # noqa: BLE001 — no durable suite: nothing to recover
             return False
+        if not rows:
+            return already
+        known: set[str] = set()
+        for record in (
+            await session.execute(
+                select(ScheduledTaskExecutionModel).where(ScheduledTaskExecutionModel.task_id == task_id)
+            )
+        ).scalars():
+            ref = ((record.result_summary or {}).get("durable") or {}).get("task_ref")
+            if ref:
+                known.add(str(ref))
+        prefix = f"schedule:{task_id}:"
+        for key, task_ref, run_ref in rows:
+            if key == current_key:
+                already = True
+            if task_ref in known:
+                continue
+            fired_at = key[len(prefix) :]
+            try:
+                started = datetime.fromisoformat(fired_at)
+            except ValueError:
+                started = datetime.now(UTC)
+            session.add(
+                ScheduledTaskExecutionModel(
+                    task_id=task_id,
+                    started_at=started,
+                    status=ExecutionStatus.RUNNING.value,
+                    triggered_by=TriggerType.CRON.value,
+                    result_summary={
+                        "restored": True,
+                        "fired_at": fired_at,
+                        "durable": {"task_ref": task_ref, "run_ref": run_ref},
+                    },
+                )
+            )
+            known.add(task_ref)
+            logger.info("Task %s fire %s: restored history row for durable Task %s", task_id, fired_at, task_ref)
+        return already
 
-    async def _project_open_executions(self, session: AsyncSession, task_id: uuid.UUID) -> None:
+    @staticmethod
+    def _submission_rows(store: Any, task_id: uuid.UUID) -> list[tuple[str, str, str]]:
+        """The schedule's enqueued fires from the submission registry."""
+
+        from sqlalchemy import text
+
+        with store.session_factory() as session:
+            result = session.execute(
+                text(
+                    "SELECT key, task_issuer, task_id, run_issuer, run_id "
+                    "FROM durable_submission WHERE key LIKE :prefix ORDER BY key"
+                ),
+                {"prefix": f"schedule:{task_id}:%"},
+            )
+            return [
+                (row.key, f"{row.task_issuer}/{row.task_id}", f"{row.run_issuer}/{row.run_id}")
+                for row in result.fetchall()
+            ]
+
+    @staticmethod
+    async def project_open_executions(session: AsyncSession, task_id: uuid.UUID) -> None:
         """Close execution rows from their durable Task/Run's terminal state.
 
         A submitted trigger stays ``running`` (occupying its concurrency
@@ -506,9 +632,17 @@ class ScheduleManager:
             record = await asyncio.to_thread(store.get_task_state, make_task_ref(issuer, ref_id))
             state = getattr(getattr(record, "lifecycle_state", None), "value", None)
             if state in terminal_status:
-                row.status = terminal_status[state]
+                status = terminal_status[state]
+                result = (record.extra or {}).get("result")
+                row.status = status
                 row.completed_at = datetime.now(UTC)
+                row.result_summary = {
+                    **summary,
+                    "status": status,
+                    "durable": {**durable, "lifecycle_state": state},
+                    "result": result if isinstance(result, dict) else summary.get("result"),
+                }
                 if state != "succeeded":
                     row.error_message = str(
-                        ((record.extra or {}).get("result") or {}).get("error") or f"durable task reached {state}"
+                        (result.get("error") if isinstance(result, dict) else None) or f"durable task reached {state}"
                     )
