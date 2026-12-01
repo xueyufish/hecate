@@ -181,6 +181,7 @@ class _StreamTee(RuntimePort):
         self._inner = inner
         self._queue = stream_queue
         self.last_model_messages: list[dict[str, Any]] | None = None
+        self.turn_messages: list[dict[str, Any]] = []
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
@@ -224,6 +225,19 @@ class _StreamTee(RuntimePort):
 
     async def end_span(self, *args: Any, **kwargs: Any) -> Any:
         return await self._inner.end_span(*args, **kwargs)
+
+
+class _EntryTurnSource(PortTurnResponderSource):
+    """Capture controller output before the harness projects it for the provider."""
+
+    def __init__(self, tee: _StreamTee, input_message_count: int, **kwargs: Any) -> None:
+        super().__init__(tee, **kwargs)
+        self._tee = tee
+        self._input_message_count = input_message_count
+
+    def responder_for(self, messages: list[dict[str, Any]], input_refs: dict[str, Any]) -> Any:
+        self._tee.turn_messages = messages[self._input_message_count :]
+        return super().responder_for(messages, input_refs)
 
 
 class ControllerEntryEngine:
@@ -344,10 +358,6 @@ class ControllerEntryEngine:
                 **({"user_id": str(user_id)} if user_id is not None else {}),
             },
         )
-        # The model view starts with one system message plus the merged
-        # input; declarations harvested beyond that boundary are this run's
-        # tool output, never client-supplied history.
-        input_message_count = 1 + len(messages)
         if stream:
             return self._stream(
                 driver,
@@ -356,7 +366,6 @@ class ControllerEntryEngine:
                 tee=tee,
                 user_id=user_id,
                 agent_id=agent_id,
-                input_message_count=input_message_count,
             )
         return await self._run_to_completion(
             driver,
@@ -366,7 +375,6 @@ class ControllerEntryEngine:
             model=model,
             user_id=user_id,
             agent_id=agent_id,
-            input_message_count=input_message_count,
         )
 
     # -- session history ----------------------------------------------------
@@ -413,7 +421,7 @@ class ControllerEntryEngine:
         return [*previous, *incoming[overlap:]]
 
     async def _persist_chat_state(
-        self, session_uuid: uuid.UUID, conversation: list[dict[str, Any]], *, user_id: Any, agent_id: Any
+        self, session_uuid: uuid.UUID, tee: _StreamTee | None, final_text: str, *, user_id: Any, agent_id: Any
     ) -> None:
         """Merge the run's conversation into the session snapshot (best-effort).
 
@@ -423,15 +431,17 @@ class ControllerEntryEngine:
         conflict propagates (fail fast); any other failure is swallowed —
         persistence must not take chat down.
         """
-        stored = [m for m in conversation if isinstance(m, dict) and m.get("role") != "system"]
+        stored = [
+            m for m in self._conversation_from(tee, final_text) if isinstance(m, dict) and m.get("role") != "system"
+        ]
         if not stored:
             return
         previous: list[dict[str, Any]] = []
         if self._checkpoint_store is not None and user_id and agent_id:
             from hecate_runtime.session_state import SessionState, SessionStateConflictError
 
-            user_uuid = uuid.UUID(str(user_id))
             try:
+                user_uuid = uuid.UUID(str(user_id))
                 async with self._checkpoint_store.acquire_session_lock(user_uuid, user_uuid, session_uuid):
                     existing = await self._checkpoint_store.load(user_uuid, user_uuid, session_uuid)
                     base = existing or SessionState()
@@ -447,16 +457,27 @@ class ControllerEntryEngine:
                 raise
             except Exception:  # noqa: BLE001 - best-effort persistence
                 logger.warning("session_state_persist_failed", exc_info=True)
-                return
         # The session log is the run's receipt log (M1-T2 log-as-truth) and
         # is written for EVERY run — user-less agent children included —
         # while the snapshot above is the optional user-scoped part.
         new_messages = stored[len(previous) :] if stored[: len(previous)] == previous else []
+        # Provider history can include imported tool exchanges and can
+        # omit or rewrite generated exchanges. Only the controller's
+        # governed output is authoritative for session receipts.
+        history = [m for m in new_messages if m.get("role") != "tool" and not m.get("tool_calls")]
+        turn_messages = tee.turn_messages if tee is not None else []
+        end = len(history) - bool(final_text and history)
+        history[end:end] = turn_messages
         with contextlib.suppress(Exception, asyncio.CancelledError):
-            await self._append_chat_events(session_uuid, new_messages, superstep=len(previous))
+            await self._append_chat_events(session_uuid, history, turn_messages, superstep=len(previous))
 
     async def _append_chat_events(
-        self, session_uuid: uuid.UUID, new_messages: list[dict[str, Any]], *, superstep: int
+        self,
+        session_uuid: uuid.UUID,
+        new_messages: list[dict[str, Any]],
+        turn_messages: list[dict[str, Any]],
+        *,
+        superstep: int,
     ) -> None:
         """Append the turn's session-log events (M1-T2 log-as-truth).
 
@@ -473,7 +494,7 @@ class ControllerEntryEngine:
 
         tool_names: dict[str, str] = {}
         tool_digests: dict[str, str] = {}
-        for message in new_messages:
+        for message in turn_messages:
             for call in message.get("tool_calls") or []:
                 if isinstance(call, dict) and call.get("id"):
                     function = call.get("function") or {}
@@ -486,11 +507,13 @@ class ControllerEntryEngine:
                     except Exception:  # noqa: BLE001 — digest is recovery metadata, not a gate
                         tool_digests[call_id] = ""
         events: list[Event] = []
-        for message in new_messages:
-            if not isinstance(message, dict) or message.get("role") != "tool":
+        for message in turn_messages:
+            if message.get("role") != "tool" or message.get("is_error"):
                 continue
             call_id = str(message.get("tool_call_id") or "")
-            content = message.get("content") if isinstance(message.get("content"), str) else ""
+            content = message.get("content")
+            if call_id not in tool_digests or not tool_digests[call_id] or not isinstance(content, str):
+                continue
             execution_id = stable_execution_id(str(session_uuid), call_id)
             events.append(
                 Event(
@@ -675,8 +698,9 @@ class ControllerEntryEngine:
             session_id=str(session_uuid if session_uuid is not None else identity.run_id),
             model=model,
         )
-        source = PortTurnResponderSource(
-            port,
+        source = _EntryTurnSource(
+            tee,
+            len(base_messages),
             config={"model": model},
             tool_definitions=tool_definitions,
             base_refs={"definition": "controller-entry/1", "model": model},
@@ -755,10 +779,9 @@ class ControllerEntryEngine:
         session_uuid: uuid.UUID,
         *,
         model: str,
-        tee: Any = None,
+        tee: _StreamTee | None = None,
         user_id: Any = None,
         agent_id: Any = None,
-        input_message_count: int = 0,
     ) -> dict[str, Any]:
         """Non-streaming run: drain the stream and assemble the contract dict.
 
@@ -806,9 +829,7 @@ class ControllerEntryEngine:
             # result assembly's contract).
             from hecate.core.output_artifacts import declared_output_artifacts
 
-            declared = declared_output_artifacts(
-                {"messages": self._conversation_from(tee, final_text)}, input_message_count=input_message_count
-            )
+            declared = declared_output_artifacts({"messages": tee.turn_messages if tee is not None else []})
             if declared is not None:
                 result["declared_artifacts"] = declared
             result["_engine_events"] = engine_events
@@ -820,9 +841,7 @@ class ControllerEntryEngine:
             # next turn depend on.
             with CancelScope(shield=True):
                 with contextlib.suppress(Exception, asyncio.CancelledError):
-                    await self._persist_chat_state(
-                        session_uuid, self._conversation_from(tee, final_text), user_id=user_id, agent_id=agent_id
-                    )
+                    await self._persist_chat_state(session_uuid, tee, final_text, user_id=user_id, agent_id=agent_id)
 
     async def _stream(
         self,
@@ -830,10 +849,9 @@ class ControllerEntryEngine:
         stream_queue: asyncio.Queue[tuple[str, Any]],
         session_uuid: uuid.UUID,
         *,
-        tee: Any = None,
+        tee: _StreamTee | None = None,
         user_id: Any = None,
         agent_id: Any = None,
-        input_message_count: int = 0,
     ) -> AsyncIterator[dict[str, Any]]:
         """Streaming run: yield message deltas and the terminal values view.
 
@@ -845,8 +863,9 @@ class ControllerEntryEngine:
         stop_detail: Any = None
         stop_action_ref: Any = None
         final_text = ""
+        pump = self._pump(driver, stream_queue, session_uuid)
         try:
-            async for kind, item in self._pump(driver, stream_queue, session_uuid):
+            async for kind, item in pump:
                 if kind == "delta":
                     yield {"type": "message", "content": item}
                     continue
@@ -875,7 +894,7 @@ class ControllerEntryEngine:
             # values view and resolves workspace ownership.
             from hecate.core.output_artifacts import declared_output_artifacts
 
-            declared = declared_output_artifacts({"messages": conversation}, input_message_count=input_message_count)
+            declared = declared_output_artifacts({"messages": tee.turn_messages if tee is not None else []})
             if declared is not None:
                 state["declared_artifacts"] = declared
             yield {
@@ -889,9 +908,9 @@ class ControllerEntryEngine:
             # committed exchange and its session-log receipts.
             with CancelScope(shield=True):
                 with contextlib.suppress(Exception, asyncio.CancelledError):
-                    await self._persist_chat_state(
-                        session_uuid, self._conversation_from(tee, final_text), user_id=user_id, agent_id=agent_id
-                    )
+                    await pump.aclose()
+                with contextlib.suppress(Exception, asyncio.CancelledError):
+                    await self._persist_chat_state(session_uuid, tee, final_text, user_id=user_id, agent_id=agent_id)
 
     @staticmethod
     def _conversation_from(tee: Any, final_text: str) -> list[dict[str, Any]]:

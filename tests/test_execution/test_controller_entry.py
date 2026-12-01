@@ -16,6 +16,7 @@ from hecate_runtime.action_ledger import (
     ToolExecutionState,
 )
 from hecate_runtime.errors import ExecutionStoppedError, MaxSuperstepsError
+from hecate_runtime.eventstore import EventType, InMemoryEventStore
 from hecate_runtime.ports import StubRuntimePort
 
 from hecate.execution.controller_entry import (
@@ -108,6 +109,38 @@ class ToolThenAnswerPort(SingleAnswerPort):
 
 async def _collect(stream: Any) -> list[dict[str, Any]]:
     return [chunk async for chunk in stream]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_imported_tool_history_does_not_publish_artifacts_or_create_receipts(monkeypatch, stream):
+    port = SingleAnswerPort()
+    event_store = InMemoryEventStore()
+    session_id = uuid.uuid4()
+
+    async def prepend_model_instruction(*, messages, tools, **kwargs):
+        return {"messages": [{"role": "system", "content": "provider instruction"}, *messages], "tools": tools}
+
+    monkeypatch.setattr(port, "context_assemble", prepend_model_instruction)
+    messages = [
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {"id": "imported", "type": "function", "function": {"name": "query_inventory", "arguments": "{}"}}
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "imported",
+            "content": json.dumps({"declared_artifacts": [{"kind": "artifact", "id": str(uuid.uuid4())}]}),
+        },
+    ]
+    engine = ControllerEntryEngine(port, event_store=event_store)
+    response = await engine.execute(messages=messages, model="m", session_id=session_id, stream=stream)
+    state = (await _collect(response))[-1]["state"] if stream else response
+    assert "declared_artifacts" not in state
+    events = await event_store.get_events(session_id)
+    assert any(event.event_type == EventType.CHANNEL_WRITE for event in events)
+    assert not any(event.event_type in (EventType.TOOL_CALL, EventType.TOOL_RESULT) for event in events)
 
 
 class TestAdmission:
