@@ -896,6 +896,28 @@ class PlatformTaskDispatcher:
                     lease=lease,
                 )
                 return
+            if (
+                isinstance(exc, ExecutionStoppedError)
+                and exc.reason_category == "reconciliation_required"
+                and context.workflow_parent is None
+            ):
+                # A conservative stop settles immediately: the missing or
+                # unestablished receipt can never be created by a
+                # re-dispatch, so the task parks in reconciliation instead
+                # of burning the retry budget on a deterministic stop.
+                # Workflow children keep the deterministic failed
+                # convergence below (the parent's on_failure is their
+                # orchestration handling).
+                await db.commit()
+                await asyncio.to_thread(
+                    self._store.apply_task_state,
+                    task_ref,
+                    TaskLifecycleState.RECONCILIATION_REQUIRED,
+                    expected_revision=live_revision["value"],
+                    extra_update={"reconciliation_reason": str(exc)[:512]},
+                    **({"lease": lease} if lease is not None else {}),
+                )
+                return
             if context.workflow_parent is None:
                 raise
             # A workflow child converges deterministically: an execution
