@@ -184,7 +184,7 @@ class ScheduledTaskService:
             try:
                 next_run = self._scheduler.calculate_next_run(cron_expression, timezone)
             except Exception:
-                logger.warning("Failed to calculate next run for cron: %s", cron_expression)
+                logger.warning("Failed to calculate next run for cron: %s", cron_expression, exc_info=True)
 
         task = ScheduledTaskModel(
             org_id=org_id,
@@ -207,7 +207,7 @@ class ScheduledTaskService:
             try:
                 await self._scheduler.add_schedule(task)
             except Exception:
-                logger.warning("Failed to register schedule for task %s", task.id)
+                logger.warning("Failed to register schedule for task %s", task.id, exc_info=True)
 
         return task
 

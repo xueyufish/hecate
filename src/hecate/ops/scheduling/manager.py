@@ -40,6 +40,12 @@ logger = logging.getLogger(__name__)
 _apscheduler: object | None = None
 _croniter: object | None = None
 
+# How late a cron fire may be delivered before APScheduler drops it.
+# Delivered-late fires are safe: their identity is the scheduled time and
+# the trigger ledger deduplicates replays, so the grace exists only to keep
+# a loaded host from silently losing a fire.
+_MISFIRE_GRACE_SECONDS = 300
+
 # Process-level executor registry: built once, reused by every cron fire.
 _executor_registry: object | None = None
 
@@ -450,6 +456,12 @@ class ScheduleManager:
             name=task.name,
             kwargs={"task_id": task.id},
             replace_existing=True,
+            # APScheduler's default one-second grace silently drops a fire
+            # whose wakeup lands late (loaded hosts). Delayed callbacks are
+            # safe here: the fire identity is pinned to the scheduled time
+            # and the trigger ledger deduplicates replays, so a late fire
+            # must be DELIVERED, not skipped.
+            misfire_grace_time=_MISFIRE_GRACE_SECONDS,
         )
 
     async def add_schedule(self, task: ScheduledTaskModel) -> None:
