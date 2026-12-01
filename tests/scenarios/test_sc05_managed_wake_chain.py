@@ -26,6 +26,7 @@ file-backed per test (the shared stack binds it in
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -167,49 +168,67 @@ async def _wake_failure_diagnosis(stack, runner, delivery_id: str) -> str:
     """
 
     try:
-        import json
-
         from hecate_durable.contracts.references import BackendRef, RefKind
         from hecate_durable.storage import SqlDurableStore
+        from hecate_runner.durable import action_key_for
         from hecate_runner.local_approvals import DurableLocalApprovalLedger
 
         config = json.loads((runner.profile_dir / "runner.json").read_text(encoding="utf-8"))
         url = (config.get("durable") or {}).get("database_url") or _host_database_url(runner, None)
         store = SqlDurableStore(url)
         try:
-            tasks = []
-            for record in store.list_tasks():
-                wait = (record.extra or {}).get("wait") or {}
-                tasks.append(
-                    {
-                        "task": record.task_ref.id,
-                        "lifecycle": record.lifecycle_state.value,
-                        "wait_token": wait.get("wait_token"),
-                        "wait_consumed": wait.get("consumed"),
-                        "run": (record.run_ref or {}).get("id"),
-                    }
-                )
             task_ref = BackendRef(RefKind.TASK, "managed-host", f"managed-{delivery_id}")
+            record = store.get_task_state(task_ref)
+            if record is None:
+                return "host task missing"
+            wait = (record.extra or {}).get("wait") or {}
+            wait_contract = wait.get("contract_ref") or {}
+            run_ref = store.run_for_task(task_ref)
+            run_id = run_ref.id if run_ref is not None else None
             inputs = store.get_task_input(task_ref) or {}
-            wake_grant = inputs.get("_wake_grant")
-            origins = inputs.get("_action_origins")
+            wake_grant = inputs.get("_wake_grant") or {}
+            origins = inputs.get("_action_origins") or {}
             approvals = []
             ledger = DurableLocalApprovalLedger(store.session_factory)
-            for ref in (stack.get("local_approval_refs") or {}).values():
+            for token, ref in (stack.get("local_approval_refs") or {}).items():
                 binding = await ledger.get(ref)
+                bound_origin = (origins.get(binding.tool_name) or run_id) if binding else None
+                consumed_by = binding.consumed_by_invocation_id if binding else None
                 approvals.append(
                     {
-                        "ref": ref,
-                        "known": binding is not None,
-                        "judgment": getattr(binding, "judgment", None),
-                        "consumed_by": getattr(binding, "consumed_by_invocation_id", None),
+                        "judgment": binding.judgment.value if binding else None,
+                        "matches_current_wait": token == wait.get("wait_token"),
+                        "matches_grant_ref": ref == wake_grant.get("approval_ref"),
+                        "matches_grant_binding": bool(
+                            binding
+                            and binding.tool_name == wake_grant.get("tool")
+                            and binding.arguments_digest == wake_grant.get("arguments_digest")
+                        ),
+                        "consumed": consumed_by is not None,
+                        "consumed_for_parked_invocation": bool(
+                            consumed_by and consumed_by == wait_contract.get("invocation_id")
+                        ),
+                        "consumed_for_run_tool_key": bool(
+                            binding and bound_origin and consumed_by == action_key_for(bound_origin, binding.tool_name)
+                        ),
                     }
                 )
         finally:
             store.dispose()
-        return f"host_tasks={tasks}; wake_grant={wake_grant}; action_origins={origins}; approvals={approvals}"
+        return json.dumps(
+            {
+                "host_lifecycle": record.lifecycle_state.value,
+                "host_run": run_id,
+                "wait_present": bool(wait.get("wait_token")),
+                "wait_consumed": wait.get("consumed"),
+                "grant_present": bool(wake_grant),
+                "grant_has_prior_origin": wake_grant.get("tool") in origins,
+                "approvals": approvals,
+            },
+            sort_keys=True,
+        )
     except Exception as exc:  # noqa: BLE001 — diagnostics only
-        return f"(diagnosis unavailable: {exc!r})"
+        return f"(diagnosis unavailable: {type(exc).__name__})"
 
 
 async def _wait_local_waiting(stack, runner, delivery_id: str, database_url: str | None, timeout: float = 30.0) -> dict:
@@ -383,6 +402,7 @@ async def _wait_projected_succeeded(stack, delivery_id: str, runner, calls) -> d
                 # Successor association rides accepted_refs; the successor's
                 # own events are only accepted for confirmed mappings, so a
                 # projected successor terminal implies the association landed.
+                successors = []
                 for attempt in (delivery.accepted_refs or {}).get("successor_runs") or []:
                     platform_ref = attempt.get("platform_run_ref") or {}
                     if platform_ref.get("issuer_domain") == "hecate":
@@ -390,23 +410,33 @@ async def _wait_projected_succeeded(stack, delivery_id: str, runner, calls) -> d
                         projected = dict(projected_run.projection or {}) if projected_run is not None else {}
                         if projected.get("state") == "succeeded":
                             return projected
+                        successors.append(
+                            {
+                                "platform_run": platform_ref["id"],
+                                "state": projected.get("state"),
+                                "source_cursors": projected.get("source_cursors"),
+                            }
+                        )
                 if projection.get("state") == "succeeded":
                     return projection
                 observed = {
                     "delivery_state": delivery.state,
-                    "accepted_refs": delivery.accepted_refs,
-                    "projection": projection,
+                    "initial_state": projection.get("state"),
+                    "initial_source_cursors": projection.get("source_cursors"),
+                    "successors": successors,
                 }
         await asyncio.sleep(0.1)
-    log_path = runner.workdir / "runner.log"
-    runner_log = log_path.read_text(encoding="utf-8", errors="replace")[-3000:] if log_path else ""
-    local_run_id = f"managed-run-{delivery_id}"
-    runner_status = runner.request("GET", f"/runs/{local_run_id}") if runner is not None else None
+    runner_log = ""
+    if runner is not None:
+        try:
+            runner_log = (runner.workdir / "runner.log").read_text(encoding="utf-8", errors="replace")[-3000:]
+        except OSError:
+            runner_log = "(unavailable)"
     diagnosis = await _wake_failure_diagnosis(stack, runner, delivery_id)
     raise AssertionError(
         f"delivery {delivery_id} did not project a succeeded run; observed={observed}; "
-        f"business_calls={calls}; runner_status={runner_status}; runner_log={runner_log}; "
-        f"wake_chain={diagnosis}"
+        f"business_writes={len(_write_calls(calls))}; business_reads={len(_read_calls(calls))}; "
+        f"runner_log={runner_log}; wake_chain={diagnosis}"
     )
 
 
@@ -607,6 +637,15 @@ async def test_sc05_wake_effect_upload_loss_retries_without_double_apply(
         token = waiting["wait_token"]
 
         task_id = await _platform_task_id(wake_stack["session_factory"], delivery_id)
+        # Exercise the failure-only probe while the known approval is parked.
+        diagnosis = await _wake_failure_diagnosis(wake_stack, env.runner, delivery_id)
+        assert token not in diagnosis
+        assert wake_stack["local_approval_refs"][token] not in diagnosis
+        snapshot = json.loads(diagnosis)
+        assert snapshot["host_lifecycle"] == "waiting_approval"
+        assert snapshot["approvals"][0]["matches_current_wait"]
+        assert snapshot["approvals"][0]["judgment"] == "approved"
+        assert not snapshot["approvals"][0]["consumed"]
         await _issue_wake(wake_stack, task_id, command_id="wake-loss-1", wait_token=token)
 
         projected = await _wait_projected_succeeded(wake_stack, delivery_id, env.runner, env.calls)
