@@ -198,6 +198,7 @@ def project_turn_feedback(
     derived_ids: list[str] = []
     visible_ids: list[str] = []
     projected_contents: list[str] = []
+    projected_errors: list[bool] = []
     for position, (action, action_outcome) in enumerate(zip(actions, report.outcomes, strict=True)):
         if not isinstance(action_outcome, AcceptedActionOutcome):
             raise DecisionValidationError(f"action {position} outcome must be an AcceptedActionOutcome")
@@ -231,6 +232,7 @@ def project_turn_feedback(
                 f"action {position} ({action.action_key}) succeeded result must be the governed tool message"
             )
         projected_contents.append(result["content"])
+        projected_errors.append(bool(result.get("is_error")))
         # Model-facing identity: the conversation echoes the model's own
         # call id when the decision carries one, else the decision's action
         # key — never the internal ledger derivation. Receipt validation
@@ -251,8 +253,13 @@ def project_turn_feedback(
         ],
     }
     tool_messages = [
-        {"role": "tool", "tool_call_id": call_id, "content": content}
-        for call_id, content in zip(visible_ids, projected_contents, strict=True)
+        {
+            "role": "tool",
+            "tool_call_id": call_id,
+            "content": content,
+            **({"is_error": True} if is_error else {}),
+        }
+        for call_id, content, is_error in zip(visible_ids, projected_contents, projected_errors, strict=True)
     ]
     base = copy.deepcopy(base_messages) if base_messages is not None else []
     return base + [assistant_message, *tool_messages]

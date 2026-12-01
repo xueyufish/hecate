@@ -33,6 +33,7 @@ import uuid
 from collections.abc import AsyncIterator
 from typing import Any
 
+from anyio import CancelScope
 from hecate_runtime.accepted_decision import DecisionValidationError, RunRef
 from hecate_runtime.action_ledger import (
     ActionClaimVerdict,
@@ -343,10 +344,29 @@ class ControllerEntryEngine:
                 **({"user_id": str(user_id)} if user_id is not None else {}),
             },
         )
+        # The model view starts with one system message plus the merged
+        # input; declarations harvested beyond that boundary are this run's
+        # tool output, never client-supplied history.
+        input_message_count = 1 + len(messages)
         if stream:
-            return self._stream(driver, stream_queue, session_uuid, tee=tee, user_id=user_id, agent_id=agent_id)
+            return self._stream(
+                driver,
+                stream_queue,
+                session_uuid,
+                tee=tee,
+                user_id=user_id,
+                agent_id=agent_id,
+                input_message_count=input_message_count,
+            )
         return await self._run_to_completion(
-            driver, stream_queue, session_uuid, tee=tee, model=model, user_id=user_id, agent_id=agent_id
+            driver,
+            stream_queue,
+            session_uuid,
+            tee=tee,
+            model=model,
+            user_id=user_id,
+            agent_id=agent_id,
+            input_message_count=input_message_count,
         )
 
     # -- session history ----------------------------------------------------
@@ -403,31 +423,34 @@ class ControllerEntryEngine:
         conflict propagates (fail fast); any other failure is swallowed —
         persistence must not take chat down.
         """
-        if self._checkpoint_store is None or not (user_id and agent_id):
-            return
         stored = [m for m in conversation if isinstance(m, dict) and m.get("role") != "system"]
         if not stored:
             return
-        from hecate_runtime.session_state import SessionState, SessionStateConflictError
+        previous: list[dict[str, Any]] = []
+        if self._checkpoint_store is not None and user_id and agent_id:
+            from hecate_runtime.session_state import SessionState, SessionStateConflictError
 
-        user_uuid = uuid.UUID(str(user_id))
-        try:
-            async with self._checkpoint_store.acquire_session_lock(user_uuid, user_uuid, session_uuid):
-                existing = await self._checkpoint_store.load(user_uuid, user_uuid, session_uuid)
-                base = existing or SessionState()
-                previous = (base.channel_state or {}).get("messages") or []
-                snapshot = base.model_copy(
-                    update={
-                        "channel_state": {**(base.channel_state or {}), "messages": stored},
-                        "metadata": {**(base.metadata or {}), "chat_agent_id": str(agent_id)},
-                    }
-                )
-                await self._checkpoint_store.save(user_uuid, user_uuid, session_uuid, snapshot)
-        except SessionStateConflictError:
-            raise
-        except Exception:  # noqa: BLE001 — best-effort persistence
-            logger.warning("session_state_persist_failed", exc_info=True)
-            return
+            user_uuid = uuid.UUID(str(user_id))
+            try:
+                async with self._checkpoint_store.acquire_session_lock(user_uuid, user_uuid, session_uuid):
+                    existing = await self._checkpoint_store.load(user_uuid, user_uuid, session_uuid)
+                    base = existing or SessionState()
+                    previous = (base.channel_state or {}).get("messages") or []
+                    snapshot = base.model_copy(
+                        update={
+                            "channel_state": {**(base.channel_state or {}), "messages": stored},
+                            "metadata": {**(base.metadata or {}), "chat_agent_id": str(agent_id)},
+                        }
+                    )
+                    await self._checkpoint_store.save(user_uuid, user_uuid, session_uuid, snapshot)
+            except SessionStateConflictError:
+                raise
+            except Exception:  # noqa: BLE001 - best-effort persistence
+                logger.warning("session_state_persist_failed", exc_info=True)
+                return
+        # The session log is the run's receipt log (M1-T2 log-as-truth) and
+        # is written for EVERY run — user-less agent children included —
+        # while the snapshot above is the optional user-scoped part.
         new_messages = stored[len(previous) :] if stored[: len(previous)] == previous else []
         with contextlib.suppress(Exception, asyncio.CancelledError):
             await self._append_chat_events(session_uuid, new_messages, superstep=len(previous))
@@ -718,7 +741,11 @@ class ControllerEntryEngine:
                     raise item
                 yield (kind, item)
         finally:
-            with contextlib.suppress(Exception):
+            # A cancelled consumer must not strand the producer: it may be
+            # parked on a model call that never resumes, and awaiting it
+            # un-cancelled would hang the cancelled dispatch forever.
+            task.cancel()
+            with contextlib.suppress(Exception, asyncio.CancelledError):
                 await task
 
     async def _run_to_completion(
@@ -731,6 +758,7 @@ class ControllerEntryEngine:
         tee: Any = None,
         user_id: Any = None,
         agent_id: Any = None,
+        input_message_count: int = 0,
     ) -> dict[str, Any]:
         """Non-streaming run: drain the stream and assemble the contract dict.
 
@@ -772,13 +800,29 @@ class ControllerEntryEngine:
                 "usage": {},
                 "finish_reason": "stop",
             }
+            # Explicit output declarations in this run's new tool results
+            # travel as candidates to the entry service, which resolves
+            # workspace ownership before publishing them (the graph-era
+            # result assembly's contract).
+            from hecate.core.output_artifacts import declared_output_artifacts
+
+            declared = declared_output_artifacts(
+                {"messages": self._conversation_from(tee, final_text)}, input_message_count=input_message_count
+            )
+            if declared is not None:
+                result["declared_artifacts"] = declared
             result["_engine_events"] = engine_events
             return result
         finally:
-            with contextlib.suppress(Exception, asyncio.CancelledError):
-                await self._persist_chat_state(
-                    session_uuid, self._conversation_from(tee, final_text), user_id=user_id, agent_id=agent_id
-                )
+            # Shielded: an unwinding cancellation must not cancel the
+            # persist at its first await — the turn's committed exchange and
+            # its session-log receipts are history the recovery and the
+            # next turn depend on.
+            with CancelScope(shield=True):
+                with contextlib.suppress(Exception, asyncio.CancelledError):
+                    await self._persist_chat_state(
+                        session_uuid, self._conversation_from(tee, final_text), user_id=user_id, agent_id=agent_id
+                    )
 
     async def _stream(
         self,
@@ -789,6 +833,7 @@ class ControllerEntryEngine:
         tee: Any = None,
         user_id: Any = None,
         agent_id: Any = None,
+        input_message_count: int = 0,
     ) -> AsyncIterator[dict[str, Any]]:
         """Streaming run: yield message deltas and the terminal values view.
 
@@ -823,17 +868,30 @@ class ControllerEntryEngine:
                     action_ref=stop_action_ref or outcome.get("action_ref"),
                 )
             final_text = outcome.get("final_text") if isinstance(outcome.get("final_text"), str) else ""
+            conversation = self._conversation_from(tee, final_text)
+            state: dict[str, Any] = {"messages": conversation}
+            # Same candidate hoisting as the non-streaming path: the entry
+            # service's stream finalizer harvests it from this terminal
+            # values view and resolves workspace ownership.
+            from hecate.core.output_artifacts import declared_output_artifacts
+
+            declared = declared_output_artifacts({"messages": conversation}, input_message_count=input_message_count)
+            if declared is not None:
+                state["declared_artifacts"] = declared
             yield {
                 "type": "values",
-                "state": {"messages": self._conversation_from(tee, final_text)},
+                "state": state,
             }
         finally:
-            # Best-effort even while unwinding: shielded callers (the entry
-            # service's stream finalizer) make this awaitable on disconnect.
-            with contextlib.suppress(Exception, asyncio.CancelledError):
-                await self._persist_chat_state(
-                    session_uuid, self._conversation_from(tee, final_text), user_id=user_id, agent_id=agent_id
-                )
+            # Shielded persist even while unwinding: the entry service's
+            # stream finalizer makes this awaitable on disconnect, and the
+            # shield keeps an in-flight cancellation from losing the turn's
+            # committed exchange and its session-log receipts.
+            with CancelScope(shield=True):
+                with contextlib.suppress(Exception, asyncio.CancelledError):
+                    await self._persist_chat_state(
+                        session_uuid, self._conversation_from(tee, final_text), user_id=user_id, agent_id=agent_id
+                    )
 
     @staticmethod
     def _conversation_from(tee: Any, final_text: str) -> list[dict[str, Any]]:
