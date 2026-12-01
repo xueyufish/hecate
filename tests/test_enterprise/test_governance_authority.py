@@ -112,7 +112,7 @@ class TestSqlApprovalLedger:
 
 class TestProjectionRebuild:
     async def test_rebuild_does_not_resurrect_consumption(self, db_session: AsyncSession) -> None:
-        from hecate.runtime.security.approval import rebuild_approval_projection
+        from hecate_runtime.security.approval import rebuild_approval_projection
 
         ledger = SqlApprovalLedger(db_session)
         await _binding(ledger, "appr-proj")

@@ -57,7 +57,7 @@ async def _create_database(base_url: str, name: str) -> str:
             conn.execute(psycopg.sql.SQL("CREATE DATABASE {}").format(psycopg.sql.Identifier(name)))
 
     await asyncio.to_thread(_create)
-    return base_url.rsplit("/", 1)[0] + "/" + name
+    return make_url(base_url).set(database=name).render_as_string(hide_password=False)
 
 
 @pytest.fixture

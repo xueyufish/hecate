@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 from hecate_runtime.errors import ApprovalWaitSignal
-from hecate_runtime.execution_assembly import system_execution_tenant
+from hecate_runtime.execution_service import system_execution_tenant
 from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
@@ -618,62 +618,6 @@ async def test_rejected_child_callback_retries_after_projection(harness, monkeyp
     assert (await asyncio.to_thread(harness["store"].get_task_state, parent_ref)).extra["_workflow_callbacks"] == {
         "0": applied
     }
-
-
-@pytest.mark.parametrize("owner", ["system", "human", "missing", "partial"])
-async def test_production_snapshot_save_ownership(owner):
-    """The production save uses the same key, preserving human ownership."""
-    from hecate_runtime.ports import StubRuntimePort
-    from hecate_runtime.session_state import InMemorySessionStateStore
-
-    from hecate.studio.state.state import AgentState
-    from hecate.studio.workflows.execution_service import WorkflowExecutionService
-
-    store = InMemorySessionStateStore()
-    service = WorkflowExecutionService(port=StubRuntimePort(), db=None, checkpoint_store=store)
-    agent = uuid.uuid4() if owner != "missing" else None
-    human = uuid.uuid4() if owner in ("human", "partial") else None
-    session = uuid.uuid4()
-    await service._persist_session_state(
-        agent_state=AgentState(summary="saved"),
-        session_id=session,
-        agent_id=agent,
-        org_id=human if owner == "human" else None,
-        user_id=human,
-    )
-    tenant = human if owner in ("human", "partial") else system_execution_tenant(agent)
-    if tenant is not None:
-        saved = await store.load(tenant, tenant, session)
-        assert (saved is not None) is (owner in ("system", "human"))
-    if owner == "partial":
-        derived = system_execution_tenant(agent)
-        assert await store.load(derived, derived, session) is None
-
-
-@pytest.mark.parametrize("ownership", ["different_agent", "missing_agent", "human"])
-async def test_resume_refuses_mismatched_snapshot_ownership(harness, ownership):
-    """An existing snapshot is never loaded through a different owner key."""
-    from dataclasses import replace
-
-    from hecate.execution.task_run_registry import TaskRunRegistry
-
-    parent_id, _, _, worker, _ = await _submit_workflow(harness)
-    child_id, child_ref = await _find_child(harness, parent_id, 0, worker=worker)
-    dispatcher = _dispatcher(harness)
-    payload = await asyncio.to_thread(harness["store"].get_task_input, child_ref)
-    context = dispatcher._context_of(child_ref, payload)
-    context = (
-        replace(context, agent_id=uuid.uuid4())
-        if ownership == "different_agent"
-        else (
-            replace(context, agent_id=None) if ownership == "missing_agent" else replace(context, user_id=uuid.uuid4())
-        )
-    )
-    detail = await _task_detail(harness, child_id)
-    async with harness["session_factory"]() as db:
-        run = await TaskRunRegistry(db).get_run(uuid.UUID(detail["runs"][-1]["run_id"]), WS)
-        assert await dispatcher._resume_engine_session(db, run, context, approval_wake=True) is None
-        assert dispatcher._last_resume_refusal
 
 
 @pytest.mark.parametrize("policy,expected", [("fail", "failed"), ("await", "reconciliation_required")])

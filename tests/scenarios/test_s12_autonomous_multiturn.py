@@ -422,7 +422,8 @@ async def test_s12_followup_write_uses_real_approval_chain(
     path,
     stream,
 ):
-    from hecate.runtime.eventstore import EventType
+    from hecate_runtime.eventstore import EventType
+
     from hecate.tools.tool.registry import ToolRegistry
 
     responder, counters = _feedback_responder()

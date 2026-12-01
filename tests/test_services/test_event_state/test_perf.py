@@ -19,8 +19,8 @@ import uuid
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from hecate_runtime.eventstore import Event, EventType, InMemoryEventStore
 
-from hecate.runtime.eventstore import Event, EventType, InMemoryEventStore
 from hecate.studio.event_state.postgres_store import PostgresEventStore
 
 

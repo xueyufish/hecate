@@ -11,9 +11,8 @@ from __future__ import annotations
 import uuid
 
 import pytest
-
-from hecate.runtime.ports import RuntimePort
-from hecate.runtime.tool_access import (
+from hecate_runtime.ports import RuntimePort
+from hecate_runtime.tool_access import (
     AccessDecision,
     ApprovalDecision,
     ApprovalScope,
@@ -21,8 +20,8 @@ from hecate.runtime.tool_access import (
     ToolAccessPolicy,
     ToolRule,
 )
-from hecate.runtime.worker import WorkerResult
-from hecate.runtime.workers.tool_worker import ToolWorker
+from hecate_runtime.tool_worker import ToolWorker
+from hecate_runtime.types import WorkerResult
 
 
 class _AllowPort(RuntimePort):

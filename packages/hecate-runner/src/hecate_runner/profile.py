@@ -34,9 +34,11 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 
 from .artifact_signing import (
+    CONTROLLER_BACKEND_TYPE,
     ArtifactAdmissionError,
     ArtifactTrustPolicy,
     VerifiedArtifact,
+    manifest_backend_compat_error,
     read_artifact_json,
     verify_artifact_admission,
 )
@@ -818,8 +820,9 @@ def load_profile(
 
     loaded = _load_manifest(profile_dir, artifact)
     manifest = loaded.manifest
-    if manifest.backend_type != "pregel" or manifest.backend_compat_version != "0.1":
-        raise ProfileError("preview supports only backend_type='pregel' with backend_compat_version='0.1'")
+    compat_error = manifest_backend_compat_error(manifest)
+    if compat_error is not None:
+        raise ProfileError(compat_error)
     if manifest.contract_version != "0.1":
         raise ProfileError("preview supports only contract_version='0.1'")
     supported = {"submit", "read_events_cursor", "cancel", "local_evidence"}
@@ -836,6 +839,15 @@ def load_profile(
             raise ProfileError(f"artifact admission refused: {exc}") from exc
 
     config = _load_config(profile_dir)
+    if manifest.backend_type == CONTROLLER_BACKEND_TYPE and (config.durable is None or not config.controller_loop):
+        # The controller identity promises decision-chain execution; refuse
+        # to serve it on a binding that would fall back to the legacy
+        # preview entry. Round the graph-free preview entry lands, this
+        # requirement narrows to the entry selection itself.
+        raise ProfileError(
+            "the controller entry requires the durable profile with the controller loop "
+            "binding (config.durable + config.controller_loop)"
+        )
     identities = _load_identities(profile_dir)
 
     allowed_permissions = _DURABLE_ALLOWED_PERMISSIONS if config.durable is not None else {"read"}

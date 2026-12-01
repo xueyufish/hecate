@@ -57,7 +57,7 @@ from hecate_runtime.delivery_acceptance import (
 )
 from hecate_runtime.execution_driver import ExecutionDriver
 from hecate_runtime.harness_turn import HarnessTurnPipeline, ModelCallRejectedError
-from hecate_runtime.turn_projection import project_turn_messages
+from hecate_runtime.turn_projection import project_turn_feedback, project_turn_messages
 
 __all__ = [
     "CONTROLLER_LOOP_MARKER",
@@ -960,11 +960,26 @@ class AgentController:
             # loop's own classification for action turns.
             stop = should_stop() or self._turn_stop_reason(outcome)
             if stop is not None:
-                yield self._terminal(_STOPPED, committed, turn_index, reason=stop)
+                stop_detail = next(
+                    (item.stop_detail for item in reversed(outcome.report.outcomes) if item.stop_detail),
+                    None,
+                )
+                stop_action_ref = next(
+                    (item.stop_action_ref for item in reversed(outcome.report.outcomes) if item.stop_action_ref),
+                    None,
+                )
+                yield self._terminal(
+                    _STOPPED, committed, turn_index, reason=stop, detail=stop_detail, action_ref=stop_action_ref
+                )
                 return
             # Validate the complete, identity-bound report before any
             # observation can classify the turn as a no-progress stop.
-            messages = project_turn_messages(outcome, messages)
+            if any(item.status == "withheld" for item in outcome.report.outcomes):
+                # A withheld action carries its refusal tool message —
+                # feedback the loop continues on (M1-T2 chat contract).
+                messages = project_turn_feedback(outcome, messages)
+            else:
+                messages = project_turn_messages(outcome, messages)
             if spec.no_progress is not None:
                 # Consecutive identical observation turns stop the loop
                 # before the next model call. A succeeded action outside the
@@ -1026,16 +1041,26 @@ class AgentController:
 
     @staticmethod
     def _turn_stop_reason(outcome: AgentTurnOutcome) -> str | None:
-        """Classify a halted action turn; ``None`` means it fully succeeded."""
+        """Classify a halted action turn; ``None`` means it can continue.
+
+        A failed or stopped action is a reconciliation fact and stops the
+        loop (``action_failed`` and friends). A withheld action — policy
+        denial, approval rejection, invalid input — is model-facing
+        feedback: the turn projects its refusal tool message and the loop
+        continues. Explicit review stops (``needs_review``) raise as
+        exceptions and never reach this classification.
+        """
         report = outcome.report
         if not report.outcomes:
             # An action decision with zero dispatched outcomes cannot project.
             return "no_dispatchable_actions"
         last = report.outcomes[-1]
-        if report.unprocessed_action_keys or last.status != "succeeded":
-            if last.stop_reason is not None:
-                return last.stop_reason
-            return f"action_{last.status}"
+        halted = [item for item in report.outcomes if item.status not in ("succeeded", "withheld")]
+        if report.unprocessed_action_keys or halted:
+            item = halted[-1] if halted else last
+            if item.stop_reason is not None:
+                return item.stop_reason
+            return f"action_{item.status}"
         return None
 
     @staticmethod
@@ -1090,6 +1115,7 @@ class AgentController:
         *,
         reason: str,
         detail: str | None = None,
+        action_ref: str | None = None,
         no_progress: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         outcome = AgentControllerOutcome(
@@ -1103,6 +1129,8 @@ class AgentController:
         event: dict[str, Any] = {"type": event_type, "reason": reason, "outcome": outcome.to_dict()}
         if detail is not None:
             event["detail"] = detail
+        if action_ref is not None:
+            event["action_ref"] = action_ref
         return event
 
 

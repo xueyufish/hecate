@@ -44,6 +44,8 @@ class AcceptedActionOutcome:
     execution_id: str
     result: dict[str, Any] | None = None
     stop_reason: str | None = None
+    stop_detail: str | None = None
+    stop_action_ref: str | None = None
     result_digest: str | None = None
     is_input_request: bool = False
 
@@ -130,13 +132,26 @@ class AcceptedActionStep:
         session_id = session_key_for_run(run_ref)
         call_id = tool_call_id_for_action(run_ref, decision_step_id, action_key)
         execution_id = execution_id_for_action(run_ref, decision_step_id, action_key)
+        log_session = (execution_context or {}).get("session_id")
         call_context = {**(execution_context or {}), "session_id": session_id}
+        if log_session is not None and str(log_session) != str(session_id):
+            # Provenance for cross-run receipt recovery (M1-T2 log-as-truth):
+            # the caller's own session is the log namespace whose receipts a
+            # later run resolves; the run namespace above stays the ledger
+            # identity.
+            call_context["log_session_id"] = str(log_session)
+        if getattr(action, "origin_call_id", ""):
+            call_context["origin_call_id"] = action.origin_call_id
         tool_context = {
             **(context or {}),
             "session_id": session_id,
             "tool_call_id": call_id,
             "invocation_id": execution_id,
         }
+        if "log_session_id" in call_context:
+            # Governance scope anchors (approval bindings) follow the
+            # caller's stable session, never the per-attempt run namespace.
+            tool_context["log_session_id"] = call_context["log_session_id"]
         try:
             outcome = await self._executor.execute_accepted_call(
                 {"id": call_id, "function": {"name": action.tool, "arguments": action.arguments}},
@@ -147,7 +162,13 @@ class AcceptedActionStep:
                 node_id="accepted-action",
             )
         except ExecutionStoppedError as exc:
-            return AcceptedActionOutcome("stopped", execution_id, stop_reason=exc.reason_category)
+            return AcceptedActionOutcome(
+                "stopped",
+                execution_id,
+                stop_reason=exc.reason_category,
+                stop_detail=exc.detail,
+                stop_action_ref=getattr(exc, "action_ref", None),
+            )
         return AcceptedActionOutcome(
             outcome.status,
             execution_id,

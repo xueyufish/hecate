@@ -10,11 +10,11 @@ from __future__ import annotations
 
 import uuid
 
+from hecate_runtime.eventstore import EventStore
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from hecate.models.session import SessionModel
-from hecate.runtime.eventstore import EventStore
 
 
 async def project_conversation_messages(
@@ -57,7 +57,7 @@ async def project_conversation_messages(
 
     # Lazy: studio is a sibling domain — cross-domain access is
     # function-level only (no module-level structural coupling).
-    from hecate.studio.replay.assembler import derive_session_messages
+    from hecate.studio.session_history import derive_session_messages
 
     messages: list[dict] = []
     for session in session_rows:

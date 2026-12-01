@@ -17,6 +17,19 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 from uuid import UUID
 
+# Remote A2A execution needs the channel domain's client and message
+# types. They are injected by the application composition root so the
+# runtime wheel never imports the main application (a standalone runtime
+# without the app reports the missing wiring instead of an ImportError).
+_A2A_TYPES: tuple[Any, Any] | None = None
+
+
+def register_a2a_types(client_cls: Any, message_cls: Any) -> None:
+    """Register the A2A client/message classes for remote agent calls."""
+    global _A2A_TYPES
+    _A2A_TYPES = (client_cls, message_cls)
+
+
 logger = logging.getLogger(__name__)
 
 
@@ -194,14 +207,18 @@ class AgentTool:
         Returns:
             The remote agent's response, or an error dict.
         """
-        from hecate.channel.a2a.client.client import A2AClient
-        from hecate.channel.a2a.types import Message
+        if _A2A_TYPES is None:
+            return {
+                "error": "remote A2A agent execution is not wired: the application "
+                "composition root has not registered the A2A client"
+            }
+        client_cls, message_cls = _A2A_TYPES
 
         task = args.get("task", args.get("input", ""))
-        message = Message(role="user", parts=[{"text": task}])
+        message = message_cls(role="user", parts=[{"text": task}])
 
         try:
-            client = A2AClient(agent_url=remote_url, api_key=api_key)
+            client = client_cls(agent_url=remote_url, api_key=api_key)
             result_task = await client.send_message(message)
             response_text = ""
             if result_task.status.message and result_task.status.message.parts:
@@ -217,21 +234,11 @@ class AgentTool:
         port: Any,
         workflow_id: Any,
     ) -> dict[str, Any]:
-        """Execute a workflow as a tool.
-
-        Args:
-            args: Tool arguments (workflow input data).
-            port: RuntimePort-like object with workflow_execute().
-            workflow_id: UUID of the workflow to execute.
-
-        Returns:
-            The workflow execution result, or an error dict.
+        """Retired with the graph stack (M1-T2): workflow execution ran on
+        the graph kernel. Re-dispatch is refused with the auditable stable
+        reason; bind a versioned handler for fixed processes instead.
         """
-        from hecate_runtime.workflow_tool import WorkflowTool
-
-        tool = WorkflowTool(
-            workflow_id=workflow_id,
-            name=self._agent_name or f"workflow_{workflow_id}",
-            description=self._definition.description,
-        )
-        return await tool.execute(args, port)
+        return {
+            "error": "workflow execution ran only on the retired graph stack "
+            "(reason: graph_workflow_retired); bind a versioned handler for fixed processes"
+        }

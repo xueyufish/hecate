@@ -12,6 +12,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from hecate_runtime.eventstore import Event, EventType, InMemoryEventStore
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -26,7 +27,6 @@ from hecate.models.trace import TraceModel
 from hecate.ops.evaluation.evaluator import Evaluator
 from hecate.ops.evaluation.tasks.online_worker import OnlineEvaluationWorker
 from hecate.ops.evaluation.types import EvalInput, EvalOutput, Score
-from hecate.runtime.eventstore import Event, EventType, InMemoryEventStore
 
 _AGENT = uuid.UUID("00000000-0000-0000-0000-0000000000aa")
 _OTHER_AGENT = uuid.UUID("00000000-0000-0000-0000-0000000000bb")

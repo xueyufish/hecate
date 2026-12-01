@@ -13,8 +13,7 @@ from __future__ import annotations
 import uuid
 
 import pytest
-
-from hecate.runtime.eventstore import (
+from hecate_runtime.eventstore import (
     Event,
     EventStore,
     EventType,
@@ -354,7 +353,7 @@ def test_event_type_channel_write_rejected_value():
 
 
 def test_current_log_schema_version_is_2():
-    from hecate.runtime.eventstore import CURRENT_LOG_SCHEMA_VERSION
+    from hecate_runtime.eventstore import CURRENT_LOG_SCHEMA_VERSION
 
     assert CURRENT_LOG_SCHEMA_VERSION == 2
 

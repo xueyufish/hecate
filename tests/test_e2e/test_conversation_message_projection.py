@@ -22,10 +22,11 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime, timedelta
 
+from hecate_runtime.eventstore import Event, EventType
+
 from hecate.core.config import settings
 from hecate.models.conversation import ConversationModel
 from hecate.models.session import SessionModel
-from hecate.runtime.eventstore import Event, EventType
 from hecate.studio.event_state import create_event_store
 
 

@@ -34,12 +34,20 @@ class ScheduleState(enum.StrEnum):
 
 
 class ExecutionStatus(enum.StrEnum):
-    """Outcome of a single task execution."""
+    """Outcome of a single task execution.
+
+    ``RUNNING`` marks an open execution (a durable trigger still queued,
+    running or parked): it occupies its concurrency slot and never reads
+    as a terminal success. ``CANCELLED`` is projected from the durable
+    task's cancelled terminal state.
+    """
 
     SUCCESS = "success"
     FAILED = "failed"
     TIMEOUT = "timeout"
     SKIPPED = "skipped"
+    RUNNING = "running"
+    CANCELLED = "cancelled"
 
 
 class TriggerType(enum.StrEnum):

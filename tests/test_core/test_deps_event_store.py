@@ -5,10 +5,10 @@ from __future__ import annotations
 from unittest.mock import patch
 
 from fastapi import FastAPI
+from hecate_runtime.eventstore import InMemoryEventStore
 from starlette.requests import Request
 
 from hecate.core.deps_event_store import get_event_store
-from hecate.runtime.eventstore import InMemoryEventStore
 
 
 def _make_request(app: FastAPI) -> Request:

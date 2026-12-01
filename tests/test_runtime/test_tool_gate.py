@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 
-from hecate.runtime.tool_gate import ToolGateEvaluator
+from hecate_runtime.tool_gate import ToolGateEvaluator
 
 
 class TestToolGateEvaluatorEvaluate:

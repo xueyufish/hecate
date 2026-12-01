@@ -20,9 +20,8 @@ from __future__ import annotations
 from unittest.mock import patch
 
 import pytest
-
-from hecate.runtime.tool_access import AccessDecision
-from hecate.runtime.workers.sandbox_router import SandboxEnforcementRouter
+from hecate_runtime.sandbox_router import SandboxEnforcementRouter
+from hecate_runtime.tool_access import AccessDecision
 
 
 def test_sandbox_router_off_routes_nothing() -> None:
@@ -64,7 +63,7 @@ def test_sandbox_router_detects_abnormal_container_exit() -> None:
     Negative exit codes signal timeout or signal (OOM, segfault); the
     router must surface them as SIEM events rather than silently passing.
     """
-    from hecate.runtime.workers import sandbox_router as router_module
+    from hecate_runtime import sandbox_router as router_module
 
     router = SandboxEnforcementRouter(enabled=True)
     with (

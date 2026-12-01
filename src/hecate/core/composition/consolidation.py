@@ -116,7 +116,7 @@ async def _invoke_llm(system_prompt: str, payload: dict[str, Any]) -> str:
 def _resolve_scanner() -> Any | None:
     """The runtime prompt-injection scanner as a ScanFn, or None."""
     try:
-        from hecate.runtime.security.llm_guard import LLMGuardScanner
+        from hecate_runtime.security.llm_guard import LLMGuardScanner
 
         scanner = LLMGuardScanner(enabled=True)
     except Exception as e:

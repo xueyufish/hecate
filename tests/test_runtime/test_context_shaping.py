@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from hecate.runtime.context_shaping import (
+from hecate_runtime.context_shaping import (
     AnthropicShapingStrategy,
     DefaultShapingStrategy,
     OpenAIShapingStrategy,

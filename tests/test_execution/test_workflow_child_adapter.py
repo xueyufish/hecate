@@ -334,12 +334,12 @@ async def test_child_agent_multi_round_tools_via_real_engine(harness, monkeypatc
     final answer consumes the real tool result, and the parent converges
     over the verified callback."""
     import hecate_llm.service as llm_module
+    from hecate_runtime.eventstore import EventType
 
     from hecate.core.composition import entry_assembly
     from hecate.models.agent_version import AgentVersionModel
     from hecate.models.run import RunModel
     from hecate.models.tool_policy import ToolPolicyRuleModel
-    from hecate.runtime.eventstore import EventType
     from hecate.studio.event_state.postgres_store import PostgresEventStore
     from hecate.studio.session_state.postgres_store import PostgresSessionStateStore
     from hecate.tools.tool.builtin import BUILTIN_TOOL_DEFINITIONS

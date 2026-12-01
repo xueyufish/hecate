@@ -6,11 +6,11 @@ import uuid
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from hecate_runtime.agent_tool import AgentDefinition
+from hecate_runtime.guardrail import GuardrailAction, GuardrailResult
 
 from hecate.models.agent import AgentModel
 from hecate.models.tool import ToolModel
-from hecate.runtime.agent_tool import AgentDefinition
-from hecate.runtime.guardrail import GuardrailAction, GuardrailResult
 
 
 def _make_agent(
@@ -226,140 +226,6 @@ async def test_agent_execute_post_hook_sanitizes(db_session):
         )
 
     assert result["response"] == "Sanitized response"
-
-
-@pytest.mark.asyncio
-async def test_agent_worker_direct_mode_default():
-    """AgentWorker defaults to direct mode when invocation_mode is missing."""
-    from hecate.runtime.workers.agent_worker import AgentWorker
-
-    mock_service = AsyncMock(return_value={"response": "direct result", "usage": {}})
-    worker = AgentWorker(execution_service=mock_service)
-
-    result = await worker.execute(
-        node_id="agent_1",
-        node_config={"agent_id": str(uuid.uuid4())},
-        channel_snapshot={"messages": [{"role": "user", "content": "hi"}]},
-    )
-
-    assert result.error is None
-    assert result.channel_updates["messages"][0]["content"] == "direct result"
-    mock_service.assert_called_once()
-
-
-@pytest.mark.asyncio
-async def test_agent_worker_tool_mode():
-    """AgentWorker with invocation_mode='tool' creates AgentTool schema."""
-    from hecate.runtime.workers.agent_worker import AgentWorker
-
-    worker = AgentWorker()
-    agent_id = uuid.uuid4()
-
-    result = await worker.execute(
-        node_id="agent_1",
-        node_config={
-            "agent_id": str(agent_id),
-            "invocation_mode": "tool",
-            "agent_definition": {
-                "description": "A specialist",
-                "tools": ["web_search"],
-                "context_mode": "isolated",
-            },
-        },
-        channel_snapshot={},
-    )
-
-    assert result.error is None
-    tools = result.channel_updates.get("_agent_tools", [])
-    assert len(tools) == 1
-    assert tools[0]["_invocation_mode"] == "tool"
-    assert tools[0]["_agent_id"] == str(agent_id)
-
-
-@pytest.mark.asyncio
-async def test_agent_worker_tool_mode_no_definition():
-    """AgentWorker tool mode with no agent_definition uses defaults."""
-    from hecate.runtime.workers.agent_worker import AgentWorker
-
-    worker = AgentWorker()
-    agent_id = uuid.uuid4()
-
-    result = await worker.execute(
-        node_id="agent_1",
-        node_config={
-            "agent_id": str(agent_id),
-            "invocation_mode": "tool",
-        },
-        channel_snapshot={},
-    )
-
-    assert result.error is None
-    tools = result.channel_updates.get("_agent_tools", [])
-    assert len(tools) == 1
-
-
-@pytest.mark.asyncio
-async def test_agent_worker_missing_agent_id():
-    """AgentWorker returns error when agent_id is missing."""
-    from hecate.runtime.workers.agent_worker import AgentWorker
-
-    worker = AgentWorker()
-
-    result = await worker.execute(
-        node_id="agent_1",
-        node_config={},
-        channel_snapshot={},
-    )
-
-    assert result.error is not None
-    assert "missing required config field 'agent_id'" in str(result.error)
-
-
-@pytest.mark.asyncio
-async def test_compiler_validates_invocation_mode():
-    """GraphCompiler rejects invalid invocation_mode values."""
-    from hecate.runtime.compiler import GraphCompiler
-    from hecate.runtime.types import GraphConfig, NodeConfig, NodeType
-    from hecate.studio.workflows.graph_dsl import GraphValidationError
-
-    config = GraphConfig(
-        entry="agent_1",
-        nodes={
-            "agent_1": NodeConfig(
-                id="agent_1",
-                type=NodeType.AGENT,
-                config={"agent_id": str(uuid.uuid4()), "invocation_mode": "invalid"},
-            ),
-        },
-        edges=[],
-    )
-
-    compiler = GraphCompiler()
-    with pytest.raises(GraphValidationError, match="invalid invocation_mode"):
-        compiler.compile(config)
-
-
-@pytest.mark.asyncio
-async def test_compiler_accepts_valid_invocation_mode():
-    """GraphCompiler accepts valid invocation_mode values."""
-    from hecate.runtime.compiler import GraphCompiler
-    from hecate.runtime.types import GraphConfig, NodeConfig, NodeType
-
-    config = GraphConfig(
-        entry="agent_1",
-        nodes={
-            "agent_1": NodeConfig(
-                id="agent_1",
-                type=NodeType.AGENT,
-                config={"agent_id": str(uuid.uuid4()), "invocation_mode": "tool"},
-            ),
-        },
-        edges=[],
-    )
-
-    compiler = GraphCompiler()
-    compiled = compiler.compile(config)
-    assert compiled.nodes["agent_1"].config["invocation_mode"] == "tool"
 
 
 @pytest.mark.asyncio

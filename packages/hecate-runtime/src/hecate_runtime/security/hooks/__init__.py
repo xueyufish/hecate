@@ -32,6 +32,7 @@ def create_security_hooks(
     guardrail_config: dict | None = None,
     dlp_scanner: Any = None,
     finding_writer: Any = None,
+    output_scanners: Any = None,
 ) -> SecurityHookSet:
     """Construct a SecurityHookSet from per-agent guardrail configuration.
 
@@ -81,6 +82,7 @@ def create_security_hooks(
             toxicity_threshold=output_cfg.get("toxicity_threshold", 0.7),
             deanonymize=output_cfg.get("deanonymize", True),
             dlp_scanner=dlp_scanner,
+            output_scanners=output_scanners,
             security_finding_writer=finding_writer,
             guardrail_config=guardrail_config,
         )

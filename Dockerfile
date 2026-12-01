@@ -43,7 +43,7 @@ import glob, os, site, subprocess, sys, zipfile
 SP = site.getsitepackages()[0]
 subprocess.run(
     [sys.executable, '-m', 'pip', 'download',
-     '--no-cache-dir', '-d', '/tmp/hecate-fixwheels', '.[dev]'],
+     '--no-cache-dir', '-d', '/tmp/hecate-fixwheels', '.[dev,scheduling]'],
     check=True,
 )
 for whl in glob.glob('/tmp/hecate-fixwheels/*.whl'):

@@ -55,7 +55,7 @@ from hecate.execution.delivery_acceptance_view import delivery_projection
 from hecate.execution.entry_events import RunEventMapper
 from hecate.execution.governance_events import PlatformEventService
 from hecate.execution.task_input import human_input_contract, input_wait_timeout, plain_human_input_wait
-from hecate.execution.task_run_registry import TaskRunRegistry, TaskRunRegistryError
+from hecate.execution.task_run_registry import EXECUTION_MECHANISM, TaskRunRegistry, TaskRunRegistryError
 from hecate.execution.timer_wait import (
     TIMER_WAIT_CONTRACT_KIND,
     timer_deadline_for,
@@ -436,6 +436,10 @@ class _DispatchContext:
     workflow_parent: dict[str, Any] | None = None
     workflow_step: dict[str, Any] | None = None
     workflow_controller_step: bool = False
+    # M1-T2 fixed process: an explicit versioned handler binding from the
+    # task input (``handler`` block). Present routes the run to the
+    # model-free fixed-process execution, never the agent chat path.
+    fixed_handler: dict[str, Any] | None = None
     # step5e: durable approval wait opt-in from the task input payload.
     approval_wait: bool = False
     # Agent-controller loop opt-in: the durable decision chain is the
@@ -685,29 +689,33 @@ class PlatformTaskDispatcher:
 
         if record.revision == 0 and latest is not None and not (latest.projection or {}):
             run = latest  # the attempt minted at submit; never executed
-        elif latest is not None and (
-            context.controller_loop
-            or (context.workflow_plan is not None and context.workflow_plan.has_controller_steps)
+        elif (
+            context.fixed_handler is not None
+            and latest is not None
+            and (
+                approval_wake
+                or not (latest.projection or {})
+                or (
+                    hasattr(self._store, "list_run_actions")
+                    and any(
+                        (action.get("intent") or {}).get("side_effect_class") != "readonly"
+                        for action in await asyncio.to_thread(self._store.list_run_actions, run_row_ref(latest))
+                    )
+                )
+            )
         ):
-            # The controller's continuation position is the durable
-            # accepted-decision chain keyed by the task's stable run, not a
-            # Pregel engine session: re-dispatches (crash recovery, retry,
-            # approval/input wake) continue the SAME run and replay the
-            # chain from storage. Admission was re-validated above.
-            run = latest
-            engine_session = self._engine_session_of(latest)
-            resume_interrupted = True
-        elif approval_wake and latest is not None:
-            # An authorized approval wake continues the parked attempt
-            # NATIVELY (same run / engine session): the action ledger's
-            # recovery decisions are session-keyed, so a fresh session would
-            # lose the completed-action receipts and re-execute writes. The
-            # resumption gate still enforces digest/snapshot admission; the
-            # terminal-projection refusal is lifted for waiting_approval
-            # parks only (design D4).
-            resume_session = await self._resume_engine_session(db, latest, context, approval_wake=True)
-            if resume_session is None:
-                reason = self._last_resume_refusal or "approval wake could not resume the parked attempt"
+            # M1-T2 fixed process: the continuation position is the attempt's
+            # PINNED handler binding plus its Action Ledger receipts — never a
+            # decision chain (a fixed process commits none) and never a fresh
+            # attempt (its receipts are bound to this Run and cannot be
+            # arbitrated elsewhere). Crash recovery, retry and the authorized
+            # approval wake all continue the SAME attempt and replay the
+            # deterministic handler: completed writes backfill from their
+            # receipts, the parked approval resolves from its recorded
+            # decision. The gate refuses drifted or unresolvable bindings
+            # with auditable reasons.
+            if not await self._resume_fixed_process(db, latest, context, approval_wake=approval_wake):
+                reason = self._last_resume_refusal or "fixed process cannot continue on its pinned binding"
                 await asyncio.to_thread(
                     self._store.apply_task_state,
                     task_ref,
@@ -718,35 +726,43 @@ class PlatformTaskDispatcher:
                 )
                 return
             run = latest
-            engine_session = resume_session
+            engine_session = self._engine_session_of(latest)
+            resume_interrupted = True
+        elif latest is not None and (
+            context.controller_loop
+            or (context.workflow_plan is not None and context.workflow_plan.has_controller_steps)
+            or approval_wake
+            or (
+                hasattr(self._store, "list_run_actions")
+                and any(
+                    (action.get("intent") or {}).get("side_effect_class") != "readonly"
+                    for action in await asyncio.to_thread(self._store.list_run_actions, run_row_ref(latest))
+                )
+            )
+        ):
+            # M1-T2: the continuation position is the durable
+            # accepted-decision chain keyed by the task's stable run — never
+            # a Pregel engine session. Re-dispatches (crash recovery, retry,
+            # approval/input wake) continue the SAME run and replay the
+            # chain from storage: completed actions backfill from their
+            # ledger receipts and are never re-executed, undecided ones
+            # stop claim-free. The resumption gate refuses graph-era
+            # attempts and drifted definitions with auditable reasons.
+            if not await self._resume_run_chain(db, latest, context, approval_wake=approval_wake):
+                reason = self._last_resume_refusal or "attempt cannot continue its decision chain"
+                await asyncio.to_thread(
+                    self._store.apply_task_state,
+                    task_ref,
+                    TaskLifecycleState.RECONCILIATION_REQUIRED,
+                    expected_revision=record.revision + 1,
+                    extra_update={"reconciliation_reason": reason},
+                    **({"lease": lease} if lease is not None else {}),
+                )
+                return
+            run = latest
+            engine_session = self._engine_session_of(latest)
             resume_interrupted = True
         else:
-            if latest is not None and hasattr(self._store, "list_run_actions"):
-                actions = await asyncio.to_thread(self._store.list_run_actions, run_row_ref(latest))
-                if any((action.get("intent") or {}).get("side_effect_class") != "readonly" for action in actions):
-                    # step6d: an interrupted attempt with protected actions
-                    # resumes NATIVELY on the same run/engine session when the
-                    # resumption gate passes (snapshot loadable + frozen
-                    # definition digest matches); the ledger arbitrates the
-                    # actions (decided backfill, undecided stop). Chat history
-                    # alone never qualifies. Anything the gate refuses keeps
-                    # the conservative reconciliation.
-                    resume_session = await self._resume_engine_session(db, latest, context)
-                    if resume_session is not None:
-                        run = latest
-                        engine_session = resume_session
-                        resume_interrupted = True
-                    else:
-                        reason = self._last_resume_refusal or "interrupted attempt contains protected actions"
-                        await asyncio.to_thread(
-                            self._store.apply_task_state,
-                            task_ref,
-                            TaskLifecycleState.RECONCILIATION_REQUIRED,
-                            expected_revision=record.revision + 1,
-                            extra_update={"reconciliation_reason": reason},
-                            **({"lease": lease} if lease is not None else {}),
-                        )
-                        return
             if lease is not None and hasattr(self._store, "engine"):
                 await db.run_sync(lambda session: self._store.leases.assert_valid(session, lease))
             if not resume_interrupted:
@@ -763,6 +779,18 @@ class PlatformTaskDispatcher:
         try:
             if context.workflow_plan is not None:
                 outcome = await self._execute_workflow(db, context, task_ref=task_ref, lease=lease)
+            elif context.fixed_handler is not None:
+                outcome = await self._execute_fixed_process(
+                    db,
+                    context,
+                    task_ref=task_ref,
+                    run=run if isinstance(run, RunModel) else None,
+                    run_ref=r_ref,
+                    engine_session=engine_session,
+                    lease=lease,
+                    latest=latest,
+                    resume_interrupted=resume_interrupted,
+                )
             elif context.controller_loop:
                 outcome = await self._execute_controller(
                     db,
@@ -866,6 +894,28 @@ class PlatformTaskDispatcher:
                     run=run,
                     expected_revision=live_revision["value"],
                     lease=lease,
+                )
+                return
+            if (
+                isinstance(exc, ExecutionStoppedError)
+                and exc.reason_category == "reconciliation_required"
+                and context.workflow_parent is None
+            ):
+                # A conservative stop settles immediately: the missing or
+                # unestablished receipt can never be created by a
+                # re-dispatch, so the task parks in reconciliation instead
+                # of burning the retry budget on a deterministic stop.
+                # Workflow children keep the deterministic failed
+                # convergence below (the parent's on_failure is their
+                # orchestration handling).
+                await db.commit()
+                await asyncio.to_thread(
+                    self._store.apply_task_state,
+                    task_ref,
+                    TaskLifecycleState.RECONCILIATION_REQUIRED,
+                    expected_revision=live_revision["value"],
+                    extra_update={"reconciliation_reason": str(exc)[:512]},
+                    **({"lease": lease} if lease is not None else {}),
                 )
                 return
             if context.workflow_parent is None:
@@ -1227,6 +1277,214 @@ class PlatformTaskDispatcher:
                 raise
             logger.warning("task %s agent child auto-callback deferred to outbox", context.task_id, exc_info=True)
 
+    async def _execute_fixed_process(
+        self,
+        db: AsyncSession,
+        context: _DispatchContext,
+        *,
+        task_ref: BackendRef,
+        run_ref: BackendRef,
+        engine_session: uuid.UUID,
+        lease: Any = None,
+        run: RunModel | None = None,
+        latest: RunModel | None = None,
+        resume_interrupted: bool = False,
+    ) -> dict[str, Any]:
+        """Run one pinned versioned-handler fixed process (M1-T2 review P1).
+
+        The handler binding is frozen into the run's persisted snapshot
+        BEFORE the first dispatch, and every dispatch re-resolves by the
+        RECORDED name/version/digest: publishing a new handler version
+        never re-binds a committed run, and a conflicting or unresolvable
+        binding fails closed with an auditable reason. External writes flow
+        through the same governed tool pipeline as agent runs (policies,
+        approvals and the fenced Action Ledger) under execution identities
+        derived from the attempt and the handler's stable business call
+        ids, so a replayed dispatch resolves prior receipts instead of
+        writing twice.
+        """
+
+        from hecate_llm.service import llm_service
+        from hecate_runtime.accepted_decision import DecisionOwnership, RunRef
+        from hecate_runtime.tool_call_executor import ToolCallExecutor
+
+        from hecate.core.composition.entry_assembly import build_tool_registry, get_shared_event_store
+        from hecate.core.composition.guardrail_platform import assemble_guardrails
+        from hecate.core.composition.runtime_port_adapter import create_runtime_port
+        from hecate.execution.controller_entry import InProcessActionLedger
+        from hecate.execution.fixed_process import (
+            FixedProcessContext,
+            FixedProcessError,
+            HandlerRedefinitionError,
+            default_fixed_process_registry,
+            execute_fixed_process,
+            pinned_binding_facts,
+        )
+
+        declaration = context.fixed_handler or {}
+        binding_facts = pinned_binding_facts(
+            str(declaration.get("handler")),
+            int(declaration.get("handler_version")),
+            str(declaration.get("handler_digest") or ""),
+        )
+        run_row = (
+            run if run is not None else await TaskRunRegistry(db).get_run(uuid.UUID(run_ref.id), context.workspace_id)
+        )
+        if run_row is None:
+            raise ValueError(f"task {task_ref.id} fixed-process run record no longer resolves")
+        snapshot = run_row.execution_snapshot or {}
+        recorded = snapshot.get("handler_binding")
+        if recorded is None and latest is not None and latest.id != run_row.id:
+            # A fresh attempt inherits the pin committed on the task's prior
+            # attempt: the RECORDED facts stay authoritative across attempts.
+            recorded = (latest.execution_snapshot or {}).get("handler_binding")
+        if recorded is not None and dict(recorded) != binding_facts:
+            # The recorded pin wins: a mutated task input can never re-bind a
+            # run that already committed under different binding facts.
+            return {
+                "status": "failed",
+                "content": "",
+                "error": (
+                    "recorded handler binding conflicts with the task declaration (reason: graph_workflow_retired)"
+                ),
+                "error_category": "handler_binding_conflict",
+            }
+        if snapshot.get("handler_binding") is None:
+            # First dispatch freezes the binding BEFORE the handler runs —
+            # the same commit-now rule as ``definition_digest``: a crash
+            # mid-run must leave the pin recorded, or recovery could
+            # re-resolve against a different registry state.
+            run_row.execution_snapshot = {**snapshot, "handler_binding": binding_facts}
+            await db.commit()
+        pinned = dict(recorded) if recorded is not None else binding_facts
+
+        agent = await db.get(AgentModel, context.agent_id)
+        if agent is None:
+            raise ValueError(f"agent {context.agent_id} no longer resolves for task {task_ref.id}")
+        config = snapshot.get("config_snapshot") or {}
+        if config.get("field_provenance") is not None:
+            return {
+                "status": "failed",
+                "content": "",
+                "error": "field provenance profiles are enforced only for controller_loop tasks",
+                "error_category": "field_provenance_unsupported",
+            }
+        if config.get("rest_write") is not None:
+            return {
+                "status": "failed",
+                "content": "",
+                "error": "rest write profiles are enforced only for controller_loop tasks",
+                "error_category": "rest_write_unsupported",
+            }
+        event_store = get_shared_event_store()
+        tool_registry = build_tool_registry(db, workspace_id=context.workspace_id)
+        bundle = await assemble_guardrails(
+            db,
+            workspace_id=context.workspace_id,
+            agent_id=agent.id,
+            guardrail_config=config.get("guardrail_config"),
+            event_store=event_store,
+            session_id=engine_session,
+            user_id=context.user_id,
+            dlp_scanner=None,
+        )
+        await self._wire_approval_backend(db, context, bundle, resume_interrupted=resume_interrupted)
+        port = create_runtime_port(
+            db,
+            llm_service,
+            tool_registry=tool_registry,
+            workspace_id=context.workspace_id,
+            agent_id=agent.id,
+            identity={
+                "actor": str(context.user_id) if context.user_id else f"agent:{agent.id}",
+                "agent_principal": str(agent.id),
+                "task_scope": str(context.task_id),
+            },
+        )
+        # Fixed processes are durable callers of the tool seam: lease-backed
+        # ownership with the fenced SQL ledger where the platform store is
+        # durable, in-process fencing otherwise (the entry default).
+        action_hook: Any = InProcessActionLedger()
+        if lease is not None and hasattr(self._store, "claim_ex"):
+            from hecate_durable.runtime_hook import SqlActionLedgerHook
+
+            action_hook = SqlActionLedgerHook(
+                self._store,
+                task_ref=task_ref,
+                run_ref=run_ref,
+                holder=lease.holder,
+                lease=lease,
+            )
+        if lease is not None:
+            ownership = DecisionOwnership(
+                lease_key=lease.lease_key, fence_token=lease.fencing_token, holder=lease.holder
+            )
+        else:
+            ownership = DecisionOwnership(
+                lease_key=f"fixed:{task_ref.id}", fence_token=1, holder=f"fixed:{task_ref.id}"
+            )
+        executor = ToolCallExecutor(
+            port=port,
+            access_policy=bundle.access_policy,
+            approval_callback=bundle.approval_callback,
+            event_store=event_store,
+            tool_rules=bundle.rules,
+            middleware_chains=bundle.middleware_chains,
+            denial_tracker=bundle.denial_tracker,
+            action_hook=action_hook,
+        )
+        call_run_ref = RunRef(issuer_domain=run_ref.issuer_domain, run_id=run_ref.id)
+        # The governed-write recovery identity derives from the ATTEMPT and
+        # the handler's stable business call id: a replayed dispatch of the
+        # same attempt resolves prior receipts (exactly-once external
+        # writes), while a fresh attempt executes under fresh identities.
+        write_session = str(engine_session)
+
+        async def execute_tool(name: str, arguments: dict[str, Any], call_id: str) -> Any:
+            if not isinstance(call_id, str) or not call_id.strip():
+                raise FixedProcessError("fixed-process tool calls need a stable business call id")
+            tool_call = {"id": call_id, "function": {"name": name, "arguments": dict(arguments)}}
+            outcome = await executor.execute_accepted_call(
+                tool_call,
+                {},
+                {
+                    "session_id": write_session,
+                    "workspace_id": str(context.workspace_id),
+                    "agent_id": str(context.agent_id),
+                },
+                run_ref=call_run_ref,
+                ownership=ownership,
+            )
+            return outcome.result
+
+        async def should_cancel() -> bool:
+            return bool(await asyncio.to_thread(self._requested_cancel, task_ref, context.workspace_id))
+
+        handler_context = FixedProcessContext(
+            inputs=dict(declaration.get("inputs") or {}),
+            task_ref=task_ref,
+            run_ref=call_run_ref,
+            workspace_id=context.workspace_id,
+            execute_tool=execute_tool,
+            should_cancel=should_cancel,
+        )
+        try:
+            return await execute_fixed_process(
+                default_fixed_process_registry,
+                pinned,
+                dict(declaration.get("inputs") or {}),
+                handler_context,
+            )
+        except (HandlerRedefinitionError, FixedProcessError) as exc:
+            # The recorded binding no longer resolves (redefined, withdrawn
+            # or incomplete): fail closed instead of reinterpreting.
+            return {
+                "status": "failed",
+                "content": "",
+                "error": str(exc),
+                "error_category": "handler_binding_unresolved",
+            }
+
     # -- internals -------------------------------------------------------------
 
     def _db(self) -> AsyncSession:
@@ -1244,8 +1502,36 @@ class PlatformTaskDispatcher:
             raise ValueError(f"task {task_ref.id} input payload is missing agent/workspace attribution") from exc
         user_raw = payload.get("user_id")
         messages = payload.get("messages")
+        handler_decl = payload.get("handler")
+        fixed_handler: dict[str, Any] | None = None
+        if handler_decl is not None:
+            # M1-T2 fixed process: an explicit versioned handler binding.
+            if not isinstance(handler_decl, dict):
+                raise ValueError(f"task {task_ref.id} handler declaration must be an object")
+            handler_name = handler_decl.get("name")
+            handler_version = handler_decl.get("version")
+            handler_digest = handler_decl.get("digest")
+            if not isinstance(handler_name, str) or not handler_name.strip():
+                raise ValueError(f"task {task_ref.id} handler declaration needs a nonblank name")
+            if type(handler_version) is not int or handler_version < 1:
+                raise ValueError(f"task {task_ref.id} handler declaration needs a positive integer version")
+            if handler_digest is not None and (not isinstance(handler_digest, str) or not handler_digest):
+                raise ValueError(f"task {task_ref.id} handler digest must be a nonblank string")
+            handler_inputs = handler_decl.get("inputs")
+            if handler_inputs is not None and not isinstance(handler_inputs, dict):
+                raise ValueError(f"task {task_ref.id} handler inputs must be an object")
+            fixed_handler = {
+                "handler": handler_name,
+                "handler_version": handler_version,
+                "handler_digest": handler_digest,
+                "inputs": handler_inputs if isinstance(handler_inputs, dict) else {},
+            }
         if not isinstance(messages, list):
-            raise ValueError(f"task {task_ref.id} input payload has no messages list")
+            if fixed_handler is not None:
+                # Model-free fixed processes carry inputs, not chat messages.
+                messages = []
+            else:
+                raise ValueError(f"task {task_ref.id} input payload has no messages list")
         from hecate_runtime.agent_harness import validate_harness_declaration
 
         harness = payload.get("harness")
@@ -1274,6 +1560,7 @@ class PlatformTaskDispatcher:
             model=payload.get("model"),
             stream=bool(payload.get("stream")),
             provided=payload.get("provided"),
+            fixed_handler=fixed_handler,
             workflow_plan=WorkflowChildTaskAdapter.plan(payload),
             workflow_parent=(payload["workflow_parent"] if isinstance(payload.get("workflow_parent"), dict) else None),
             workflow_step=payload.get("workflow_step"),
@@ -1306,82 +1593,146 @@ class PlatformTaskDispatcher:
 
     _last_resume_refusal: str | None = None
 
-    async def _resume_engine_session(
+    async def _resume_run_chain(
         self, db: AsyncSession, latest: RunModel, context: _DispatchContext, *, approval_wake: bool = False
-    ) -> uuid.UUID | None:
-        """step6d resumption gate for a protected-interrupted attempt.
+    ) -> bool:
+        """Resumption gate for chain-replay continuation (M1-T2).
 
-        Returns the engine session to resume natively, or ``None`` (with the
-        refusal reason recorded for the reconciliation trail) when any
-        precondition fails: no recorded definition digest, resolved
-        definition drift, a terminal projection on the run, or a missing
-        engine-session snapshot. Admission (principal/deployment/version)
-        has already been re-validated by the caller before this gate.
+        The continuation position is the run's accepted-decision chain:
+        completed actions backfill from their ledger receipts, undecided
+        ones stop claim-free. The gate keeps the mechanism-agnostic
+        admissions — frozen-definition drift and terminal projections —
+        and refuses graph-era attempts (runs without the chain-era marker
+        and without any committed decisions, whose only executable history
+        lives on the retired Pregel stack) with an auditable stable reason.
+        Their history stays readable and cancelable; they never re-execute.
 
         ``approval_wake`` lifts ONLY the terminal-projection refusal: a
         parked approval attempt finalizes its run with the waiting_approval
         stop category, and an authorized resume continues that same
-        attempt/session (session-keyed receipt recovery demands it). Every
-        other gate — digest match, snapshot loadable — still applies.
+        attempt and chain (the ledger's receipts demand it). Every other
+        gate still applies.
         """
 
         self._last_resume_refusal = None
         snapshot = latest.execution_snapshot or {}
+        chain_alive = await self._chain_has_decisions(latest)
+        if not chain_alive:
+            if snapshot.get("execution_mechanism") != EXECUTION_MECHANISM:
+                self._last_resume_refusal = (
+                    "re-dispatch blocked: attempt executed only on the retired graph stack (graph_run_retired)"
+                )
+                return False
+            if hasattr(self._store, "list_run_actions") and any(
+                (action.get("intent") or {}).get("side_effect_class") != "readonly"
+                for action in await asyncio.to_thread(self._store.list_run_actions, run_row_ref(latest))
+            ):
+                # Protected-action intents that no committed decision
+                # references cannot be arbitrated (nothing backfills or
+                # stops them): keep the conservative reconciliation instead
+                # of risking a second external write.
+                self._last_resume_refusal = (
+                    "re-dispatch blocked: protected actions have no committed decision chain (reconciliation_required)"
+                )
+                return False
         recorded = snapshot.get("definition_digest")
-        if not recorded:
-            self._last_resume_refusal = "resume refused: no recorded definition digest"
-            return None
+        if recorded:
+            # Entry-path attempts pin their resolved definition; drift stops
+            # the continuation instead of silently running a different one.
+            from hecate.core.composition.entry_assembly import load_agent_tools
+
+            config = snapshot.get("config_snapshot") or {}
+            tool_refs = config.get("tools") or []
+            effective_tools: list[dict[str, Any]] = []
+            if tool_refs:
+                try:
+                    effective_tools = await load_agent_tools(db, tool_refs, workspace_id=context.workspace_id)
+                except Exception as exc:  # noqa: BLE001 — drift/failure both refuse
+                    self._last_resume_refusal = f"resume refused: tool resolution failed: {exc}"
+                    return False
+            model_name = config.get("model_config", {}).get("model", "gpt-4o")
+            digest = _definition_digest(snapshot, effective_tools, model_name)
+            if digest != recorded:
+                self._last_resume_refusal = "resume refused: execution definition digest drifted"
+                return False
         if (latest.projection or {}).get("state") in _RUN_PROJECTION_TERMINAL and not (
             approval_wake and (latest.projection or {}).get("error_category") == "waiting_approval"
         ):
             self._last_resume_refusal = "resume refused: run already reached a terminal projection"
-            return None
+            return False
+        return True
 
-        from hecate.core.composition.entry_assembly import load_agent_tools
+    async def _resume_fixed_process(
+        self, db: AsyncSession, latest: RunModel, context: _DispatchContext, *, approval_wake: bool = False
+    ) -> bool:
+        """Resumption gate for fixed-process continuation (M1-T2 review P1).
 
-        config = snapshot.get("config_snapshot") or {}
-        tool_refs = config.get("tools") or []
-        effective_tools: list[dict[str, Any]] = []
-        if tool_refs:
-            try:
-                effective_tools = await load_agent_tools(db, tool_refs, workspace_id=context.workspace_id)
-            except Exception as exc:  # noqa: BLE001 — drift/failure both refuse
-                self._last_resume_refusal = f"resume refused: tool resolution failed: {exc}"
-                return None
-        model_name = config.get("model_config", {}).get("model", "gpt-4o")
-        digest = _definition_digest(snapshot, effective_tools, model_name)
-        if digest != recorded:
-            self._last_resume_refusal = "resume refused: execution definition digest drifted"
-            return None
+        A fixed process commits no accepted-decision chain; its continuation
+        contract is the attempt's PINNED handler binding (frozen into the
+        run snapshot before the first dispatch) plus its Action Ledger
+        receipts. The gate re-resolves the recorded binding against the
+        registry exactly the way the dispatch does: a declaration that
+        conflicts with the pin, a redefined or withdrawn handler, or a
+        graph-era attempt without a pin all refuse with auditable stable
+        reasons. ``approval_wake`` lifts ONLY the terminal-projection
+        refusal (a parked approval may finalize its run with the
+        waiting_approval stop category).
+        """
 
-        engine_session = self._engine_session_of(latest)
-        from hecate_runtime.execution_assembly import system_execution_tenant
+        self._last_resume_refusal = None
+        from hecate.execution.fixed_process import (
+            default_fixed_process_registry,
+            pinned_binding_facts,
+            resolve_pinned_binding,
+        )
 
-        from hecate.core.composition.entry_assembly import get_shared_session_state_store
-
-        # The tenant key mirrors the save side (execution_assembly): the
-        # verified user for human-initiated tasks, the agent-principal
-        # derived key for system-initiated ones (workflow children —
-        # step5e). Both derive from the same persisted task payload.
-        tenant = context.user_id or system_execution_tenant(context.agent_id)
-        if tenant is None:
-            self._last_resume_refusal = "resume refused: execution carries no user or agent attribution"
-            return None
-
-        try:
-            state_store = get_shared_session_state_store()
-            snapshot_state = await state_store.load(
-                org_id=tenant,
-                user_id=tenant,
-                session_id=engine_session,
+        snapshot = latest.execution_snapshot or {}
+        recorded = snapshot.get("handler_binding")
+        declaration = context.fixed_handler or {}
+        if recorded is None:
+            # A crash before the freeze commit leaves no pin: the submit-
+            # persisted declaration is the pre-first-dispatch binding, and
+            # the dispatch freezes it on this continuation. Graph-era
+            # attempts never reach this gate (no handler declaration
+            # routes them here).
+            recorded = pinned_binding_facts(
+                str(declaration.get("handler")),
+                int(declaration.get("handler_version")),
+                str(declaration.get("handler_digest") or ""),
             )
-        except Exception as exc:  # noqa: BLE001 — unloadable is unresumable
-            self._last_resume_refusal = f"resume refused: engine session snapshot not loadable: {exc}"
-            return None
-        if snapshot_state is None:
-            self._last_resume_refusal = "resume refused: engine session snapshot missing"
-            return None
-        return engine_session
+        declared = pinned_binding_facts(
+            str(declaration.get("handler")),
+            int(declaration.get("handler_version")),
+            str(declaration.get("handler_digest") or ""),
+        )
+        if dict(recorded) != declared:
+            self._last_resume_refusal = (
+                "re-dispatch blocked: task declaration conflicts with the pinned handler binding "
+                "(graph_workflow_retired)"
+            )
+            return False
+        try:
+            resolve_pinned_binding(default_fixed_process_registry, dict(recorded))
+        except Exception as exc:  # noqa: BLE001 — any unresolved binding refuses
+            self._last_resume_refusal = f"re-dispatch blocked: pinned handler binding no longer resolves: {exc}"
+            return False
+        if (latest.projection or {}).get("state") in _RUN_PROJECTION_TERMINAL and not (
+            approval_wake and (latest.projection or {}).get("error_category") == "waiting_approval"
+        ):
+            self._last_resume_refusal = "resume refused: run already reached a terminal projection"
+            return False
+        return True
+
+    async def _chain_has_decisions(self, latest: RunModel) -> bool:
+        """Whether the run's accepted-decision chain carries committed turns."""
+
+        count = getattr(self._store, "count_accepted_decisions", None)
+        if count is None:
+            return False
+        try:
+            return await asyncio.to_thread(count, run_row_ref(latest)) > 0
+        except Exception:  # noqa: BLE001 — unavailable history cannot prove a chain exists
+            return False
 
     async def _new_attempt(
         self, db: AsyncSession, task: Any, latest: RunModel | None, context: _DispatchContext
@@ -1548,6 +1899,12 @@ class PlatformTaskDispatcher:
             middleware_chains=bundle.middleware_chains if bundle else None,
             denial_tracker=bundle.denial_tracker if bundle else None,
             action_hook=action_hook,
+            # Durable dispatch carries the fenced SQL action hook: the
+            # accepted-decision chain must land in the SAME durable store,
+            # or an approval wake/crash recovery finds no committed turn
+            # to replay (re-running the model) and the resume gate sees
+            # protected actions without a decision chain.
+            durable_store=self._store if action_hook is not None else None,
         )
         correlation = CorrelationInput(
             workspace_id=context.workspace_id,
@@ -1567,8 +1924,23 @@ class PlatformTaskDispatcher:
             # could never qualify for native continuation.
             run.execution_snapshot = {**snapshot, "definition_digest": digest}
             await db.commit()
+        from hecate_runtime.accepted_decision import DecisionOwnership
+
+        # The approval wake's authority reference is control data the
+        # approval consumer resolves (see task_control's wake merge): it
+        # must never surface as model-visible input. Keeping the resumed
+        # turn's base input IDENTICAL is what lets its committed decision
+        # replay (``base_input`` is pinned in the decision's input_refs)
+        # instead of conflicting with a re-run under different input.
+        provided_visible: Any = context.provided
+        if isinstance(provided_visible, dict):
+            provided_visible = {k: v for k, v in provided_visible.items() if k != "approval_ref"}
         outcome = await entry.execute(
             resume_interrupted=resume_interrupted,
+            # M1-T2: the task's run is the controller chain identity, so a
+            # resume or approval wake replays this run's committed decisions
+            # (and their ledger receipts) instead of restoring a checkpoint.
+            run_ref={"issuer_domain": run_ref.issuer_domain, "run_id": run_ref.id},
             agent_mode="chat",
             messages=[
                 *(
@@ -1584,8 +1956,8 @@ class PlatformTaskDispatcher:
                 ),
                 *context.messages,
                 *(
-                    [{"role": "user", "content": json.dumps({"provided_input": context.provided}, ensure_ascii=False)}]
-                    if context.provided is not None
+                    [{"role": "user", "content": json.dumps({"provided_input": provided_visible}, ensure_ascii=False)}]
+                    if context.provided is not None and provided_visible != {}
                     else []
                 ),
             ],
@@ -1599,6 +1971,15 @@ class PlatformTaskDispatcher:
             workspace_id=context.workspace_id,
             user_id=context.user_id,
             correlation=correlation,
+            # Durable dispatch (task control) hands the engine its lease-backed
+            # ownership, matching the fenced SQL action hook above; without it
+            # the entry's in-process fence would disagree with the ledger and
+            # every accepted write would fail closed as stale_ownership.
+            ownership=(
+                DecisionOwnership(lease_key=lease.lease_key, fence_token=lease.fencing_token, holder=lease.holder)
+                if lease is not None
+                else None
+            ),
         )
         if action_hook is not None and action_hook.has_failed_outcomes:
             raise RuntimeError("action outcome persistence failed; reconciliation required")

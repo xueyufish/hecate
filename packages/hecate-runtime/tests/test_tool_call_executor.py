@@ -27,7 +27,7 @@ from hecate_runtime.ports import StubRuntimePort
 from hecate_runtime.sandbox_router import SandboxEnforcementRouter
 from hecate_runtime.tool_access import AccessDecision, ApprovalDecision
 from hecate_runtime.tool_call_executor import ToolCallExecutor
-from hecate_runtime.workers.tool_worker import ToolWorker
+from hecate_runtime.tool_worker import ToolWorker
 
 
 @pytest.mark.parametrize("status", [{"state": "done"}, ["done"]])
@@ -601,10 +601,15 @@ def test_executor_loads_and_runs_without_graph_imports(tmp_path):
     assert "cold graph-free execution passed" in result.stdout
 
 
-def test_sandbox_router_old_path_forwards_to_same_implementation():
-    from hecate_runtime.workers.sandbox_router import SandboxEnforcementRouter as LegacyRouter
+def test_sandbox_router_retired_worker_path_is_gone():
+    """The retired ``workers.sandbox_router`` shim left with the graph workers."""
+    import importlib
+    import sys
 
-    assert LegacyRouter is SandboxEnforcementRouter
+    sys.modules.pop("hecate_runtime.workers.sandbox_router", None)
+    sys.modules.pop("hecate_runtime.workers", None)
+    with pytest.raises(ImportError):
+        importlib.import_module("hecate_runtime.workers.sandbox_router")
 
 
 @pytest.mark.parametrize("mode", ["allow", "block", "sanitize"])

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from hecate.runtime.session_hooks import (
+from hecate_runtime.session_hooks import (
     HookAction,
     HookResult,
     NoOpPreCompactHook,

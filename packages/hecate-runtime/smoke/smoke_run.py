@@ -1,12 +1,9 @@
-"""Standalone-install smoke test for the ``hecate-runtime`` wheel (step5b).
+"""Standalone-install smoke test for the ``hecate-runtime`` wheel (M1-T2).
 
-Runs a three-node linear graph end-to-end using only the installed wheel:
-a pass-through worker, the in-memory checkpoint store, and the Pregel
-engine. Asserts the event sequence (one result per node, terminal
-``values`` event) and that a checkpoint was persisted — proving the
-kernel compiles, executes, checkpoints, and streams events without any
-``hecate`` main-application code, repository source path, or optional
-extras.
+Graph-free kernel smoke — runs against the installed wheel only, from
+outside the repository: the controller-path surfaces import and execute
+a minimal turn using the shared runtime port, with no ``hecate``
+main-application code, repository source path, or optional extras.
 
 Usage (inside a clean venv where the wheel is installed):
 
@@ -17,85 +14,90 @@ from __future__ import annotations
 
 import asyncio
 import sys
-import uuid
+from dataclasses import replace
+from datetime import UTC, datetime
+from importlib.resources import files
+from importlib.util import find_spec
 
 
 def main() -> int:
     try:
-        import hecate_runtime  # noqa: F401
-        from hecate_runtime.checkpoint import InMemoryCheckpointStore
-        from hecate_runtime.pregel import PregelRuntime
-        from hecate_runtime.types import (
-            ChannelDef,
-            ChannelType,
-            CompiledGraph,
-            Edge,
-            NodeConfig,
-            NodeType,
+        from hecate_runtime.accepted_decision import (
+            AcceptedDecisionRecord,
+            AcceptedDecisionStore,
+            RunRef,
+            canonical_decision_digest,
         )
-        from hecate_runtime.worker import Worker, WorkerResult
+        from hecate_runtime.agent_controller import AgentController, ControllerRunSpec, PortTurnResponderSource
+        from hecate_runtime.agent_turn import AgentTurn
+        from hecate_runtime.ports import StubRuntimePort
+        from hecate_runtime.tool_call_executor import ToolCallExecutor
     except Exception as e:  # noqa: BLE001
         print(f"FAIL: kernel import error: {e}", file=sys.stderr)
         return 1
 
-    # The kernel must not drag the main application in.
-    for banned in list(sys.modules):
-        if banned == "hecate" or banned.startswith("hecate."):
-            print(f"FAIL: kernel import pulled in main-application module: {banned}", file=sys.stderr)
-            return 2
+    if find_spec("hecate") is not None or find_spec("hecate_ops") is not None:
+        print("FAIL: standalone runtime environment contains the application or retired Ops package", file=sys.stderr)
+        return 2
 
-    class EchoWorker(Worker):
-        async def execute(
-            self, node_id: str, node_config: dict, channel_snapshot: dict, execution_context: dict | None = None
-        ) -> WorkerResult:
-            return WorkerResult(node_id=node_id, channel_updates={"messages": [f"{node_id}_output"]})
+    # The retired graph stack must be gone from the wheel (M1-T2).
+    for retired in (
+        "hecate_runtime.pregel",
+        "hecate_runtime.compiler",
+        "hecate_runtime.channel",
+        "hecate_runtime.checkpoint",
+        "hecate_runtime.worker",
+        "hecate_runtime.workers",
+        "hecate_runtime.replay",
+        "hecate_runtime.execution_assembly",
+        "hecate_runtime.workflow_tool",
+    ):
+        if find_spec(retired) is not None:
+            print(f"FAIL: retired module still packaged: {retired}", file=sys.stderr)
+            return 3
 
-    graph = CompiledGraph(
-        nodes={
-            "A": NodeConfig(id="A", type=NodeType.CONVERSATION, config={"model": "smoke", "system_prompt": "A"}),
-            "B": NodeConfig(id="B", type=NodeType.CONVERSATION, config={"model": "smoke", "system_prompt": "B"}),
-            "C": NodeConfig(id="C", type=NodeType.CONVERSATION, config={"model": "smoke", "system_prompt": "C"}),
-        },
-        edges=[
-            Edge(source="A", target="B"),
-            Edge(source="B", target="C"),
-            Edge(source="C", target="__end__"),
-        ],
-        channels={"messages": ChannelDef(type=ChannelType.TOPIC, default=[])},
-        entry_point="A",
-        name="smoke-linear",
-    )
-
-    async def run() -> list[dict]:
-        store = InMemoryCheckpointStore()
-        runtime = PregelRuntime(graph, EchoWorker(), store)
-        session_id = uuid.uuid4()
-        events = []
-        async for event in runtime.execute(session_id, initial_input={"messages": ["init"]}):
-            events.append(event)
-        checkpoints = await store.list_checkpoints(session_id)
-        if not checkpoints:
-            raise RuntimeError("no checkpoint persisted")
-        return events
-
-    try:
-        events = asyncio.run(run())
-    except Exception as e:  # noqa: BLE001
-        print(f"FAIL: execution error: {e}", file=sys.stderr)
+    if files("hecate_runtime").joinpath("graph-dsl.schema.json").is_file():
+        print("FAIL: retired graph schema still packaged", file=sys.stderr)
         return 3
 
-    if len(events) != 3 or events[-1].get("type") != "values":
-        print(f"FAIL: unexpected event sequence: {events}", file=sys.stderr)
-        return 4
+    class SmokeDecisionStore(AcceptedDecisionStore):
+        """Keep the single accepted decision for the smoke run."""
 
-    caps_note = ""
-    try:
-        from hecate_runtime.capabilities_status import capability_status
+        record: AcceptedDecisionRecord | None = None
 
-        caps_note = f" capabilities={capability_status()}"
-    except Exception as e:  # noqa: BLE001 — status report is best-effort
-        print(f"(capability status unavailable: {e})")
-    print(f"OK: 3-node linear execution, {len(events)} events, terminal values event.{caps_note}")
+        async def lookup(self, run_ref, decision_step_id):
+            if self.record is not None and (self.record.run_ref, self.record.decision_step_id) == (
+                run_ref,
+                decision_step_id,
+            ):
+                return self.record
+            return None
+
+        async def commit(self, record, ownership=None):
+            self.record = replace(
+                record, accepted_at=datetime.now(UTC).isoformat(), content_digest=canonical_decision_digest(record)
+            )
+            return self.record
+
+    async def _turn() -> None:
+        port = StubRuntimePort()
+
+        async def llm_invoke_structured(messages, config):
+            yield {"content": "smoke ok", "tool_calls": None}
+
+        port.llm_invoke_structured = llm_invoke_structured
+        messages = [{"role": "user", "content": "Run the smoke turn."}]
+        source = PortTurnResponderSource(port, config={"model": "smoke"}, tool_definitions={}, base_refs={})
+        store = SmokeDecisionStore()
+        turn = AgentTurn(store, source.responder_for(messages, source.frozen_refs()), ToolCallExecutor(port=port))
+        result = await AgentController(turn, source).run(
+            ControllerRunSpec(run_ref=RunRef("runtime-smoke", "standalone"), base_messages=messages)
+        )
+        if not result.is_final_answer or result.final_text != "smoke ok" or store.record is None:
+            raise RuntimeError(f"controller smoke turn failed: {result}")
+
+    asyncio.run(_turn())
+    print("hecate-runtime graph-free smoke OK")
     return 0
 
 

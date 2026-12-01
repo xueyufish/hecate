@@ -24,11 +24,11 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
+from hecate_runtime.eventstore import EventType
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from hecate.models.agent import AgentModel
 from hecate.models.tool import ToolModel
-from hecate.runtime.eventstore import EventType
 from hecate.tools.tool.registry import ToolRegistry
 from tests.scenarios.conftest import (
     SCENARIO_MODEL,

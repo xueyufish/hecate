@@ -13,8 +13,7 @@ Validates the pluggable context management contract:
 from __future__ import annotations
 
 import pytest
-
-from hecate.runtime.context import ContextEngine, InMemoryContextEngine, PriorityContextEngine
+from hecate_runtime.context import ContextEngine, InMemoryContextEngine, PriorityContextEngine
 
 # --- ContextEngine ABC ---
 

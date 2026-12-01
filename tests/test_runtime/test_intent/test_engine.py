@@ -6,11 +6,10 @@ import json
 import uuid
 
 import pytest
-
-from hecate.runtime.eventstore import EventType, InMemoryEventStore
-from hecate.runtime.intent.engine import IntentConfig, IntentRecognitionEngine
-from hecate.runtime.intent.events import emit_intent_recognized
-from hecate.runtime.intent.types import (
+from hecate_runtime.eventstore import EventType, InMemoryEventStore
+from hecate_runtime.intent.engine import IntentConfig, IntentRecognitionEngine
+from hecate_runtime.intent.events import emit_intent_recognized
+from hecate_runtime.intent.types import (
     DecisionSource,
     EvidenceCategory,
     EvidencePayload,

@@ -13,10 +13,10 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from hecate_runtime.eventstore import InMemoryEventStore
+from hecate_runtime.session_state import InMemorySessionStateStore
 
 import hecate.core.composition.entry_assembly as entry_assembly
-from hecate.runtime.eventstore import InMemoryEventStore
-from hecate.runtime.session_state import InMemorySessionStateStore
 
 
 @pytest.fixture

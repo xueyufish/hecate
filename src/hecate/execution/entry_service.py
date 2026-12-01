@@ -2,7 +2,7 @@
 
 Single consumption point for migrated entry chains (HTTP chat, MCP,
 IM injection, evaluation workflow runs). Entry modules keep protocol
-adaptation only; execution assembly (``WorkflowExecutionService`` over
+adaptation only; execution assembly (``ControllerEntryEngine`` over
 the shared runtime assembly) and platform correlation
 (``TaskRunRegistry``) happen here, so every migrated entry gets the
 same guardrail wiring, event store, and checkpoint store.
@@ -25,6 +25,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from anyio import CancelScope
+from hecate_runtime.accepted_decision import DecisionOwnership
 from hecate_runtime.errors import ApprovalWaitSignal
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -82,7 +83,7 @@ _MISSING = CorrelationResult(status=CORRELATION_MISSING, reason="no correlation 
 class ExecutionOutcome:
     """The engine result plus what the platform recorded about it.
 
-    ``result`` is exactly what ``WorkflowExecutionService.execute``
+    ``result`` is exactly what ``ControllerEntryEngine.execute``
     returns (dict for non-streaming, async generator for streaming), so
     protocol adapters keep their existing rendering paths.
     """
@@ -98,7 +99,7 @@ class ExecutionOutcome:
 class EntryExecutionService:
     """One entry chain's execution service over the shared assembly.
 
-    Constructs the platform adapter (``WorkflowExecutionService``) with
+    Constructs the graph-free entry engine (``ControllerEntryEngine``) with
     the entry's resolved wiring so entry modules stop assembling
     execution themselves. Streaming and non-streaming are two views of
     the same delegated execution; no separate lifecycle is introduced.
@@ -119,6 +120,7 @@ class EntryExecutionService:
         denial_tracker: Any | None = None,
         suggestion_service: Any | None = None,
         action_hook: Any | None = None,
+        durable_store: Any | None = None,
         registry_session_factory: Any | None = None,
     ) -> None:
         # Lazy sibling-domain import: the execution domain must not import
@@ -128,7 +130,7 @@ class EntryExecutionService:
             get_shared_registry_session_factory,
             get_shared_session_state_store,
         )
-        from hecate.studio.workflows.execution_service import WorkflowExecutionService
+        from hecate.execution.controller_entry import ControllerEntryEngine, InProcessActionLedger
 
         self._db = db
         self._entry_name = entry_name
@@ -140,7 +142,7 @@ class EntryExecutionService:
         # rollback; without one the legacy savepoint path keeps the caller's
         # transaction semantics and durability is not guaranteed.
         self._registry_session_factory = registry_session_factory
-        self._service = WorkflowExecutionService(
+        self._service = ControllerEntryEngine(
             port=port,
             db=db,
             event_store=self._event_store,
@@ -151,7 +153,8 @@ class EntryExecutionService:
             middleware_chains=middleware_chains,
             denial_tracker=denial_tracker,
             suggestion_service=suggestion_service,
-            action_hook=action_hook,
+            action_hook=action_hook if action_hook is not None else InProcessActionLedger(),
+            durable_store=durable_store,
         )
 
     async def execute(
@@ -163,7 +166,7 @@ class EntryExecutionService:
     ) -> ExecutionOutcome:
         """Delegate to the platform adapter and correlate the execution.
 
-        Keyword arguments are forwarded to ``WorkflowExecutionService.execute``
+        Keyword arguments are forwarded to ``ControllerEntryEngine.execute``
         unchanged. ``session_id`` is minted when absent so the correlation's
         backend run reference points at the engine session that actually
         executed. Correlation runs BEFORE execution (step5d contract
@@ -192,6 +195,31 @@ class EntryExecutionService:
         # One mapper per execution keeps the run's envelope sequence monotonic
         # across stream events and the terminal envelope.
         mapper = self._mapper(correlation_result)
+        if correlation_result.run_ref is not None:
+            # The correlated run is the controller chain's identity: a resume
+            # or approval wake replays this run's committed decisions instead
+            # of restoring a graph checkpoint.
+            execute_kwargs.setdefault(
+                "run_ref",
+                {
+                    "issuer_domain": correlation_result.run_ref.issuer_domain,
+                    "run_id": correlation_result.run_ref.id,
+                },
+            )
+        if execute_kwargs.get("ownership") is None:
+            # Interactive entries run without durable leases. Fence the
+            # accepted tool actions in-process under the run identity (the
+            # builtin backend's contract) so the kernel's fail-closed
+            # dispatch rule holds without fabricating a durable lease.
+            # Durable callers (task dispatch) pass their lease-backed
+            # ownership together with the fenced SQL ledger and are
+            # unaffected.
+            identity = execute_kwargs.get("run_ref")
+            owner_id = identity.get("run_id") if isinstance(identity, dict) else None
+            owner_id = owner_id or str(session_id)
+            execute_kwargs["ownership"] = DecisionOwnership(
+                lease_key=f"entry:{owner_id}", fence_token=1, holder=f"entry:{owner_id}"
+            )
         try:
             result = await self._service.execute(**execute_kwargs)
             if not hasattr(result, "__aiter__"):

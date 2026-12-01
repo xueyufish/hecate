@@ -12,6 +12,7 @@ import uuid
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from hecate_runtime.eventstore import EventStore
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -24,7 +25,6 @@ from hecate.models.conversation import (
     ConversationModel,
     ConversationReadSchema,
 )
-from hecate.runtime.eventstore import EventStore
 
 router = APIRouter()
 

@@ -14,8 +14,7 @@ yet carry the attribute — never a fresh per-call store.
 from __future__ import annotations
 
 from fastapi import Request
-
-from hecate.runtime.session_state import SessionStateStore
+from hecate_runtime.session_state import SessionStateStore
 
 
 def get_session_state_store(request: Request) -> SessionStateStore:

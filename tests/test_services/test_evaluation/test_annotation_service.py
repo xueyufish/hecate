@@ -11,6 +11,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from hecate_runtime.eventstore import Event, EventType, InMemoryEventStore
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -31,7 +32,6 @@ from hecate.ops.evaluation.annotation import (
     AnnotationService,
     AnnotationValidationError,
 )
-from hecate.runtime.eventstore import Event, EventType, InMemoryEventStore
 
 _WS = uuid.UUID("00000000-0000-0000-0000-0000000000aa")
 _OTHER_WS = uuid.UUID("00000000-0000-0000-0000-0000000000bb")

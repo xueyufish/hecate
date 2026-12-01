@@ -20,12 +20,12 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
+from hecate_runtime.eventstore import InMemoryEventStore
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from hecate.models.agent import AgentModel
 from hecate.models.tool import ToolModel
 from hecate.models.tool_policy import ToolPolicyRuleModel
-from hecate.runtime.eventstore import InMemoryEventStore
 from tests.scenarios.tools.managed_platform import (
     ISSUER,
     SECRET,
@@ -306,8 +306,8 @@ def grant_approvals(monkeypatch: pytest.MonkeyPatch) -> None:
     The fail-closed callback itself (once-only consumption, scope caching,
     audit-pair emission) still runs for real; only the answerer is scripted.
     """
-    from hecate.runtime.security.approval import FailingClosedApprovalCallback
-    from hecate.runtime.tool_access import ApprovalDecision, ApprovalScope
+    from hecate_runtime.security.approval import FailingClosedApprovalCallback
+    from hecate_runtime.tool_access import ApprovalDecision, ApprovalScope
 
     async def _approving_inner(self, tool_name, arguments, risk_level, context):
         return ApprovalDecision(approved=True, reason="scenario_human_approved", scope=ApprovalScope.ONCE)

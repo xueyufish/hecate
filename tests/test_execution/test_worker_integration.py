@@ -489,10 +489,13 @@ async def test_protected_interrupt_does_not_treat_conversation_as_checkpoint(har
     assert await worker2.dispatch_once(task2) is True
     fresh = store.get_task_state(task2)
     assert fresh.lifecycle_state is TaskLifecycleState.RECONCILIATION_REQUIRED
-    # step6d gate: the crafted interruption never ran a real dispatch, so no
-    # definition digest was ever recorded — the resumption gate refuses
-    # before anything executes (conservative outcome unchanged).
-    assert fresh.extra["reconciliation_reason"] == "resume refused: no recorded definition digest"
+    # M1-T2 chain-replay gate: the crafted interruption recorded a
+    # protected-action intent that no committed decision references — the
+    # gate refuses before anything executes (the conservative outcome is
+    # unchanged; the reason names the chain condition).
+    assert fresh.extra["reconciliation_reason"] == (
+        "re-dispatch blocked: protected actions have no committed decision chain (reconciliation_required)"
+    )
 
 
 @pytest.mark.parametrize("drift", ["principal", "deployment", "version"])

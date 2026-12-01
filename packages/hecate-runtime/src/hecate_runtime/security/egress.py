@@ -27,14 +27,11 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-if TYPE_CHECKING:
-    # ops is a sibling domain: annotations only here. The scanner is
-    # injected via guardrail assembly; the action enum is imported at
-    # its runtime use site in ``DLPEgressFilter.filter``.
-    from hecate.ops.dlp.result import DLPFinding
-    from hecate.ops.dlp.scanner import DLPScanner
+# The DLP scanner implementation is injected (guardrail assembly / app
+# composition root); the runtime keeps only structural contracts so a
+# standalone runtime install never reaches into the application domain.
 
 
 class EgressAction(StrEnum):
@@ -63,7 +60,7 @@ class EgressResult:
 
     action: EgressAction
     content: str | None
-    findings: list[DLPFinding] = field(default_factory=list)
+    findings: list[Any] = field(default_factory=list)
     audit_data: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -86,7 +83,7 @@ class EgressFilter(ABC):
 
 
 def _build_audit_records(
-    findings: list[DLPFinding],
+    findings: list[Any],
 ) -> list[dict[str, Any]]:
     return [
         {
@@ -106,7 +103,7 @@ class DLPEgressFilter(EgressFilter):
 
     def __init__(
         self,
-        scanner: DLPScanner,
+        scanner: Any,
         *,
         direction: str = "tool_output",
         agent_id: str | None = None,
@@ -122,7 +119,7 @@ class DLPEgressFilter(EgressFilter):
         }
 
     @property
-    def scanner(self) -> DLPScanner:
+    def scanner(self) -> Any:
         return self._scanner
 
     async def filter(
@@ -151,9 +148,11 @@ class DLPEgressFilter(EgressFilter):
             org_id=self._scope["org_id"],
         )
 
-        from hecate.ops.dlp.result import DLPAction
+        # Value-based verdict mapping: the scanner's action enum lives with
+        # the injected implementation, not in this runtime.
+        action = getattr(result.action, "value", result.action)
 
-        if result.action == DLPAction.BLOCK:
+        if action == "block":
             return EgressResult(
                 action=EgressAction.BLOCK,
                 content=None,
@@ -161,7 +160,7 @@ class DLPEgressFilter(EgressFilter):
                 audit_data=result.audit_data,
             )
 
-        if result.action == DLPAction.MASK:
+        if action == "mask":
             return EgressResult(
                 action=EgressAction.MODIFIED,
                 content=result.text if result.text is not None else content,

@@ -35,6 +35,8 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Request, status
 from fastapi.responses import JSONResponse
+from hecate_runtime.eventstore import EventStore
+from hecate_runtime.session_state import SessionStateStore
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from hecate.channel.api.v1.agents import AgentChatCompletionRequest, _request_to_chat_request
@@ -48,8 +50,6 @@ from hecate.core.deps_state_store import get_session_state_store
 from hecate.core.deps_workspace import get_auth_context
 from hecate.core.plugin.registry import PluginRegistry
 from hecate.models.agent import AgentModel
-from hecate.runtime.eventstore import EventStore
-from hecate.runtime.session_state import SessionStateStore
 
 logger = logging.getLogger(__name__)
 

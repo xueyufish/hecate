@@ -10,15 +10,15 @@ behavior.
 from __future__ import annotations
 
 import pytest
-
-from hecate.channel.api.v1.chat import _execute_tool_calls
-from hecate.runtime.tool_access import (
+from hecate_runtime.tool_access import (
     ApprovalDecision,
     ApprovalScope,
     RuleAction,
     ToolAccessPolicy,
     ToolRule,
 )
+
+from hecate.channel.api.v1.chat import _execute_tool_calls
 
 
 class _StubTool:

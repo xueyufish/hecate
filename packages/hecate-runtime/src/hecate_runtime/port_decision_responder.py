@@ -191,7 +191,14 @@ class PortDecisionResponder(DecisionResponder):
             # Hooks consume the same provider-shaped response as the graph
             # path; revalidate every governed call before forming actions.
             calls = (
-                [{"type": "function", "function": dict(entry)} for entry in final_tool_calls]
+                [
+                    {
+                        "id": entry.get("id"),
+                        "type": "function",
+                        "function": {"name": entry.get("name"), "arguments": entry.get("arguments")},
+                    }
+                    for entry in final_tool_calls
+                ]
                 if final_tool_calls is not None
                 else None
             )
@@ -246,19 +253,29 @@ class PortDecisionResponder(DecisionResponder):
             function = entry.get("function")
             if not isinstance(function, dict):
                 raise DecisionValidationError("tool call entries must carry a function object")
-            # Omit provider metadata, including hidden reasoning and temporary IDs.
-            selected.append({"name": function.get("name"), "arguments": function.get("arguments")})
+            # Omit provider metadata, including hidden reasoning. The
+            # model's own call id is NOT dropped: it is the conversation's
+            # visible tool-call identity (M1-T2), carried alongside the
+            # server-assigned action key.
+            selected.append(
+                {
+                    "id": entry.get("id") or function.get("id"),
+                    "name": function.get("name"),
+                    "arguments": function.get("arguments"),
+                }
+            )
         return json.loads(canonical_json(selected))
 
     def _action(self, run_ref: RunRef, decision_step_id: str, position: int, entry: dict[str, Any]) -> AcceptedAction:
         tool = entry["name"]
-        if not isinstance(tool, str) or tool not in self._tool_names:
+        if not isinstance(tool, str) or not tool or len(tool) > 256 or tool not in self._tool_names:
             raise DecisionValidationError("tool call names a tool outside the frozen snapshot")
         return AcceptedAction(
             action_key=self._action_key(run_ref, decision_step_id, position),
             tool=tool,
             arguments=self._arguments(entry["arguments"]),
             side_effect_class=classify(tool).value,
+            origin_call_id=str(entry.get("id") or ""),
         )
 
     @staticmethod

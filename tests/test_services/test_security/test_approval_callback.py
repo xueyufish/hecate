@@ -5,9 +5,9 @@ from __future__ import annotations
 import uuid
 from unittest.mock import AsyncMock, MagicMock
 
-from hecate.runtime.eventstore import EventType
-from hecate.runtime.security.approval import FailingClosedApprovalCallback
-from hecate.runtime.tool_access import ApprovalDecision, ApprovalScope
+from hecate_runtime.eventstore import EventType
+from hecate_runtime.security.approval import FailingClosedApprovalCallback
+from hecate_runtime.tool_access import ApprovalDecision, ApprovalScope
 
 
 def _event_store() -> MagicMock:
@@ -174,8 +174,8 @@ async def test_rebuild_approval_projection_from_event_log():
     the event log. Replaying the events yields the same rows as live
     capture.
     """
-    from hecate.runtime.eventstore import InMemoryEventStore
-    from hecate.runtime.security.approval import rebuild_approval_projection
+    from hecate_runtime.eventstore import InMemoryEventStore
+    from hecate_runtime.security.approval import rebuild_approval_projection
 
     store = InMemoryEventStore()
     sid = uuid.uuid4()
@@ -278,6 +278,6 @@ async def test_decided_event_records_arguments_digest():
     assert len(decided) == 1
     assert decided[0].payload["arguments_digest"]
     # Digest excludes the call handle: stable for the same logical arguments.
-    from hecate.runtime.security.approval import approval_arguments_digest
+    from hecate_runtime.security.approval import approval_arguments_digest
 
     assert decided[0].payload["arguments_digest"] == approval_arguments_digest({"command": "ls"})

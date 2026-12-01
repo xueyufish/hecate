@@ -20,7 +20,7 @@ def declared_output_artifacts(state: dict[str, Any], *, input_message_count: int
     if not isinstance(messages, list):
         return None
     for message in messages[input_message_count:]:
-        if not isinstance(message, dict) or message.get("role") != "tool":
+        if not isinstance(message, dict) or message.get("role") != "tool" or message.get("is_error"):
             continue
         content = message.get("content")
         if isinstance(content, str):

@@ -20,12 +20,12 @@ from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-
-from hecate.runtime.session_state import (
+from hecate_runtime.session_state import (
     InMemorySessionStateStore,
     SessionState,
     SessionStateConflictError,
 )
+
 from hecate.studio.session_state.postgres_store import PostgresSessionStateStore
 from hecate.studio.session_state.redis_store import RedisSessionStateStore
 
@@ -185,80 +185,9 @@ async def test_pg_concurrent_save_serializes():
 
 
 def _noop_lock_cm(*_a: object, **_kw: object):
-    from contextlib import asynccontextmanager
 
     @asynccontextmanager
     async def _cm() -> AsyncGenerator[None, None]:
         yield
 
     return _cm()
-
-
-async def test_persist_retry_then_success(monkeypatch):
-    """Lock acquisition fails twice, succeeds on 3rd — save still completes."""
-    from hecate.studio.state.state import AgentState
-    from hecate.studio.workflows.execution_service import WorkflowExecutionService
-
-    store = AsyncMock()
-    # First two lock attempts raise ConflictError, third succeeds.
-    call_count = {"n": 0}
-
-    from contextlib import asynccontextmanager
-
-    @asynccontextmanager
-    async def flaky_lock(*_a: object, **_kw: object) -> AsyncGenerator[None, None]:
-        call_count["n"] += 1
-        if call_count["n"] < 3:
-            raise SessionStateConflictError(uuid.uuid4(), uuid.uuid4(), uuid.uuid4())
-        yield
-
-    store.acquire_session_lock = flaky_lock
-    store.save = AsyncMock()
-    # Speed up retries.
-    import hecate.studio.workflows.execution_service as es_mod
-
-    monkeypatch.setattr(es_mod, "_LOCK_RETRY_MIN_S", 0.001)
-    monkeypatch.setattr(es_mod, "_LOCK_RETRY_MAX_S", 0.005)
-
-    svc = WorkflowExecutionService(port=MagicMock(), db=MagicMock(), checkpoint_store=store)
-    await svc._persist_session_state(
-        agent_state=AgentState(summary="retry"),
-        session_id=uuid.uuid4(),
-        agent_id=uuid.uuid4(),
-        org_id=uuid.uuid4(),
-        user_id=uuid.uuid4(),
-    )
-    assert call_count["n"] == 3
-    store.save.assert_awaited_once()
-
-
-async def test_persist_retry_3_times_fail_propagates(monkeypatch):
-    """All 3 lock attempts fail — SessionStateConflictError propagates."""
-    from hecate.studio.state.state import AgentState
-    from hecate.studio.workflows.execution_service import WorkflowExecutionService
-
-    store = AsyncMock()
-
-    @asynccontextmanager
-    async def always_fail(*_a: object, **_kw: object) -> AsyncGenerator[None, None]:
-        # Raise inside the CM body so ``async with`` surfaces the error.
-        raise SessionStateConflictError(uuid.uuid4(), uuid.uuid4(), uuid.uuid4())
-        yield  # pragma: no cover — unreachable
-
-    store.acquire_session_lock = always_fail
-    store.save = AsyncMock()
-    import hecate.studio.workflows.execution_service as es_mod
-
-    monkeypatch.setattr(es_mod, "_LOCK_RETRY_MIN_S", 0.001)
-    monkeypatch.setattr(es_mod, "_LOCK_RETRY_MAX_S", 0.005)
-
-    svc = WorkflowExecutionService(port=MagicMock(), db=MagicMock(), checkpoint_store=store)
-    with pytest.raises(SessionStateConflictError):
-        await svc._persist_session_state(
-            agent_state=AgentState(summary="fail"),
-            session_id=uuid.uuid4(),
-            agent_id=uuid.uuid4(),
-            org_id=uuid.uuid4(),
-            user_id=uuid.uuid4(),
-        )
-    store.save.assert_not_awaited()

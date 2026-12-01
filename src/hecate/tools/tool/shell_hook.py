@@ -14,8 +14,8 @@ import json
 import logging
 from typing import Any
 
-from hecate.runtime.guardrail import GuardrailAction, GuardrailResult
-from hecate.runtime.session_hooks import HookAction, HookResult
+from hecate_runtime.guardrail import GuardrailAction, GuardrailResult
+from hecate_runtime.session_hooks import HookAction, HookResult
 
 logger = logging.getLogger(__name__)
 

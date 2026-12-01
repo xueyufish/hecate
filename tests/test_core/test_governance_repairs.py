@@ -333,7 +333,7 @@ class TestApprovalBindingLifecycleEndToEnd:
 
 class _AlwaysApproveOnce:
     async def request_approval(self, *, tool_name, arguments, risk_level, context):
-        from hecate.runtime.tool_access import ApprovalDecision, ApprovalScope
+        from hecate_runtime.tool_access import ApprovalDecision, ApprovalScope
 
         return ApprovalDecision(approved=True, reason="ok", scope=ApprovalScope.ONCE)
 

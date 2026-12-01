@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
-from hecate_ops.span_processor import (
+from hecate.ops.span_processor import (
     HecateTraceSpanProcessor,
     _build_metadata,
     _build_output_data,
@@ -293,7 +293,7 @@ class TestMetricsFeed:
         return span
 
     async def test_on_end_records_counters_and_histogram(self) -> None:
-        from hecate_ops.metrics_storage import InMemoryMetricsStore
+        from hecate.ops.metrics_storage import InMemoryMetricsStore
 
         store = InMemoryMetricsStore()
         processor = HecateTraceSpanProcessor(metrics_store=store)
@@ -318,7 +318,7 @@ class TestMetricsFeed:
         assert "tokens.output" in names
 
     async def test_on_end_records_error_counter(self) -> None:
-        from hecate_ops.metrics_storage import InMemoryMetricsStore
+        from hecate.ops.metrics_storage import InMemoryMetricsStore
 
         store = InMemoryMetricsStore()
         processor = HecateTraceSpanProcessor(metrics_store=store)
@@ -338,7 +338,7 @@ class TestMetricsFeed:
 
     async def test_metrics_recorded_without_db_record_id(self) -> None:
         """Metrics survive even when the DB insert was dropped."""
-        from hecate_ops.metrics_storage import InMemoryMetricsStore
+        from hecate.ops.metrics_storage import InMemoryMetricsStore
 
         store = InMemoryMetricsStore()
         processor = HecateTraceSpanProcessor(metrics_store=store)
@@ -377,7 +377,7 @@ class TestMonitoringSingleton:
     """The MetricsStore singleton must be shared by writers and readers."""
 
     def test_get_metrics_store_returns_same_instance(self) -> None:
-        from hecate_ops import monitoring as monitoring_mod
+        from hecate.ops import monitoring as monitoring_mod
 
         first = monitoring_mod.get_metrics_store()
         try:
@@ -385,72 +385,3 @@ class TestMonitoringSingleton:
             assert first is second
         finally:
             monitoring_mod._metrics_store_singleton = None
-
-
-class TestPregelRuntimeRootSpan:
-    """Tests for PregelRuntime root span creation."""
-
-    async def test_execute_with_otel_creates_root_span(self, db_session: AsyncMock) -> None:
-        """execute() creates a root session span when OTel is available."""
-        from hecate.runtime.pregel import PregelRuntime
-        from hecate.runtime.types import CompiledGraph
-
-        graph = MagicMock(spec=CompiledGraph)
-        graph.name = "test"
-        graph.entry_point = None
-        graph.nodes = {}
-        graph.edges = {}
-        graph.channel_access = {}
-        graph.channels = {}
-
-        worker = MagicMock()
-        checkpoint_store = MagicMock()
-        checkpoint_store.load = AsyncMock(return_value=None)
-
-        runtime = PregelRuntime(graph=graph, worker=worker, checkpoint_store=checkpoint_store)
-
-        mock_span = MagicMock()
-        mock_span.__enter__ = MagicMock(return_value=mock_span)
-        mock_span.__exit__ = MagicMock(return_value=False)
-
-        with patch("opentelemetry.trace.get_tracer") as mock_get_tracer:
-            mock_tracer = MagicMock()
-            mock_tracer.start_as_current_span.return_value = mock_span
-            mock_get_tracer.return_value = mock_tracer
-
-            session_id = uuid.uuid4()
-            events = []
-            async for event in runtime.execute(session_id=session_id):
-                events.append(event)
-
-            mock_tracer.start_as_current_span.assert_called_once()
-            call_args = mock_tracer.start_as_current_span.call_args
-            assert f"session:{session_id}" in call_args[0]
-
-    async def test_execute_without_otel_runs_normally(self, db_session: AsyncMock) -> None:
-        """execute() works normally when OTel is not available."""
-        from hecate.runtime.pregel import PregelRuntime
-        from hecate.runtime.types import CompiledGraph
-
-        graph = MagicMock(spec=CompiledGraph)
-        graph.name = "test"
-        graph.entry_point = None
-        graph.nodes = {}
-        graph.edges = {}
-        graph.channel_access = {}
-        graph.channels = {}
-
-        worker = MagicMock()
-        checkpoint_store = MagicMock()
-        checkpoint_store.load = AsyncMock(return_value=None)
-
-        runtime = PregelRuntime(graph=graph, worker=worker, checkpoint_store=checkpoint_store)
-
-        with patch("opentelemetry.trace.get_tracer", side_effect=ImportError("no otel")):
-            session_id = uuid.uuid4()
-            events = []
-            async for event in runtime.execute(session_id=session_id):
-                events.append(event)
-
-            # Should complete without error
-            assert isinstance(events, list)

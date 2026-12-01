@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from hecate.runtime.tool_matcher import ToolMatcher
+from hecate_runtime.tool_matcher import ToolMatcher
 
 
 def test_match_none_matches_all() -> None:

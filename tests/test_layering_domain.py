@@ -56,8 +56,11 @@ PACKAGES_ROOT = REPO_ROOT / "packages"
 
 # In-main-package domain directories that have been established.
 # Phase R-complete adds entries here as new domain directories land.
+# The runtime domain left the main package: ``hecate.runtime`` (the
+# compatibility shim) is removed and the engine lives in the workspace
+# wheel, so the runtime scan follows the code home.
 ESTABLISHED_DOMAINS: dict[str, Path] = {
-    "runtime": SRC_ROOT / "runtime",
+    "runtime": PACKAGES_ROOT / "hecate-runtime" / "src" / "hecate_runtime",
     "tools": SRC_ROOT / "tools",
     "enterprise": SRC_ROOT / "enterprise",
     "channel": SRC_ROOT / "channel",
@@ -154,7 +157,7 @@ class TestOtherDomainImportMatcher:
     def test_core_runtime_and_external_modules_pass(self) -> None:
         assert _is_other_domain_import("hecate.core.deps", "tools") is None
         # runtime is the engine layer — consumable by every domain.
-        assert _is_other_domain_import("hecate.runtime.eventstore", "studio") is None
+        assert _is_other_domain_import("hecate_runtime.eventstore", "studio") is None
         assert _is_other_domain_import("hecate.models.alert", "ops") is None
         assert _is_other_domain_import("fastapi", "ops") is None
 
@@ -174,7 +177,7 @@ class TestToolsDomainNeverImportsOtherDomains:
 
 
 class TestRuntimeDomainNeverImportsBlockedPrefixes:
-    """The runtime/ domain is the future ``hecate-runtime`` wheel.
+    """The runtime engine (the ``hecate-runtime`` wheel).
 
     The runtime sees only core, not other in-main-package domains or any
     workspace wheel. This is a stricter version of the runtime
@@ -193,6 +196,38 @@ class TestRuntimeDomainNeverImportsBlockedPrefixes:
         assert not bad, (
             "runtime/ must not import other in-main-package domain directories "
             "at module level; found:\n" + "\n".join(bad)
+        )
+
+
+class TestRuntimeWheelsNeverImportTheApplication:
+    """Standalone runtime/Runner wheels never reach into the main app.
+
+    The acceptance scan covers static, in-function and TYPE_CHECKING
+    imports: any ``hecate.<module>`` reference is the application package
+    (including the retired ``hecate.runtime`` shim). Sibling wheels
+    (``hecate_governance``, ``hecate_durable``, ...) are underscore names,
+    not ``hecate.`` modules.
+    """
+
+    def test_runtime_and_runner_wheels_have_no_app_imports(self) -> None:
+        import ast
+
+        bad: list[str] = []
+        for root in ("packages/hecate-runtime/src", "packages/hecate-runner/src"):
+            for path in _iter_py(REPO_ROOT / root):
+                tree = ast.parse(path.read_text(encoding="utf-8"))
+                for node in ast.walk(tree):
+                    module: str | None = None
+                    if isinstance(node, ast.ImportFrom):
+                        module = node.module or ""
+                    elif isinstance(node, ast.Import):
+                        module = node.names[0].name
+                    if module is not None and (module == "hecate" or module.startswith("hecate.")):
+                        rel = path.relative_to(REPO_ROOT)
+                        bad.append(f"{rel}:line {node.lineno}: {module}")
+        assert not bad, (
+            "the runtime and runner wheels must never import the application "
+            "package (static, in-function or TYPE_CHECKING); found:\n" + "\n".join(bad)
         )
 
 
@@ -256,7 +291,7 @@ class TestSiblingPackagesAndOtherDomainsNeverImportEnterprise:
     The rule here is the *inverse* of tools/: workspace wheels *may*
     import the enterprise/ domain, but only ``hecate_enterprise`` (the
     protocol-implementer). Other workspace packages
-    (``hecate_ops``, ``hecate_llm``, ``hecate_memory``, channel plugins,
+    (``hecate.ops``, ``hecate_llm``, ``hecate_memory``, channel plugins,
     etc.) have no business reaching into the enterprise/ domain and
     must stay out.
     """
@@ -525,8 +560,9 @@ class TestDeploymentRegistryTablesAreExecutionOwned:
 class TestSharedExecutionAssemblyBoundary:
     """The shared execution assembly (step5a) must stay platform-agnostic.
 
-    ``runtime/execution_assembly.py`` is the extraction target for the
-    standalone ``hecate-runtime`` wheel (plan step5b), so unlike the
+    ``hecate_runtime/execution_service.py`` is the shared assembly home in
+    the standalone ``hecate-runtime`` wheel (the graph-era
+    ``execution_assembly`` retired with the stack in M1-T2), so unlike the
     domain-level rules above — which only police module-level imports —
     this boundary scans EVERY import site in the file, including
     function-local lazy imports. Studio, the ORM models, and SQLAlchemy
@@ -534,7 +570,7 @@ class TestSharedExecutionAssemblyBoundary:
     resolution belongs to the platform adapter.
     """
 
-    ASSEMBLY_MODULE = SRC_ROOT / "runtime" / "execution_assembly.py"
+    ASSEMBLY_MODULE = PACKAGES_ROOT / "hecate-runtime" / "src" / "hecate_runtime" / "execution_service.py"
     FORBIDDEN_PREFIXES = ("hecate.studio", "hecate.models", "sqlalchemy")
 
     def _all_import_modules(self, path: Path) -> list[tuple[int, str]]:
@@ -554,7 +590,7 @@ class TestSharedExecutionAssemblyBoundary:
             if any(module == p or module.startswith(p + ".") for p in self.FORBIDDEN_PREFIXES):
                 bad.append(f"line {lineno}: {module}")
         assert not bad, (
-            "runtime/execution_assembly.py must not import studio, ORM models, "
+            "the shared execution assembly must not import studio, ORM models, "
             "or sqlalchemy at ANY import site (plan step5a: platform queries "
             "stay in the platform adapter); found:\n" + "\n".join(bad)
         )
@@ -571,3 +607,55 @@ class TestSharedExecutionAssemblyBoundary:
                 if "AsyncSession" in ann or ann.split("[")[0].split(".")[-1] == "Session":
                     offenders.append(f"{node.name}:{arg.arg}")
         assert not offenders, f"assembly callables must not take DB sessions: {offenders}"
+
+
+class TestLegacyRuntimeNamespaceRemoved:
+    """The ``hecate.runtime`` compatibility shim is gone (M1-T2).
+
+    Surviving consumers import ``hecate_runtime`` directly; the forwarding
+    namespace must stay absent from both the source tree and the
+    importable package surface. The deletion round for the graph modules
+    extends this class with the graph-module and Graph-DSL absence checks.
+    """
+
+    def test_shim_directory_is_gone(self) -> None:
+        assert not (SRC_ROOT / "runtime").exists(), "src/hecate/runtime/ must be removed with the shim migration"
+
+    def test_namespace_is_not_importable(self) -> None:
+        import importlib.util
+
+        assert importlib.util.find_spec("hecate.runtime") is None, "hecate.runtime must not resolve after shim removal"
+
+    def test_graph_kernel_modules_are_gone(self) -> None:
+        """The graph execution stack left the runtime wheel source (M1-T2)."""
+        retired = (
+            "pregel",
+            "compiler",
+            "channel",
+            "checkpoint",
+            "scheduler",
+            "optimization",
+            "node_cache",
+            "routing",
+            "worker",
+            "workers",
+            "replay",
+            "dynamic_orchestration",
+            "dynamic_types",
+            "workflow_tool",
+            "eventbus",
+            "conflict",
+            "execution_assembly",
+        )
+        runtime_root = PACKAGES_ROOT / "hecate-runtime" / "src" / "hecate_runtime"
+        present = [name for name in retired if (runtime_root / f"{name}.py").exists() or (runtime_root / name).is_dir()]
+        assert not present, f"graph kernel modules still in the runtime wheel: {present}"
+
+    def test_graph_dsl_schema_is_gone(self) -> None:
+        """Both Graph DSL schema copies are removed with the DSL."""
+        candidates = [
+            PACKAGES_ROOT / "hecate-runtime" / "src" / "hecate_runtime" / "graph-dsl.schema.json",
+            REPO_ROOT / "schemas" / "graph-dsl.schema.json",
+        ]
+        left = [str(path.relative_to(REPO_ROOT)) for path in candidates if path.exists()]
+        assert not left, f"Graph DSL schema still present: {left}"

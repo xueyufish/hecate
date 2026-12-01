@@ -1,9 +1,8 @@
-"""API tests for publish evaluation gate + named dataset versions (7.3a + 7.3b).
+"""API tests for named dataset versions (7.3b).
 
-Covers the version endpoints (create/list/get/delete/checkout/diff) and
-the publish endpoint gate contract (off = unchanged, warn = 200 with
-report, require = 409 EVALUATION_GATE_BLOCKED, force bypass = 200 with
-bypassed marker).
+Covers the version endpoints (create/list/get/delete/checkout/diff).
+The workflow publish-gate endpoints retired with the graph workflow
+surface (M1-T2) and their tests retired with them.
 """
 
 from __future__ import annotations
@@ -12,15 +11,6 @@ import uuid
 
 import pytest
 from httpx import AsyncClient
-
-VALID_DSL = {
-    "version": "1.0",
-    "name": "test",
-    "state": {"messages": {"type": "topic", "reduce": "append"}},
-    "nodes": {"A": {"type": "conversation", "config": {"model": "gpt-4o"}}},
-    "edges": [],
-    "entry": "A",
-}
 
 
 async def _create_dataset(client: AsyncClient) -> dict:
@@ -36,19 +26,6 @@ async def _seed_items(client: AsyncClient, dataset_id: str, *, count: int = 3) -
     items = [{"query": f"q{i}", "expected_answer": f"a{i}"} for i in range(count)]
     resp = await client.post(f"/api/evaluation/datasets/{dataset_id}/items", json=items)
     assert resp.status_code in (200, 201)
-
-
-async def _create_workflow(client: AsyncClient) -> dict:
-    resp = await client.post(
-        "/api/workflows",
-        json={
-            "name": f"wf-{uuid.uuid4()}",
-            "graph_dsl": VALID_DSL,
-            "execution_mode": "task",
-        },
-    )
-    assert resp.status_code == 201
-    return resp.json()
 
 
 class TestDatasetVersionEndpoints:
@@ -146,110 +123,3 @@ class TestDatasetVersionEndpoints:
         version = (await client.post(f"/api/evaluation/datasets/{ds['id']}/versions", json={"name": "v1"})).json()
         resp = await client.get(f"/api/evaluation/datasets/{ds['id']}/versions/{version['id']}/diff?against=garbage")
         assert resp.status_code == 422
-
-
-class TestPublishEvaluationGateEndpoint:
-    @pytest.mark.asyncio
-    async def test_off_mode_preserves_existing_publish_contract(self, client: AsyncClient) -> None:
-        wf = await _create_workflow(client)
-        publish = await client.post(f"/api/workflows/{wf['id']}/publish/1")
-        assert publish.status_code == 200
-        body = publish.json()
-        # No gate configured → no gate block in the report.
-        report = body.get("evaluation_report") or {}
-        assert "gate" not in report
-
-    @pytest.mark.asyncio
-    async def test_warn_mode_publishes_and_includes_gate(self, client: AsyncClient, db_session) -> None:
-
-        from hecate.models.evaluation import EvaluationRunModel, RunStatus
-
-        wf = await _create_workflow(client)
-        patch = await client.put(
-            f"/api/workflows/{wf['id']}",
-            json={"evaluation_gate": {"mode": "warn", "min_pass_rate": 0.9}},
-        )
-        assert patch.status_code == 200
-
-        # Seed a completed run so the publish-time report actually computes the gate.
-        run = EvaluationRunModel(
-            dataset_id=uuid.uuid4(),
-            workflow_id=uuid.UUID(wf["id"]),
-            workflow_version=1,
-            status=RunStatus.COMPLETED.value,
-            summary={"threshold": 0.5},
-            workspace_id=uuid.UUID("00000000-0000-0000-0000-000000000000"),
-        )
-        db_session.add(run)
-        await db_session.flush()
-
-        publish = await client.post(f"/api/workflows/{wf['id']}/publish/1")
-        assert publish.status_code == 200
-        report = publish.json().get("evaluation_report") or {}
-        assert "gate" in report
-        assert report["gate"]["mode"] == "warn"
-        assert report["gate"]["bypassed_by_force"] is False
-
-    @pytest.mark.asyncio
-    async def test_require_mode_no_signal_rejected_at_config_time(self, client: AsyncClient) -> None:
-        wf = await _create_workflow(client)
-        patch = await client.put(
-            f"/api/workflows/{wf['id']}",
-            json={"evaluation_gate": {"mode": "require"}},
-        )
-        assert patch.status_code == 422
-
-    @pytest.mark.asyncio
-    async def test_require_mode_min_pass_rate_out_of_range(self, client: AsyncClient) -> None:
-        wf = await _create_workflow(client)
-        patch = await client.put(
-            f"/api/workflows/{wf['id']}",
-            json={"evaluation_gate": {"mode": "require", "min_pass_rate": 1.5}},
-        )
-        assert patch.status_code == 422
-
-    @pytest.mark.asyncio
-    async def test_require_mode_publish_with_no_completed_run_returns_409(
-        self, client: AsyncClient, db_session
-    ) -> None:
-        wf = await _create_workflow(client)
-        patch = await client.put(
-            f"/api/workflows/{wf['id']}",
-            json={"evaluation_gate": {"mode": "require", "require_run": True}},
-        )
-        assert patch.status_code == 200
-        publish = await client.post(f"/api/workflows/{wf['id']}/publish/1")
-        assert publish.status_code == 409
-        err = publish.json()["detail"]["error"]
-        assert err["code"] == "EVALUATION_GATE_BLOCKED"
-        assert err["details"]["evaluation_report"] is not None
-
-    @pytest.mark.asyncio
-    async def test_require_mode_force_bypass_succeeds(self, client: AsyncClient) -> None:
-        wf = await _create_workflow(client)
-        patch = await client.put(
-            f"/api/workflows/{wf['id']}",
-            json={"evaluation_gate": {"mode": "require", "require_run": True}},
-        )
-        assert patch.status_code == 200
-        # With no completed run and force=True, publish succeeds and the
-        # report marks the gate as bypassed. The report contains
-        # evaluation_status=no_run_for_version when no run exists; the
-        # bypass marker travels on the gate verdict when one is computed.
-        publish = await client.post(f"/api/workflows/{wf['id']}/publish/1", json={"force": True})
-        assert publish.status_code == 200
-        report = publish.json().get("evaluation_report") or {}
-        assert report.get("gate", {}).get("bypassed_by_force") is True
-
-    @pytest.mark.asyncio
-    async def test_publish_clears_gate_when_field_null(self, client: AsyncClient) -> None:
-        wf = await _create_workflow(client)
-        await client.put(
-            f"/api/workflows/{wf['id']}",
-            json={"evaluation_gate": {"mode": "warn", "min_pass_rate": 0.9}},
-        )
-        # Explicit null clears the gate; subsequent reads confirm it.
-        patch = await client.put(f"/api/workflows/{wf['id']}", json={"evaluation_gate": None})
-        assert patch.status_code == 200
-        body = patch.json()
-        assert body.get("evaluation_gate") is None

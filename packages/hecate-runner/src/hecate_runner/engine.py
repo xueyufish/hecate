@@ -31,9 +31,7 @@ from hecate_durable.contracts.references import BackendRef
 from hecate_durable.contracts.tools import ToolSideEffectClass
 from hecate_durable.storage.lease import LeaseHandle
 from hecate_runtime.action_ledger import ActionLedgerHook, tool_arguments_digest
-from hecate_runtime.checkpoint import InMemoryCheckpointStore
 from hecate_runtime.errors import ApprovalWaitSignal
-from hecate_runtime.execution_driver import PregelExecutionDriver
 from hecate_runtime.execution_service import (
     CooperativeCancellationError,
     RuntimeEventDecision,
@@ -41,18 +39,7 @@ from hecate_runtime.execution_service import (
     RuntimeScheduleCancelledError,
     runtime_execution_service,
 )
-from hecate_runtime.types import (
-    ChannelDef,
-    ChannelType,
-    Edge,
-    NodeConfig,
-    NodeType,
-    WorkerResult,
-)
-from hecate_runtime.types import (
-    CompiledGraph as CompiledGraphT,
-)
-from hecate_runtime.worker import Worker
+from hecate_runtime.types import Worker, WorkerResult
 from jsonschema import Draft202012Validator, SchemaError
 
 from .durable import (
@@ -318,7 +305,6 @@ class ExecutionEngine:
             self._durable.execution_definition = self._definition_digest
         self._lock = asyncio.Lock()
         self._runs: dict[str, RunState] = {}
-        self._graph = self._compile_graph()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._tasks: set[asyncio.Task] = set()
         self._closing = False
@@ -330,10 +316,15 @@ class ExecutionEngine:
         self._loop = loop
 
     def _build_checkpoint_store(self):
-        """Persistent checkpoints when durable, in-memory otherwise."""
+        """Persistent checkpoint cache when durable; none otherwise.
+
+        M1-T2: the graph checkpoint store retired — the durable profile's
+        adapter is the only checkpoint cache left, and non-durable runs
+        recover from the action ledger alone.
+        """
 
         if self._durable is None:
-            return InMemoryCheckpointStore()
+            return None
         return self._durable.async_checkpoints
 
     @staticmethod
@@ -939,36 +930,6 @@ class ExecutionEngine:
         if outcome.get("status") in {"needs_review", "reconciliation_required", "conflict", "store_unavailable"}:
             state.needs_reconciliation = True
 
-    def _compile_graph(self) -> CompiledGraphT:
-        allowlist = list(self._profile.config.tool_allowlist)
-        model_source = self._profile.config.model_backend
-        nodes = {
-            "model": NodeConfig(
-                id="model",
-                type=NodeType.CONVERSATION,
-                config={"model": model_source, "model_source": model_source},
-            ),
-        }
-        edges = []
-        previous = "model"
-        for index, tool_name in enumerate(allowlist):
-            node_id = f"tool_{index}"
-            nodes[node_id] = NodeConfig(id=node_id, type=NodeType.TOOL_CALL, config={"tool_name": tool_name})
-            edges.append(Edge(source=previous, target=node_id))
-            previous = node_id
-        edges.append(Edge(source=previous, target="__end__"))
-        return CompiledGraphT(
-            nodes=nodes,
-            edges=edges,
-            channels={
-                "input": ChannelDef(type=ChannelType.LAST_VALUE, default={}),
-                "plan": ChannelDef(type=ChannelType.LAST_VALUE, default={}),
-                "tool_results": ChannelDef(type=ChannelType.TOPIC, default=[]),
-            },
-            entry_point="model",
-            name="runner-preview",
-        )
-
     @property
     def busy(self) -> bool:
         return self._lock.locked() or self._resuming
@@ -1284,10 +1245,15 @@ class ExecutionEngine:
             return None
         from hecate_durable.contracts.durable import TaskLifecycleState
 
-        record = self._durable.store.get_task_state(task_ref)
+        store = self._durable.store
+        record = store.get_task_state(task_ref)
         if record is None or record.lifecycle_state not in {TaskLifecycleState.QUEUED, TaskLifecycleState.RUNNING}:
             return None
-        persisted_input = self._durable.store.get_task_input(task_ref) or {}
+        persisted_input = store.get_task_input(task_ref) or {}
+        # Association can await the platform while a wake commits a new run.
+        # Dispatch only under the run whose association was just confirmed.
+        if store.run_for_task(task_ref) != run_ref:
+            return None
         trusted = persisted_input.get("_host_identity") or {}
         principal = trusted.get("principal")
         domains = trusted.get("domains")
@@ -1436,20 +1402,9 @@ class ExecutionEngine:
                 # submission moves QUEUED→RUNNING here, never inside submit.
                 self._durable.begin_run(state.task_ref)
             # The recovery session is stable within one attempt; each new
-            # attempt has its own session, so persisted checkpoints carry
-            # across restart-driven resumes. The in-flight run id keeps
-            # action-key identity per attempt.
-            session_id = (
-                self._checkpoint_session(state.task_ref, state.run_ref)
-                if state.task_ref is not None
-                else uuid.uuid5(uuid.NAMESPACE_URL, f"runner-run:{run_id}")
-            )
-            # step6d: a resumed interrupted attempt continues from the last
-            # persisted superstep instead of replaying the graph from the
-            # top; the ledger still arbitrates every action.
-            resume_value = (
-                f"resume:{run_id}" if (resume and self._resume_from_checkpoint(state.task_ref, state.run_ref)) else None
-            )
+            # attempt has its own session, so the action ledger's receipts
+            # carry across restart-driven resumes (decided actions backfill
+            # from their recorded outcomes, claimed ones stop).
             try:
                 if self._controller_loop and state.task_ref is not None:
                     # Opt-in execution binding: the shared graph-free
@@ -1459,37 +1414,18 @@ class ExecutionEngine:
                         self._persist_wait(state, run_id)
                     return
 
-                def observe(event: dict) -> RuntimeEventDecision:
-                    self._append_event(state, event)
-                    if state.needs_reconciliation or state.dispatch_denied:
-                        return RuntimeEventDecision.STOP_UNKNOWN
-                    if state.wait_request is not None:
-                        # step6c: the dispatch boundary requested a persistent
-                        # wait — stop the graph instead of running further
-                        # nodes; _execute parks the task below.
-                        return RuntimeEventDecision.STOP_UNKNOWN
-                    return RuntimeEventDecision.CONTINUE
-
-                result = await runtime_execution_service.execute(
-                    RuntimeExecutionRequest(
-                        runtime=self._assemble_runtime(state),
-                        session_id=session_id,
-                        initial_input={"input": run_input},
-                        observer=observe,
-                        should_cancel=lambda: state.cancel_requested,
-                        resume_value=resume_value,
-                    )
-                )
+                # Fixed tool plan (M1-T2): the graph-free ``fixed-pipeline/1``
+                # entry for both safe preview and managed fixed-plan dispatch.
+                final_status = await self._run_fixed_plan(state, run_id, run_input)
                 if state.wait_request is not None:
                     self._persist_wait(state, run_id)
                     return
-                final_status = result.state.value
                 if state.dispatch_denied:
                     final_status = "failed"
-                if result.state.value == "failed":
-                    if state.trust_refusal is None:
+                if final_status == "failed":
+                    if state.trust_refusal is None and state.error is None:
                         state.error = "execution failed; inspect local service logs"
-                    logger.warning("Runner execution %s failed: %s", run_id, result.error)
+                    logger.warning("Runner execution %s failed: %s", run_id, state.error)
             except RuntimeScheduleCancelledError:
                 final_status = "unknown"
                 state.error = "runner shut down; outcome is not established"
@@ -2147,10 +2083,82 @@ class ExecutionEngine:
             for row in rows
         )
 
-    def _assemble_runtime(self, state: RunState) -> PregelExecutionDriver:
-        from hecate_runtime.pregel import PregelRuntime
+    async def _run_fixed_plan(self, state: RunState, run_id: str, run_input: dict) -> str:
+        """Graph-free fixed tool plan — ``fixed-pipeline/1`` — for every entry.
 
-        return PregelExecutionDriver(PregelRuntime(self._graph, _FanOutWorker(self, state), self._checkpoint_store))
+        The manifest's fixed tool plan (one model call, then every
+        allowlisted read tool in manifest order) as an explicit
+        straight-line process, replacing the compiled linear graph
+        (M1-T2). Node semantics are the preview workers' own — trust
+        re-checks, model budget reservation and settlement, governed tool
+        dispatch through ``_dispatch_tool`` — so events, evidence, waits
+        and side-effect safety land exactly where the graph entry put
+        them. Durable runs additionally park at node boundaries on
+        ``state.wait_request`` and stop on reconciliation/denial flags,
+        mirroring the graph observer's unknown-outcome stop; the action
+        ledger arbitrates every recovery replay (decided actions backfill
+        from their receipts, claimed ones stop) so restarts never
+        re-execute a business call. Model-driven tool selection is
+        outside the fixed-plan contract by design.
+        """
+
+        from hecate_runtime.execution_service import (
+            CooperativeCancellationError,
+            RuntimeExecutionResult,
+            RuntimeExecutionState,
+        )
+
+        fanout = _FanOutWorker(self, state)
+        channels: dict[str, Any] = {"input": dict(run_input), "plan": {}, "tool_results": {}}
+        model_source = self._profile.config.model_backend
+        try:
+            plan = await fanout.execute(
+                "model",
+                {"model": model_source, "model_source": model_source},
+                dict(channels),
+            )
+            if plan.error is not None:
+                return "failed"
+            channels.update(plan.channel_updates or {})
+            self._append_event(state, {"type": "values", "state": dict(channels)})
+            for index, tool_name in enumerate(self._profile.config.tool_allowlist):
+                if state.cancel_requested:
+                    # Cooperative boundary: a cancel converges here exactly
+                    # like the graph's per-event ``should_cancel`` check.
+                    raise CooperativeCancellationError
+                if state.wait_request is not None or state.needs_reconciliation or state.dispatch_denied:
+                    # Unknown-outcome boundary stop: the tail parks the wait
+                    # or converges the reconciliation — never a fabricated
+                    # terminal success.
+                    return "unknown"
+                outcome = await fanout.execute(f"tool_{index}", {"tool_name": tool_name}, dict(channels))
+                if outcome.error is not None:
+                    return "failed"
+                updates = dict(outcome.channel_updates or {})
+                tool_results = updates.pop("tool_results", None)
+                if isinstance(tool_results, dict):
+                    # Topic-style accumulation: every tool's result stays
+                    # visible in the state the events carry.
+                    channels["tool_results"] = {**channels.get("tool_results", {}), **tool_results}
+                channels.update(updates)
+                self._append_event(state, {"type": "values", "state": dict(channels)})
+            if state.cancel_requested:
+                raise CooperativeCancellationError
+            if state.wait_request is not None or state.needs_reconciliation or state.dispatch_denied:
+                return "unknown"
+            return "succeeded"
+        except CooperativeCancellationError:
+            state.error = "execution cancelled before completion"
+            return "cancelled"
+        except asyncio.CancelledError as exc:
+            raise RuntimeScheduleCancelledError(
+                RuntimeExecutionResult(state=RuntimeExecutionState.UNKNOWN, error="runner shut down")
+            ) from exc
+        except Exception as exc:  # noqa: BLE001 — a node failure is a run fact
+            # The specific cause stays in the logs; the run state keeps the
+            # generic message so endpoint addresses never leak into it.
+            logger.warning("Runner fixed-plan node failed for %s: %s", run_id, exc)
+            return "failed"
 
 
 class _ControllerApprovalPolicy:

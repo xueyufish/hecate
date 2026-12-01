@@ -183,6 +183,8 @@ class PlatformGovernance:
             task_ref=(
                 str(call_identity["task_scope"])
                 if call_identity.get("task_scope")
+                else str(call_context.get("log_session_id"))
+                if call_context.get("log_session_id")
                 else str(call_context.get("session_id"))
                 if call_context.get("session_id")
                 else None

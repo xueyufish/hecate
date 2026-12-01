@@ -26,15 +26,6 @@ from hecate.models.agent import AgentModel
 from hecate.models.tool import ToolModel
 from hecate.studio.agents.versioning import AgentVersionService
 
-VALID_DSL = {
-    "version": "1.0",
-    "name": "pin-workflow",
-    "state": {"messages": {"type": "topic", "reduce": "append"}},
-    "nodes": {"A": {"type": "conversation", "config": {"model": "gpt-4o"}}},
-    "edges": [],
-    "entry": "A",
-}
-
 
 async def _create_agent(client: AsyncClient, **overrides: object) -> dict:
     payload: dict = {
@@ -149,35 +140,6 @@ async def test_rollback_creates_new_version_not_live(client: AsyncClient) -> Non
     status_data = status_resp.json()
     assert status_data["published_version"] == 2
     assert status_data["latest_version"] == 3
-
-
-async def test_workflow_pin_uses_published_version(client: AsyncClient) -> None:
-    wf_resp = await client.post("/api/workflows", json={"name": "pin-wf", "graph_dsl": VALID_DSL})
-    assert wf_resp.status_code == 201
-    workflow_id = wf_resp.json()["id"]
-
-    agent = await _create_agent(client, mode="workflow", workflow_id=workflow_id)
-    agent_id = agent["id"]
-
-    # Workflow never published: pin falls back to its highest version.
-    v1 = await _commit(client, agent_id)
-    assert v1["pinned_refs"] == [{"resource_type": "workflow", "resource_id": workflow_id, "version": 1}]
-
-    # Publish workflow v1, then update it (creating v2): the next commit
-    # still pins the *published* version 1, not the latest 2.
-    pub_resp = await client.post(f"/api/workflows/{workflow_id}/publish/1")
-    assert pub_resp.status_code == 200
-    upd_resp = await client.put(
-        f"/api/workflows/{workflow_id}",
-        json={"graph_dsl": {**VALID_DSL, "name": "pin-wf-v2"}},
-    )
-    assert upd_resp.status_code == 200
-
-    v2 = await _commit(client, agent_id)
-    assert v2["pinned_refs"][0]["version"] == 1
-
-    resolve_check = await client.get(f"/api/agents/{agent_id}/versions/2")
-    assert resolve_check.json()["pinned_refs"][0]["version"] == 1
 
 
 async def test_resolve_draft_vs_snapshot(db_session: AsyncSession, client: AsyncClient) -> None:

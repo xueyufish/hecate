@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from hecate.runtime.task_phase import TaskPhase, detect_task_phase
+from hecate_runtime.task_phase import TaskPhase, detect_task_phase
 
 
 def _user(text: str) -> dict:

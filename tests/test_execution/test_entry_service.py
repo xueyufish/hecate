@@ -53,10 +53,10 @@ class StubExecService:
 @pytest.fixture(autouse=True)
 def _stub_exec(monkeypatch):
     """Patch the lazy sibling-domain import target for every test."""
-    import hecate.studio.workflows.execution_service as exec_module
+    import hecate.execution.controller_entry as exec_module
 
     StubExecService.instances.clear()
-    monkeypatch.setattr(exec_module, "WorkflowExecutionService", StubExecService)
+    monkeypatch.setattr(exec_module, "ControllerEntryEngine", StubExecService)
 
 
 @pytest.fixture
@@ -361,7 +361,9 @@ async def test_default_entry_stores_are_shared_even_without_tools(db_session, wo
     assert service._service.kwargs["checkpoint_store"] is get_shared_session_state_store()
 
 
-async def test_evaluation_threads_scope_version_and_shared_task(db_session, workspace_id):
+async def test_evaluation_refuses_graph_workflow_submission(db_session, workspace_id):
+    """M1-T2: graph-era workflow evaluation refuses BEFORE any submission."""
+    from hecate.execution.controller_entry import GRAPH_MODE_RETIRED, RetiredFeatureError
     from hecate.execution.task_run_registry import TaskRunRegistry
     from hecate.models.workflow import WorkflowModel
     from hecate.ops.evaluation.engine import EvaluationEngine
@@ -382,20 +384,17 @@ async def test_evaluation_threads_scope_version_and_shared_task(db_session, work
             },
         },
     )
-    result, trajectory = await EvaluationEngine(db_session)._generate_answer_via_workflow(
-        query="hello",
-        workflow_id=workflow.id,
-        workflow_version=2,
-        item_id=uuid.uuid4(),
-        repetitions=2,
-        correlation_task_id=task.id,
-    )
-    assert result == "hi" and len(trajectory) == 2
-    assert all(row["correlation"]["task_ref"]["id"] == str(task.id) for row in trajectory)
-    calls = StubExecService.instances[-1].calls
-    assert len(calls) == 2
-    assert all(call["workflow_version"] == 2 and call["workspace_id"] == workspace_id for call in calls)
-    assert "correlation" not in calls[0]
+    with pytest.raises(RetiredFeatureError) as excinfo:
+        await EvaluationEngine(db_session)._generate_answer_via_workflow(
+            query="hello",
+            workflow_id=workflow.id,
+            workflow_version=2,
+            item_id=uuid.uuid4(),
+            repetitions=2,
+            correlation_task_id=task.id,
+        )
+    assert excinfo.value.reason == GRAPH_MODE_RETIRED
+    assert StubExecService.instances == []
 
 
 async def test_evaluation_rejects_cross_workspace_anchor(db_session, workspace_id):

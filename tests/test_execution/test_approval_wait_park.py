@@ -66,7 +66,7 @@ async def test_entry_service_finalizes_waiting_approval_and_reraises(db_session,
     """A signal escaping the engine finalizes the run as failed with the
     waiting_approval stop category, then propagates (the dispatcher parks)."""
 
-    import hecate.studio.workflows.execution_service as exec_module
+    import hecate.execution.controller_entry as exec_module
     from hecate.execution.entry_service import CorrelationInput, EntryExecutionService
 
     class _SignalExec:
@@ -111,8 +111,8 @@ async def test_entry_service_finalizes_waiting_approval_and_reraises(db_session,
     )
     await db_session.commit()
 
-    real = exec_module.WorkflowExecutionService
-    exec_module.WorkflowExecutionService = _SignalExec
+    real = exec_module.ControllerEntryEngine
+    exec_module.ControllerEntryEngine = _SignalExec
     service = EntryExecutionService(port=object(), entry_name="task-control", db=db_session)
     try:
         with pytest.raises(ApprovalWaitSignal):
@@ -145,7 +145,7 @@ async def test_entry_service_finalizes_waiting_approval_and_reraises(db_session,
         assert projection["state"] == "failed"
         assert projection["error_category"] == "waiting_approval"
     finally:
-        exec_module.WorkflowExecutionService = real
+        exec_module.ControllerEntryEngine = real
 
 
 # --- dispatcher park mechanics -------------------------------------------------
@@ -1006,7 +1006,7 @@ async def test_approval_action_identity_matches_tool_dispatch() -> None:
     from types import SimpleNamespace
 
     from hecate_runtime.tool_access import AccessDecision, ApprovalDecision
-    from hecate_runtime.workers.tool_worker import ToolWorker
+    from hecate_runtime.tool_worker import ToolWorker
 
     seen = []
 

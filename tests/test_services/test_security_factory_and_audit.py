@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import uuid
 
-from hecate.runtime.eventstore import EventType, InMemoryEventStore
-from hecate.runtime.guardrail import NoOpPostLLMHook, NoOpPostToolHook, NoOpPreLLMHook, NoOpPreToolHook
-from hecate.runtime.security.hooks import (
+from hecate_runtime.eventstore import EventType, InMemoryEventStore
+from hecate_runtime.guardrail import NoOpPostLLMHook, NoOpPostToolHook, NoOpPreLLMHook, NoOpPreToolHook
+from hecate_runtime.security.hooks import (
     InputSecurityHook,
     OutputSecurityHook,
     ToolResultSecurityHook,

@@ -31,10 +31,9 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from hecate_runtime.security.egress import EgressFilter, EgressResult
 from mcp import Client
 from mcp.client.stdio import StdioServerParameters
-
-from hecate.runtime.security.egress import EgressFilter, EgressResult
 
 logger = logging.getLogger(__name__)
 
@@ -223,7 +222,7 @@ class HecateMCPClient:
         if not self._egress_filters:
             return list(texts)
 
-        from hecate.runtime.security.egress import EgressAction
+        from hecate_runtime.security.egress import EgressAction
 
         out: list[str] = []
         for text in texts:

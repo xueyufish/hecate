@@ -11,12 +11,11 @@ Covers spec §dlp-scanner ADDED Requirements for the recognizer layer:
 from __future__ import annotations
 
 import pytest
-
-from hecate.ops.dlp.recognizer import (
+from hecate_governance.dlp.recognizer import (
     DLPRecognizer,
     DLPRecognizerRegistry,
 )
-from hecate.ops.dlp.result import DLPFinding
+from hecate_governance.dlp.result import DLPFinding
 
 
 class _StubRecognizer(DLPRecognizer):

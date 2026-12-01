@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
-from hecate.runtime.guardrail import GuardrailAction
-from hecate.runtime.session_hooks import HookAction
+import sys
+
+from hecate_runtime.guardrail import GuardrailAction
+from hecate_runtime.session_hooks import HookAction
+
 from hecate.tools.tool.shell_hook import ShellCommandHook
 
 
@@ -17,7 +20,7 @@ async def test_shell_hook_exit_0_allows() -> None:
 async def test_shell_hook_exit_2_blocks() -> None:
     """Exit code 2 returns BLOCK with stderr as reason."""
     hook = ShellCommandHook(
-        command="python -c \"import sys; sys.stderr.write('blocked reason'); sys.exit(2)\"",
+        command=f'"{sys.executable}" -c "import sys; sys.stderr.write(\'blocked reason\'); sys.exit(2)"',
         timeout=5,
         event_type="PreToolUse",
     )

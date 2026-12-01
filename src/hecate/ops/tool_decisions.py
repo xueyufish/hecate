@@ -13,6 +13,7 @@ import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from hecate_runtime.decision_sink import DecisionSink
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,7 +24,6 @@ from hecate.models.tool_decision import (
     ToolDecisionQuerySchema,
     ToolDecisionReadSchema,
 )
-from hecate.runtime.decision_sink import DecisionSink
 
 logger = logging.getLogger(__name__)
 

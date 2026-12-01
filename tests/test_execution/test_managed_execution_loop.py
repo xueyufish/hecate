@@ -471,6 +471,81 @@ async def test_accept_is_queued_and_projection_starts_empty(platform, tmp_path: 
         host.close()
 
 
+async def test_scheduler_keeps_a_queued_task_eligible_after_repeated_resume_misses(platform, tmp_path, monkeypatch):
+    await platform["admit"]()
+    profile_dir = _write_managed_profile(tmp_path, f"sqlite:///{tmp_path / 'host.db'}")
+    host = _Host(profile_dir, platform["transport"], api=_BusinessApi())
+    try:
+        assert await host.channel.register()
+        await platform["opt_in"]()
+        delivery_id = await platform["queue_delivery"](_delivery_input(1))
+        assert await host.channel.pull_once() == 1
+        task_ref = managed_task_ref(delivery_id)
+        resume = host.engine.resume_managed
+        accepting = False
+
+        def resume_when_ready(candidate, run_ref):
+            if candidate == task_ref and not accepting:
+                return None
+            return resume(candidate, run_ref)
+
+        monkeypatch.setattr(host.engine, "resume_managed", resume_when_ready)
+        for _ in range(21):
+            assert not await host.scheduler.drain_once()
+
+        next_delivery = await platform["queue_delivery"](_delivery_input(2))
+        assert await host.channel.pull_once() == 1
+        assert await host.scheduler.drain_once()
+        assert (await host.engine.wait_for(managed_run_ref(next_delivery).id)).status == "succeeded"
+        assert host.store.get_task_state(task_ref).lifecycle_state is TaskLifecycleState.QUEUED
+
+        accepting = True
+        assert await host.scheduler.drain_once()
+        assert (await host.engine.wait_for(managed_run_ref(delivery_id).id)).status == "succeeded"
+        assert len(host.api.calls) == 2
+    finally:
+        await host.engine.close()
+        host.close()
+
+
+async def test_scheduler_rechecks_run_linkage_after_attempt_association(platform, tmp_path):
+    await platform["admit"]()
+    profile_dir = _write_managed_profile(tmp_path, f"sqlite:///{tmp_path / 'host.db'}")
+    host = _Host(profile_dir, platform["transport"], api=_BusinessApi())
+    try:
+        assert await host.channel.register()
+        await platform["opt_in"]()
+        delivery_id = await platform["queue_delivery"](_delivery_input(1))
+        assert await host.channel.pull_once() == 1
+        task_ref = managed_task_ref(delivery_id)
+        first_run = managed_run_ref(delivery_id)
+        successor = mk_run_ref("standalone-host", "run-wake-successor")
+        associations = []
+
+        async def associate(candidate, run_ref):
+            assert candidate == task_ref
+            associations.append(run_ref)
+            if run_ref == first_run:
+                # A wake commits a new run while the original attempt's
+                # association is in flight.
+                host.store.apply_task_state(candidate, TaskLifecycleState.RUNNING)
+                host.store.apply_task_state(candidate, TaskLifecycleState.WAITING_APPROVAL)
+                host.store.apply_task_state(candidate, TaskLifecycleState.QUEUED, event_run_ref=successor)
+            return {"associated": True}
+
+        scheduler = ManagedExecutionScheduler(store=host.store, engine=host.engine, associate_attempt=associate)
+        assert not await scheduler.drain_once()
+        assert host.api.calls == []
+        assert await scheduler.drain_once()
+        assert associations == [first_run, successor]
+        assert (await host.engine.wait_for(successor.id)).status == "succeeded"
+        assert host.engine.get_state(first_run.id) is None
+        assert len(host.api.calls) == 1
+    finally:
+        await host.engine.close()
+        host.close()
+
+
 async def test_normal_path_executes_serially_and_projects_terminal(platform, tmp_path: Path):
     await platform["admit"]()
     profile_dir = _write_managed_profile(tmp_path, f"sqlite:///{tmp_path / 'host.db'}")

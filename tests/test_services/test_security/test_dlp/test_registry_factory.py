@@ -4,18 +4,18 @@ from __future__ import annotations
 
 import uuid
 
+from hecate_governance.dlp.recognizers.dictionary import (
+    DictionaryRecognizer,
+)
+from hecate_governance.dlp.registry_factory import (
+    DLPRegistryFactory,
+    _CustomPatternRecognizer,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from hecate.models.dlp import (
     DLPCustomRegexModel,
     DLPDictionaryModel,
-)
-from hecate.ops.dlp.recognizers.dictionary import (
-    DictionaryRecognizer,
-)
-from hecate.ops.dlp.registry_factory import (
-    DLPRegistryFactory,
-    _CustomPatternRecognizer,
 )
 
 

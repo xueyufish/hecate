@@ -1,28 +1,29 @@
 """HecateExecutionBackend — the builtin in-process execution backend.
 
 First real implementation of the plan's platform-to-backend contract
-(``AgentExecutionBackend``): it drives the shared runtime assembly
-(``hecate.runtime.execution_assembly``, plan step5a) instead of duplicating
-it, so the platform adapter path and this backend execute through one
-assembly. The platform adapter resolves definitions (graph config, session
-identity) BEFORE submission; the backend never queries platform ORM — a
-request without its resolved ``builtin`` configuration namespace is rejected
-explicitly.
+(``AgentExecutionBackend``): execution runs on the graph-free Agent
+Controller entry engine (``ControllerEntryEngine``) over the shared
+durable-execution primitives — the accepted-decision chain keyed by the
+run reference is the continuation, and accepted tool actions mirror into
+the in-process action ledger under a fenced ownership. The platform
+adapter resolves definitions (model, tools, session identity) BEFORE
+submission; the backend never queries platform ORM — a request without
+its resolved ``builtin`` configuration namespace is rejected explicitly.
 
 Honesty boundaries (plan §一, baseline N1):
 
-- ``request_cancel`` always reports ``requested`` — the engine's interrupt
-  is a checkpoint pause, and no platform-level cancel API exists yet (step6).
+- ``request_cancel`` always reports ``requested`` — the engine interrupt
+  is a chain pause, and no platform-level cancel API exists yet (step6).
 - Optional interaction capabilities (pause/resume/provide_input/
   resolve_approval/export_context) are declared ``unsupported``.
 - A lost or failed schedule reports ``unknown``/``failed`` — never success.
 
-In-process, non-durable, 0.x draft: run records and captured events live in
-this instance's memory and are lost on restart; durable run facts and
-control-command receipts are step6 scope. Single-event-loop assumption: the
-backend schedules execution on the caller's running loop; there is no
-internal thread or loop handoff, and submitting with no running loop is an
-explicit ``unreachable`` error.
+In-process, non-durable, 0.x draft: run records, captured events and
+action receipts live in this instance's memory and are lost on restart;
+durable run facts and control-command receipts are step6 scope.
+Single-event-loop assumption: the backend schedules execution on the
+caller's running loop; there is no internal thread or loop handoff, and
+submitting with no running loop is an explicit ``unreachable`` error.
 """
 
 from __future__ import annotations
@@ -36,12 +37,8 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 
-from hecate_runtime.execution_service import (
-    RuntimeEventDecision,
-    RuntimeExecutionRequest,
-    RuntimeScheduleCancelledError,
-    runtime_execution_service,
-)
+from hecate_runtime.accepted_decision import DecisionOwnership
+from hecate_runtime.errors import ApprovalWaitSignal
 
 from hecate.contracts.execution.capabilities import (
     BackendCapabilities,
@@ -67,8 +64,8 @@ from hecate.execution.backend import (
     SubmitReceipt,
     backend_error,
 )
-from hecate.runtime.execution_assembly import WorkerDependencies, assemble_execution
-from hecate.runtime.types import StreamMode
+from hecate.execution.controller_entry import ControllerEntryEngine
+from hecate.execution.controller_entry import InProcessActionLedger as _InProcessActionLedger
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +75,25 @@ _EVENT_PAGE_SIZE = 200
 
 def _now_iso() -> str:
     return datetime.now(tz=UTC).isoformat()
+
+
+@dataclass(frozen=True)
+class _BuiltinDeps:
+    """Engine-injected dependencies for the builtin preview backend."""
+
+    port: Any
+    pre_llm_hook: Any | None = None
+    post_llm_hook: Any | None = None
+    pre_tool_hook: Any | None = None
+    post_tool_hook: Any | None = None
+    middleware_chains: dict | None = None
+    access_policy: Any | None = None
+    approval_callback: Any | None = None
+    tool_policy_rules: list | None = None
+    event_store: Any | None = None
+    denial_tracker: Any | None = None
+    suggestion_service: Any | None = None
+    controller_evidence_port: Any | None = None
 
 
 @dataclass
@@ -131,7 +147,7 @@ class HecateExecutionBackend(AgentExecutionBackend):
         issuer_domain: str = "hecate-builtin",
         supported_contract_major: str = "0",
     ) -> None:
-        self._deps = WorkerDependencies(
+        self._deps = _BuiltinDeps(
             port=port,
             pre_llm_hook=pre_llm_hook,
             post_llm_hook=post_llm_hook,
@@ -241,7 +257,7 @@ class HecateExecutionBackend(AgentExecutionBackend):
         # Freeze JSON execution inputs before the scheduled task can observe
         # later caller edits. Environment/state handles stay explicitly local.
         cfg = dict(cfg)
-        for key in ("graph_config", "tools", "kb_ids"):
+        for key in ("tools", "kb_ids"):
             if key in cfg:
                 cfg[key] = deepcopy(cfg[key])
         request = replace(
@@ -311,7 +327,7 @@ class HecateExecutionBackend(AgentExecutionBackend):
         return CancelReceipt(
             run_ref=record.run_ref,
             state=CancelRequestState.REQUESTED,
-            detail_ns={"note": "engine interrupt is a checkpoint pause; applied cancellation is step6 scope"},
+            detail_ns={"note": "engine interrupt is a decision-chain pause; applied cancellation is step6 scope"},
         )
 
     # --- execution ----------------------------------------------------------------
@@ -324,12 +340,12 @@ class HecateExecutionBackend(AgentExecutionBackend):
                 "builtin preview does not enforce resource budgets or deadlines; these require step6 admission",
             )
         cfg = request.backend_config_ns.get("builtin")
-        if not isinstance(cfg, dict) or "graph_config" not in cfg or "session_id" not in cfg:
+        if not isinstance(cfg, dict) or "session_id" not in cfg:
             raise backend_error(
                 BackendErrorCode.UNSUPPORTED,
                 request.run_ref,
                 "builtin backend requires backend_config_ns['builtin'] with pre-resolved "
-                "'graph_config' and 'session_id' — resolve definitions in the platform adapter",
+                "'session_id' (and its model/tools definition) — resolve definitions in the platform adapter",
             )
         messages = request.input.get("messages") if isinstance(request.input, dict) else None
         if not isinstance(messages, list):
@@ -346,63 +362,55 @@ class HecateExecutionBackend(AgentExecutionBackend):
         record.state = RunState.RUNNING
         try:
             session_id = uuid.UUID(str(cfg["session_id"]))
-            assembled = assemble_execution(
-                graph_config=cfg["graph_config"],
-                execution_mode=cfg.get("execution_mode", "conversational"),
+            engine = ControllerEntryEngine(
+                self._deps.port,
+                event_store=self._deps.event_store,
+                pre_tool_hook=self._deps.pre_tool_hook,
+                post_tool_hook=self._deps.post_tool_hook,
+                access_policy=self._deps.access_policy,
+                approval_callback=self._deps.approval_callback,
+                tool_policy_rules=self._deps.tool_policy_rules,
+                middleware_chains=self._deps.middleware_chains,
+                denial_tracker=self._deps.denial_tracker,
+                action_hook=_InProcessActionLedger(),
+                context_chain_factory=self._context_chain_factory,
+            )
+            ownership = DecisionOwnership(
+                lease_key=f"builtin:{run_ref.id}", fence_token=1, holder=f"builtin:{run_ref.id}"
+            )
+            result = await engine.execute(
+                agent_mode="chat",
                 messages=list(request.input.get("messages") or []),
+                model=cfg.get("model", "gpt-4o"),
+                system_prompt=cfg.get("system_prompt", "You are a helpful assistant."),
+                tools=cfg.get("tools"),
                 session_id=session_id,
                 agent_id=cfg.get("agent_id"),
                 user_id=cfg.get("user_id"),
-                agent_state=cfg.get("agent_state"),
-                tools=cfg.get("tools"),
-                kb_ids=cfg.get("kb_ids"),
                 agent_persona=cfg.get("agent_persona"),
-                environment_root=cfg.get("environment_root"),
-                environment=cfg.get("environment"),
                 max_iterations=int(cfg.get("max_iterations", 10)),
-                deps=self._deps,
-                context_chain_factory=self._context_chain_factory,
-                citation_provenance=self._citation_provenance,
-                grounding_scoring=self._grounding_scoring,
-                session_state_store=self._session_state_store,
-                context_offload_enabled=self._context_offload_enabled,
-                context_offload_threshold_tokens=self._context_offload_threshold_tokens,
+                run_ref={"issuer_domain": run_ref.issuer_domain, "run_id": run_ref.id},
+                ownership=ownership,
             )
-
-            def observe(event: Any) -> RuntimeEventDecision:
-                record.events.append(self._envelope(request, run_ref, len(record.events), event))
-                if isinstance(event, dict) and event.get("type") == "interrupt":
-                    return RuntimeEventDecision.STOP_UNKNOWN
-                return RuntimeEventDecision.CONTINUE
-
-            result = await runtime_execution_service.execute(
-                RuntimeExecutionRequest(
-                    runtime=assembled.driver,
-                    session_id=session_id,
-                    initial_input=assembled.initial_input,
-                    execution_mode=assembled.execution_mode,
-                    stream_mode=StreamMode.VALUES,
-                    observer=observe,
-                )
-            )
-            record.state = RunState(result.state.value)
-            if result.state.value == "unknown":
-                # Honest interrupt fact (step6d): the engine session and its
-                # durable snapshot survive the interrupt, so this attempt is
-                # natively resumable on re-dispatch (subject to the
-                # dispatcher's resumption gate: identity, definition digest,
-                # snapshot loadability). NOT a failed run, NOT a completed one.
-                record.detail = {
-                    "reason": "execution interrupted; engine session persisted for native continuation",
-                    "resumable": True,
-                    "engine_session_id": str(session_id),
-                }
-            elif result.error is not None:
-                record.detail = {"reason": result.error}
-        except RuntimeScheduleCancelledError as exc:
+            events = result.get("_engine_events") if isinstance(result, dict) else None
+            for seq, event in enumerate(events or []):
+                record.events.append(self._envelope(request, run_ref, seq, event))
+            record.state = RunState.SUCCEEDED
+        except ApprovalWaitSignal:
+            # Honest interrupt fact: the accepted-decision chain is persisted
+            # under the run identity, so this attempt continues (replays its
+            # committed turns, backfills their receipts) on re-dispatch.
+            # NOT a failed run, NOT a completed one.
+            record.state = RunState.UNKNOWN
+            record.detail = {
+                "reason": "execution interrupted by approval wait; decision chain persisted for continuation",
+                "resumable": True,
+                "engine_session_id": str(session_id),
+            }
+        except asyncio.CancelledError:
             record.state = RunState.UNKNOWN
             record.detail = {"reason": "schedule cancelled before completion (loop shutdown)"}
-            raise asyncio.CancelledError from exc
+            raise
         except Exception as exc:  # noqa: BLE001 — engine failure is a run fact, not a crash
             logger.warning("builtin run %s failed: %s", run_ref.id, exc, exc_info=True)
             record.state = RunState.FAILED

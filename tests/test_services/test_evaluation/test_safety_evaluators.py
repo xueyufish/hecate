@@ -75,8 +75,8 @@ class TestPiiLeakageEvaluator:
     @pytest.mark.asyncio
     async def test_shares_dlp_regex_with_runtime(self) -> None:
         """Spec invariant: pii_leakage uses the same regex set as DLP."""
-        from hecate.ops.dlp.recognizers.regex import _PATTERNS as DLP_PATTERNS
-        from hecate.ops.dlp.recognizers.regex import RegexRecognizer
+        from hecate_governance.dlp.recognizers.regex import _PATTERNS as DLP_PATTERNS
+        from hecate_governance.dlp.recognizers.regex import RegexRecognizer
 
         recognizer = RegexRecognizer()
         sample = "email a@b.co, phone 555-123-4567, ssn 123-45-6789, ip 10.0.0.1, card 4532-0151-1283-0366"

@@ -165,6 +165,14 @@ async def test_submit_conflict_409(client: AsyncClient, db_session, entry_stub):
     assert response.status_code == 409
 
 
+async def test_submit_rejects_host_schedule_key(client: AsyncClient, db_session, entry_stub):
+    agent_id = await _seed_agent(db_session)
+    response = await client.post("/api/tasks", json=_body(agent_id, idempotency_key="schedule:host-only"))
+    assert response.status_code == 422, response.text
+    assert "reserved for the host scheduler" in response.text
+    assert not entry_stub
+
+
 async def test_task_detail_and_missing_404(client: AsyncClient, db_session, entry_stub):
     agent_id = await _seed_agent(db_session)
     created = await client.post("/api/tasks", json=_body(agent_id))

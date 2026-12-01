@@ -17,6 +17,29 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
+def _governance_output_scanners() -> Any:
+    """Composition-root injection: the governance layer's output policies.
+
+    DLP and output-security live in ``hecate_governance``; the kernel
+    hooks receive this bundle instead of importing application domains,
+    so a standalone runtime install never pulls the app in.
+    """
+    from types import SimpleNamespace
+
+    from hecate_governance.output_security.injection_detection.scanner import scan_with_guardrail_cfg
+    from hecate_governance.output_security.prompt_leakage.fingerprint import fingerprint
+    from hecate_governance.output_security.prompt_leakage.redactor import redact
+    from hecate_governance.output_security.prompt_leakage.scanner import resolve_config, scan
+
+    return SimpleNamespace(
+        scan_injection=scan_with_guardrail_cfg,
+        resolve_leakage_config=resolve_config,
+        leakage_fingerprint=fingerprint,
+        scan_leakage=scan,
+        redact_leakage=redact,
+    )
+
+
 async def assemble_guardrails(
     db: AsyncSession,
     workspace_id: uuid.UUID,
@@ -25,6 +48,7 @@ async def assemble_guardrails(
     event_store: Any | None = None,
     session_id: uuid.UUID | None = None,
     dlp_scanner: Any = None,
+    output_scanners: Any = None,
     org_id: uuid.UUID | None = None,
     user_id: uuid.UUID | None = None,
 ) -> GuardrailBundle:
@@ -118,6 +142,7 @@ async def assemble_guardrails(
         session_id=session_id,
         dlp_scanner=dlp_scanner,
         finding_writer=finding_writer,
+        output_scanners=output_scanners if output_scanners is not None else _governance_output_scanners(),
         workspace_id=workspace_id,
         agent_id=agent_id,
     )

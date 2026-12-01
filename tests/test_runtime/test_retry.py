@@ -8,9 +8,9 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from hecate_runtime.errors import ExecutionStoppedError
+from hecate_runtime.retry import NoRetryStrategy, RetryExecutor, RetryStrategy
+from hecate_runtime.types import WorkerResult
 
-from hecate.runtime.retry import NoRetryStrategy, RetryExecutor, RetryStrategy
-from hecate.runtime.types import WorkerResult
 from hecate.studio.validation.retry_policy import (
     DefaultRetryStrategy,
     ErrorClassifier,

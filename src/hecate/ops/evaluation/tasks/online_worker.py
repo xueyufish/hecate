@@ -25,6 +25,7 @@ import logging
 import uuid
 from datetime import UTC, datetime
 
+from hecate_runtime.eventstore import EventStore
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -40,7 +41,6 @@ from hecate.models.trace import TraceModel
 from hecate.ops.evaluation.evaluator import Evaluator
 from hecate.ops.evaluation.tasks.trace_input import build_eval_input
 from hecate.ops.evaluation.types import EvalInput, Score
-from hecate.runtime.eventstore import EventStore
 
 logger = logging.getLogger(__name__)
 

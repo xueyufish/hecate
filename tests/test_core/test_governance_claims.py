@@ -131,7 +131,7 @@ class TestConcurrentDuplicate:
     async def test_outcome_unknown_flag_classified_by_runtime(self) -> None:
         # The runtime receipt classifier treats governance claim refusals as
         # unknown outcomes (reconciliation), not clean failures.
-        from hecate_runtime.workers.tool_worker import _is_indeterminate_error
+        from hecate_runtime.tool_worker import _is_indeterminate_error
 
         assert _is_indeterminate_error(OutcomeUnknownError("dup")) is True
         assert _is_indeterminate_error(ValueError("plain")) is False

@@ -28,6 +28,10 @@ if TYPE_CHECKING:
     from hecate.tools.tool.registry import ToolRegistry
 
 from hecate_governance.claims import OutcomeUnknownError
+from hecate_runtime.eventstore import EventStore
+from hecate_runtime.guardrail import GuardrailAction
+from hecate_runtime.middleware import Phase
+from hecate_runtime.session_state import SessionStateStore
 
 from hecate.core.auth_context import AuthContext
 from hecate.core.composition.entry_assembly import (
@@ -45,10 +49,6 @@ from hecate.core.deps_workspace import get_auth_context
 from hecate.core.output_schema import check_output_schema, output_schema_error
 from hecate.models.agent import AgentModel
 from hecate.models.model_provider import ModelProviderModel, ModelRegistryModel
-from hecate.runtime.eventstore import EventStore
-from hecate.runtime.guardrail import GuardrailAction
-from hecate.runtime.middleware import Phase
-from hecate.runtime.session_state import SessionStateStore
 
 logger = logging.getLogger(__name__)
 
@@ -330,6 +330,8 @@ async def _process_chat(
             yield _format_done_chunk(result["model"])
 
         return StreamingResponse(_stop_safe_stream(validated_stream()), media_type="text/event-stream")
+    from hecate.execution.controller_entry import RetiredFeatureError
+
     try:
         return await _process_chat_impl(
             request,
@@ -342,7 +344,7 @@ async def _process_chat(
             preloaded_agent=preloaded_agent,
             cancel_check=cancel_check,
         )
-    except (ExecutionStoppedError, BudgetRefusedError, MaxSuperstepsError) as exc:
+    except (ExecutionStoppedError, BudgetRefusedError, MaxSuperstepsError, RetiredFeatureError) as exc:
         return _stopped_response(_as_loop_stop(exc))
 
 
@@ -1182,10 +1184,16 @@ class _LoopStopError(ExecutionStoppedError):
 
 
 def _as_loop_stop(exc: Exception) -> _LoopStopError:
+    from hecate.execution.controller_entry import RetiredFeatureError
+
     if isinstance(exc, ExecutionStoppedError):
         stop = _LoopStopError(exc.reason_category, exc.detail, exc.action_ref)
     elif isinstance(exc, BudgetRefusedError):
         stop = _LoopStopError("budget_exhausted", str(exc))
+    elif isinstance(exc, RetiredFeatureError):
+        # Graph-era admission refusals render as their stable, auditable
+        # reason (never as a generic iteration limit).
+        stop = _LoopStopError(exc.reason, str(exc))
     else:
         stop = _LoopStopError("iteration_limit", str(exc))
     correlation = getattr(exc, "platform_correlation", None)
@@ -1195,10 +1203,12 @@ def _as_loop_stop(exc: Exception) -> _LoopStopError:
 
 
 async def _stop_safe_stream(source):
+    from hecate.execution.controller_entry import RetiredFeatureError
+
     try:
         async for chunk in source:
             yield chunk
-    except (ExecutionStoppedError, BudgetRefusedError, MaxSuperstepsError) as exc:
+    except (ExecutionStoppedError, BudgetRefusedError, MaxSuperstepsError, RetiredFeatureError) as exc:
         stop = _as_loop_stop(exc)
         payload: dict[str, Any] = {
             "error": {
@@ -1300,7 +1310,7 @@ async def _execute_tool_calls(
     Returns:
         List of result dicts with tool_call_id, result, and is_error.
     """
-    from hecate.runtime.tool_access import AccessDecision
+    from hecate_runtime.tool_access import AccessDecision
 
     risk_overrides = risk_overrides or {}
 

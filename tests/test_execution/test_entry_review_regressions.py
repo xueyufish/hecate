@@ -6,11 +6,11 @@ import asyncio
 import uuid
 
 import pytest
+from hecate_runtime.eventstore import InMemoryEventStore
 
 from hecate.execution.entry_events import RunEventMapper
 from hecate.execution.entry_service import CorrelationInput, EntryExecutionService
 from hecate.models.evidence import EvidenceModel
-from hecate.runtime.eventstore import InMemoryEventStore
 from tests.test_execution.conftest import validate_against_schema
 from tests.test_execution.test_entry_contract_closure import _agent_with_deployment
 
@@ -28,7 +28,7 @@ def entry_script(monkeypatch):
         async def execute(self, **kwargs):
             return script["result"]
 
-    monkeypatch.setattr("hecate.studio.workflows.execution_service.WorkflowExecutionService", StubWorkflowService)
+    monkeypatch.setattr("hecate.execution.controller_entry.ControllerEntryEngine", StubWorkflowService)
     return script
 
 
@@ -84,26 +84,6 @@ async def test_stream_task_cancel_or_close_records_terminal(db_session, default_
     assert terminal.payload.get("stop_category") == "cancelled"
 
 
-async def test_real_adapter_preserves_final_artifact_declarations():
-    from hecate.studio.workflows.execution_service import WorkflowExecutionService
-
-    declaration = [{"kind": "artifact", "issuer_domain": "hecate", "id": str(uuid.uuid4())}]
-
-    class StubRuntime:
-        """Emit a completed graph state carrying its declared outputs."""
-
-        async def execute(self, **kwargs):
-            yield {
-                "type": "values",
-                "state": {"messages": [{"role": "assistant", "content": "done"}], "declared_artifacts": declaration},
-            }
-
-    result = await WorkflowExecutionService(port=None)._non_stream_execute(
-        runtime=StubRuntime(), session_id=uuid.uuid4(), initial_input={}
-    )
-    assert result.get("declared_artifacts") == declaration
-
-
 def test_output_artifact_declarations_exclude_supplied_history():
     import json
 
@@ -113,13 +93,6 @@ def test_output_artifact_declarations_exclude_supplied_history():
     supplied = {"role": "tool", "content": json.dumps({"declared_artifacts": [ref]})}
     assert declared_output_artifacts({"messages": [supplied]}, input_message_count=1) is None
     assert declared_output_artifacts({"messages": [supplied, supplied]}, input_message_count=1) == [ref]
-
-
-async def test_workflow_input_cannot_declare_output_artifacts():
-    from hecate.studio.workflows.execution_service import WorkflowExecutionService
-
-    with pytest.raises(ValueError, match="runtime-owned channels"):
-        await WorkflowExecutionService(port=None).execute(agent_mode="workflow", input_data={"declared_artifacts": []})
 
 
 def test_registry_factory_resolves_without_asgi_lifespan(monkeypatch):

@@ -18,8 +18,7 @@ from typing import Any
 from uuid import UUID
 
 import pytest
-
-from hecate.runtime.ports import RuntimePort, StubRuntimePort
+from hecate_runtime.ports import RuntimePort, StubRuntimePort
 
 
 class _MinimalPort(RuntimePort):

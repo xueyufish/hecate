@@ -1,8 +1,7 @@
 "use client";
 
 // Agent version panel (1.3.20): status badge (未提交/开发中/已发布 vN),
-// version history with commit / publish / rollback / diff / drift, mirroring
-// the workflow versioning UX precedents in components/workflow.
+// version history with commit / publish / rollback / diff / drift.
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { GitBranch, History, RotateCcw, Rocket, AlertTriangle, Upload } from "lucide-react";

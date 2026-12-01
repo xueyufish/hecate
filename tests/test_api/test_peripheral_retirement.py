@@ -12,13 +12,17 @@ the in-memory test database:
 * none of the retired paths survive in the OpenAPI document;
 * legacy requests never reach a legacy handler;
 * retained routes that share prefixes with the retired ones keep serving —
-  especially ``/api/evaluation/datasets*``, workflow create/update, and the
-  manual skill surface.
+  especially ``/api/evaluation/datasets*`` and the manual skill surface.
+
+M1-T2 retires the graph workflow surface on top of M1-T1: the workflow
+management API (``/api/workflows*``), the graph replay endpoints
+(``/api/sessions/*/replay*``), the collaboration-pattern and
+orchestration-template entries, and the workflow publish-gate endpoints
+are physically removed and pinned here the same way.
 
 Retained behaviour for existing data: skill usage events keep their
-read/write paths in the skill loader, published workflow graphs keep
-resolving intent evidence through ``IntentEvidencePort``, and synthesized
-samples stay readable as ordinary dataset items with ``strategy:*`` tags.
+read/write paths in the skill loader and synthesized samples stay
+readable as ordinary dataset items with ``strategy:*`` tags.
 History tables converge in M1-T3.
 """
 
@@ -36,6 +40,9 @@ _RETIRED_PREFIXES = (
     "/api/evaluation/synthesis-jobs",
     "/api/fine-tuning",
     "/api/intent-packages",
+    "/api/workflows",
+    "/api/collaboration-patterns",
+    "/api/orchestration-templates",
 )
 
 # Representative retired operations (concrete templates as OpenAPI lists them).
@@ -61,11 +68,29 @@ _RETIRED_OPERATIONS = [
     ("GET", "/api/intent-packages"),
     ("POST", "/api/intent-packages"),
     ("POST", "/api/intent-packages/{package_id}/versions/{version_id}/publish"),
+    ("GET", "/api/workflows"),
+    ("POST", "/api/workflows"),
+    ("GET", "/api/workflows/{workflow_id}"),
+    ("POST", "/api/workflows/{workflow_id}/publish/{version}"),
+    ("GET", "/api/collaboration-patterns"),
+    ("GET", "/api/orchestration-templates"),
+    ("GET", "/api/sessions/{session_id}/replay"),
+    ("GET", "/api/sessions/{session_id}/replay/state"),
 ]
 
 
 def _concrete(template: str) -> str:
-    for placeholder in ("run_id", "candidate_id", "skill_name", "job_id", "package_id", "version_id"):
+    for placeholder in (
+        "run_id",
+        "candidate_id",
+        "skill_name",
+        "job_id",
+        "package_id",
+        "version_id",
+        "workflow_id",
+        "version",
+        "session_id",
+    ):
         template = template.replace("{" + placeholder + "}", str(uuid.uuid4()))
     return template
 
@@ -166,9 +191,7 @@ async def test_synthesize_under_dataset_prefix_is_gone_but_datasets_serve(client
 
 
 async def test_retained_studio_and_skill_entries_still_serve(client) -> None:
-    """Workflow, skill, prompt and evaluator entries are untouched."""
-    workflows = await client.get("/api/workflows")
-    assert workflows.status_code == 200
+    """Skill, prompt and evaluator entries are untouched (M1-T2)."""
     skills = await client.get("/api/skills")
     assert skills.status_code == 200
     prompts = await client.get("/api/prompts")

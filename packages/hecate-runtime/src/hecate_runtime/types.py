@@ -11,6 +11,8 @@ so they can be freely serialized and passed between runtime components.
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
+from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
@@ -388,3 +390,71 @@ class Invocation:
     target: str
     identity: InvocationIdentity
     sub_channel: str | None = None
+
+
+# -- Worker contracts (migrated from the retired graph kernel worker module,
+# M1-T2): the execution shape shared by the runner fixed-plan and the
+# temporal worker pool. The engine dispatches one worker per step, passing
+# a read-only snapshot and receiving a WorkerResult.
+
+
+class Worker(ABC):
+    """Abstract interface for executing a single step.
+
+    A Worker receives a node ID, its configuration, and a read-only snapshot
+    of all channels. It must return a WorkerResult containing channel updates
+    and an optional Command (interrupt, goto, or state update).
+
+    For streaming use cases (e.g., LLM token generation), override
+    ``execute_stream()`` instead; the default delegates to ``execute()``.
+    """
+
+    def __init__(self, event_store: Any = None) -> None:
+        self._event_store = event_store
+
+    @abstractmethod
+    async def execute(
+        self,
+        node_id: str,
+        node_config: dict,
+        channel_snapshot: dict,
+        execution_context: dict | None = None,
+    ) -> WorkerResult: ...
+
+    async def execute_stream(
+        self,
+        node_id: str,
+        node_config: dict,
+        channel_snapshot: dict,
+        execution_context: dict | None = None,
+    ) -> AsyncGenerator[dict[str, Any] | WorkerResult, None]:
+        result = await self.execute(node_id, node_config, channel_snapshot, execution_context)
+        yield result
+
+
+class WorkerPool(ABC):
+    """Abstract interface for dispatching worker execution."""
+
+    @abstractmethod
+    async def dispatch(
+        self,
+        worker: Worker,
+        node_id: str,
+        node_config: dict,
+        channel_snapshot: dict,
+        execution_context: dict | None = None,
+    ) -> WorkerResult: ...
+
+
+class DirectWorkerPool(WorkerPool):
+    """Direct async dispatch -- runs the worker in the current event loop."""
+
+    async def dispatch(
+        self,
+        worker: Worker,
+        node_id: str,
+        node_config: dict,
+        channel_snapshot: dict,
+        execution_context: dict | None = None,
+    ) -> WorkerResult:
+        return await worker.execute(node_id, node_config, channel_snapshot, execution_context)

@@ -12,8 +12,16 @@ import asyncio
 import logging
 from collections.abc import AsyncGenerator
 from typing import Any
-from uuid import UUID, uuid4
+from uuid import UUID
 
+from hecate_runtime.guardrail import (
+    GuardrailAction,
+    NoOpPostLLMHook,
+    NoOpPreLLMHook,
+    PostLLMHook,
+    PreLLMHook,
+)
+from hecate_runtime.ports import RuntimePort, SpanContext
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -21,14 +29,6 @@ from hecate.core.composition.memory_provider import resolve_memory_provider
 from hecate.models.agent import AgentModel
 from hecate.models.knowledge import KnowledgeBaseModel
 from hecate.models.tool import ToolModel
-from hecate.runtime.guardrail import (
-    GuardrailAction,
-    NoOpPostLLMHook,
-    NoOpPreLLMHook,
-    PostLLMHook,
-    PreLLMHook,
-)
-from hecate.runtime.ports import RuntimePort, SpanContext
 
 logger = logging.getLogger(__name__)
 
@@ -372,72 +372,22 @@ class AgentExecutionPort(RuntimePort):
                 raise ValueError("pinned workflow version does not resolve in the agent workspace")
 
     async def _execute_versioned_mode(self, agent, definition, messages, tools) -> dict:
-        """Execute frozen non-chat modes through the existing shared entry service."""
-        from hecate_llm.service import llm_service
+        """Refuse retired graph-era modes (M1-T2): never submit them.
 
-        from hecate.core.composition.entry_assembly import (
-            build_tool_registry,
-            get_shared_event_store,
-            get_shared_session_state_store,
-        )
-        from hecate.core.composition.guardrail_platform import assemble_guardrails
-        from hecate.core.composition.runtime_port_adapter import create_runtime_port
-        from hecate.execution.entry_service import EntryExecutionService
+        Version-bound ``workflow`` and ``three_layer`` definitions executed
+        only on the retired graph stack. The entry admission refuses them
+        too (``graph_workflow_retired``); this surface refuses BEFORE any
+        assembly so no retired mode is ever submitted to the execution
+        service. Their frozen definitions stay readable.
+        """
+        del agent, messages, tools
+        from hecate.execution.controller_entry import GRAPH_MODE_RETIRED, RetiredFeatureError
 
-        if definition.mode not in {"workflow", "three_layer"}:
-            raise ValueError("unsupported version-bound agent mode")
-        if definition.mode == "workflow" and (definition.workflow_id is None or definition.workflow_version is None):
-            raise ValueError("version-bound workflow requires a pinned workflow version")
-        event_store = get_shared_event_store()
-        bundle = await assemble_guardrails(
-            self._db,
-            workspace_id=agent.workspace_id,
-            agent_id=agent.id,
-            guardrail_config=definition.guardrail_config,
-            event_store=event_store,
+        raise RetiredFeatureError(
+            f"agent_mode {definition.mode!r} executed only on the retired graph stack "
+            f"(reason: {GRAPH_MODE_RETIRED}); fixed processes bind to versioned handlers",
+            GRAPH_MODE_RETIRED,
         )
-        port = create_runtime_port(
-            self._db,
-            llm_service,
-            tool_registry=build_tool_registry(
-                self._db,
-                skill_ref_manifest=definition.ref_manifest,
-                workspace_id=agent.workspace_id,
-                explicit_skill_names=definition.skills,
-            ),
-        )
-        entry = EntryExecutionService(
-            port=port,
-            entry_name="evaluation",
-            db=self._db,
-            event_store=event_store,
-            checkpoint_store=get_shared_session_state_store(),
-            access_policy=bundle.access_policy,
-            approval_callback=bundle.approval_callback,
-            tool_policy_rules=bundle.rules,
-            middleware_chains=bundle.middleware_chains,
-            denial_tracker=bundle.denial_tracker,
-        )
-        outcome = await entry.execute(
-            agent_mode=definition.mode,
-            model=definition.model_config.get("model") or "gpt-4o",
-            agent_persona=definition.prompt_override,
-            agent_id=agent.id,
-            agent_version=definition.version,
-            workspace_id=agent.workspace_id,
-            workflow_id=definition.workflow_id,
-            workflow_version=definition.workflow_version,
-            messages=messages,
-            tools=tools,
-            kb_ids=definition.knowledge_base_ids,
-            skill_ref_manifest=definition.ref_manifest,
-            stream=False,
-            session_id=uuid4(),
-        )
-        return {
-            "response": str((outcome.result or {}).get("content") or ""),
-            "usage": (outcome.result or {}).get("usage") or {},
-        }
 
     async def _load_agent_tools(
         self, tool_names: list[str], *, workspace_id: UUID | None = None
@@ -576,9 +526,9 @@ class AgentExecutionPort(RuntimePort):
         attributes: dict[str, Any] | None = None,
     ) -> SpanContext | None:
         """Create an observability span via the shared OTel adapter."""
-        # Lazy: hecate_ops is a workspace wheel — a module-level import
+        # Lazy: hecate.ops is a workspace wheel — a module-level import
         # would break runtime self-sufficiency (the hecate-runtime wheel).
-        from hecate_ops.span_adapter import create_otel_span
+        from hecate.ops.span_adapter import create_otel_span
 
         return create_otel_span(name, parent_id=parent_id, attributes=attributes)
 
@@ -589,6 +539,6 @@ class AgentExecutionPort(RuntimePort):
         usage: dict[str, int] | None = None,
     ) -> None:
         """End an observability span via the shared OTel adapter."""
-        from hecate_ops.span_adapter import end_otel_span
+        from hecate.ops.span_adapter import end_otel_span
 
         end_otel_span(span_id, output_data=output_data, usage=usage)

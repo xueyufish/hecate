@@ -20,10 +20,9 @@ import types
 from typing import Any
 from unittest.mock import MagicMock
 
+import hecate_governance.dlp.recognizers.secrets as secrets_mod
 import pytest
-
-import hecate.ops.dlp.recognizers.secrets as secrets_mod
-from hecate.ops.dlp.recognizers.secrets import (
+from hecate_governance.dlp.recognizers.secrets import (
     _HAS_DETECT_SECRETS,
     SecretsRecognizer,
 )

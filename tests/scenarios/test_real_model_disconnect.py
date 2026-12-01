@@ -140,9 +140,10 @@ async def _exercise_recovery(real_server, entry_stack, gated_provider, request, 
 async def _exercise_recovery_inner(real_server, entry_stack, gated_provider, request, observation):
     import uuid
 
+    from hecate_runtime.eventstore import EventType
+
     from hecate.core.composition import entry_assembly
     from hecate.main import app
-    from hecate.runtime.eventstore import EventType
 
     provider, executor = gated_provider
     session_id = uuid.uuid4()

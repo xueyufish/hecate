@@ -117,11 +117,12 @@ def attach_dlp_scanner(app: FastAPI) -> None:
     don't need DB-backed config; per-request DB-backed rules are
     layered on by DLPService at request time.
     """
+    from hecate_governance.dlp.policy import DLPPolicyResolver
+    from hecate_governance.dlp.recognizer import DLPRecognizerRegistry
+    from hecate_governance.dlp.recognizers.regex import RegexRecognizer
+    from hecate_governance.dlp.scanner import DLPScanner
+
     from hecate.core.config import settings
-    from hecate.ops.dlp.policy import DLPPolicyResolver
-    from hecate.ops.dlp.recognizer import DLPRecognizerRegistry
-    from hecate.ops.dlp.recognizers.regex import RegexRecognizer
-    from hecate.ops.dlp.scanner import DLPScanner
 
     if not settings.DLP_ENABLED:
         app.state.dlp_scanner = None
@@ -293,7 +294,7 @@ def configure_tracing(app: FastAPI) -> None:
     """
     app.state.tracing_provider = None
     try:
-        from hecate_ops.otel_setup import configure_tracing as _configure
+        from hecate.ops.otel_setup import configure_tracing as _configure
 
         app.state.tracing_provider = _configure(app)
     except ImportError:
@@ -302,7 +303,7 @@ def configure_tracing(app: FastAPI) -> None:
 
 def start_monitoring() -> None:
     """Start the OTel-backed monitoring service (WebSocket push)."""
-    from hecate_ops.api.monitoring import get_monitoring_service
+    from hecate.ops.api.monitoring import get_monitoring_service
 
     monitoring_svc = get_monitoring_service()
     monitoring_svc.start()
@@ -347,10 +348,11 @@ def start_recall_indexer() -> None:
 
 def start_tool_decision_pipeline() -> None:
     """Wire the structured tool-decision event pipeline."""
+    from hecate_runtime.decision_sink import decision_emitter
+
     from hecate.core.config import settings
     from hecate.ops.api.tool_decisions import set_tool_decision_service
     from hecate.ops.tool_decisions import ToolDecisionService
-    from hecate.runtime.decision_sink import decision_emitter
 
     if not settings.AGENT_ENV_DECISION_ENABLED:
         return
@@ -410,6 +412,41 @@ async def start_online_evaluation_worker(app: FastAPI) -> None:
 # ---------------------------------------------------------------------------
 # Composition — the single FastAPI lifespan entry point.
 # ---------------------------------------------------------------------------
+
+
+async def start_schedule_runtime(app: FastAPI) -> None:
+    """Start the process's scheduler runtime under the deploy lease (M1-T2).
+
+    Blue-green deploys run several instances against one business
+    database; ``ScheduleOwnership`` elects the ONE instance that runs the
+    scheduler (a held advisory lock releases when the owner dies, a
+    follower takes over) and reconciles the shared schedule rows into the
+    owned scheduler, so registrations from any instance take effect.
+    """
+
+    from hecate.ops.scheduling.manager import ScheduleOwnership, get_shared_schedule_manager
+
+    manager = get_shared_schedule_manager()
+    ownership = ScheduleOwnership(manager)
+    app.state.schedule_manager = manager
+    app.state.schedule_runtime = ownership
+    app.state.schedule_runtime_task = asyncio.create_task(ownership.run())
+    logger.info("Schedule runtime started (deploy-level unique consumer)")
+
+
+async def stop_schedule_runtime(app: FastAPI) -> None:
+    """Stop the schedule runtime: release the lease, stop the owned scheduler."""
+
+    ownership = getattr(app.state, "schedule_runtime", None)
+    task = getattr(app.state, "schedule_runtime_task", None)
+    if ownership is not None:
+        await ownership.stop()
+    if task is not None:
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    app.state.schedule_runtime = None
+    app.state.schedule_runtime_task = None
+    app.state.schedule_manager = None
 
 
 async def start_durable_worker(app: FastAPI) -> None:
@@ -538,6 +575,15 @@ async def compose_application(app: FastAPI) -> AsyncIterator[None]:
 
     install_runtime_kernel_services()
     attach_dlp_scanner(app)
+    # Composition-root injection: the runtime's remote A2A tool needs the
+    # channel domain's client types; a standalone runtime without the app
+    # reports the missing wiring instead of importing the application.
+    from hecate_runtime.agent_tool import register_a2a_types
+
+    from hecate.channel.a2a.client.client import A2AClient
+    from hecate.channel.a2a.types import Message as A2AMessage
+
+    register_a2a_types(A2AClient, A2AMessage)
     await discover_plugins()
     await replay_agent_plugin_mcp()
     await start_meta_agents(app)
@@ -552,6 +598,7 @@ async def compose_application(app: FastAPI) -> AsyncIterator[None]:
     await start_siem_export(app)
     await start_online_evaluation_worker(app)
     await start_durable_worker(app)
+    await start_schedule_runtime(app)
     start_recall_indexer()
     from hecate.core.composition.consolidation import start_consolidation
 
@@ -605,6 +652,7 @@ async def compose_application(app: FastAPI) -> AsyncIterator[None]:
             await stop_recall_indexer()
         except ImportError:
             pass
+        await stop_schedule_runtime(app)
         await stop_durable_worker(app)
         online_evaluation_worker = getattr(app.state, "online_evaluation_worker", None)
         if online_evaluation_worker is not None:

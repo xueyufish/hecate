@@ -34,6 +34,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
+from hecate_runtime.eventstore import Event, EventType, InMemoryEventStore
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -55,7 +56,6 @@ from hecate.models.workspace import WorkspaceModel
 from hecate.models.workspace_member import WorkspaceMemberModel, WorkspaceRole
 from hecate.ops.evaluation.annotation import AnnotationService
 from hecate.ops.evaluation.backflow import BackflowService
-from hecate.runtime.eventstore import Event, EventType, InMemoryEventStore
 
 _BASE = "/api/evaluation/annotation-queues"
 

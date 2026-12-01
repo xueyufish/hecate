@@ -13,9 +13,9 @@ import uuid
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from hecate_runtime.eventstore import Event, EventType, EventVersionConflictError
 from sqlalchemy.dialects import postgresql
 
-from hecate.runtime.eventstore import Event, EventType, EventVersionConflictError
 from hecate.studio.event_state.models import EventModel
 from hecate.studio.event_state.postgres_store import PostgresEventStore, _row_to_event
 

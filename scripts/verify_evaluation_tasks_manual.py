@@ -36,7 +36,7 @@ from hecate.ops.evaluation.engine import register_evaluators  # noqa: E402
 from hecate.ops.evaluation.tasks.online_worker import OnlineEvaluationWorker  # noqa: E402
 from hecate.ops.evaluation.tasks.runner import OfflineTaskRunner  # noqa: E402
 from hecate.ops.evaluation.tasks.service import EvaluationTaskService  # noqa: E402
-from hecate.runtime.eventstore import Event, EventType, InMemoryEventStore  # noqa: E402
+from hecate_runtime.eventstore import Event, EventType, InMemoryEventStore  # noqa: E402
 
 WS = uuid.UUID("00000000-0000-0000-0000-0000000000e1")
 AGENT = uuid.UUID("00000000-0000-0000-0000-0000000000e2")

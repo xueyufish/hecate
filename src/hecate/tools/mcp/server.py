@@ -393,7 +393,7 @@ def create_mcp_server(gateway_enabled: bool | None = None) -> FastMCP:
         from hecate.core.config import settings
         from hecate.models.session import SessionModel
         from hecate.studio.event_state import create_event_store
-        from hecate.studio.replay.assembler import derive_session_messages
+        from hecate.studio.session_history import derive_session_messages
 
         async with async_session_factory() as db:
             try:

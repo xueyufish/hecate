@@ -14,10 +14,9 @@ import sys
 import types
 from typing import Any
 
+import hecate_governance.dlp.recognizers.presidio as presidio_mod
 import pytest
-
-import hecate.ops.dlp.recognizers.presidio as presidio_mod
-from hecate.ops.dlp.recognizers.presidio import (
+from hecate_governance.dlp.recognizers.presidio import (
     _HAS_PRESIDIO,
     PresidioRecognizer,
 )

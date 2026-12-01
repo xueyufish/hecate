@@ -9,16 +9,15 @@ result into the chain kernel's decision vocabulary.
 from __future__ import annotations
 
 import pytest
-
-from hecate.runtime.guardrail import (
+from hecate_runtime.guardrail import (
     GuardrailAction,
     GuardrailResult,
     NoOpPreLLMHook,
     PreLLMHook,
     PreToolHook,
 )
-from hecate.runtime.middleware import Chain, Phase
-from hecate.runtime.middleware_adapters import (
+from hecate_runtime.middleware import Chain, Phase
+from hecate_runtime.middleware_adapters import (
     adapt_post_tool_hook,
     adapt_pre_llm_hook,
     adapt_pre_tool_hook,

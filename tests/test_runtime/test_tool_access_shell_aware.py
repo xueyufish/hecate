@@ -7,7 +7,7 @@ them while preserving the existing semantics for non-shell tools.
 
 from __future__ import annotations
 
-from hecate.runtime.tool_access import ToolAccessPolicy
+from hecate_runtime.tool_access import ToolAccessPolicy
 
 
 def _policy():

@@ -4,8 +4,7 @@ arg_conditions, workspace boundary, and backward compatibility."""
 from __future__ import annotations
 
 import pytest
-
-from hecate.runtime.tool_access import (
+from hecate_runtime.tool_access import (
     DANGEROUS_PATTERNS,
     AccessDecision,
     ApprovalCallback,

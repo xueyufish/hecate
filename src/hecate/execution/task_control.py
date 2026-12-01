@@ -323,6 +323,7 @@ class TaskControlService:
         result_delivery: str | None = None,
         _verified_agent_child: bool = False,
         _verified_workflow_step: bool = False,
+        _verified_schedule_trigger: bool = False,
         dispatch_lease: Any = None,
         dispatch_parent_ref: BackendRef | None = None,
         dispatch_step_index: int | None = None,
@@ -372,7 +373,12 @@ class TaskControlService:
                     "result inbox requires a user-owned top-level platform Controller task"
                 )
         messages = input.get("messages")
-        if not isinstance(messages, list) or not messages:
+        if input.get("handler") is not None:
+            # M1-T2 fixed processes are model-free: they carry inputs, not
+            # chat messages (the dispatcher admits the handler declaration).
+            if messages is not None and not isinstance(messages, list):
+                raise TaskControlValidationError("input.messages must be a list when present")
+        elif not isinstance(messages, list) or not messages:
             raise TaskControlValidationError("input.messages must be a non-empty list")
         if not _verified_workflow_step and any(
             input.get(key) is not None for key in ("workflow_parent", "workflow_step")
@@ -380,6 +386,8 @@ class TaskControlService:
             raise TaskControlValidationError("workflow_parent and workflow_step are reserved for the host adapter")
         if not _verified_workflow_step and idempotency_key and idempotency_key.startswith("workflow:"):
             raise TaskControlValidationError("workflow submission keys are reserved for the host adapter")
+        if idempotency_key and idempotency_key.startswith("schedule:") and not _verified_schedule_trigger:
+            raise TaskControlValidationError("schedule submission keys are reserved for the host scheduler")
         workflow_step = input.get("workflow_step")
         workflow_controller_step = (
             _verified_workflow_step and isinstance(workflow_step, dict) and workflow_step.get("mode") == "controller"
@@ -541,6 +549,17 @@ class TaskControlService:
                     raise ValueError("controller workflow steps require the platform SQL durable store")
             except ValueError as exc:
                 raise TaskControlValidationError(f"invalid workflow payload: {exc}") from exc
+        handler_decl = input.get("handler")
+        if handler_decl is not None:
+            # M1-T2 fixed process: fail fast on a malformed versioned
+            # handler binding instead of dispatching a task that could only
+            # mis-resolve at recovery time.
+            from hecate.execution.fixed_process import normalize_handler_declaration
+
+            try:
+                handler_decl = normalize_handler_declaration(handler_decl, source="task input")
+            except ValueError as exc:
+                raise TaskControlValidationError(str(exc)) from exc
         persisted_input = {
             "goal": goal,
             "agent_id": str(agent_id),
@@ -567,6 +586,11 @@ class TaskControlService:
             # step5e: durable approval wait opt-in — the dispatch assembly
             # parks on a policy-required approval instead of asking inline.
             "approval_wait": input.get("approval_wait") is True,
+            # M1-T2 fixed process: the model-free versioned handler binding
+            # (name, version, digest, inputs) rides the durable task row —
+            # the dispatch freezes its facts into the run snapshot before
+            # the first execution and re-resolves them on every recovery.
+            "handler": handler_decl,
             # Agent-controller loop opt-in: an explicit execution binding.
             # The durable decision chain (keyed by this task's run) becomes
             # the continuation position; re-dispatches replay it instead of

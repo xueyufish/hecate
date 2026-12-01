@@ -769,9 +769,20 @@ async def test_bound_run_cannot_be_relabelled_or_executed_live(client, db_sessio
     assert run.status == "failed"
 
 
-async def test_workflow_agent_executes_pinned_workflow(client, db_session: AsyncSession, monkeypatch) -> None:
+async def test_workflow_agent_version_refuses_retired_graph_mode(client, db_session: AsyncSession, monkeypatch) -> None:
+    """A pinned graph-era workflow version refuses with the auditable M1-T2 reason.
+
+    Version-bound ``workflow`` definitions executed only on the retired
+    graph stack. The evaluation resolves the version's FROZEN binding
+    (workflow version 1 — the workflow has moved to 2 without a row) and
+    then refuses with ``graph_workflow_retired`` BEFORE anything reaches
+    the execution service. A wrong binding would surface the resolution
+    ``ValueError`` instead, so the mode refusal also proves the pinned
+    binding was honored.
+    """
     from types import SimpleNamespace
 
+    from hecate.execution.controller_entry import GRAPH_MODE_RETIRED, RetiredFeatureError
     from hecate.execution.entry_service import EntryExecutionService
     from hecate.models.workflow import WorkflowModel, WorkflowVersionModel
 
@@ -797,14 +808,14 @@ async def test_workflow_agent_executes_pinned_workflow(client, db_session: Async
         return SimpleNamespace(result={"content": "workflow answer", "usage": {}})
 
     monkeypatch.setattr(EntryExecutionService, "execute", execute)
-    await EvaluationEngine(db_session).run(
-        [_StubEvaluator()], dataset.id, answer_source="agent", agent_id=agent.id, agent_version=version
-    )
-    assert len(captured) == 1
-    assert captured[0]["agent_mode"] == "workflow"
-    assert captured[0]["workflow_id"] == workflow.id
-    assert captured[0]["workflow_version"] == 1
-    assert captured[0]["agent_version"] == version
+    with pytest.raises(RetiredFeatureError) as excinfo:
+        await EvaluationEngine(db_session).run(
+            [_StubEvaluator()], dataset.id, answer_source="agent", agent_id=agent.id, agent_version=version
+        )
+    assert excinfo.value.reason == GRAPH_MODE_RETIRED
+    # The refusal happens before any assembly: the retired mode is never
+    # submitted to the execution service.
+    assert captured == []
 
 
 @pytest.mark.parametrize("resource", ["skill", "knowledge_base", "tool"])

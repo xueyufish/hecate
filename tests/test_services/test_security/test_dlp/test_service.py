@@ -5,16 +5,16 @@ from __future__ import annotations
 import uuid
 
 import pytest
+from hecate_governance.dlp.result import DLPAction
+from hecate_governance.dlp.service import (
+    DLPService,
+    known_entity_types,
+    supported_directions,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from hecate.models.dlp import (
     DLPPolicyModel,
-)
-from hecate.ops.dlp.result import DLPAction
-from hecate.ops.dlp.service import (
-    DLPService,
-    known_entity_types,
-    supported_directions,
 )
 
 

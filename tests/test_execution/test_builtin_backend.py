@@ -24,7 +24,6 @@ from hecate.contracts.execution.errors import BackendErrorCode
 from hecate.contracts.execution.references import BackendRef, RefKind
 from hecate.execution.backend import CancelRequestState, ExecutionBackendError, RunState
 from hecate.execution.builtin import HecateExecutionBackend
-from hecate.studio.workflows.templates import build_chat_graph
 from tests.test_execution.conftest import SAMPLES_DIR, load_sample
 
 SAMPLE_REQUEST = SAMPLES_DIR / "requests" / "submit-minimal.json"
@@ -40,11 +39,11 @@ def _make_port(tokens: list[str] | None = None) -> MagicMock:
 
     port.context_assemble = AsyncMock(side_effect=fake_context_assemble)
 
-    async def fake_llm_invoke(*args, **kwargs):
+    async def fake_llm_invoke_structured(*args, **kwargs):
         for t in tokens:
-            yield t
+            yield {"content": t, "tool_calls": None}
 
-    port.llm_invoke = fake_llm_invoke
+    port.llm_invoke_structured = fake_llm_invoke_structured
     port.tool_execute = AsyncMock(return_value="tool result")
     port.knowledge_query = AsyncMock(return_value="knowledge context")
     port.create_span = AsyncMock(return_value=None)
@@ -56,7 +55,7 @@ def _make_backend(**kwargs: object) -> HecateExecutionBackend:
     return HecateExecutionBackend(port=_make_port(), **kwargs)
 
 
-async def test_idempotency_covers_resolved_graph_and_keeps_caller_input_unchanged():
+async def test_idempotency_covers_resolved_definition_and_keeps_caller_input_unchanged():
     from copy import deepcopy
     from dataclasses import replace
 
@@ -68,7 +67,7 @@ async def test_idempotency_covers_resolved_graph_and_keeps_caller_input_unchange
     assert request.backend_config_ns == original
     assert backend.submit(request) == receipt
     changed = deepcopy(original)
-    changed["builtin"]["graph_config"] = build_chat_graph(model="a-different-model")
+    changed["builtin"]["model"] = "a-different-model"
     with pytest.raises(ExecutionBackendError) as error:
         backend.submit(replace(request, backend_config_ns=changed))
     assert error.value.error.code is BackendErrorCode.VERSION_CONFLICT
@@ -84,19 +83,17 @@ async def test_backend_rejects_wrong_reference_kind():
     await _wait_for_terminal(backend, receipt.run_ref)
 
 
-async def test_shared_assembly_wires_engine_commit_events():
-    from hecate.runtime.eventstore import EventType, InMemoryEventStore
-
-    store = InMemoryEventStore()
-    backend = _make_backend(event_store=store)
+async def test_engine_events_are_captured_and_addressed():
+    backend = _make_backend()
     request = _make_request()
-    session_id = uuid.UUID(request.backend_config_ns["builtin"]["session_id"])
     receipt = backend.submit(request)
     await _wait_for_terminal(backend, receipt.run_ref)
-    events = await store.get_events(session_id)
-    kinds = {event.event_type for event in events}
-    assert {EventType.TURN_START, EventType.TURN_END, EventType.CHANNEL_WRITE, EventType.STEP_END} <= kinds
-    assert all(event.session_id == session_id for event in events)
+    record = backend.get_run(receipt.run_ref)
+    assert record.state is RunState.SUCCEEDED
+    page = backend.read_events(receipt.run_ref, cursor=0)
+    payloads = [envelope.payload for envelope in page.events]
+    assert payloads, "engine events must be captured and addressable on the run"
+    assert any("controller/" in str(payload.get("type", "")) for payload in payloads)
 
 
 @pytest.mark.parametrize("limit", ["budget", "deadline"])
@@ -122,27 +119,18 @@ async def test_unimplemented_resource_bounds_are_not_silently_ignored(limit):
 
 
 async def test_interrupted_execution_is_not_reported_as_success(monkeypatch):
-    from types import SimpleNamespace
-
-    from hecate_runtime.execution_driver import PregelExecutionDriver
+    from hecate_runtime.errors import ApprovalWaitSignal
 
     import hecate.execution.builtin as builtin_module
 
-    class InterruptedRuntime:
-        async def execute(self, **kwargs):
-            yield {"type": "interrupt", "value": "approval required"}
+    class _InterruptedEngine:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
 
-    interrupted = InterruptedRuntime()
-    monkeypatch.setattr(
-        builtin_module,
-        "assemble_execution",
-        lambda **kwargs: SimpleNamespace(
-            runtime=interrupted,
-            driver=PregelExecutionDriver(interrupted),
-            initial_input={},
-            execution_mode="conversational",
-        ),
-    )
+        async def execute(self, **kwargs):
+            raise ApprovalWaitSignal("approval_tool", {"arg": 1}, "high", {"tool_call_id": "tc-1"})
+
+    monkeypatch.setattr(builtin_module, "ControllerEntryEngine", _InterruptedEngine)
     backend = _make_backend()
     receipt = backend.submit(_make_request())
     await _wait_for_terminal(backend, receipt.run_ref)
@@ -157,7 +145,7 @@ def _make_request(key: str = "idem-001", backend: HecateExecutionBackend | None 
     data["input"] = {"messages": [{"role": "user", "content": "Hi"}]}
     data["backend_config_ns"] = {
         "builtin": {
-            "graph_config": build_chat_graph(model="gpt-4o"),
+            "model": "gpt-4o",
             "session_id": str(uuid.uuid4()),
         }
     }
@@ -198,7 +186,7 @@ def test_missing_builtin_config_is_rejected() -> None:
 def test_missing_messages_is_rejected() -> None:
     backend = _make_backend()
     data = load_sample(SAMPLE_REQUEST)
-    data["backend_config_ns"] = {"builtin": {"graph_config": object(), "session_id": str(uuid.uuid4())}}
+    data["backend_config_ns"] = {"builtin": {"session_id": str(uuid.uuid4())}}
 
     from hecate.contracts.execution.request import ExecutionRequest
 
@@ -336,7 +324,7 @@ async def test_scheduled_failure_is_failed_with_reason() -> None:
     data["input"] = {"messages": [{"role": "user", "content": "Hi"}]}
     data["backend_config_ns"] = {
         "builtin": {
-            "graph_config": build_chat_graph(model="gpt-4o"),
+            "model": "gpt-4o",
             "session_id": "not-a-uuid",  # engine input error -> run-level failure
         }
     }

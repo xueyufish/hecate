@@ -8,9 +8,9 @@ covers the factory's selection logic.
 from __future__ import annotations
 
 import pytest
+from hecate_runtime.session_state import InMemorySessionStateStore
 
 from hecate.core.config import Settings
-from hecate.runtime.session_state import InMemorySessionStateStore
 from hecate.studio.session_state import (
     PostgresSessionStateStore,
     RedisSessionStateStore,

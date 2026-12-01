@@ -39,6 +39,7 @@ class OutputSecurityHook(PostLLMHook):
         session_id: uuid.UUID | None = None,
         superstep: int = 0,
         dlp_scanner: Any = None,
+        output_scanners: Any = None,
         security_finding_writer: Any = None,
         guardrail_config: dict | None = None,
     ) -> None:
@@ -50,6 +51,7 @@ class OutputSecurityHook(PostLLMHook):
         self._session_id = session_id
         self._superstep = superstep
         self._dlp_scanner = dlp_scanner
+        self._output_scanners = output_scanners
         self._security_finding_writer = security_finding_writer
         self._guardrail_config = guardrail_config or {}
         self._injection_enabled = bool((self._guardrail_config.get("injection_detection") or {}).get("enabled", True))
@@ -90,7 +92,6 @@ class OutputSecurityHook(PostLLMHook):
             leak_result = await self._check_prompt_leakage(content, deanonymized, messages)
             if leak_result is not None:
                 return leak_result
-
         return deanonymized
 
     async def _apply_dlp(
@@ -137,11 +138,15 @@ class OutputSecurityHook(PostLLMHook):
         deanonymized: GuardrailResult,
     ) -> GuardrailResult | None:
         """Run 9.1a injection-type detection on the LLM response content."""
-        from hecate.ops.dlp.result import DLPAction
-        from hecate.ops.output_security.injection_detection.scanner import scan_with_guardrail_cfg
+        if self._output_scanners is None:
+            # The injection-detection policy lives in the governance layer
+            # and reaches this hook through the app composition root.
+            return None
 
         try:
-            findings, overall_action = scan_with_guardrail_cfg(content, guardrail_cfg=self._guardrail_config)
+            findings, overall_action = self._output_scanners.scan_injection(
+                content, guardrail_cfg=self._guardrail_config
+            )
         except Exception as exc:
             logger.warning("injection_detection scan failed: %s", exc.__class__.__name__)
             return None
@@ -176,12 +181,12 @@ class OutputSecurityHook(PostLLMHook):
             },
         )
 
-        if overall_action == DLPAction.BLOCK:
+        if overall_action.value == "block":
             return GuardrailResult(
                 action=GuardrailAction.BLOCK,
                 reason=("Injection type detected: " + ", ".join(sorted({f.recognizer for f in findings}))),
             )
-        if overall_action == DLPAction.MASK or overall_action == DLPAction.SANITIZE:
+        if overall_action.value in ("mask", "sanitize"):
             return GuardrailResult(
                 action=GuardrailAction.SANITIZE,
                 reason="Injection pattern: output sanitized",
@@ -198,15 +203,12 @@ class OutputSecurityHook(PostLLMHook):
         messages: list[dict],
     ) -> GuardrailResult | None:
         """Run 9.2 system prompt leakage detection on the LLM response content."""
-        from hecate.ops.output_security.prompt_leakage.redactor import redact
-        from hecate.ops.output_security.prompt_leakage.scanner import (
-            resolve_config as resolve_leakage_config,
-        )
-        from hecate.ops.output_security.prompt_leakage.scanner import (
-            scan as leakage_scan,
-        )
+        if self._output_scanners is None:
+            # The prompt-leakage policy lives in the governance layer and
+            # reaches this hook through the app composition root.
+            return None
 
-        cfg = resolve_leakage_config(self._guardrail_config)
+        cfg = self._output_scanners.resolve_leakage_config(self._guardrail_config)
         if not cfg.enabled:
             return None
 
@@ -218,12 +220,10 @@ class OutputSecurityHook(PostLLMHook):
             cache_key = self._fingerprint_cache_key(system_prompt)
             baseline_fps = self._fingerprint_cache.get(cache_key)
             if baseline_fps is None:
-                from hecate.ops.output_security.prompt_leakage.fingerprint import fingerprint
-
-                baseline_fps = fingerprint(system_prompt, n=cfg.ngram_size)
+                baseline_fps = self._output_scanners.leakage_fingerprint(system_prompt, n=cfg.ngram_size)
                 self._fingerprint_cache[cache_key] = baseline_fps
 
-            finding = leakage_scan(content, baseline_fingerprint=baseline_fps, config=cfg)
+            finding = self._output_scanners.scan_leakage(content, baseline_fingerprint=baseline_fps, config=cfg)
         except Exception as exc:
             logger.warning("prompt_leakage scan failed: %s", exc.__class__.__name__)
             await self._emit_event_async(
@@ -269,7 +269,9 @@ class OutputSecurityHook(PostLLMHook):
                 reason=(f"System prompt leakage detected ({finding.category}, overlap={finding.overlap_ratio:.0%})"),
             )
         if finding.action.value == "sanitize":
-            redacted = redact(content, baseline_fingerprint=baseline_fps, n=cfg.ngram_size)
+            redacted = self._output_scanners.redact_leakage(
+                content, baseline_fingerprint=baseline_fps, n=cfg.ngram_size
+            )
             modified = dict(deanonymized.modified_data.get("response", {}) if deanonymized.modified_data else {})
             modified["content"] = redacted
             return GuardrailResult(
@@ -370,12 +372,11 @@ class OutputSecurityHook(PostLLMHook):
         if self._security_finding_writer is None:
             return
         try:
-            # Lazy: ops is a sibling domain — a module-level import would
-            # break runtime self-sufficiency (the hecate-runtime wheel).
-            from hecate.ops.security.findings_writer import FindingWriterAdapter, SecurityFindingWriter
-
-            if isinstance(self._security_finding_writer, SecurityFindingWriter | FindingWriterAdapter):
-                await self._security_finding_writer.write(
+            # Structural dispatch: the writer implementation is injected
+            # (app composition root); the runtime never imports its domain.
+            write = getattr(self._security_finding_writer, "write", None)
+            if callable(write):
+                await write(
                     entity_type=entity_type,
                     value=value,
                     start=start,

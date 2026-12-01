@@ -22,12 +22,11 @@ from typing import Any
 from hecate_governance.action import target_resources_for, tool_arguments_digest
 from hecate_governance.approval import ApprovalBinding, ApprovalJudgment, ApprovalLedger
 from hecate_governance.principal import ActionPrincipal, PrincipalSource
-
-from hecate.runtime.security.approval import (
+from hecate_runtime.security.approval import (
     FailingClosedApprovalCallback,
     approval_arguments_digest,
 )
-from hecate.runtime.tool_access import ApprovalDecision
+from hecate_runtime.tool_access import ApprovalDecision
 
 DEFAULT_BINDING_TTL_MINUTES = 60
 
@@ -136,6 +135,6 @@ def arguments_digest_for_chat(arguments: dict | None) -> str:
     Matches the runtime scope-cache digest so the authority binding and the
     in-session cache speak the same parameter identity.
     """
-    from hecate.runtime.security.approval import approval_arguments_digest
+    from hecate_runtime.security.approval import approval_arguments_digest
 
     return approval_arguments_digest(arguments)

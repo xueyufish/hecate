@@ -3,17 +3,16 @@
 from __future__ import annotations
 
 import pytest
-
-from hecate.ops.output_security.prompt_leakage.fingerprint import (
+from hecate_governance.output_security.prompt_leakage.fingerprint import (
     fingerprint,
     overlap_ratio,
 )
-from hecate.ops.output_security.prompt_leakage.redactor import redact
-from hecate.ops.output_security.prompt_leakage.scanner import (
+from hecate_governance.output_security.prompt_leakage.redactor import redact
+from hecate_governance.output_security.prompt_leakage.scanner import (
     resolve_config,
     scan,
 )
-from hecate.ops.output_security.prompt_leakage.severity import classify
+from hecate_governance.output_security.prompt_leakage.severity import classify
 
 
 class TestFingerprint:
@@ -123,9 +122,9 @@ class TestScanner:
 @pytest.mark.asyncio
 async def test_integration_smoke() -> None:
     """Smoke test: full pipeline from system prompt to redacted response."""
-    from hecate.ops.output_security.prompt_leakage.fingerprint import fingerprint
-    from hecate.ops.output_security.prompt_leakage.redactor import redact
-    from hecate.ops.output_security.prompt_leakage.scanner import (
+    from hecate_governance.output_security.prompt_leakage.fingerprint import fingerprint
+    from hecate_governance.output_security.prompt_leakage.redactor import redact
+    from hecate_governance.output_security.prompt_leakage.scanner import (
         resolve_config,
         scan,
     )

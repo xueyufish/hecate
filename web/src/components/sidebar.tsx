@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 import { useAuth } from "@/lib/auth";
 import { api } from "@/lib/api-client";
-import { Bot, Brain, ClipboardCheck, Database, ListTodo, LogOut, PanelLeftClose, PanelLeftOpen, Settings, Share2, Activity, DollarSign, Gauge, Users, MessageSquare, Puzzle } from "lucide-react";
+import { Bot, Brain, ClipboardCheck, Database, ListTodo, LogOut, PanelLeftClose, PanelLeftOpen, Settings, Activity, DollarSign, Gauge, Users, MessageSquare, Puzzle } from "lucide-react";
 
 const STORAGE_KEY = "hecate.sidebar.collapsed";
 
@@ -34,7 +34,6 @@ export function Sidebar() {
   const navItems: { href: string; label: string; icon: React.ReactNode; visible?: boolean }[] = [
     { href: "/agents", label: "Agents", icon: <Bot className="h-4 w-4" /> },
     { href: "/memory", label: "Memory", icon: <Brain className="h-4 w-4" />, visible: canGovern },
-    { href: "/workflows", label: "Workflows", icon: <Share2 className="h-4 w-4" /> },
     { href: "/knowledge", label: "Knowledge", icon: <Database className="h-4 w-4" /> },
     { href: "/settings/models", label: "Settings", icon: <Settings className="h-4 w-4" /> },
     { href: "/settings/models/monitoring", label: "Monitoring", icon: <Activity className="h-4 w-4" /> },

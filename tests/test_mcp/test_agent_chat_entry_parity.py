@@ -18,6 +18,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from hecate_runtime.eventstore import EventType, InMemoryEventStore
+from hecate_runtime.session_state import InMemorySessionStateStore
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -30,8 +32,6 @@ from hecate.models.task import TaskModel
 from hecate.models.tool import ToolModel
 from hecate.models.workspace import WorkspaceModel
 from hecate.models.workspace_member import WorkspaceRole
-from hecate.runtime.eventstore import EventType, InMemoryEventStore
-from hecate.runtime.session_state import InMemorySessionStateStore
 from tests.test_channel.test_g3_real_tcp_disconnect import (
     PG_URL,
     entry_stack,  # noqa: F401 - shared acceptance fixture

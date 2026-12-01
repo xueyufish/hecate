@@ -2,9 +2,9 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock
 
-from hecate.runtime.evidence import EvidenceTracker
-from hecate.runtime.guardrail import GuardrailAction, GuardrailResult
-from hecate.runtime.workers.tool_worker import ToolWorker
+from hecate_runtime.evidence import EvidenceTracker
+from hecate_runtime.guardrail import GuardrailAction, GuardrailResult
+from hecate_runtime.tool_worker import ToolWorker
 
 
 def _make_port(tool_result: str = "tool output") -> MagicMock:
@@ -225,7 +225,7 @@ class TestToolWorkerAccessPolicy:
 
     async def test_sandbox_routing(self) -> None:
         port = _make_port()
-        from hecate.runtime.tool_access import ToolAccessPolicy
+        from hecate_runtime.tool_access import ToolAccessPolicy
 
         worker = ToolWorker(port=port, access_policy=ToolAccessPolicy())
         await worker.execute(
@@ -243,7 +243,7 @@ class TestToolWorkerAccessPolicy:
 
     async def test_approval_approved(self) -> None:
         port = _make_port()
-        from hecate.runtime.tool_access import ApprovalCallback, ApprovalDecision, ToolAccessPolicy
+        from hecate_runtime.tool_access import ApprovalCallback, ApprovalDecision, ToolAccessPolicy
 
         class AutoApprove(ApprovalCallback):
             async def request_approval(self, tool_name, arguments, risk_level, context):
@@ -264,7 +264,7 @@ class TestToolWorkerAccessPolicy:
 
     async def test_approval_denied(self) -> None:
         port = _make_port()
-        from hecate.runtime.tool_access import ApprovalCallback, ApprovalDecision, ToolAccessPolicy
+        from hecate_runtime.tool_access import ApprovalCallback, ApprovalDecision, ToolAccessPolicy
 
         class Deny(ApprovalCallback):
             async def request_approval(self, tool_name, arguments, risk_level, context):
@@ -286,7 +286,7 @@ class TestToolWorkerAccessPolicy:
 
     async def test_fail_closed_no_callback(self) -> None:
         port = _make_port()
-        from hecate.runtime.tool_access import ToolAccessPolicy
+        from hecate_runtime.tool_access import ToolAccessPolicy
 
         worker = ToolWorker(port=port, access_policy=ToolAccessPolicy())
         result = await worker.execute(
@@ -304,7 +304,7 @@ class TestToolWorkerAccessPolicy:
 
     async def test_critical_sandbox_still_approval(self) -> None:
         port = _make_port()
-        from hecate.runtime.tool_access import ApprovalCallback, ApprovalDecision, ToolAccessPolicy
+        from hecate_runtime.tool_access import ApprovalCallback, ApprovalDecision, ToolAccessPolicy
 
         class AutoApprove(ApprovalCallback):
             async def request_approval(self, tool_name, arguments, risk_level, context):
@@ -326,7 +326,7 @@ class TestToolWorkerAccessPolicy:
 
     async def test_dangerous_pattern_blocks_tool(self) -> None:
         port = _make_port()
-        from hecate.runtime.tool_access import ToolAccessPolicy
+        from hecate_runtime.tool_access import ToolAccessPolicy
 
         worker = ToolWorker(port=port, access_policy=ToolAccessPolicy())
         result = await worker.execute(
@@ -355,7 +355,7 @@ class TestToolWorkerAccessPolicy:
 
     async def test_arg_conditions_ask_triggers_approval(self) -> None:
         port = _make_port()
-        from hecate.runtime.tool_access import (
+        from hecate_runtime.tool_access import (
             ApprovalCallback,
             ApprovalDecision,
             RuleAction,
@@ -405,7 +405,7 @@ class TestToolWorkerAccessPolicy:
 
     async def test_workspace_boundary_auto_allows_inside(self) -> None:
         port = _make_port()
-        from hecate.runtime.tool_access import ToolAccessPolicy
+        from hecate_runtime.tool_access import ToolAccessPolicy
 
         policy = ToolAccessPolicy()
         worker = ToolWorker(port=port, access_policy=policy)

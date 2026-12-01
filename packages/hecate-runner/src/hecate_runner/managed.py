@@ -1202,10 +1202,9 @@ class ManagedExecutionScheduler:
 
     The engine's serial slot is the only execution path: ``drain_once``
     starts at most one accepted (QUEUED/RUNNING) managed task per tick and
-    the slot refuses concurrent work. Tasks whose durable state leaves the
-    resumable set (executed to terminal, parked in reconciliation) are
-    simply skipped; a task that cannot be resumed while the slot is free is
-    remembered so one bad row cannot starve the queue.
+    the slot refuses concurrent work. Durable state controls eligibility.
+    A refused resume leaves the task eligible for a later tick and lets
+    other candidates be tried in this tick.
     """
 
     def __init__(
@@ -1220,29 +1219,35 @@ class ManagedExecutionScheduler:
         self._engine = engine
         self._associate_attempt = associate_attempt
         self._poll_interval = poll_interval_seconds
-        self._unresumable: set[str] = set()
         self._loop_task: asyncio.Task[None] | None = None
 
     async def drain_once(self) -> bool:
         """Start at most one accepted managed task; True when one started."""
 
-        if self._engine.closing:
+        if self._engine.closing or self._engine.busy:
             return False
         from hecate_durable.contracts.durable import TaskLifecycleState
 
         resumable = self._store.list_tasks(states={TaskLifecycleState.QUEUED, TaskLifecycleState.RUNNING})
         for record in resumable:
-            if record.task_ref.issuer_domain != MANAGED_ISSUER or record.task_ref.id in self._unresumable:
+            if record.task_ref.issuer_domain != MANAGED_ISSUER:
                 continue
+            if self._engine.busy:
+                return False
             run_ref = self._store.run_for_task(record.task_ref)
             if run_ref is None:
-                self._unresumable.add(record.task_ref.id)
+                logger.debug("managed scheduler: task %s has no linked run; retrying", record.task_ref.id)
                 continue
             if self._associate_attempt is not None:
                 association = await self._associate_attempt(record.task_ref, run_ref)
                 if association is None:
                     # Do not execute a successor until the platform has a
                     # durable mapping for its facts and subsequent events.
+                    logger.debug(
+                        "managed scheduler: attempt association unavailable for %s (%s); retrying",
+                        record.task_ref.id,
+                        run_ref.id,
+                    )
                     continue
             try:
                 run_id = self._engine.resume_managed(record.task_ref, run_ref)
@@ -1257,11 +1262,7 @@ class ManagedExecutionScheduler:
                 return False
             if run_id is not None:
                 return True
-            if not self._engine.busy:
-                # Slot free + refusal means persistent rejection (e.g. the
-                # task converged inside the entry check); retrying would
-                # only spin, so remember it and move on.
-                self._unresumable.add(record.task_ref.id)
+            logger.debug("managed scheduler: task %s was not resumed this tick", record.task_ref.id)
         return False
 
     async def run_forever(self) -> None:

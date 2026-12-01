@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from hecate_llm.service import llm_service
+from hecate_runtime.eventstore import EventStore
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -21,7 +22,6 @@ from hecate.core.config import settings
 from hecate.models.conversation import ConversationModel
 from hecate.models.conversation_turn_score import ConversationTurnScoreModel
 from hecate.ops.ops_center.conversation_messages import project_conversation_messages
-from hecate.runtime.eventstore import EventStore
 
 logger = logging.getLogger(__name__)
 
