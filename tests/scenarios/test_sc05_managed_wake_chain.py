@@ -157,6 +157,61 @@ def _host_task_state(runner, delivery_id: str, database_url: str | None):
         store.dispose()
 
 
+async def _wake_failure_diagnosis(stack, runner, delivery_id: str) -> str:
+    """Best-effort snapshot of the host-side wake chain for failure messages.
+
+    A stalled wake chain has several independent gates (one-shot wake grant,
+    one-time local approval consumption, serial-slot pickup), and the
+    projection assertion alone cannot tell which one refused. This dumps the
+    decisive facts; it must never mask the assertion it supports.
+    """
+
+    try:
+        import json
+
+        from hecate_durable.contracts.references import BackendRef, RefKind
+        from hecate_durable.storage import SqlDurableStore
+        from hecate_runner.local_approvals import DurableLocalApprovalLedger
+
+        config = json.loads((runner.profile_dir / "runner.json").read_text(encoding="utf-8"))
+        url = (config.get("durable") or {}).get("database_url") or _host_database_url(runner, None)
+        store = SqlDurableStore(url)
+        try:
+            tasks = []
+            for record in store.list_tasks():
+                wait = (record.extra or {}).get("wait") or {}
+                tasks.append(
+                    {
+                        "task": record.task_ref.id,
+                        "lifecycle": record.lifecycle_state.value,
+                        "wait_token": wait.get("wait_token"),
+                        "wait_consumed": wait.get("consumed"),
+                        "run": (record.run_ref or {}).get("id"),
+                    }
+                )
+            task_ref = BackendRef(RefKind.TASK, "managed-host", f"managed-{delivery_id}")
+            inputs = store.get_task_input(task_ref) or {}
+            wake_grant = inputs.get("_wake_grant")
+            origins = inputs.get("_action_origins")
+            approvals = []
+            ledger = DurableLocalApprovalLedger(store.session_factory)
+            for ref in (stack.get("local_approval_refs") or {}).values():
+                binding = await ledger.get(ref)
+                approvals.append(
+                    {
+                        "ref": ref,
+                        "known": binding is not None,
+                        "judgment": getattr(binding, "judgment", None),
+                        "consumed_by": getattr(binding, "consumed_by_invocation_id", None),
+                    }
+                )
+        finally:
+            store.dispose()
+        return f"host_tasks={tasks}; wake_grant={wake_grant}; action_origins={origins}; approvals={approvals}"
+    except Exception as exc:  # noqa: BLE001 — diagnostics only
+        return f"(diagnosis unavailable: {exc!r})"
+
+
 async def _wait_local_waiting(stack, runner, delivery_id: str, database_url: str | None, timeout: float = 30.0) -> dict:
     """Wait until the host's durable run parks at waiting_approval.
 
@@ -347,9 +402,11 @@ async def _wait_projected_succeeded(stack, delivery_id: str, runner, calls) -> d
     runner_log = log_path.read_text(encoding="utf-8", errors="replace")[-3000:] if log_path else ""
     local_run_id = f"managed-run-{delivery_id}"
     runner_status = runner.request("GET", f"/runs/{local_run_id}") if runner is not None else None
+    diagnosis = await _wake_failure_diagnosis(stack, runner, delivery_id)
     raise AssertionError(
         f"delivery {delivery_id} did not project a succeeded run; observed={observed}; "
-        f"business_calls={calls}; runner_status={runner_status}; runner_log={runner_log}"
+        f"business_calls={calls}; runner_status={runner_status}; runner_log={runner_log}; "
+        f"wake_chain={diagnosis}"
     )
 
 
