@@ -1204,9 +1204,17 @@ class ManagedExecutionScheduler:
     starts at most one accepted (QUEUED/RUNNING) managed task per tick and
     the slot refuses concurrent work. Tasks whose durable state leaves the
     resumable set (executed to terminal, parked in reconciliation) are
-    simply skipped; a task that cannot be resumed while the slot is free is
-    remembered so one bad row cannot starve the queue.
+    simply skipped; a resume refusal is retried within a bounded budget
+    before the row is remembered, so one transient miss cannot starve the
+    queue.
     """
+
+    # Consecutive free-slot resume refusals before a row is remembered.
+    # Refusals are transient far more often than persistent (the persistent
+    # ones settle the record, which then leaves the resumable set on its
+    # own), so a permanent memory on the first refusal starved wake
+    # successors whenever the previous run's teardown raced the tick.
+    _REFUSAL_MISS_BUDGET = 20
 
     def __init__(
         self,
@@ -1221,6 +1229,7 @@ class ManagedExecutionScheduler:
         self._associate_attempt = associate_attempt
         self._poll_interval = poll_interval_seconds
         self._unresumable: set[str] = set()
+        self._refusal_misses: dict[str, int] = {}
         self._loop_task: asyncio.Task[None] | None = None
 
     async def drain_once(self) -> bool:
@@ -1236,13 +1245,26 @@ class ManagedExecutionScheduler:
                 continue
             run_ref = self._store.run_for_task(record.task_ref)
             if run_ref is None:
-                self._unresumable.add(record.task_ref.id)
+                # The run linkage lands with the wake requeue's commit; a
+                # missing link here is a transient read race, so the task is
+                # retried on a later tick instead of being remembered.
+                logger.warning("managed scheduler: task %s has no linked run yet; retrying", record.task_ref.id)
+                continue
+            if self._engine.busy:
+                # The serial slot is occupied right now (possibly by the
+                # previous attempt still unwinding its park); retry on a
+                # later tick instead of judging the resume outcome.
                 continue
             if self._associate_attempt is not None:
                 association = await self._associate_attempt(record.task_ref, run_ref)
                 if association is None:
                     # Do not execute a successor until the platform has a
                     # durable mapping for its facts and subsequent events.
+                    logger.warning(
+                        "managed scheduler: attempt association unavailable for %s (%s); retrying",
+                        record.task_ref.id,
+                        run_ref.id,
+                    )
                     continue
             try:
                 run_id = self._engine.resume_managed(record.task_ref, run_ref)
@@ -1256,12 +1278,27 @@ class ManagedExecutionScheduler:
                 logger.warning("managed scheduler: evidence unavailable; task %s retained", record.task_ref.id)
                 return False
             if run_id is not None:
+                self._refusal_misses.pop(record.task_ref.id, None)
                 return True
             if not self._engine.busy:
-                # Slot free + refusal means persistent rejection (e.g. the
-                # task converged inside the entry check); retrying would
-                # only spin, so remember it and move on.
-                self._unresumable.add(record.task_ref.id)
+                # Slot free with a refused resume. The refusal may be a
+                # transient race (the slot busy between this tick's checks,
+                # or a record read that saw a moving state): persistent
+                # refusals settle the record and leave the resumable set on
+                # their own, so retry within a bounded budget before
+                # remembering the row - one bad tick must not starve a wake
+                # successor.
+                misses = self._refusal_misses.get(record.task_ref.id, 0) + 1
+                self._refusal_misses[record.task_ref.id] = misses
+                logger.warning(
+                    "managed scheduler: resume refused for %s with a free slot; miss %d/%d",
+                    record.task_ref.id,
+                    misses,
+                    self._REFUSAL_MISS_BUDGET,
+                )
+                if misses >= self._REFUSAL_MISS_BUDGET:
+                    self._unresumable.add(record.task_ref.id)
+                    logger.warning("managed scheduler: task %s remembered unresumable", record.task_ref.id)
         return False
 
     async def run_forever(self) -> None:
