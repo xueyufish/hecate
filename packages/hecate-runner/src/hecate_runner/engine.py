@@ -1245,10 +1245,15 @@ class ExecutionEngine:
             return None
         from hecate_durable.contracts.durable import TaskLifecycleState
 
-        record = self._durable.store.get_task_state(task_ref)
+        store = self._durable.store
+        record = store.get_task_state(task_ref)
         if record is None or record.lifecycle_state not in {TaskLifecycleState.QUEUED, TaskLifecycleState.RUNNING}:
             return None
-        persisted_input = self._durable.store.get_task_input(task_ref) or {}
+        persisted_input = store.get_task_input(task_ref) or {}
+        # Association can await the platform while a wake commits a new run.
+        # Dispatch only under the run whose association was just confirmed.
+        if store.run_for_task(task_ref) != run_ref:
+            return None
         trusted = persisted_input.get("_host_identity") or {}
         principal = trusted.get("principal")
         domains = trusted.get("domains")
