@@ -1415,10 +1415,7 @@ class ExecutionEngine:
                     return
 
                 # Fixed tool plan (M1-T2): the graph-free ``fixed-pipeline/1``
-                # entry for BOTH the safe preview and the managed fixed-plan
-                # dispatch. The compiled linear graph is retired from every
-                # entry (``_compile_graph``/``_assemble_runtime`` stay
-                # defined but unreferenced until the Phase 3 deletion).
+                # entry for both safe preview and managed fixed-plan dispatch.
                 final_status = await self._run_fixed_plan(state, run_id, run_input)
                 if state.wait_request is not None:
                     self._persist_wait(state, run_id)

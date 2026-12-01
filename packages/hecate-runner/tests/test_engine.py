@@ -124,7 +124,6 @@ async def test_endpoint_mode_calls_configured_model_and_records_source(engine, m
             model_endpoint="https://model.example/invoke",
         ),
     )
-    runtime._graph = runtime._compile_graph()
     run_id, _ = await runtime.submit("reader", RUN_INPUT, ("domain_a",))
     state = await runtime.wait_for(run_id)
     assert state.status == "succeeded" and len(requests) == 1 and len(calls) == 1

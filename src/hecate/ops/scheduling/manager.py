@@ -429,8 +429,9 @@ class ScheduleManager:
                 continue
             if job is None or str(job.trigger) != str(trigger) or str(job.trigger.timezone) != str(trigger.timezone):
                 self._register_schedule(scheduler, row, trigger)
-            elif job.name != row.name:
-                job.modify(name=row.name)
+            elif job.name != row.name or job.misfire_grace_time != _MISFIRE_GRACE_SECONDS:
+                # Update persisted policy without recomputing its due time.
+                job.modify(name=row.name, misfire_grace_time=_MISFIRE_GRACE_SECONDS)
         scheduler.resume()
 
     @staticmethod

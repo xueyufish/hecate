@@ -442,32 +442,40 @@ async def test_app_lifecycle_owns_one_scheduler_and_recovers_persisted_jobs(disp
             task = await service.create_task(
                 workspace_id=ws_id,
                 name=f"api-cron-{uuid.uuid4().hex[:6]}",
-                cron_expression="* * * * *",
+                cron_expression=f"0 0 1 {(datetime.now(UTC).month + 5) % 12 + 1} *",
                 agent_id=agent_id,
                 execution_config={"message": "hello"},
                 max_concurrent_runs=5,
             )
             await db.commit()
 
-        # A REAL cron fire lands within the minute and is consumed by the
-        # running scheduler itself.
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + 75
-        while not executor.calls and loop.time() < deadline:
-            await asyncio.sleep(1.0)
-        assert executor.calls, "the running scheduler never consumed its REST-registered job"
-        first_count = len(executor.calls)
+        # Wait for real reconciliation, then make the registered job due
+        # without depending on wall-clock minute boundaries.
+        async with asyncio.timeout(45):
+            while not app.state.schedule_runtime.owns:
+                await asyncio.sleep(0.02)
+            scheduler = manager._get_scheduler()
+            while scheduler.get_job(str(task.id)) is None:
+                await asyncio.sleep(0.02)
+        first_fire = datetime.now(UTC) - timedelta(seconds=2)
+        scheduler.modify_job(str(task.id), next_run_time=first_fire)
+        async with asyncio.timeout(30):
+            while not executor.calls:
+                await asyncio.sleep(0.02)
+        assert [call["triggered_at"] for call in executor.calls] == [first_fire]
 
-        # Replace the APP INSTANCE: a fresh owner (a new container) on the
-        # same business database — the registered job survives the deploy
-        # because the job store IS the business database.
+        # Persist an overdue fire with the previous release's one-second
+        # grace while paused, then let only the replacement consume it.
+        scheduler.pause()
+        second_fire = datetime.now(UTC) - timedelta(seconds=2)
+        scheduler.modify_job(str(task.id), next_run_time=second_fire, misfire_grace_time=1)
         await stop_schedule_runtime(app)
         set_shared_schedule_manager(ScheduleManager())  # the replacement instance
         await start_schedule_runtime(app)
-        deadline = loop.time() + 75
-        while len(executor.calls) <= first_count and loop.time() < deadline:
-            await asyncio.sleep(1.0)
-        assert len(executor.calls) > first_count, "the persisted job did not continue after app-instance replacement"
+        async with asyncio.timeout(30):
+            while len(executor.calls) < 2:
+                await asyncio.sleep(0.02)
+        assert [call["triggered_at"] for call in executor.calls] == [first_fire, second_fire]
         assert {call["task_id"] for call in executor.calls} == {task.id}
         # one Task/Run per real fire, across the replacement
         assert len(store.submissions) == len(executor.calls)

@@ -72,6 +72,7 @@ def test_sync_uses_lock_and_profile_without_changing_another_environment(monkeyp
         assert "--only-group" in command and "--package" not in command
     else:
         assert "hecate-enterprise" in command and "hecate-runner" in command
+        assert "scheduling" in command
         assert ("postgres" in command) == (profile == "postgres")
 
 

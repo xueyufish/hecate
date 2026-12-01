@@ -84,9 +84,9 @@ def sync_environment(*, check: bool = False, profile: str = "dev") -> int:
     if profile == "lint":
         command.extend(("--only-group", "lint"))
     else:
-        command.extend(("--extra", "dev"))
+        command.extend(("--extra", "dev", "--extra", "scheduling"))
         if profile == "postgres":
-            command.extend(("--extra", "postgres", "--extra", "scheduling"))
+            command.extend(("--extra", "postgres"))
         for package in WORKSPACE_PACKAGES:
             command.extend(("--package", package))
     if check:
