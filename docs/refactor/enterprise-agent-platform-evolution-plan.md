@@ -140,7 +140,7 @@ flowchart TD
 由于当前系统尚未投产、**无存量生产数据割接负担**，我们以目标架构为唯一准绳，对代码模块、数据库 Schema 与文档体系中的历史包袱实施彻底重整：
 
 #### （1）移除 Pregel 图执行栈、Graph DSL 与可视化画布
-固定流程由显式**版本化业务处理函数**表达分支、顺序与异常处理；涉及暂停、跨进程恢复或委派时，由持久化执行层（`Durable Execution`）管理 `Run / Step / Wait / Child Run`；需要模型判断的步骤调用统一的 Harness 执行封装接口；脚本中的外部写入同样经受控连接器与 `Action Ledger`。例如，对于需要规则核验、人工审批与下游写入的标准业务流程：处理函数在部署时绑定任务类型与版本；请求到达后函数判定是否申请审批，进入等待时持久化版本、待批提案并释放 Worker；审批回执到达后平台重验审批人、提案与当前授权，按任务绑定的原版本唤醒函数决定结束或派发写入。独立图引擎、图编译器与通用拖拽画布引入了第二套流程定义与执行状态，因此在 `M1-T2` 彻底物理删除（改动入口见 [现行装配](../../packages/hecate-runtime/src/hecate_runtime/execution_assembly.py) 与 [现行 Workflow 服务](../../src/hecate/studio/workflows/execution_service.py)）。
+固定流程由显式**版本化业务处理函数**表达分支、顺序与异常处理；涉及暂停、跨进程恢复或委派时，由持久化执行层（`Durable Execution`）管理 `Run / Step / Wait / Child Run`；需要模型判断的步骤调用统一的 Harness 执行封装接口；脚本中的外部写入同样经受控连接器与 `Action Ledger`。例如，对于需要规则核验、人工审批与下游写入的标准业务流程：处理函数在部署时绑定任务类型与版本；请求到达后函数判定是否申请审批，进入等待时持久化版本、待批提案并释放 Worker；审批回执到达后平台重验审批人、提案与当前授权，按任务绑定的原版本唤醒函数决定结束或派发写入。独立图引擎、图编译器与通用拖拽画布引入了第二套流程定义与执行状态，因此在 `M1-T2` 彻底物理删除。当前实现见[控制器入口](../../src/hecate/execution/controller_entry.py)和[固定流程执行](../../src/hecate/execution/fixed_process.py)。
 
 #### （2）统一存储底座（PostgreSQL + S3 兼容对象存储）、移除 SQLite 生产支持与重建迁移基线
 - **结构化状态与迁移基线**：逐项核对 `Task`、`Run`、审批、预算、事件与动作账本的权威写入方、唯一键、事务边界与投影消费者；消除平台表（`src/hecate/models/`）与 Durable 表（`packages/hecate-durable`）对同一事实的双套重复写入，保留有交付或恢复用途的 outbox 与投影，物理删除已退役功能对应的僵尸 ORM 表。**正式删除 SQLite 生产持久化支持与双库生产矩阵**，生产结构化存储唯一指定 PostgreSQL；待保留模型稳定且最后一个旧模型消费者退出后，清空历史增量 Alembic 迁移脚本，重建单一干净的 `001_initial_schema.py` 基线迁移，并在空 PostgreSQL 验证 `alembic upgrade head`。
@@ -202,26 +202,26 @@ M1 删除独立图执行栈与全栈历史包袱、重建干净的数据基线�
 
 推荐下一项时按表中顺序筛选具备开工条件的未完成事项。用户指定优先级时按用户要求处理；依赖某个子交付或试点证据时，按对应任务小节核实具体条件。
 
-| 完成 | 任务 | 状态 | 前置依赖 | 进展与验收证据 |
-| --- | --- | --- | --- | --- |
-| ☑ | M1-T1 · 退役遗留外围模块 | 已完成 | 无 | [#418](https://github.com/xueyufish/hecate/pull/418) 退役旧 Prompt 自动优化，[#422](https://github.com/xueyufish/hecate/pull/422) 退役剩余外围模块并保留其现用依赖。Runner 旧安装器和原子指针冷切换已移除，改用锁定的 uv 缓存安装及显式签名 artifact 启动。无实际生产部署，部署迁移核查不适用 |
-| ☐ | M1-T2 · 退役图执行栈、画布与 runtime shim | 等待 PR 验证与合入 | M1-T1 | 图模块、画布和 shim 已移除，独立 runtime wheel 的无图 smoke 已通过。固定流程版本绑定、旧图调度退役、真实 PostgreSQL 审批与恢复、蓝绿调度属主接管已有本地验证。Runner 隔离网络安装由 CI 验证 |
-| ☐ | M1-T3 · 收敛数据模型与 PostgreSQL 迁移基线 | 等待前置 | M1-T1、M1-T2 | 最后一个旧模型消费者退出后重建基线 |
-| ☐ | M1-T4 · 清理过时文档与失效门禁 | 待核实 | 随 M1-T1 至 M1-T3 同步推进 | 按已退役范围分批清理，随退役工作收尾 |
-| ☐ | M1-T5 · 真实任务评测与凭据加固 | 未开始 | 无 | 已有可复用的技术基线，整项交付尚未启动 |
-| ☐ | M2-T1 · 统一 Harness 封装与长程恢复 | 等待前置 | M1-T2、M1-T3 的 ObjectStorage 抽象 | — |
-| ☐ | M2-T2 · 统一持久化执行层与入口 | 等待前置 | M1-T2 的无图入口、M1-T3 的事实归属、M1-T5 的业务基线 | — |
-| ☐ | M2-T3 · 收敛动作权限链 | 等待前置 | M1-T5 | — |
-| ☐ | M2-T4 · 租户、Agent 与部署级紧急停止 | 待核实 | 无 | 与 M2-T3 通过撤权状态接口对接 |
-| ☐ | M2-T5 · Skill 资产包与 Rule of Two 门禁 | 等待前置 | M1-T3 的 ObjectStorage 归档能力 | — |
-| ☐ | M3-T1 · 强制执行点与通用连接器契约 | 等待前置 | M2-T3 | — |
-| ☐ | M3-T2 · 唤醒重验与撤权对账 | 等待前置 | M2-T2 | — |
-| ☐ | M3-T3 · 企业身份映射与 AI 身份披露 | 等待前置 | M1-T2 | — |
-| ☐ | M3-T4 · 评测信封与 OTel 观测契约 | 等待前置 | M1-T2 | — |
-| ☐ | M3-T5 · PostgreSQL 与 S3 生产符合性 | 等待前置 | M3-T1、M3-T2 | — |
-| ☐ | M4-T1 · MCP 治理网关 | 等待前置 | M3-T1 | — |
-| ☐ | M4-T2 · 跨环境协同与外部 Harness 接入 | 等待前置 | M2-T1、M2-T2、M3-T2、M3-T3 | — |
-| ☐ | M4-T3 · 组织级 Skill 分发与受控自进化 | 等待前置 | M2-T1、M2-T5、M3-T4 | 启动还需跨人复用达标，以及经脱敏与人工复核的真实失败样本和迭代痛点 |
+| 完成  | 任务                                | 状态          | 前置依赖                                | 进展与验收证据                                                                                                                                                                                                            |
+| --- | --------------------------------- | ----------- | ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| ☑   | M1-T1 · 退役遗留外围模块                  | 已完成         | 无                                   | [#418](https://github.com/xueyufish/hecate/pull/418) 退役旧 Prompt 自动优化，[#422](https://github.com/xueyufish/hecate/pull/422) 退役剩余外围模块并保留其现用依赖。Runner 旧安装器和原子指针冷切换已移除，改用锁定的 uv 缓存安装及显式签名 artifact 启动。无实际生产部署，部署迁移核查不适用 |
+| ☑   | M1-T2 · 退役图执行栈、画布与 runtime shim    | 已完成          | M1-T1                               | [#424](https://github.com/xueyufish/hecate/pull/424) 已合入。图执行栈、画布与 shim 已移除。固定流程版本绑定、旧图调度退役、PostgreSQL 审批与恢复、蓝绿调度属主接管已验证。合入 CI 通过，包括 PostgreSQL 进程矩阵、独立 runtime wheel 和 Runner 隔离网络安装 |
+| ☐   | M1-T3 · 收敛数据模型与 PostgreSQL 迁移基线   | 等待前置        | M1-T1、M1-T2                         | 最后一个旧模型消费者退出后重建基线                                                                                                                                                                                                  |
+| ☐   | M1-T4 · 清理过时文档与失效门禁               | 待核实         | 随 M1-T1 至 M1-T3 同步推进                | 按已退役范围分批清理，随退役工作收尾                                                                                                                                                                                                 |
+| ☐   | M1-T5 · 真实任务评测与凭据加固               | 未开始         | 无                                   | 已有可复用的技术基线，整项交付尚未启动                                                                                                                                                                                                |
+| ☐   | M2-T1 · 统一 Harness 封装与长程恢复        | 等待前置        | M1-T2、M1-T3 的 ObjectStorage 抽象      | —                                                                                                                                                                                                                  |
+| ☐   | M2-T2 · 统一持久化执行层与入口               | 等待前置        | M1-T2 的无图入口、M1-T3 的事实归属、M1-T5 的业务基线 | —                                                                                                                                                                                                                  |
+| ☐   | M2-T3 · 收敛动作权限链                   | 等待前置        | M1-T5                               | —                                                                                                                                                                                                                  |
+| ☐   | M2-T4 · 租户、Agent 与部署级紧急停止         | 待核实         | 无                                   | 与 M2-T3 通过撤权状态接口对接                                                                                                                                                                                                 |
+| ☐   | M2-T5 · Skill 资产包与 Rule of Two 门禁 | 等待前置        | M1-T3 的 ObjectStorage 归档能力          | —                                                                                                                                                                                                                  |
+| ☐   | M3-T1 · 强制执行点与通用连接器契约             | 等待前置        | M2-T3                               | —                                                                                                                                                                                                                  |
+| ☐   | M3-T2 · 唤醒重验与撤权对账                 | 等待前置        | M2-T2                               | —                                                                                                                                                                                                                  |
+| ☐   | M3-T3 · 企业身份映射与 AI 身份披露           | 等待前置        | M1-T2                               | —                                                                                                                                                                                                                  |
+| ☐   | M3-T4 · 评测信封与 OTel 观测契约           | 等待前置        | M1-T2                               | —                                                                                                                                                                                                                  |
+| ☐   | M3-T5 · PostgreSQL 与 S3 生产符合性     | 等待前置        | M3-T1、M3-T2                         | —                                                                                                                                                                                                                  |
+| ☐   | M4-T1 · MCP 治理网关                  | 等待前置        | M3-T1                               | —                                                                                                                                                                                                                  |
+| ☐   | M4-T2 · 跨环境协同与外部 Harness 接入       | 等待前置        | M2-T1、M2-T2、M3-T2、M3-T3             | —                                                                                                                                                                                                                  |
+| ☐   | M4-T3 · 组织级 Skill 分发与受控自进化        | 等待前置        | M2-T1、M2-T5、M3-T4                   | 启动还需跨人复用达标，以及经脱敏与人工复核的真实失败样本和迭代痛点                                                                                                                                                                                  |
 
 
 ### Task 粒度与独立性设计说明
@@ -232,7 +232,7 @@ M1 删除独立图执行栈与全栈历史包袱、重建干净的数据基线�
 
 ### M1 规划：全栈历史包袱出清、基线重建与真实任务评测
 
-> **并行度**：`M1-T1`（废弃外围模块清理）与 `M1-T5`（真实任务/对抗基线与零明文凭据加固）可立即并行启动；`M1-T2`（Pregel 图栈与 runtime shim 清理、合并 `hecate-ops`）可随后推进；`M1-T3`（Schema 收敛、SQLite 生产移除、重建迁移基线与内存测试底座）在旧模型消费者退出后落盘；`M1-T4`（文档与失效门禁清理）随退役同步推进。
+> **并行度**：`M1-T1`（废弃外围模块清理）和 `M1-T2`（Pregel 图栈与 runtime shim 清理、合并 `hecate-ops`）已完成；`M1-T5`（真实任务/对抗基线与零明文凭据加固）可独立推进；`M1-T3`（Schema 收敛、SQLite 生产移除、重建迁移基线与内存测试底座）在旧模型消费者退出后落盘；`M1-T4`（文档与失效门禁清理）随退役同步推进。
 
 #### Task M1-T1：物理退役遗留无门禁外围模块与多余路由
 - **前置依赖**：无（可立即启动）
@@ -258,7 +258,7 @@ M1 删除独立图执行栈与全栈历史包袱、重建干净的数据基线�
 - **前置依赖**：`M1-T1`（避免与废弃模块同时改动 `main.py`）
 - **模块所有权（Hotspot）**：`packages/hecate-runtime/`、`src/hecate/runtime/`、`src/hecate/studio/workflows/`、`web/src/components/workflow/`、`packages/hecate-ops/`、`src/hecate/ops/dlp/`、`src/hecate/ops/output_security/`
 - **删除（Delete）**：
-  - **物理删除** Pregel 图执行栈、Graph DSL、图编译器、图装配（[execution_assembly.py](../../packages/hecate-runtime/src/hecate_runtime/execution_assembly.py) 中的图分支）、图专属 Worker、图回放（`replay/`）、Studio 图工作流服务（[execution_service.py](../../src/hecate/studio/workflows/execution_service.py)）、前端可视化画布（`web/src/components/workflow/`）及对应 API、模板与专属测试。
+  - **物理删除** Pregel 图执行栈、Graph DSL、图编译器、图装配、图专属 Worker、图回放（`replay/`）、Studio 图工作流服务、前端可视化画布（`web/src/components/workflow/`）及对应 API、模板与专属测试。
   - **物理删除** `src/hecate/runtime/` 下全部空壳兼容转发 shim 文件。
   - **消除循环假拆包 `packages/hecate-ops`**（合并回 `src/hecate/ops/`，同时保留零主应用依赖的 `packages/hecate-governance` 与承载可选 SSO/Cloud Vault SDK 的 `packages/hecate-enterprise`）。
 - **修改（Modify）**：
