@@ -17,25 +17,25 @@
 
 据此，Hecate 的目标定位为：
 
-> **可自托管、模型与 Harness 中立的“企业级 Agent 统一控制面与可信运行基础设施（Enterprise Agent Control Plane & Trusted Runtime Infrastructure）”**。
+> **可自托管、模型无关的企业级 Agent 统一控制面与可信运行基础设施。** Hecate 保留企业 Agent 的定义、身份、责任人、发布版本和授权。首期唯一生产 Harness 采用 Deep Agents，由它驱动自主推理和工具选择。后续有具名部署需求时再增加适配器。
 
 平台围绕以下 **四个通用核心命题** 构建能力：
 
 1. **可信动作与数据安全边界**：
    - 对经 Hecate 访问的企业资源与动作，在连接器、凭据代理与资源出口实施身份、作用域、参数与来源校验，将智能决策层与真实执行权物理隔离；第三方桌面助手自行读取的本地文件、使用的模型和自带工具由其宿主治理。
 2. **持久化执行与跨环境协同编排**：
-   - 固定业务流程由企业开发者用显式的**版本化业务处理函数**定义分支、顺序与完成条件；需要自主模型判断的步骤通过**统一的 Harness 执行封装接口**调用（对调用者屏蔽底层究竟是**内置 Harness** 还是**外部 Harness**）；运行实例（`Run`）、步骤进度（`Step`）、持久等待（`Wait`）、跨 Agent 委派（`Delegation / Child Run`）与故障恢复统一交由**持久化执行层（Durable Execution）**管理，外部写入经受控连接器执行。
+   - 固定业务流程由企业开发者用显式的**版本化业务处理函数**定义分支、顺序与完成条件；需要自主模型判断的步骤通过**Deep Agents 适配器**调用；运行实例（`Run`）、步骤进度（`Step`）、持久等待（`Wait`）、跨 Agent 委派（`Delegation / Child Run`）与故障恢复统一交由**持久化执行层（Durable Execution）**管理，外部写入经受控连接器执行。
    - 统一管理长程业务任务（`Task`）的创建、分步推进、跨角色委派（内部 Agent 或外部 A2A Agent）、持久挂起等待（人工审批、信息补充、端侧协同步骤）、跨端成果交接（Handoff）与故障恢复，自然支撑云端与办公终端的端云受控协同。
 3. **工具、受控连接器与完整 Skill 资产治理**：
    - 统一治理企业工具（Tools / MCP）、业务系统受控连接器（Scoped Connectors），以及由 **`SKILL.md` 指令、可执行脚本（`scripts/`）、参考资料（`references/`）与环境依赖声明共同组成的完整 Skill 资产包**——提供注册准入、隔离沙箱执行绑定、风险分级与版本管理，并在实测验证跨人复用价值后支撑从个体实践向组织资产的转化。
 4. **可插拔的持续评估、可观测性与运行治理**：
-   - 定义标准化的评测结果信封、发布质量门禁与不可采样治理审计契约；支持按需插拔评估执行后端与可观测性后端（OTel `gen_ai.*` / SIEM），持续度量安全性、任务交付质量与资源成本，并为内置 Harness 的**受控自进化**提供可验证的评测依据。
+   - 定义标准化的评测结果信封、发布质量门禁与不可采样治理审计契约；支持按需插拔评估执行后端与可观测性后端（OTel `gen_ai.*` / SIEM），持续度量安全性、任务交付质量与资源成本，并为 Agent 指令与 Skill 的版本改进提供可验证的评测依据。
 
 ### 2. 核心差异化优势
 
 1. **决策与执行物理隔离的工程级确定性安全**：以有效能力组合校验（`Rule of Two`）、隔离沙箱、窄能力工具和“先登记意图（claim）后派发、崩溃后未知副作用可对账”的 `Action Ledger` 为核心，替代脆弱的纯 Prompt 护栏或令人麻木的高频审批弹窗。
-2. **统一 Harness 执行封装与代码化持久化执行**：通过统一封装层向调用者屏蔽**内置 Harness** 与**外部 Harness** 的实现差异；内置 Harness 开箱即用并支持面向真实运行反馈的**受控自进化**，确定性业务流程由显式版本化处理函数定义分支与完成条件，结合持久化执行层（`Durable Execution`）管理 `Run / Step / Wait / Child Run`，彻底消除重型图引擎与控制器双轨并存的复杂度。
-3. **兼顾云端治理与端云协同演进的开放架构**：既提供可演进的内置 Harness，又通过标准 MCP Governance Gateway 与 Task/Artifact Handoff 接口，允许外部成熟 Harness 及办公终端助手在不牺牲企业数据控制权的前提下安全接入协同。
+2. **自主推理与持久化业务执行**。Deep Agents 在获准范围内选择工具并提出动作。版本化处理函数定义业务分支和完成条件，Hecate 持久化 `Run / Step / Wait / Child Run`，审批后按原绑定续办。
+3. **兼顾云端治理与端云协同演进的开放架构**：通过标准 MCP Governance Gateway 与 Task/Artifact Handoff 接口，允许外部成熟 Harness 及办公终端助手在不牺牲企业数据控制权的前提下安全接入协同。
 4. **私有化、数据不出域与精简双存储底座**：面向自托管与高合规要求场景，企业自主掌握全部身份、凭据、任务、资产与审计真源；开发或纯结构化模式仅依赖 `PostgreSQL` 即可冷启动，标准企业生产底座由 **`PostgreSQL`（结构化状态、账本与持久化执行）+ `S3 兼容对象存储`（如 MinIO 或企业 S3，承载 Artifact 交付产物、大结果 Offload、Skill 资产包归档、知识原件与审计备份）** 构成，不强制绑架向量库或外部工作流引擎集群等重型中间件。
 5. **按业务动作验证外部系统接入边界**：首次接入外部业务系统时逐项核实业务主体、可操作的对象与字段、下游幂等及回执查询能力，据此确定可自动执行的范围；仅当具名存量系统确需共享账号时，才实施受控服务账号作用域适配。
 
@@ -47,11 +47,11 @@
 
 - **极简起步，实测驱动复杂度（Start Simple, Earn Complexity）**：**先用最简单的方案在真实任务上跑起来，用沙箱、窄工具和静态结构约束替代层层人工审批弹窗，只在真实任务与对抗实测证明确有必要时才增加系统复杂度。**
 - **按目标架构无包袱重构**：平台尚无正式生产客户使用，不存在存量数据割接负担，开发库可直接重建。仅为目标架构契约保留代码、表结构与文档；清理历史包袱时核对仓内实际调用关系，确保主应用正常启动、保留的独立包可干净导入。
-- **区分内置与外部 Harness，通过统一封装屏蔽差异（Build for the next model）**：
-  - **对调用者透明的统一封装**：业务处理函数与编排层只依赖统一的 Harness 执行封装接口，不感知底层是内置 Harness 还是外部 Harness；
-  - **内置 Harness 支持受控自进化**：内置 Harness 从简洁可靠的核心起步，并支持基于运行轨迹、失败归因与评测反馈生成指令、上下文策略或 Skill 候选更新——所有自进化产物必须经版本化评测门禁与安全审核发布，严禁静默绕过门禁改写运行态或自我提权；
+- **Deep Agents 接入与运行版本绑定**
+  - 业务处理函数通过平台契约调用 Deep Agents。消息、线程和 checkpoint 类型封装在适配器内。首期直接绑定该实现，多后端注册与路由留待实际需求。
+  - 每个 Run 记录 Agent 发布版本、Harness 版本及配置摘要。升级对新 Run 生效，在途 Run 按原绑定恢复。企业凭据由连接器持有，内置工具、脚本与子 Agent 访问企业资源时均经过受控出口。
   - **微观确定性走 Skill 脚本与连接器，宏观长程流程走版本化处理函数与持久化执行层**：固定规则封装为完整 Skill 包或连接器代码，长程分支与跨角色协调用版本化业务处理函数 + `Durable Execution`（`Run / Step / Wait / Child Run`）承载；通用可视化节点画布与 Graph DSL 随 Pregel 图执行栈一并退役。
-- **区分推理上下文恢复与外部业务写入**：Session 支持在新回合采用更新后的提示词与上下文压缩策略，但已提交决策仍按原始摘要与绑定校验恢复；`Action Ledger` 记录稳定业务键、参数摘要与回执，同键改参直接拒绝；下游支持幂等时复用原键，否则派发后结果不明即挂起，由有权主体查询或人工对账（仅凭本地账本无法推断下游是否已写入）。
+- **区分推理上下文恢复与外部业务写入**：新 Run 使用发布版本绑定的指令与压缩策略，已提交决策按原始摘要与绑定校验恢复；`Action Ledger` 记录稳定业务键、参数摘要与回执，同键改参直接拒绝；下游支持幂等时复用原键，否则派发后结果不明即挂起，由有权主体查询或人工对账（仅凭本地账本无法推断下游是否已写入）。
 - **安全性与可用性同表考核（Eval-Driven）**：真实任务样本与提示注入对抗样本必须在同一份评测报告中同时考核**任务完成率、攻击拦截率、人工审批/接管触发次数、延迟与可核实的真实货币成本**。
 
 ### 2. 安全架构四条不变量（Security Invariants）
@@ -70,7 +70,7 @@
 ### 1. 整体目标架构
 
 平台**统一掌握**的是：**零信任身份与安全策略、持久化执行（`Durable Execution`）与业务任务契约、统一 Harness 调用封装、受控动作与数据释放边界、工具与完整 Skill 资产准入规范、以及治理审计与发布评测门禁契约**；
-平台**保持独立与可插拔替换**的是：**具体 Harness 实现（内置 Harness / 外部 Harness）、模型供应商、接入客户端形态、对象存储实现（S3 / MinIO / 本地文件）、记忆与知识检索后端（`MemoryProvider` / `KnowledgeProvider`）、评估执行后端（`EvaluationBackend`）、隔离沙箱后端（`SandboxProvider`）、以及可观测性后端（`Observability / OTel & SIEM Backend`）**。
+平台**保持独立与可插拔替换**的是：**Harness 接入实现（首期采用 Deep Agents）、模型供应商、接入客户端形态、对象存储实现（S3 / MinIO / 本地文件）、记忆与知识检索后端（`MemoryProvider` / `KnowledgeProvider`）、评估执行后端（`EvaluationBackend`）、隔离沙箱后端（`SandboxProvider`）、以及可观测性后端（`Observability / OTel & SIEM Backend`）**。
 
 ```mermaid
 flowchart TD
@@ -93,7 +93,7 @@ flowchart TD
 
     subgraph CoreExecLayer["四、持久化执行、统一 Harness 封装与资产治理层（服务端 T0 围栏）"]
         DurableOrch["持久化执行层 (Durable Execution)<br/>Task → Run / Step / Wait / Child Run (委派)<br/>按事件派发版本化业务处理函数 · 取消与恢复"]
-        HarnessFacade["统一 Harness 执行封装（屏蔽内置与外部差异）<br/>├─ 内置 Harness (AgentController · Compaction/Offload · 受控自进化)<br/>└─ 外部 Harness Adapter (按需接入外部成熟引擎)"]
+        HarnessFacade["Deep Agents 适配器<br/>模型回合、上下文压缩与工具提议<br/>业务动作由平台网关核验"]
         Session["Append-only Session 事件流<br/>Run 轨迹 / 输入修订 / 交付与验收分列"]
         AssetGov["工具与完整 Skill 资产库<br/>SKILL.md + scripts/ + references/ + 依赖声明<br/>读/写/脚本风险分级 · 沙箱绑定 · 评测准入与分发"]
     end
@@ -154,12 +154,12 @@ flowchart TD
 
 | 模块 / 路径 | 目标架构职责 | 摆脱历史包袱的重构动作（Delete / Merge / Refactor） |
 |---|---|---|
-| `packages/hecate-runtime` | **内置 Harness 与统一执行封装**：统一 Harness 调用封装接口、内置 `AgentController` & `AgentHarness`（Compaction / Offload / 演进与自进化扩展钩子）、`ToolCallExecutor`、`Action Ledger` 接口、`RuntimePort` | **1. 物理删除 `src/hecate/runtime/` 全部转发 shim 文件**（仓内调用方批量迁移为直接导入 `hecate_runtime`，保持包可独立安装）<br/>**2. 物理删除 Pregel 图引擎、图编译器、Channel、优化 Pass、图专属 Worker 与图回放模块**<br/>**3. 抽离对调用者透明的 Harness 封装接口，解耦新回合上下文与已决回合恢复，打通 Compaction / Offload** |
+| `packages/hecate-runtime` | **执行契约与动作边界**。平台持有运行身份、已接受决策及回执，Deep Agents 负责推理循环 | M1-T2 已退役 Pregel 和 runtime shim。M2-T1 迁移平台与 Runner 自主执行入口，通过恢复、隔离和私有化验收后删除 `AgentController` 自研循环与专属装配 |
 | `packages/hecate-durable`、`src/hecate/models/`、`alembic/` | **权威持久化执行状态、投影与高速内存测试底座** | **1. 删除 SQLite 生产支持**，生产结构化存储唯一指定 PostgreSQL<br/>**2. 删除僵尸 ORM 表并消除平台/Durable 重复写入**，清空历史增量 Alembic 迁移并重置为单一干净基线<br/>**3. 推广内存数据库（`sqlite+aiosqlite:///:memory:`）与内存契约替身加速单元/组件测试** |
 | `src/hecate/execution/` | **持久化执行（`Durable Execution`）与协同控制面**：Deployment、`Task`、`Run`、`Step`、版本化业务处理函数派发、`Wait / Resume`、`Child Run`（委派）、Kill Switch 与 REST 收件箱 | 收敛聊天与 REST 入口至统一 `EntryExecutionService`；拆薄巨型 `task_dispatcher.py`；将定时/事件触发（`ops/scheduling/`）收拢至执行层 |
 | `packages/hecate-governance`、`src/hecate/enterprise/`、`packages/hecate-enterprise` | **零信任身份、环境准入与安全治理层**：用户/Agent/Sponsor 身份、IdP 与 OBO 委派、`T0/T1/T2` 准入、凭据管理、输出与数据释放治理 | **保留零主应用依赖的 `hecate-governance`**（保住独立消费方）与承载可选重型 SSO/Vault SDK 的插件包 `hecate-enterprise`；将错放在 `src/hecate/ops/dlp` 和 `output_security` 的运行时安全检查迁入治理层并在组合根注入 `hecate-runtime`，**彻底根除 `hecate-runtime → hecate.ops` 反向依赖** |
 | `src/hecate/tools/` | **强制执行点（PEP）、受控连接器、MCP 治理网关与完整 Skill 资产库**：`gateway/`、`policy/`、`mcp/`、`skill*`（`SKILL.md` + `scripts/` + `references/` + 依赖） | 强化 `gateway/` 为进程/网络级 PEP；完整支持含可执行脚本的 Skill 资产包（包体存入 `ObjectStorage`）、沙箱绑定与三级风险分级；打通标准 MCP Governance Gateway |
-| `src/hecate/studio/`、`web/` | **纯净的 Agent 与 Skill 定义、评测、发布门禁与受控演进入口** | **物理删除**可视化画布与图 DSL（`studio/workflows/`、`web/src/components/workflow/`）、`intent_packages/`、`meta_agents/`、`suggestions/` 及重复闲置状态目录；清理早期与旧图结构耦合、缺乏评测门禁的遗留 `self_evolution/` 实现（在 M4 基于统一评测与审批门禁重建内置 Harness 受控自进化闭环）；在 `agent_versions` 新增 `Rule of Two` 发布门禁 |
+| `src/hecate/studio/`、`web/` | **纯净的 Agent 与 Skill 定义、评测、发布门禁与受控演进入口** | **物理删除**可视化画布与图 DSL（`studio/workflows/`、`web/src/components/workflow/`）、`intent_packages/`、`meta_agents/`、`suggestions/` 及重复闲置状态目录；清理早期与旧图结构耦合、缺乏评测门禁的遗留 `self_evolution/` 实现（在 M4 对 Agent 指令与 Skill 的改进执行统一评测和发布审批）；在 `agent_versions` 新增 `Rule of Two` 发布门禁 |
 | `src/hecate/ops/`（吸收 `packages/hecate-ops`） | **不可采样治理审计、发布评测门禁、统一 `ObjectStorage` 备份/归档、可观测性与配额** | **合并存在循环依赖的假拆包 `packages/hecate-ops` 回 `src/hecate/ops/`**；**物理删除**遗留的 `prompt_optimization/` 与 `synthesis/`；收口 S3/MinIO 对象存储适配层供 Artifact/Offload/Skill包/备份共用；统一发布评测结果信封并对齐 OTel `gen_ai.*` |
 | `packages/hecate-sandbox`、`hecate-llm`、`hecate-memory` | **可替换基础 Provider 包**：隔离沙箱（代码与 Skill 脚本执行）、多模型调用适配、可选记忆/知识检索 | **物理删除 `hecate-llm/hub/fine_tuning.py`**；加固 `hecate-sandbox` 的 `deny_all` 网络与凭据隔离；补齐 `hecate-memory` 写入来源溯源与 ACL |
 | `packages/hecate-runner` | **可选轻量执行节点** | 冻结扩展；按实际受管投递需求盘点后，删除冗余的离线 wheelhouse 安装器、原子指针冷切换与本地 SQLite 生产持久化路径 |
@@ -169,14 +169,14 @@ flowchart TD
 
 ## 四、演进里程碑
 
-M1 删除独立图执行栈与全栈历史包袱、重建干净的数据基线与内存测试底座，同时用授权样本验证端云交接与跨人 Skill 复用；M2 完善统一 Harness 封装、内置 Harness 长程恢复、持久化执行（`Durable Execution`）与治理；M3 验证 `PostgreSQL + S3/MinIO` 参考生产部署与强制治理边界；M4 将动作治理层外溢为标准 MCP 网关、打通跨环境协同，并按试点证据落地组织级 Skill 分发与内置 Harness 的受控自进化闭环。
+M1 删除独立图执行栈与全栈历史包袱、重建干净的数据基线与内存测试底座，同时用授权样本验证端云交接与跨人 Skill 复用；M2 迁移自主执行入口至 Deep Agents，验证长程恢复、持久化执行（`Durable Execution`）与治理；M3 验证 `PostgreSQL + S3/MinIO` 参考生产部署与强制治理边界；M4 将动作治理层外溢为标准 MCP 网关、打通跨环境协同，并按试点证据落地组织级 Skill 分发与 Agent 指令改进。
 
 | 里程碑 | 核心目标 | 关键交付物 | 退出门槛（Acceptance Gates） |
 |---|---|---|---|
 | **M1：全栈历史包袱出清、基线重建与真实任务评测** | 无包袱清理图执行栈、废弃模块、冗余表/旧迁移与过时文档，建立内存高速测试底座，并用授权样本验证端云交接与跨人复用 | 1. 物理删除废弃外围模块、Pregel 图栈/画布与 `src/hecate/runtime/` 转发 shim，合并 `hecate-ops` 并根除反向依赖<br/>2. 删除 SQLite 生产支持，合并冗余表并重建单一 PG 基线迁移，建立内存数据库/内存对象存储高速测试底座<br/>3. 清理过时 `docs/` / `openspec/` 文档与失效清单门禁<br/>4. 授权真实样本与成对注入对抗变体、跨人复用对照试验、任务授权上限与零明文凭据加固、可控服务 S05 对账基线 | 1. 移除图模块与 shim 后主应用与内核包均可干净导入启动，保留入口参考任务全绿，`mypy`/`ruff` 零错误<br/>2. 单元与组件测试切换内存底座后本地与 CI 耗时显著下降，空 PG 通过新基线 `alembic upgrade head`<br/>3. 真实样本与对抗变体产出五维基线报告（**完成率、拦截率、审批次数、延迟、真实成本**）及跨人复用对照结论；可控服务模拟写入失联后正确挂起 `pending_reconciliation` 且零盲目重发；运行态数据零明文凭据 100% 通过 |
-| **M2：统一 Harness 封装、持久化执行编排、单一权限链与完整 Skill 门禁** | 抽象对调用者透明的 Harness 执行封装，解耦内置 Harness 恢复与 Compaction/Offload，落地持久化执行层、单一权限链与动态 `Rule of Two` 门禁 | 1. **统一 Harness 执行封装接口**（对业务层屏蔽内置与外部 Harness 差异）；内置 Harness 已接受决策按原摘要恢复，新回合打通 `Compaction` 与基于 `ObjectStorage` 的 `Offload`<br/>2. **统一持久化执行层（`Durable Execution`）**：管理 `Task → Run / Step / Wait / Child Run`，支持版本化业务处理函数派发与定时/事件触发，拆薄 `task_dispatcher.py` 并收口聊天/REST 入口（G3）<br/>3. 单一确定性 Hook + 固定优先级权限链，以及租户/Agent/部署级 **Kill Switch**<br/>4. **完整 Skill 资产包（`SKILL.md` + `scripts/` + 资源/依赖）** 对象存储归档、沙箱绑定、风险分级与静态+动态 **`Rule of Two` 有效能力组合门禁** | 1. 业务处理函数仅通过统一封装接口调用 Harness；开启 Compaction/Offload 的长程任务跨重启正常恢复，提示词/压缩策略微调不阻断恢复，外部写动作零重放<br/>2. 版本化业务处理函数可独立于模型运行并在审批重启后按绑定原版本续办；G3 多入口一致性测试全绿<br/>3. 含脚本 Skill 在隔离沙箱受控运行；静态或动态凑齐三要素的无人监督步骤被拦截；Kill Switch 立即阻断在途新动作并返回真实回执 |
+| **M2：Deep Agents 接入、持久化执行编排、单一权限链与完整 Skill 门禁** | 迁移自主执行入口，验证推理会话与业务状态恢复，落地持久化执行层、单一权限链与动态 `Rule of Two` 门禁 | 1. **Deep Agents 适配器**负责模型回合和压缩，Hecate 校验已接受动作、授权与 Offload 引用；现有调用方迁移并通过验收后删除自研循环<br/>2. **统一持久化执行层（`Durable Execution`）**：管理 `Task → Run / Step / Wait / Child Run`，支持版本化业务处理函数派发与定时/事件触发，拆薄 `task_dispatcher.py` 并收口聊天/REST 入口（G3）<br/>3. 单一确定性 Hook + 固定优先级权限链，以及租户/Agent/部署级 **Kill Switch**<br/>4. **完整 Skill 资产包（`SKILL.md` + `scripts/` + 资源/依赖）** 对象存储归档、沙箱绑定、风险分级与静态+动态 **`Rule of Two` 有效能力组合门禁** | 1. 业务处理函数仅通过统一封装接口调用 Harness；开启 Compaction/Offload 的长程任务跨重启正常恢复，配置升级后在途 Run 按原绑定续办，外部写动作零重放<br/>2. 版本化业务处理函数可独立于模型运行并在审批重启后按绑定原版本续办；G3 多入口一致性测试全绿<br/>3. 含脚本 Skill 在隔离沙箱受控运行；静态或动态凑齐三要素的无人监督步骤被拦截；Kill Switch 立即阻断在途新动作并返回真实回执 |
 | **M3：PG + S3 生产强制治理、通用受控连接器、可插拔评估/观测与符合性** | 固化独立于 Harness 的最小 TCB 强制执行点、通用连接器契约与可替换评估/观测契约，完成 `PostgreSQL + S3 兼容对象存储` 参考生产符合性验证 | 1. 进程/网络级不可旁路 PEP、凭据代理与通用受控连接器契约（含服务端 `T0` 窄能力计算下推）<br/>2. 唤醒实时权限重验与“撤权阻断新动作、保留已 claimed 未知副作用对账告警”状态机闭环（G1/G2）<br/>3. 企业 IdP Agent 身份与责任人撤权联动、终端 AI 身份披露<br/>4. **版本化评测结果信封与 OTel `gen_ai.*` 观测导出契约**（与不可采样治理审计分离；外部 `EvaluationBackend` 按具名需求提取）<br/>5. `PostgreSQL + S3/MinIO` 跨进程故障恢复、一致性备份对账与多租户配额实测 | 1. Runtime/Skill 脚本/Sandbox 直连受保护资源被 100% 拒绝；超出对象/字段/目的地授权的调用被拦截<br/>2. PG 跨进程演练通过“外部写成功→回执前崩溃→恢复时用户撤权”竞态，准确暴露 `pending_reconciliation` 告警<br/>3. 停用 OTel 后治理审计仍完整可查，缺有效评测证据时暂停新发布；逐项通过 S01–S07（S08 随首个具名共享账号连接器验收，未启用时记不适用） |
-| **M4：动作治理外溢、跨环境协同、组织级 Skill 分发与内置 Harness 受控自进化** | 将动作治理层外溢为标准 MCP 网关，跑通跨环境与外部 Harness 协同，按试点证据启用组织级 Skill 分发与内置 Harness 受控自进化闭环 | 1. 标准 **MCP Governance Gateway**（资源受众校验、企业授权、按协议版本协商 Tasks 扩展并兼容普通工具提交）<br/>2. **跨环境任务协同与外部 Harness 适配闭环**：客户端主动上行 + 纯数据下行信封、`T0/T1/T2` 环境准入校验、A2A/MCP 跨 Agent 委派与出站白名单，以及通过统一 Harness 封装接入外部 Harness 的验证<br/>3. 按试点证据交付组织级 Skill 分发与**内置 Harness 受控自进化闭环**（失败轨迹归因 → 候选指令/策略/Skill 提案 → 版本化评测门禁与人工审批发布） | 1. 外部成熟客户端/Harness（声明 Tasks 扩展与仅普通工具调用双路径）通过 Hecate MCP Gateway 完成受控读写、窄能力调用、审批拦截与审计闭环<br/>2. “端侧协同步骤 ↔ 服务端多角色 `Child Run` 编排 ↔ 受控连接器写入 ↔ 收件箱反馈”全链路跑通，`T2` 客户端零机密原表泄露（S09）<br/>3. 启用 M4-T3 时验收跨人复用、责任人交接、自进化候选经评测审批发布与一键回滚，确保零静默自修改与零自提权 |
+| **M4：动作治理外溢、跨环境协同、组织级 Skill 分发与 Agent 指令改进** | 将动作治理层外溢为标准 MCP 网关，跑通跨环境与外部客户端协同，按试点证据启用组织级 Skill 分发与 Agent 指令改进 | 1. 标准 **MCP Governance Gateway**（资源受众校验、企业授权、按协议版本协商 Tasks 扩展并兼容普通工具提交）<br/>2. **跨环境任务与成果交接**：客户端主动上行 + 纯数据下行信封、`T0/T1/T2` 环境准入校验、A2A/MCP 跨 Agent 委派与出站白名单<br/>3. 按试点证据交付组织级 Skill 分发与**Agent 指令与 Skill 的受控改进**（失败轨迹归因 → 候选 Agent 指令与 Skill 版本 → 版本化评测门禁与人工审批发布） | 1. 外部成熟客户端/Harness（声明 Tasks 扩展与仅普通工具调用双路径）通过 Hecate MCP Gateway 完成受控读写、窄能力调用、审批拦截与审计闭环<br/>2. “端侧协同步骤 ↔ 服务端多角色 `Child Run` 编排 ↔ 受控连接器写入 ↔ 收件箱反馈”全链路跑通，`T2` 客户端零机密原表泄露（S09）<br/>3. 启用 M4-T3 时验收跨人复用、责任人交接、候选版本经评测审批发布与一键回滚，确保零静默自修改与零自提权 |
 
 ### 核心安全与生产反例验收基线（S01–S09）
 
@@ -209,7 +209,7 @@ M1 删除独立图执行栈与全栈历史包袱、重建干净的数据基线�
 | ☐   | M1-T3 · 收敛数据模型与 PostgreSQL 迁移基线   | 等待前置        | M1-T1、M1-T2                         | 最后一个旧模型消费者退出后重建基线                                                                                                                                                                                                  |
 | ☐   | M1-T4 · 清理过时文档与失效门禁               | 待核实         | 随 M1-T1 至 M1-T3 同步推进                | 按已退役范围分批清理，随退役工作收尾                                                                                                                                                                                                 |
 | ☐   | M1-T5 · 真实任务评测与凭据加固               | 未开始         | 无                                   | 已有可复用的技术基线，整项交付尚未启动                                                                                                                                                                                                |
-| ☐   | M2-T1 · 统一 Harness 封装与长程恢复        | 等待前置        | M1-T2、M1-T3 的 ObjectStorage 抽象      | —                                                                                                                                                                                                                  |
+| ☐ | M2-T1 · Deep Agents 接入与自研循环退役 | 可开始接入，退役待验收 | M1-T2；Offload 依赖 M1-T3，退役对照依赖 M1-T5 | 现有控制器保留至迁移验收通过 |
 | ☐   | M2-T2 · 统一持久化执行层与入口               | 等待前置        | M1-T2 的无图入口、M1-T3 的事实归属、M1-T5 的业务基线 | —                                                                                                                                                                                                                  |
 | ☐   | M2-T3 · 收敛动作权限链                   | 等待前置        | M1-T5                               | —                                                                                                                                                                                                                  |
 | ☐   | M2-T4 · 租户、Agent 与部署级紧急停止         | 待核实         | 无                                   | 与 M2-T3 通过撤权状态接口对接                                                                                                                                                                                                 |
@@ -220,8 +220,8 @@ M1 删除独立图执行栈与全栈历史包袱、重建干净的数据基线�
 | ☐   | M3-T4 · 评测信封与 OTel 观测契约           | 等待前置        | M1-T2                               | —                                                                                                                                                                                                                  |
 | ☐   | M3-T5 · PostgreSQL 与 S3 生产符合性     | 等待前置        | M3-T1、M3-T2                         | —                                                                                                                                                                                                                  |
 | ☐   | M4-T1 · MCP 治理网关                  | 等待前置        | M3-T1                               | —                                                                                                                                                                                                                  |
-| ☐   | M4-T2 · 跨环境协同与外部 Harness 接入       | 等待前置        | M2-T1、M2-T2、M3-T2、M3-T3             | —                                                                                                                                                                                                                  |
-| ☐   | M4-T3 · 组织级 Skill 分发与受控自进化        | 等待前置        | M2-T1、M2-T5、M3-T4                   | 启动还需跨人复用达标，以及经脱敏与人工复核的真实失败样本和迭代痛点                                                                                                                                                                                  |
+| ☐   | M4-T2 · 跨环境任务与成果交接       | 等待前置        | M2-T1、M2-T2、M3-T2、M3-T3             | —                                                                                                                                                                                                                  |
+| ☐   | M4-T3 · 组织级 Skill 分发与 Agent 指令改进        | 等待前置        | M2-T1、M2-T5、M3-T4                   | 启动还需跨人复用达标，以及经脱敏与人工复核的真实失败样本和迭代痛点                                                                                                                                                                                  |
 
 
 ### Task 粒度与独立性设计说明
@@ -240,7 +240,7 @@ M1 删除独立图执行栈与全栈历史包袱、重建干净的数据基线�
 - **删除（Delete）**：
   - 按模块核对 API、前端入口、后台调度、作业与数据依赖后，**物理删除**早期与旧图引擎耦合或缺乏统一评测审批门禁的遗留外围模块及其路由与测试：
     - `src/hecate/ops/prompt_optimization/` 及 `api/prompt_optimization.py`（遗留 Prompt 自动优化）；
-    - `src/hecate/studio/self_evolution/` 及 `api/self_evolution.py`（遗留无统一门禁的旧自演化管道；内置 Harness 的受控自进化在 M4 基于统一评测与发布门禁重建）；
+    - `src/hecate/studio/self_evolution/` 及 `api/self_evolution.py`（遗留无统一门禁的旧自演化管道；M4 对 Agent 指令与 Skill 候选版本执行评测与发布审批）；
     - `src/hecate/ops/api/synthesis.py` 及数据集合成作业；
     - `packages/hecate-llm/src/hecate_llm/hub/fine_tuning.py`（微调作业管理）；
     - `src/hecate/studio/intent_packages/`、`studio/meta_agents/`、`studio/suggestions/` 及无消费的重复状态目录。
@@ -316,23 +316,23 @@ M1 删除独立图执行栈与全栈历史包袱、重建干净的数据基线�
 
 ---
 
-### M2 规划：统一 Harness 封装、持久化执行编排、单一权限链与完整 Skill 包门禁
+### M2 规划：Deep Agents 接入、持久化执行编排、单一权限链与完整 Skill 包门禁
 
-> **并行度**：`M2-T1`（统一 Harness 封装与内置 Harness Compaction/Offload）、`M2-T2`（统一持久化执行层与入口收口）、`M2-T4`（Kill Switch）、`M2-T5`（完整 Skill 包治理与动态 `Rule of Two` 门禁）按目录隔离可并行推进；`M2-T3`（单一权限链）与 `M2-T1` 在 `ToolCallExecutor` 上轻量衔接。
+> **并行度**：M2-T1 的适配器和 M2-T2 的持久化模块可分别开发。两项共用平台派发入口，切换调用方时需协调改动。M2-T3 与适配器通过受控工具出口衔接，M2-T4 和 M2-T5 按各自前置推进。
 
-#### Task M2-T1：抽离统一 Harness 执行封装，解耦内置 Harness 恢复并打通 Compaction 与 Offload
-- **前置依赖**：`M1-T2`、`M1-T3`（`ObjectStorage` 抽象）
-- **模块所有权（Hotspot）**：[agent_controller.py](../../packages/hecate-runtime/src/hecate_runtime/agent_controller.py)、[agent_harness.py](../../packages/hecate-runtime/src/hecate_runtime/agent_harness.py)、[harness_turn.py](../../packages/hecate-runtime/src/hecate_runtime/harness_turn.py)、[decision_step.py](../../packages/hecate-runtime/src/hecate_runtime/decision_step.py)、[context_processors.py](../../packages/hecate-runtime/src/hecate_runtime/context_processors.py)
-- **删除（Delete）**：
-  - 删除阻止新回合采用更新后提示词或压缩策略的跨回合配置刚性锁死，以及 [harness_turn.py](../../packages/hecate-runtime/src/hecate_runtime/harness_turn.py) 中拒绝 `surface_replacement`（durable compaction）与 `offload` 的硬编码限制。
-  - 清理 [context_processors.py](../../packages/hecate-runtime/src/hecate_runtime/context_processors.py) 中未被消费的冗余裁剪器。
-- **修改（Modify）**：
-  - **建立对调用者透明的统一 Harness 执行封装接口**：将执行入口与具体 Harness 实现解耦，上层业务处理函数与持久化执行层仅调用统一封装接口，由部署/任务绑定决定路由至**内置 Harness** 或未来接入的**外部 Harness**。
-  - **精确切分已决回合与新回合恢复语义**：已接受决策（[decision_step.py](../../packages/hecate-runtime/src/hecate_runtime/decision_step.py)）继续按原始摘要、输入引用、参数与审批绑定校验恢复，已完成外部动作严格从 `Action Ledger` 复用真实结果；**仅在进入新回合时**从 append-only Session 事件流投影上下文并应用当前生效的提示词、`Compaction` 与 `Offload` 策略，重读 Offload 引用时复验资源权限。
-- **新增（Add）**：
-  - 在内置 Harness 路径打通上下文预算达到阈值时的自动摘要压缩（保留最近回合原貌及关键 `Action / Artifact` 稳定引用 ID）与超大工具结果外置至 `ObjectStorage`（S3/MinIO 或测试内存存储，避免大文本撑爆 PostgreSQL）。
-  - 新增“长程多轮触发 Compaction/Offload → 进程重启并微调系统提示/压缩参数 → 已决回合校验通过、新回合正常续跑且外部写动作零重放”的端到端测试。
-- **独立验证命令**：`python -m pytest packages/hecate-runtime/tests/ -q`
+#### Task M2-T1：接入 Deep Agents，迁移自主执行入口并退役自研循环
+- **前置依赖**：M1-T2 的无图入口。Offload 验收使用 M1-T3 的 `ObjectStorage`，退役对照使用 M1-T5 的授权样本与评测基线。
+- **迁移入口**：[执行后端契约](../../src/hecate/execution/backend.py)、[交互控制器入口](../../src/hecate/execution/controller_entry.py)、[任务派发](../../src/hecate/execution/task_dispatcher.py)、`packages/hecate-runtime/`、`packages/hecate-runner/`。
+- **接入与职责**
+  - 复用 `AgentExecutionBackend` 的能力声明、提交、状态、事件、产物与取消语义，将外部会话引用映射到平台 Run。Deep Agents 的 checkpoint 保存推理进度。Hecate 记录业务进度、授权、审批与动作回执。固定流程可独立运行，仅在自主步骤调用 Deep Agents。
+  - 由 Deep Agents 管理回合与上下文压缩。超大结果通过 `ObjectStorage` 外置，读取引用时复验权限。工具与子委派交由 Hecate 校验，通过隔离边界限制文件、网络和凭据访问。
+- **迁移与退役**
+  - 现有控制器用于迁移对照。核对聊天、REST、定时任务、子调用和受管 Runner 的实际调用路径，迁移依赖自研循环的入口。完成或显式终结在途旧 Run，保留其历史回执和待对账记录。
+  - Run 固定适配器版本和配置摘要。恢复时复用已确认回执，校验已提交动作的参数与审批绑定。外部会话丢失时以平台账本核对未决动作，如需重新执行，在已确认的业务边界创建后继 Run。
+- **退役验收**
+  - 使用同一授权业务样本、模型、工具和权限，对照迁移前后的交付质量、拦截率、人工介入、延迟与可核实成本。验证目标私有化部署中的模型可达性、数据驻留和受管 Runner 执行。
+  - 验证长程任务触发压缩与 Offload 后跨进程恢复、审批等待期间升级后按原版本续办。模拟外部写入生效后丢失回执并撤权，确认新动作被阻断、下游仅写入一次、`pending_reconciliation` 持续可见。验收通过后删除 `AgentController` 及循环专属装配，复跑迁移入口的回归测试。
+- **独立验证命令**：`python -m pytest packages/hecate-runtime/tests/ packages/hecate-runner/tests/ tests/test_execution/ -q`。另附真实样本、私有化部署和故障恢复记录。
 
 #### Task M2-T2：构建统一的持久化执行层（`Durable Execution`）（拆薄 `task_dispatcher`、收口主入口关闭 G3）
 - **前置依赖**：`M1-T2` 的无图执行入口、`M1-T3` 的事实归属与 `M1-T5` 的业务基线
@@ -463,9 +463,9 @@ M1 删除独立图执行栈与全栈历史包袱、重建干净的数据基线�
 
 ---
 
-### M4 规划：动作治理外溢、跨环境协同、组织级 Skill 分发与内置 Harness 受控自进化
+### M4 规划：动作治理外溢、跨环境协同、组织级 Skill 分发与 Agent 指令改进
 
-> **并行度**：`M4-T1`（MCP 治理网关）与 `M4-T2`（跨环境协同与外部 Harness 接入验证）分别聚焦 `tools/mcp/` 与 `channel/`+`execution/`，可并行交付；`M4-T3`（组织级 Skill 分发与内置 Harness 受控自进化闭环）在跨人复用与失败样本积累达标后启动。
+> **并行度**：`M4-T1`（MCP 治理网关）与 `M4-T2`（跨环境任务与成果交接）分别聚焦 `tools/mcp/` 与 `channel/`+`execution/`，可并行交付；`M4-T3`（组织级 Skill 分发与 Agent 指令改进）在跨人复用与失败样本积累达标后启动。
 
 #### Task M4-T1：协议无关动作治理层外溢为标准 MCP Governance Gateway
 - **前置依赖**：`M3-T1`
@@ -479,7 +479,7 @@ M1 删除独立图执行栈与全栈历史包袱、重建干净的数据基线�
   - 用声明 Tasks 扩展与仅支持普通工具调用的两类外部客户端验证双交付路径，覆盖重复提交、越权查询及取消后迟到回执。
 - **独立验证命令**：`python -m pytest tests/test_mcp/ -q`
 
-#### Task M4-T2：跨环境任务协同、外部 Harness 接入验证与 `T0/T1/T2` 环境准入
+#### Task M4-T2：跨环境任务协同、成果交接与 `T0/T1/T2` 环境准入
 - **前置依赖**：`M2-T1`、`M2-T2`、`M3-T2`、`M3-T3`
 - **模块所有权（Hotspot）**：`src/hecate/channel/api/tasks.py`、`src/hecate/channel/a2a/`、`src/hecate/enterprise/auth/`、`src/hecate/contracts/`
 - **删除（Delete）**：
@@ -490,20 +490,20 @@ M1 删除独立图执行栈与全栈历史包袱、重建干净的数据基线�
     - 无法验证模型出口与本地隔离的第三方客户端自动归入 `T2`，强制拦截一切非公开敏感原表读取请求，仅允许调用已声明可外部释放的窄能力校验工具、参与任务与成果交接（Task & Artifact Handoff / Callback）及按游标读取 REST 收件箱。
   - 收件箱仅交付待办描述、待确认事项与经授权的产物引用，按来源显式标注不可信文本；附件预览与补件均复验资源范围，覆盖断线重连、重复提交、旧修订冲突与租户不匹配。
 - **新增（Add）**：
-  - 基于 `M2-T1` 统一 Harness 执行封装接口，完成至少一个外部成熟 Harness 适配器的端到端接入验证（对上层业务处理函数透明切换，统一受 Hecate TCB 治理）。
+  - 使用 M2-T1 接入的 Deep Agents 承接服务端自主步骤，验证端侧补件按原任务与来源作用域续办。
   - 基于 A2A Agent Card / MCP Registry 元数据新增轻量级**外部 Agent/Server 登记与出站调用白名单**（记录责任人、数据范围与准入状态，支持向准入的跨团队/第三方 Agent 发起受控 `Child Run` 委派）。
   - 新增两类通用跨环境协同端到端验收测试：① 端侧成果交接驱动的多角色 `Child Run` 编排与 `attended_edge_wait` 异常回流；② 受管客户端（`T1`）多轮调用服务端 `T0` 窄能力校验并提交正式版本 Artifact 触发后续步骤。
 - **独立验证命令**：`python -m pytest tests/test_api/ tests/test_execution/ -k "inbox or task_submission or a2a or child" -q`
 
-#### Task M4-T3：按需建设组织级 Skill 资产包分发与内置 Harness 受控自进化闭环
+#### Task M4-T3：按需建设组织级 Skill 资产包分发与Agent 指令与 Skill 的受控改进
 - **启动条件**：`M1-T5` 或后续试点证明同岗人员可在自身权限下复用候选 Skill 并达到约定质量/效率目标，且积累了经脱敏与人工复核的真实失败样本与迭代痛点（仅原作者受益时保留个人版本；缺少数据或权限时先解决前置问题再复测）。
 - **前置依赖**：`M2-T1`、`M2-T5`、`M3-T4`
-- **模块所有权（Hotspot）**：`src/hecate/tools/skill_registry/`、`src/hecate/tools/api/skill_versions.py`、内置 Harness 演进模块
+- **模块所有权（Hotspot）**：`src/hecate/tools/skill_registry/`、`src/hecate/tools/api/skill_versions.py`、Agent 指令版本与发布评测模块
 - **删除（Delete）**：
-  - 组织共享入口与自进化发布入口始终执行既有的权限与评测门禁，排查并修复任何可绕过审核直接改写线上版本或扩大权限的路径。
+  - 组织共享入口与Agent 指令发布入口始终执行既有的权限与评测门禁，排查并修复任何可绕过审核直接改写线上版本或扩大权限的路径。
 - **修改（Modify）**：
   - 将 Skill Registry 与版本记录绑定至经验证的评测结果信封；发布审核覆盖完整 Skill 资产包（`SKILL.md` + `scripts/` + `references/` + 依赖）的维护人（Sponsor）、工具范围、适用岗位、可运行环境与回滚版本；员工使用自身身份执行，个人记忆、凭据与原件按原权限独立管理。
 - **新增（Add）**：
   - **组织级 Skill 轻量分发流**：以现有版本记录关联评测、审核证据与维护人，验证获准岗位可取用发布版本、负责人可交接、必要时可回滚，含脚本版本沿用隔离沙箱与准入检查。
-  - **内置 Harness 受控自进化闭环（Governed Self-Evolution）**：基于经授权的真实失败轨迹与人工复核样本，支持内置 Harness 生成候选提示词、上下文压缩策略或 Skill 包修订提案；所有提案**仅以草稿候选版本存在**，必须通过隔离基准/对抗评测门禁（绑定版本化评测信封）并经有权责任人显式审批后方可发布生效，支持按版本一键回滚且严禁静默自提权。
+  - **Agent 指令与 Skill 的受控改进**。依据经授权、脱敏和人工复核的失败样本提出候选版本。记录变更理由、样本与责任人，经隔离评测和有权人员审批后发布，保留上一版本供回滚，发布后继续执行原有权限和数据范围约束。
 - **独立验证命令**：`python -m pytest tests/test_skill_registry/ tests/test_api/test_skill_registry_api.py -q`
