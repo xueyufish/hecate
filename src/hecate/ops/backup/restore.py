@@ -8,13 +8,14 @@ import subprocess
 import tempfile
 import uuid
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from urllib.parse import urlparse
 
 from sqlalchemy import select, text
 
 from hecate.core.config import settings
 from hecate.core.database import async_session_factory
+from hecate.core.storage import LOGICAL_PRIMARY_DATA, ObjectNotFoundError, ObjectStorage, create_object_storage
 from hecate.models.backup import BackupRecordModel, RestoreConflict
 
 from .factory import build_backup_path, create_backup_storage
@@ -83,6 +84,7 @@ async def restore_backup(
     conflict: str = RestoreConflict.FAIL,
     pitr_timestamp: datetime | None = None,
     storage: BackupStorage | None = None,
+    primary_storage: ObjectStorage | None = None,
 ) -> RestoreResult:
     """Restore data from a backup record.
 
@@ -92,13 +94,17 @@ async def restore_backup(
         workspace_id: If set, restore only this workspace's data (per-tenant).
         conflict: Conflict strategy — "replace", "merge", or "fail".
         pitr_timestamp: If set, perform PITR to this timestamp (PostgreSQL only).
-        storage: Optional pre-configured storage backend.
+        storage: Optional pre-configured backup storage backend.
+        primary_storage: Optional pre-configured storage for the primary data
+            bucket that receives restored knowledge originals.
 
     Returns:
         RestoreResult with status and details.
     """
     if storage is None:
         storage = create_backup_storage()
+    if primary_storage is None:
+        primary_storage = create_object_storage(LOGICAL_PRIMARY_DATA)
 
     async with async_session_factory() as session:
         record = await session.get(BackupRecordModel, backup_id)
@@ -110,11 +116,14 @@ async def restore_backup(
                 error=f"Backup record {backup_id} not found",
             )
         backup_ts = record.started_at
+        if backup_ts.tzinfo is None:
+            backup_ts = backup_ts.replace(tzinfo=UTC)
 
     result = RestoreResult(backup_id=backup_id, scope=scope, workspace_id=workspace_id, conflict=conflict)
 
     scopes = _resolve_scopes(scope)
     details: dict = {"scopes": {}}
+    failed_scopes = 0
 
     for s in scopes:
         try:
@@ -125,18 +134,20 @@ async def restore_backup(
             elif workspace_id and s == "qdrant":
                 await _restore_qdrant_tenant(storage, backup_ts, workspace_id, result)
             elif workspace_id and s == "minio":
-                await _restore_minio_tenant(storage, backup_ts, workspace_id, result)
+                await _restore_minio_tenant(storage, backup_ts, workspace_id, result, primary_storage)
             elif workspace_id and s == "fs":
                 await _restore_fs_tenant(storage, backup_ts, workspace_id, result)
             else:
-                await _restore_full(storage, backup_ts, s, result)
+                await _restore_full(storage, backup_ts, s, result, primary_storage)
             details["scopes"][s] = "ok"
         except Exception as e:
             logger.error("Restore scope '%s' failed: %s", s, e)
             details["scopes"][s] = f"error: {e}"
             result.error = str(e)
-            result.status = "partial" if len(details["scopes"]) < len(scopes) else "failed"
+            failed_scopes += 1
 
+    if failed_scopes:
+        result.status = "failed" if failed_scopes == len(scopes) else "partial"
     result.details = details
     return result
 
@@ -152,6 +163,7 @@ async def _restore_full(
     timestamp: datetime,
     scope: str,
     result: RestoreResult,
+    primary_storage: ObjectStorage,
 ) -> None:
     if scope == "pg":
         path = build_backup_path(timestamp, "pg", "full.dump")
@@ -160,26 +172,15 @@ async def _restore_full(
     elif scope == "qdrant":
         objects = await storage.list_objects(prefix=timestamp.strftime("%Y%m%d_%H%M%S") + "/qdrant/")
         for obj in objects:
-            snapshot_bytes = await storage.download(obj.path)
-            coll_name = obj.path.rsplit("/", 1)[-1].replace(".snapshot", "")
+            snapshot_bytes = await storage.download(obj.key)
+            coll_name = obj.key.rsplit("/", 1)[-1].replace(".snapshot", "")
             await _restore_qdrant_collection(coll_name, snapshot_bytes)
     elif scope == "minio":
-        from hecate_memory.rag.storage import MinIOStorage
-
-        minio_storage = MinIOStorage()
-        client = minio_storage._get_client()  # noqa: SLF001
         objects = await storage.list_objects(prefix=timestamp.strftime("%Y%m%d_%H%M%S") + "/minio/")
         prefix_len = len(timestamp.strftime("%Y%m%d_%H%M%S") + "/minio/")
         for obj in objects:
-            data = await storage.download(obj.path)
-            import io
-
-            client.put_object(
-                bucket_name=settings.MINIO_BUCKET,
-                object_name=obj.path[prefix_len:],
-                data=io.BytesIO(data),
-                length=len(data),
-            )
+            data = await storage.download(obj.key)
+            await primary_storage.upload(obj.key[prefix_len:], data)
     elif scope == "fs":
         for label in ("workspace", "plugins"):
             path = build_backup_path(timestamp, "fs", f"{label}.tar.gz")
@@ -261,6 +262,7 @@ async def _restore_minio_tenant(
     timestamp: datetime,
     workspace_id: uuid.UUID,
     result: RestoreResult,
+    primary_storage: ObjectStorage,
 ) -> None:
     async with async_session_factory() as session:
         rows = await session.execute(
@@ -272,24 +274,15 @@ async def _restore_minio_tenant(
         file_paths = [r[0] for r in rows]
 
     prefix = timestamp.strftime("%Y%m%d_%H%M%S") + "/minio/"
-    from hecate_memory.rag.storage import MinIOStorage
-
-    minio_storage = MinIOStorage()
-    client = minio_storage._get_client()  # noqa: SLF001
-    import io
 
     for fp in file_paths:
         backup_obj_path = prefix + fp
         try:
             data = await storage.download(backup_obj_path)
-            client.put_object(
-                bucket_name=settings.MINIO_BUCKET,
-                object_name=fp,
-                data=io.BytesIO(data),
-                length=len(data),
-            )
-        except Exception as e:
-            logger.warning("Could not restore MinIO object %s: %s", fp, e)
+        except ObjectNotFoundError:
+            logger.warning("MinIO backup does not contain %s", fp)
+            continue
+        await primary_storage.upload(fp, data)
 
 
 async def _restore_fs_tenant(

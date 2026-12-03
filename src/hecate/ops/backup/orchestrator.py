@@ -57,12 +57,19 @@ async def create_backup(
     metadata: dict = {"scopes": {}}
     errors: list[str] = []
     total_size = 0
+    has_success = False
 
     for s in scopes:
         try:
             result_meta = await _backup_one(s, storage, timestamp)
             metadata["scopes"][s] = result_meta
             total_size += result_meta.get("size_bytes", 0)
+            failed_collections = result_meta.get("failed_collections")
+            if failed_collections:
+                errors.append(f"{s}: " + ", ".join(f"{name}: {error}" for name, error in failed_collections.items()))
+                has_success = has_success or bool(result_meta.get("vector_counts"))
+            else:
+                has_success = True
         except Exception as e:
             logger.error("Backup scope '%s' failed: %s", s, e)
             errors.append(f"{s}: {e}")
@@ -73,7 +80,7 @@ async def create_backup(
     record.completed_at = datetime.now(UTC)
 
     if errors:
-        record.status = BackupStatus.PARTIAL if len(errors) < len(scopes) else BackupStatus.FAILED
+        record.status = BackupStatus.PARTIAL if has_success else BackupStatus.FAILED
         record.error_message = "; ".join(errors)
     else:
         record.status = BackupStatus.COMPLETED

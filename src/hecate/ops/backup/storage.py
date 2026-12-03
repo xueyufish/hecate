@@ -1,13 +1,19 @@
-"""Backup storage abstraction layer.
+"""Backup storage compatibility layer.
 
-Provides a unified interface for uploading, downloading, listing, and
-deleting backup files across different storage backends (MinIO, S3).
+``BackupStorage`` is now the shared :class:`hecate.core.storage.ObjectStorage`
+contract; ``BackupFile`` is kept for existing callers and maps to
+:class:`hecate.core.storage.ObjectMetadata`. New code should import from
+``hecate.core.storage``.
 """
 
 from __future__ import annotations
 
-import abc
 from dataclasses import dataclass
+
+from hecate.core.storage import ObjectMetadata, ObjectStorage
+
+BackupStorage = ObjectStorage
+"""Type alias: backup call sites accept any ``ObjectStorage`` implementation."""
 
 
 @dataclass
@@ -16,62 +22,12 @@ class BackupFile:
     size_bytes: int
     last_modified: str
 
+    @property
+    def key(self) -> str:
+        """Return the object key for callers using the shared metadata contract."""
+        return self.path
 
-class BackupStorage(abc.ABC):
-    """Abstract base class for backup storage backends."""
-
-    @abc.abstractmethod
-    async def upload(self, path: str, data: bytes) -> str:
-        """Upload data to the storage backend.
-
-        Args:
-            path: The object path in storage.
-            data: The file content as bytes.
-
-        Returns:
-            The storage path of the uploaded file.
-        """
-
-    @abc.abstractmethod
-    async def download(self, path: str) -> bytes:
-        """Download data from the storage backend.
-
-        Args:
-            path: The object path in storage.
-
-        Returns:
-            The file content as bytes.
-        """
-
-    @abc.abstractmethod
-    async def list_objects(self, prefix: str = "") -> list[BackupFile]:
-        """List objects in the storage backend.
-
-        Args:
-            prefix: Optional prefix to filter objects.
-
-        Returns:
-            List of BackupFile objects.
-        """
-
-    @abc.abstractmethod
-    async def delete(self, path: str) -> bool:
-        """Delete an object from the storage backend.
-
-        Args:
-            path: The object path in storage.
-
-        Returns:
-            True if the object was deleted, False if it didn't exist.
-        """
-
-    @abc.abstractmethod
-    async def exists(self, path: str) -> bool:
-        """Check if an object exists in the storage backend.
-
-        Args:
-            path: The object path in storage.
-
-        Returns:
-            True if the object exists.
-        """
+    @classmethod
+    def from_metadata(cls, metadata: ObjectMetadata) -> BackupFile:
+        """Build a BackupFile from a shared ``ObjectMetadata`` listing entry."""
+        return cls(path=metadata.key, size_bytes=metadata.size_bytes, last_modified=metadata.last_modified)

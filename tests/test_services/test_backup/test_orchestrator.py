@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from sqlalchemy.ext.asyncio import async_sessionmaker
+
+from hecate.core.storage import InMemoryObjectStorage
 from hecate.models.backup import BackupScope, BackupStatus
 
 
@@ -77,3 +81,24 @@ async def test_list_backups_returns_records():
         result = await list_backups(status=BackupStatus.COMPLETED, limit=10)
 
     assert result == []
+
+
+async def test_qdrant_partial_upload_does_not_report_completion(db_session, monkeypatch):
+    """A collection upload failure remains visible in the manifest and backup status."""
+    from hecate.ops.backup.orchestrator import create_backup
+    from hecate.ops.backup.qdrant_backup import QdrantBackupResult
+
+    sessions = async_sessionmaker(db_session.bind, expire_on_commit=False)
+    monkeypatch.setattr("hecate.ops.backup.orchestrator.async_session_factory", sessions)
+    result = QdrantBackupResult(
+        total_size=20, vector_counts={"available": 3}, failed_collections={"failed": "upload denied"}
+    )
+    monkeypatch.setattr("hecate.ops.backup.orchestrator.backup_qdrant", AsyncMock(return_value=result))
+    storage = InMemoryObjectStorage()
+
+    backup = await create_backup(scope=BackupScope.QDRANT, storage=storage)
+
+    assert backup.status == BackupStatus.PARTIAL
+    assert "upload denied" in backup.error_message
+    manifest = json.loads(await storage.download(f"{backup.storage_path}/manifest.json"))
+    assert manifest["scopes"]["qdrant"]["failed_collections"] == {"failed": "upload denied"}

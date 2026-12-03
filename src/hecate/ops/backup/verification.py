@@ -17,11 +17,12 @@ from hecate.core.database import async_session_factory
 from hecate.models.backup import BackupRecordModel
 
 from .factory import build_backup_path, create_backup_storage
+from .storage import BackupStorage
 
 logger = logging.getLogger(__name__)
 
 
-async def verify_backup(backup_id: uuid.UUID) -> dict:
+async def verify_backup(backup_id: uuid.UUID, storage: BackupStorage | None = None) -> dict:
     """Verify a backup by restoring PostgreSQL to a temp DB and checking row counts.
 
     Returns a dict with verification results.
@@ -33,9 +34,12 @@ async def verify_backup(backup_id: uuid.UUID) -> dict:
 
         expected_counts = (record.metadata_ or {}).get("scopes", {}).get("pg", {}).get("row_counts", {})
         backup_ts = record.started_at
+        if backup_ts.tzinfo is None:
+            backup_ts = backup_ts.replace(tzinfo=UTC)
 
     path = build_backup_path(backup_ts, "pg", "full.dump")
-    storage = create_backup_storage()
+    if storage is None:
+        storage = create_backup_storage()
     dump_bytes = await storage.download(path)
 
     with tempfile.NamedTemporaryFile(suffix=".dump", delete=False) as tmp:
@@ -61,7 +65,11 @@ async def verify_backup(backup_id: uuid.UUID) -> dict:
 
         qdrant_meta = (record.metadata_ or {}).get("scopes", {}).get("qdrant", {})
         if qdrant_meta:
-            result["qdrant"] = await _verify_qdrant_snapshots(storage, backup_ts, qdrant_meta)
+            qdrant_result = await _verify_qdrant_snapshots(storage, backup_ts, qdrant_meta)
+            result["qdrant"] = qdrant_result
+            if qdrant_result["failed"]:
+                result["matched"] = False
+                result["mismatches"].extend(qdrant_result["failed"])
 
     finally:
         import os
@@ -154,14 +162,15 @@ async def _verify_qdrant_snapshots(storage, backup_ts, qdrant_meta) -> dict[str,
 
     objects = await storage.list_objects(prefix=backup_ts.strftime("%Y%m%d_%H%M%S") + "/qdrant/")
 
+    seen = set()
     for obj in objects:
-        coll_name = obj.path.rsplit("/", 1)[-1].replace(".snapshot", "")
+        coll_name = obj.key.rsplit("/", 1)[-1].replace(".snapshot", "")
+        seen.add(coll_name)
         result["checked"] += 1
 
         try:
-            data = await storage.download(obj.path)
+            data = await storage.download(obj.key)
             hashlib.sha256(data).hexdigest()
-            expected_counts.get(coll_name, 0)
 
             if len(data) > 0:
                 result["passed"] += 1
@@ -170,4 +179,5 @@ async def _verify_qdrant_snapshots(storage, backup_ts, qdrant_meta) -> dict[str,
         except Exception as e:
             result["failed"].append(f"{coll_name}: {e}")
 
+    result["failed"].extend(f"{name}: missing snapshot" for name in sorted(expected_counts.keys() - seen))
     return result

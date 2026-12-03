@@ -67,7 +67,9 @@ async def _scheduled_backup() -> None:
     """Run a scheduled full backup."""
     logger.info("Starting scheduled backup")
     try:
-        await create_backup(scope=BackupScope.ALL)
+        record = await create_backup(scope=BackupScope.ALL)
+        if record.status != BackupStatus.COMPLETED:
+            logger.error("Scheduled backup %s %s: %s", record.id, record.status, record.error_message)
     except Exception as e:
         logger.error("Scheduled backup failed: %s", e)
 
@@ -88,7 +90,9 @@ async def _scheduled_verify() -> None:
 
     if record:
         try:
-            await verify_backup(record.id)
+            verification = await verify_backup(record.id)
+            if not verification["matched"]:
+                logger.error("Scheduled verification %s failed: %s", record.id, verification["mismatches"])
         except Exception as e:
             logger.error("Scheduled verification failed: %s", e)
     else:

@@ -18,13 +18,16 @@ def backup() -> None:
 @click.option("--scope", default="all", help="Backup scope: all, pg, qdrant, minio, fs")
 def create(scope: str) -> None:
     """Create a new backup."""
+    from hecate.models.backup import BackupStatus
     from hecate.ops.backup.orchestrator import create_backup
 
     click.echo(f"Creating backup (scope={scope})...")
     record = asyncio.run(create_backup(scope=scope))
+
+    if record.status != BackupStatus.COMPLETED:
+        message = record.error_message or "Backup incomplete"
+        raise click.ClickException(f"Backup {record.id} ({record.status}): {message}")
     click.echo(f"Backup complete: id={record.id}, status={record.status}")
-    if record.error_message:
-        click.echo(f"Errors: {record.error_message}", err=True)
 
 
 @backup.command("list")
@@ -60,6 +63,7 @@ def verify(backup_id: uuid.UUID) -> None:
         click.echo("Verification FAILED:", err=True)
         for m in result.get("mismatches", []):
             click.echo(f"  {m}", err=True)
+        raise click.exceptions.Exit(1)
 
 
 @backup.command()

@@ -45,17 +45,14 @@ async def backup_filesystem(
             logger.info("Skipping %s (does not exist): %s", label, target_path)
             continue
 
-        try:
-            archive_bytes, file_count = await _create_tarball(target_path)
-            backup_path = build_backup_path(timestamp, "fs", f"{label}.tar.gz")
-            await storage.upload(backup_path, archive_bytes)
+        archive_bytes, file_count = await _create_tarball(target_path)
+        backup_path = build_backup_path(timestamp, "fs", f"{label}.tar.gz")
+        await storage.upload(backup_path, archive_bytes)
 
-            result.file_count += file_count
-            result.total_size += len(archive_bytes)
-            result.paths_backed_up.append(str(target_path))
-            logger.info("Backed up %s: %d files, %d bytes", label, file_count, len(archive_bytes))
-        except Exception as e:
-            logger.error("Failed to back up %s: %s", label, e)
+        result.file_count += file_count
+        result.total_size += len(archive_bytes)
+        result.paths_backed_up.append(str(target_path))
+        logger.info("Backed up %s: %d files, %d bytes", label, file_count, len(archive_bytes))
 
     return result
 

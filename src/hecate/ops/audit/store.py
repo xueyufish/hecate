@@ -18,6 +18,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
+from itertools import batched
 
 from sqlalchemy import Select, and_, func, select
 from sqlalchemy import delete as sql_delete
@@ -76,6 +77,10 @@ class AuditStore(ABC):
     @abstractmethod
     async def archive(self, before_date: datetime) -> int:
         """Archive (delete) audit logs older than the given date. Returns count."""
+
+    async def delete_archived(self, ids: list[uuid.UUID], before_date: datetime) -> int:
+        """Delete only audit rows whose IDs were persisted in an archive."""
+        raise NotImplementedError
 
 
 def _build_query_with_filters(filters: AuditLogQuerySchema) -> Select:
@@ -160,7 +165,7 @@ class DatabaseAuditStore(AuditStore):
     async def export(self, fmt: str, filters: AuditLogQuerySchema) -> str | bytes:
         """Export audit logs as CSV or JSON string."""
         async with async_session_factory() as session:
-            stmt = _build_query_with_filters(filters).order_by(AuditLogModel.created_at.desc())
+            stmt = _build_query_with_filters(filters).order_by(AuditLogModel.created_at.desc(), AuditLogModel.id)
             result = await session.execute(stmt)
             rows: Sequence[AuditLogModel] = result.scalars().all()
 
@@ -199,6 +204,19 @@ class DatabaseAuditStore(AuditStore):
 
             msg = f"Unsupported export format: {fmt!r}"
             raise ValueError(msg)
+
+    async def delete_archived(self, ids: list[uuid.UUID], before_date: datetime) -> int:
+        """Delete the archived snapshot by ID while retaining newer rows."""
+        count = 0
+        async with async_session_factory() as session:
+            for batch in batched(ids, 500):
+                stmt = sql_delete(AuditLogModel).where(
+                    AuditLogModel.id.in_(batch), AuditLogModel.created_at < before_date
+                )
+                result = await session.execute(stmt)
+                count += result.rowcount
+            await session.commit()
+        return count
 
     async def archive(self, before_date: datetime) -> int:
         """Delete audit logs older than the given date.
