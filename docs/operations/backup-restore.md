@@ -43,10 +43,8 @@ Supported backup backends (`BACKUP_STORAGE_TYPE`):
   (`s3.amazonaws.com`, TLS on); custom endpoints may carry an `http://` or
   `https://` scheme (bare hosts default to TLS).
 
-Both entries use the `minio` SDK (declared in the `rag` dependency extra —
-there is no separate boto3 dependency). Keep the three buckets distinct:
-backup artifacts, business originals, and audit archives each keep their own
-configuration boundary.
+Both entries use the `minio` SDK included with the application. Use the normal
+locked installation (`bash scripts/dev.sh sync` for development).
 
 Object layout is unchanged and stays compatible with backups written by
 earlier versions: `<timestamp>/<scope>/…`, `<timestamp>/manifest.json`, and
@@ -239,30 +237,28 @@ What went wrong?
 
 ## Verify against a real MinIO
 
-Exercise the full path against a real MinIO before relying on it in
-production:
+Start an isolated MinIO instance, then run the opt-in integration test. It
+creates and removes its own data and backup buckets. Use credentials that may
+create and remove those test buckets.
 
 ```bash
-# 1. Start the infrastructure stack (includes MinIO on localhost:9000)
 docker compose -f docker/docker-compose.yml up -d minio
-
-# 2. Point the app at it (the minio SDK ships in the `rag` extra:
-#    uv sync --extra dev --extra scheduling --extra rag)
-export MINIO_URL=localhost:9000
-export MINIO_ACCESS_KEY=... MINIO_SECRET_KEY=...
-export BACKUP_STORAGE_TYPE=minio
-
-# 3. Create a backup, verify it, then restore into a clean target:
-#    POST /api/system/backups {"scope": "all"}  ->  backup id
-#    POST /api/system/backups/{id}/verify
-#    POST /api/system/restore {"backup_id": id, "scope": "minio", "confirm": true}
-# 4. Compare object keys and bytes between the primary and backup buckets
-#    (mc mirror --dry-run, or the ObjectStorage list/download calls above).
+export HECATE_TEST_MINIO_ENDPOINT=127.0.0.1:9000
+export HECATE_TEST_MINIO_ACCESS_KEY=...
+export HECATE_TEST_MINIO_SECRET_KEY=...
+bash scripts/dev.sh test tests/test_services/test_backup/test_minio_integration.py -q
 ```
 
-Restores of knowledge originals pick objects by the tenant's authorized
-document paths; audit archiving uploads the exported JSON **before** source
-records are deleted, so an upload failure leaves the records in place.
+The test seeds an old-layout manifest, WAL, and objects directly on the server,
+restores with the current application, then creates a new backup. It removes
+the source test objects, restores them, and compares keys and bytes. Both
+configuration paths target the same MinIO instance. The backup records use the
+isolated test database.
+
+Tenant restores read objects using the tenant's authorized document paths.
+Audit archives use a date and snapshot digest in the object key. Rows are
+deleted only after the snapshot persists, and later runs preserve earlier
+snapshots from the same date.
 
 ---
 

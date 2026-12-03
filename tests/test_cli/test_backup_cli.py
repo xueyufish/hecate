@@ -39,7 +39,7 @@ def test_cli_backup_create_with_error():
     with patch("hecate.ops.backup.orchestrator.create_backup", new_callable=AsyncMock, return_value=mock_record):
         result = runner.invoke(backup, ["create"])
 
-    assert result.exit_code == 0
+    assert result.exit_code == 1
     assert "Connection refused" in result.output
 
 
@@ -96,7 +96,7 @@ def test_cli_backup_verify_failed():
     with patch("hecate.ops.backup.verification.verify_backup", new_callable=AsyncMock, return_value=mock_result):
         result = runner.invoke(backup, ["verify", str(backup_id)])
 
-    assert result.exit_code == 0
+    assert result.exit_code == 1
     assert "FAILED" in result.output
 
 

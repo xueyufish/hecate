@@ -10,9 +10,10 @@ from __future__ import annotations
 
 import asyncio
 import os
+import stat
 import uuid
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from .base import DEFAULT_CONTENT_TYPE, ObjectMetadata, ObjectNotFoundError, ObjectStorage
 
@@ -34,7 +35,14 @@ class LocalFileObjectStorage(ObjectStorage):
         if key.startswith("/") or os.path.isabs(key) or Path(key).drive:
             raise ValueError(f"Object key must be relative to the storage root: {key!r}")
         parts = key.split("/")
-        if any(part in ("", ".", "..") for part in parts):
+        if any(
+            part in ("", ".", "..")
+            or part.endswith((" ", "."))
+            or ":" in part
+            or PureWindowsPath(part).is_reserved()
+            or part.startswith(".hecate-upload-")
+            for part in parts
+        ):
             raise ValueError(f"Object key must be a plain relative path: {key!r}")
 
     def _validate_prefix(self, prefix: str) -> None:
@@ -59,16 +67,15 @@ class LocalFileObjectStorage(ObjectStorage):
         return resolved
 
     async def upload(self, key: str, data: bytes, content_type: str = DEFAULT_CONTENT_TYPE) -> str:
-        target = await asyncio.to_thread(self._resolve_within_root, key)
-
         def _write() -> None:
+            target = self._resolve_within_root(key)
             target.parent.mkdir(parents=True, exist_ok=True)
             # Re-check containment after creating directories so a symlinked
             # parent that appeared in between cannot redirect the write.
             resolved_parent = target.parent.resolve()
             if resolved_parent != self._root and self._root not in resolved_parent.parents:
                 raise ValueError(f"Object key resolves outside the storage root: {key!r}")
-            temp = target.with_name(f"{target.name}.{uuid.uuid4().hex}.tmp")
+            temp = target.with_name(f".hecate-upload-{uuid.uuid4().hex}")
             try:
                 with open(temp, "wb") as handle:
                     handle.write(data)
@@ -81,12 +88,12 @@ class LocalFileObjectStorage(ObjectStorage):
         return key
 
     async def download(self, key: str) -> bytes:
-        target = await asyncio.to_thread(self._resolve_within_root, key)
-
         def _read() -> bytes:
-            if not target.is_file():
-                raise ObjectNotFoundError(key)
-            return target.read_bytes()
+            target = self._resolve_within_root(key)
+            try:
+                return target.read_bytes()
+            except (FileNotFoundError, NotADirectoryError, IsADirectoryError) as exc:
+                raise ObjectNotFoundError(key) from exc
 
         return await asyncio.to_thread(_read)
 
@@ -98,27 +105,34 @@ class LocalFileObjectStorage(ObjectStorage):
             result: list[ObjectMetadata] = []
             if not self._root.is_dir():
                 return result
+            if self._root.resolve() != self._root:
+                raise ValueError("Storage root was redirected")
             for path in sorted(self._root.rglob("*")):
-                if not path.is_file():
-                    continue
-                stat = path.stat()
                 key = path.relative_to(self._root).as_posix()
-                if not key.startswith(prefix):
+                if not key.startswith(prefix) or path.name.startswith(".hecate-upload-"):
                     continue
-                mtime = datetime.fromtimestamp(stat.st_mtime, tz=UTC)
-                result.append(ObjectMetadata(key=key, size_bytes=stat.st_size, last_modified=mtime.isoformat()))
+                try:
+                    metadata = path.lstat()
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISREG(metadata.st_mode) or path.resolve() != path:
+                    continue
+                mtime = datetime.fromtimestamp(metadata.st_mtime, tz=UTC)
+                result.append(ObjectMetadata(key=key, size_bytes=metadata.st_size, last_modified=mtime.isoformat()))
             return result
 
         return await asyncio.to_thread(_list)
 
     async def delete(self, key: str) -> bool:
-        target = await asyncio.to_thread(self._resolve_within_root, key)
-
         def _delete() -> bool:
-            if not target.is_file():
+            target = self._resolve_within_root(key)
+            try:
+                if not stat.S_ISREG(target.stat().st_mode):
+                    return False
+                target.unlink()
+                return True
+            except (FileNotFoundError, NotADirectoryError):
                 return False
-            target.unlink()
-            return True
 
         return await asyncio.to_thread(_delete)
 

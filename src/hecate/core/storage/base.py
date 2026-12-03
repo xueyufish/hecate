@@ -30,6 +30,11 @@ class ObjectMetadata:
     size_bytes: int
     last_modified: str  # ISO-8601 timestamp, "" when the backend reports none
 
+    @property
+    def path(self) -> str:
+        """Return the key under the legacy backup metadata name."""
+        return self.key
+
 
 class ObjectStorage(abc.ABC):
     """Abstract base class for object storage backends.

@@ -22,6 +22,11 @@ class BackupFile:
     size_bytes: int
     last_modified: str
 
+    @property
+    def key(self) -> str:
+        """Return the object key for callers using the shared metadata contract."""
+        return self.path
+
     @classmethod
     def from_metadata(cls, metadata: ObjectMetadata) -> BackupFile:
         """Build a BackupFile from a shared ``ObjectMetadata`` listing entry."""

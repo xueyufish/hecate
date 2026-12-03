@@ -23,7 +23,7 @@ def create_backup_storage() -> BackupStorage:
     """
     storage_type = settings.BACKUP_STORAGE_TYPE
     if storage_type == "s3":
-        if not settings.BACKUP_S3_BUCKET or not settings.BACKUP_S3_ACCESS_KEY:
+        if not all((settings.BACKUP_S3_BUCKET, settings.BACKUP_S3_ACCESS_KEY, settings.BACKUP_S3_SECRET_KEY)):
             raise ValueError(
                 "BACKUP_S3_BUCKET, BACKUP_S3_ACCESS_KEY, and BACKUP_S3_SECRET_KEY "
                 "must be set when BACKUP_STORAGE_TYPE=s3"

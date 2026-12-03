@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
+import pytest
+
 from hecate.core.storage import InMemoryObjectStorage
 from hecate.ops.backup.factory import build_manifest_path
 from hecate.ops.backup.minio_backup import backup_minio
@@ -55,30 +57,24 @@ async def test_backup_minio_prefix_limits_mirror():
     assert keys == [f"{TS_PREFIX}/minio/keep/a.txt"]
 
 
-async def test_backup_minio_missing_sdk_returns_empty_result():
-    """Without the minio SDK the backup degrades to an empty result."""
-    backup = InMemoryObjectStorage()
-
-    result = await backup_minio(backup, TS, source=ImportErrorSource())
-
-    assert result.file_count == 0
-    assert result.total_size == 0
+async def test_backup_minio_missing_sdk_is_reported():
+    """A missing SDK must not produce a completed empty backup."""
+    with pytest.raises(ImportError, match="not installed"):
+        await backup_minio(InMemoryObjectStorage(), TS, source=ImportErrorSource())
 
 
-async def test_backup_minio_survives_per_object_failures():
-    """An object that fails to copy is logged and skipped, like before."""
-    primary = InMemoryObjectStorage()
-    await primary.upload("ok.txt", b"fine")
+async def test_backup_minio_reports_per_object_failure():
+    """A listed object failing to copy must fail the scope."""
 
     class BrokenDownloadStorage(InMemoryObjectStorage):
         async def download(self, key: str) -> bytes:
             raise ConnectionError("read failed")
 
+    primary = BrokenDownloadStorage()
+    await primary.upload("doc.txt", b"source")
     backup = InMemoryObjectStorage()
-    result = await backup_minio(backup, TS, source=BrokenDownloadStorage())
-
-    assert result.file_count == 0
-    assert result.total_size == 0
+    with pytest.raises(ConnectionError, match="read failed"):
+        await backup_minio(backup, TS, source=primary)
     assert await backup.list_objects() == []
 
 

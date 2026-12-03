@@ -225,12 +225,22 @@ async def test_s3_upload_propagates_connection_errors():
         await storage.upload("k", b"d")
 
 
+async def test_missing_bucket_is_not_a_missing_key():
+    """HEAD may report NoSuchKey for both failure cases."""
+    storage = S3ObjectStorage(endpoint="e", access_key="k", secret_key="s", bucket="missing")
+    storage._client = StubMinioClient()
+    with pytest.raises(ValueError, match="bucket does not exist"):
+        await storage.exists("key")
+    with pytest.raises(ValueError, match="bucket does not exist"):
+        await storage.delete("key")
+
+
 def test_s3_missing_error_detection():
     """is_missing_object_error matches the S3 codes, nothing else."""
     from hecate.core.storage.s3 import is_missing_object_error
 
     assert is_missing_object_error(StubS3Error("NoSuchKey")) is True
-    assert is_missing_object_error(StubS3Error("NoSuchBucket")) is True
+    assert is_missing_object_error(StubS3Error("NoSuchBucket")) is False
     assert is_missing_object_error(StubS3Error("AccessDenied")) is False
     assert is_missing_object_error(ConnectionError("down")) is False
 
@@ -278,7 +288,7 @@ async def test_local_write_failure_keeps_old_content(tmp_path) -> None:  # noqa:
     with pytest.raises(OSError):
         await storage.upload("doc/report.txt", b"v2")
     assert (root / "doc" / "report.txt").is_dir()
-    assert not any(p.name.endswith(".tmp") for p in (root / "doc").iterdir())
+    assert list((root / "doc").iterdir()) == [root / "doc" / "report.txt"]
 
 
 async def test_local_rejects_symlink_escape(tmp_path) -> None:  # noqa: ANN001
@@ -299,6 +309,7 @@ async def test_local_rejects_symlink_escape(tmp_path) -> None:  # noqa: ANN001
         await storage.download("leak.txt")
     with pytest.raises(ValueError):
         await storage.upload("leak.txt", b"overwrite")
+    assert await storage.list_objects() == []
 
 
 async def test_local_lists_only_within_root(tmp_path) -> None:  # noqa: ANN001

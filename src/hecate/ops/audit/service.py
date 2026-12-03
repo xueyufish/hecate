@@ -10,6 +10,7 @@ import logging
 from datetime import datetime
 
 from hecate.models.audit import AuditLogQuerySchema, AuditLogReadSchema
+from hecate.ops.audit.archiver import AuditArchiver
 from hecate.ops.audit.policy import (
     BulkDeleteRule,
     FindingEngine,
@@ -47,7 +48,7 @@ class AuditService:
 
     async def archive(self, before_date: datetime) -> int:
         """Archive audit logs older than the given date."""
-        return await self._store.archive(before_date)
+        return await AuditArchiver(self._store).archive_and_upload(before_date)
 
     @property
     def store(self) -> AuditStore:

@@ -41,33 +41,20 @@ async def backup_minio(
             ``primary-data`` logical storage when omitted.
 
     Returns:
-        MinIOBackupResult with counts; per-object failures are logged and
-        skipped, mirroring the historical behavior.
+        Counts for the successfully copied scope.
+
+    Raises:
+        Exception: When the source cannot be read or the destination cannot be written.
     """
     if source is None:
         source = create_object_storage(LOGICAL_PRIMARY_DATA)
 
-    try:
-        objects = await source.list_objects(prefix=prefix)
-    except ImportError:
-        # The minio SDK (declared in the ``rag`` extra) is not installed in
-        # this environment — the historical "mock client" dev fallback.
-        logger.warning("minio SDK not installed — skipping primary-data backup")
-        return MinIOBackupResult()
-
     result = MinIOBackupResult(prefixes_backed_up=[prefix] if prefix else ["(all)"])
-
-    for obj in objects:
-        try:
-            data = await source.download(obj.key)
-
-            backup_path = build_backup_path(timestamp, "minio", obj.key)
-            await storage.upload(backup_path, data)
-
-            result.file_count += 1
-            result.total_size += len(data)
-        except Exception as e:
-            logger.error("Failed to back up MinIO object %s: %s", obj.key, e)
+    for obj in await source.list_objects(prefix=prefix):
+        data = await source.download(obj.key)
+        await storage.upload(build_backup_path(timestamp, "minio", obj.key), data)
+        result.file_count += 1
+        result.total_size += len(data)
 
     logger.info("MinIO backup complete: %d files, %d bytes", result.file_count, result.total_size)
     return result

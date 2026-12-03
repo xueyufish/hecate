@@ -8,14 +8,14 @@ import subprocess
 import tempfile
 import uuid
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from urllib.parse import urlparse
 
 from sqlalchemy import select, text
 
 from hecate.core.config import settings
 from hecate.core.database import async_session_factory
-from hecate.core.storage import LOGICAL_PRIMARY_DATA, ObjectStorage, create_object_storage
+from hecate.core.storage import LOGICAL_PRIMARY_DATA, ObjectNotFoundError, ObjectStorage, create_object_storage
 from hecate.models.backup import BackupRecordModel, RestoreConflict
 
 from .factory import build_backup_path, create_backup_storage
@@ -116,11 +116,14 @@ async def restore_backup(
                 error=f"Backup record {backup_id} not found",
             )
         backup_ts = record.started_at
+        if backup_ts.tzinfo is None:
+            backup_ts = backup_ts.replace(tzinfo=UTC)
 
     result = RestoreResult(backup_id=backup_id, scope=scope, workspace_id=workspace_id, conflict=conflict)
 
     scopes = _resolve_scopes(scope)
     details: dict = {"scopes": {}}
+    failed_scopes = 0
 
     for s in scopes:
         try:
@@ -141,8 +144,10 @@ async def restore_backup(
             logger.error("Restore scope '%s' failed: %s", s, e)
             details["scopes"][s] = f"error: {e}"
             result.error = str(e)
-            result.status = "partial" if len(details["scopes"]) < len(scopes) else "failed"
+            failed_scopes += 1
 
+    if failed_scopes:
+        result.status = "failed" if failed_scopes == len(scopes) else "partial"
     result.details = details
     return result
 
@@ -274,9 +279,10 @@ async def _restore_minio_tenant(
         backup_obj_path = prefix + fp
         try:
             data = await storage.download(backup_obj_path)
-            await primary_storage.upload(fp, data)
-        except Exception as e:
-            logger.warning("Could not restore MinIO object %s: %s", fp, e)
+        except ObjectNotFoundError:
+            logger.warning("MinIO backup does not contain %s", fp)
+            continue
+        await primary_storage.upload(fp, data)
 
 
 async def _restore_fs_tenant(

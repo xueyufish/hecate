@@ -51,6 +51,7 @@ dependencies = [
     "hecate-durable",
     "hecate-llm",
     "hecate-sandbox",
+    "minio>=7.2",
 ]
 
 [project.urls]
@@ -101,7 +102,6 @@ rag = [
     "chromadb>=0.5.0",
     "docling>=2.0",
     "FlagEmbedding>=1.2",
-    "minio>=7.2",
     "ragas>=0.2.0",
 ]
 security = [
