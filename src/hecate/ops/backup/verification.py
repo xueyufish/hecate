@@ -155,11 +155,11 @@ async def _verify_qdrant_snapshots(storage, backup_ts, qdrant_meta) -> dict[str,
     objects = await storage.list_objects(prefix=backup_ts.strftime("%Y%m%d_%H%M%S") + "/qdrant/")
 
     for obj in objects:
-        coll_name = obj.path.rsplit("/", 1)[-1].replace(".snapshot", "")
+        coll_name = obj.key.rsplit("/", 1)[-1].replace(".snapshot", "")
         result["checked"] += 1
 
         try:
-            data = await storage.download(obj.path)
+            data = await storage.download(obj.key)
             hashlib.sha256(data).hexdigest()
             expected_counts.get(coll_name, 0)
 

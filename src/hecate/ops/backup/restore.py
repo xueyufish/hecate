@@ -15,6 +15,7 @@ from sqlalchemy import select, text
 
 from hecate.core.config import settings
 from hecate.core.database import async_session_factory
+from hecate.core.storage import LOGICAL_PRIMARY_DATA, ObjectStorage, create_object_storage
 from hecate.models.backup import BackupRecordModel, RestoreConflict
 
 from .factory import build_backup_path, create_backup_storage
@@ -83,6 +84,7 @@ async def restore_backup(
     conflict: str = RestoreConflict.FAIL,
     pitr_timestamp: datetime | None = None,
     storage: BackupStorage | None = None,
+    primary_storage: ObjectStorage | None = None,
 ) -> RestoreResult:
     """Restore data from a backup record.
 
@@ -92,13 +94,17 @@ async def restore_backup(
         workspace_id: If set, restore only this workspace's data (per-tenant).
         conflict: Conflict strategy — "replace", "merge", or "fail".
         pitr_timestamp: If set, perform PITR to this timestamp (PostgreSQL only).
-        storage: Optional pre-configured storage backend.
+        storage: Optional pre-configured backup storage backend.
+        primary_storage: Optional pre-configured storage for the primary data
+            bucket that receives restored knowledge originals.
 
     Returns:
         RestoreResult with status and details.
     """
     if storage is None:
         storage = create_backup_storage()
+    if primary_storage is None:
+        primary_storage = create_object_storage(LOGICAL_PRIMARY_DATA)
 
     async with async_session_factory() as session:
         record = await session.get(BackupRecordModel, backup_id)
@@ -125,11 +131,11 @@ async def restore_backup(
             elif workspace_id and s == "qdrant":
                 await _restore_qdrant_tenant(storage, backup_ts, workspace_id, result)
             elif workspace_id and s == "minio":
-                await _restore_minio_tenant(storage, backup_ts, workspace_id, result)
+                await _restore_minio_tenant(storage, backup_ts, workspace_id, result, primary_storage)
             elif workspace_id and s == "fs":
                 await _restore_fs_tenant(storage, backup_ts, workspace_id, result)
             else:
-                await _restore_full(storage, backup_ts, s, result)
+                await _restore_full(storage, backup_ts, s, result, primary_storage)
             details["scopes"][s] = "ok"
         except Exception as e:
             logger.error("Restore scope '%s' failed: %s", s, e)
@@ -152,6 +158,7 @@ async def _restore_full(
     timestamp: datetime,
     scope: str,
     result: RestoreResult,
+    primary_storage: ObjectStorage,
 ) -> None:
     if scope == "pg":
         path = build_backup_path(timestamp, "pg", "full.dump")
@@ -160,26 +167,15 @@ async def _restore_full(
     elif scope == "qdrant":
         objects = await storage.list_objects(prefix=timestamp.strftime("%Y%m%d_%H%M%S") + "/qdrant/")
         for obj in objects:
-            snapshot_bytes = await storage.download(obj.path)
-            coll_name = obj.path.rsplit("/", 1)[-1].replace(".snapshot", "")
+            snapshot_bytes = await storage.download(obj.key)
+            coll_name = obj.key.rsplit("/", 1)[-1].replace(".snapshot", "")
             await _restore_qdrant_collection(coll_name, snapshot_bytes)
     elif scope == "minio":
-        from hecate_memory.rag.storage import MinIOStorage
-
-        minio_storage = MinIOStorage()
-        client = minio_storage._get_client()  # noqa: SLF001
         objects = await storage.list_objects(prefix=timestamp.strftime("%Y%m%d_%H%M%S") + "/minio/")
         prefix_len = len(timestamp.strftime("%Y%m%d_%H%M%S") + "/minio/")
         for obj in objects:
-            data = await storage.download(obj.path)
-            import io
-
-            client.put_object(
-                bucket_name=settings.MINIO_BUCKET,
-                object_name=obj.path[prefix_len:],
-                data=io.BytesIO(data),
-                length=len(data),
-            )
+            data = await storage.download(obj.key)
+            await primary_storage.upload(obj.key[prefix_len:], data)
     elif scope == "fs":
         for label in ("workspace", "plugins"):
             path = build_backup_path(timestamp, "fs", f"{label}.tar.gz")
@@ -261,6 +257,7 @@ async def _restore_minio_tenant(
     timestamp: datetime,
     workspace_id: uuid.UUID,
     result: RestoreResult,
+    primary_storage: ObjectStorage,
 ) -> None:
     async with async_session_factory() as session:
         rows = await session.execute(
@@ -272,22 +269,12 @@ async def _restore_minio_tenant(
         file_paths = [r[0] for r in rows]
 
     prefix = timestamp.strftime("%Y%m%d_%H%M%S") + "/minio/"
-    from hecate_memory.rag.storage import MinIOStorage
-
-    minio_storage = MinIOStorage()
-    client = minio_storage._get_client()  # noqa: SLF001
-    import io
 
     for fp in file_paths:
         backup_obj_path = prefix + fp
         try:
             data = await storage.download(backup_obj_path)
-            client.put_object(
-                bucket_name=settings.MINIO_BUCKET,
-                object_name=fp,
-                data=io.BytesIO(data),
-                length=len(data),
-            )
+            await primary_storage.upload(fp, data)
         except Exception as e:
             logger.warning("Could not restore MinIO object %s: %s", fp, e)
 

@@ -571,6 +571,7 @@ class Settings(BaseSettings):
     AUDIT_ARCHIVE_ENABLED: bool = False
     AUDIT_ARCHIVE_STORAGE: str = "minio"
     AUDIT_ARCHIVE_PATH: str = "audit-archives"
+    AUDIT_ARCHIVE_BUCKET: str = "hecate-audit-archive"
 
     # Prompt management
     PROTECTED_PROMPT_LABELS: list[str] = ["production"]
