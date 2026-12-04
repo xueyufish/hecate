@@ -25,7 +25,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import String, cast, func, or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from hecate.core.auth_context import AuthContext
@@ -46,7 +46,6 @@ from hecate.models.model_provider import (
     ModelUpdateSchema,
 )
 from hecate.models.trace import TraceModel
-from hecate.models.workflow import WorkflowModel, WorkflowVersionModel
 
 logger = logging.getLogger(__name__)
 
@@ -116,11 +115,12 @@ async def _get_registry_model(db: AsyncSession, model_id: uuid.UUID) -> ModelReg
 
 
 async def _model_references(db: AsyncSession, model: ModelRegistryModel) -> list[dict]:
-    """Collect agents and workflows that reference the model (delete guard).
+    """Collect the agents that reference the model (delete guard).
 
-    Agents match exactly on ``model_config->>'model'``; workflows match on
-    the model id appearing as a complete JSON string in any non-deleted
-    version's graph DSL (quoted-token match avoids prefix false positives).
+    Agents match exactly on ``model_config->>'model'``. The historical
+    scan over graph-era workflow DSLs is gone (M1-T3 / B): retired
+    workflow rows cannot execute the model any more, so they are no
+    longer reported as blocking references.
     """
     references: list[dict] = []
 
@@ -132,19 +132,6 @@ async def _model_references(db: AsyncSession, model: ModelRegistryModel) -> list
     )
     for agent_id, name in agents_result.all():
         references.append({"type": "agent", "id": str(agent_id), "name": name})
-
-    workflow_result = await db.execute(
-        select(WorkflowModel.id, WorkflowModel.name)
-        .join(WorkflowVersionModel, WorkflowVersionModel.workflow_id == WorkflowModel.id)
-        .where(
-            cast(WorkflowVersionModel.graph_dsl, String).contains(f'"{model.model_id}"'),
-            ~WorkflowVersionModel.deleted,
-            ~WorkflowModel.deleted,
-        )
-        .distinct()
-    )
-    for workflow_id, name in workflow_result.all():
-        references.append({"type": "workflow", "id": str(workflow_id), "name": name})
 
     return references
 

@@ -621,30 +621,11 @@ async def export_agent(
         },
     }
 
-    if agent.mode == "workflow" and agent.workflow_id:
-        from hecate.models.workflow import WorkflowModel, WorkflowVersionModel
-
-        wf_result = await db.execute(
-            select(WorkflowModel).where(
-                WorkflowModel.id == agent.workflow_id,
-                ~WorkflowModel.deleted,
-            )
-        )
-        workflow = wf_result.scalar_one_or_none()
-        if workflow:
-            version_result = await db.execute(
-                select(WorkflowVersionModel)
-                .where(WorkflowVersionModel.workflow_id == workflow.id)
-                .order_by(WorkflowVersionModel.version.desc())
-                .limit(1)
-            )
-            version = version_result.scalar_one_or_none()
-            if version:
-                export_data["workflow"] = {
-                    "name": workflow.name,
-                    "description": workflow.description,
-                    "graph_dsl": version.graph_dsl,
-                }
+    # Graph-era workflow bindings export nothing: the graph stack is
+    # retired (M1-T2) and the row carries no executable definition any
+    # more. The historical branch read graph tables here and crashed on
+    # the missing ``description`` attribute; the agent part above is the
+    # complete export now.
 
     from hecate.models.memory import MemoryBlockModel
 
@@ -711,26 +692,15 @@ async def import_agent(
 
     _import_ws = uuid.UUID(int=0) if ctx.is_system_scope else ctx.workspace_id
 
-    workflow_id = None
+    # Graph-era exports may carry a ``workflow`` block (graph DSL for the
+    # retired stack). The old branch wrote WorkflowModel/WorkflowVersion
+    # rows and crashed on an unknown ``description`` kwarg; graph tables
+    # have no writer any more (M1-T3 / B), so the block is ignored and
+    # the agent imports without a workflow binding. A workflow-mode
+    # binding would get the stable ``graph_workflow_retired`` refusal at
+    # execution/publish time.
     if data.workflow:
-        from hecate.models.workflow import WorkflowModel, WorkflowVersionModel
-
-        workflow = WorkflowModel(
-            workspace_id=_import_ws,
-            name=f"{data.workflow['name']} (imported)",
-            description=data.workflow.get("description", ""),
-        )
-        db.add(workflow)
-        await db.flush()
-
-        version = WorkflowVersionModel(
-            workflow_id=workflow.id,
-            version=1,
-            graph_dsl=data.workflow["graph_dsl"],
-        )
-        db.add(version)
-        await db.flush()
-        workflow_id = workflow.id
+        logger.info("Ignoring graph-era workflow block on agent import (graph stack retired)")
 
     agent = AgentModel(
         workspace_id=_import_ws,
@@ -738,7 +708,7 @@ async def import_agent(
         persona=agent_config.get("persona"),
         model_config_db=agent_config.get("model_config", {}),
         mode=agent_config.get("mode", "chat"),
-        workflow_id=workflow_id,
+        workflow_id=None,
         tools=agent_config.get("tools", []),
         skills=agent_config.get("skills", []),
         knowledge_base_ids=agent_config.get("knowledge_base_ids", []),

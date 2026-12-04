@@ -11,13 +11,48 @@ import uuid
 from datetime import datetime
 
 from pydantic import BaseModel as PydanticBase
-from pydantic import ConfigDict, Field
+from pydantic import ConfigDict, Field, model_validator
 from sqlalchemy import Boolean, Index, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.types import JSON
 
 from hecate.models.base import BaseModel
-from hecate.models.workflow import EvaluationGateConfigSchema
+
+
+class EvaluationGateConfigSchema(PydanticBase):
+    """Publish evaluation gate configuration (7.3a).
+
+    ``mode="warn"`` computes and reports the gate verdict without blocking;
+    ``mode="require"`` rejects the publish with 409 when any enabled signal
+    fails. A require-mode configuration must enable at least one signal —
+    a gate that gates nothing is rejected at configuration time.
+
+    Originally defined alongside the retired graph workflow models
+    (M1-T3 / B); the gate config is an agent-publishing concern, so it
+    lives in the agent domain now.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: str = Field(..., pattern="^(warn|require)$")
+    min_pass_rate: float | None = Field(None, ge=0.0, le=1.0)
+    block_on_regression: bool = False
+    block_on_drift: bool = False
+    require_run: bool = False
+    require_dataset_version: bool = False
+
+    @model_validator(mode="after")
+    def _require_mode_needs_a_signal(self) -> EvaluationGateConfigSchema:
+        if self.mode == "require" and not (
+            self.min_pass_rate is not None
+            or self.block_on_regression
+            or self.block_on_drift
+            or self.require_run
+            or self.require_dataset_version
+        ):
+            msg = "evaluation_gate mode='require' needs at least one enabled signal"
+            raise ValueError(msg)
+        return self
 
 
 class AgentModel(BaseModel):
