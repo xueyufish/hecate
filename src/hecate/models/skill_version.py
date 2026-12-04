@@ -17,6 +17,16 @@ agent-version reference manifests (name, instructions, allowed_tools,
 scripts, references), so hashes recorded in the two places stay
 comparable; the snapshot columns' integrity rests on row immutability.
 
+Package binding (M1-T3 / B): a version may additionally reference an
+immutable package body in controlled object storage via
+``package_storage`` (logical storage name), ``package_object_key`` and
+``package_sha256`` (hex digest of the exact stored bytes). The three
+columns are set together, never mutated afterwards, and NULL on
+snapshot-only versions — existing versions keep resolving from the
+snapshot alone. ``content_hash`` (snapshot integrity) and
+``package_sha256`` (package body integrity) are two independent
+digests, each verified over its own bytes.
+
 Versions are immutable once created. Deleting the live skill row does
 not cascade to versions: agent snapshots pin specific versions and must
 keep resolving after the source row is gone.
@@ -53,6 +63,11 @@ class SkillVersionModel(BaseModel):
       resolution (resolvers ignore unknown fields).
     - **content_hash** — sha256 over the canonical JSON of the 5-field
       content set (same algorithm/field set as agent ref manifests).
+    - **package_storage / package_object_key / package_sha256** —
+      controlled object reference for the version's immutable package
+      body (M1-T3 / B): logical storage name, object key, and hex
+      SHA-256 of the exact stored bytes. ``NULL`` together on
+      snapshot-only versions; never mutated once set.
     - **learned_run_id** — set only when the version was auto-committed
       by the self-evolution publish path; links the snapshot to the
       evolution run that produced it.
@@ -75,6 +90,12 @@ class SkillVersionModel(BaseModel):
     config_snapshot: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
     schema_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    # Controlled package reference (M1-T3 / B): logical storage name +
+    # object key + hex SHA-256 of the exact package bytes. NULL on
+    # snapshot-only versions. Set together, immutable once bound.
+    package_storage: Mapped[str | None] = mapped_column(String(64), nullable=True, default=None)
+    package_object_key: Mapped[str | None] = mapped_column(String(512), nullable=True, default=None)
+    package_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True, default=None)
     learned_run_id: Mapped[uuid.UUID | None] = mapped_column(nullable=True)
     created_by: Mapped[uuid.UUID | None] = mapped_column(nullable=True)
     workspace_id: Mapped[uuid.UUID] = mapped_column(
@@ -120,6 +141,9 @@ class SkillVersionReadSchema(PydanticBase):
     name: str
     change_summary: str
     content_hash: str
+    package_storage: str | None = None
+    package_object_key: str | None = None
+    package_sha256: str | None = None
     learned_run_id: uuid.UUID | None = None
     created_by: uuid.UUID | None = None
     workspace_id: uuid.UUID
