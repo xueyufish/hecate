@@ -33,9 +33,9 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from hecate.models.agent import AgentModel
-from hecate.models.evolution import SkillUsageEventModel
 from hecate.models.plugin import PluginModel
 from hecate.models.skill import SkillModel
+from hecate.models.skill_usage import SkillUsageEventModel
 from hecate.models.workspace import WorkspaceModel
 from hecate.tools.skill.discovery import (
     TRUST_TIER_ORDER,

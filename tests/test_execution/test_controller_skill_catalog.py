@@ -22,9 +22,9 @@ from sqlalchemy import select, update
 from hecate.contracts.execution.durable import TaskLifecycleState
 from hecate.execution.task_control import TaskControlService, task_ref_of
 from hecate.models.agent_version import AgentVersionModel
-from hecate.models.evolution import SkillUsageEventModel  # noqa: F401 — table in metadata
 from hecate.models.managed_delivery import ManagedDeliveryModel  # noqa: F401
 from hecate.models.skill import ControllerSkillCatalogModel, SkillModel
+from hecate.models.skill_usage import SkillUsageEventModel  # noqa: F401 — table in metadata
 from hecate.models.skill_version import SkillVersionModel
 from hecate.models.standalone_enrollment import StandaloneEnrollmentModel  # noqa: F401
 from hecate.models.workspace import WorkspaceModel
