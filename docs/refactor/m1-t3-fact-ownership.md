@@ -26,7 +26,7 @@
 | `core/composition/agent_execution_port.py` `_validate_version_resources` | 校验冻结 workflow 定义的版本归属 | 移除 workflow 校验分支；workflow-mode 定义一律走稳定 `graph_workflow_retired` 拒绝（`test_workflow_mode_definition_refuses_without_graph_rows`） |
 | `ops/evaluation/engine.py` | workflow 行 workspace 准入 + `current_version` | 锚点准入改用评测数据集的 workspace；`workflow_version` 仅保留调用方显式钉扎值；逐项拒绝携带稳定 reason（`test_queued_run_fails_closed_with_stable_reason_without_graph_rows`） |
 | `ops/api/evaluation_tasks.py`（ad-hoc 触发端点） | 解析 workflow 行确定目标 workspace | 端点整体退役：恒定 410 + `graph_workflow_retired` 信封，不解析资源、不建行、不交接（openspec `workflow-evaluation` 已同步） |
-| `ops/scheduling/service.py` | 校验显式 workflow 绑定为存活行 | 新建 workflow 绑定直接以稳定 reason 拒绝；存量行（迁移后带 handler 钉扎的与已退役标记的）不经图检查，由行内 `execution_config` 语义治理 |
+| `ops/scheduling/service.py` | 校验显式 workflow 绑定为存活行 | 带 workflow ID 的调度接受结构有效的固定 handler 钉扎。创建或替换配置时缺失或畸形的钉扎返回 `graph_workflow_retired`；旧行的退役状态仍由 `execution_config` 管理 |
 | `tools/skill_registry/registry.py` | 解析 workflow 引用元数据 | workflow 引用的解析与调用均以稳定 reason 拒绝（410），无图访问 |
 | `ops/backup/restore.py` `TENANT_SCOPED_TABLES` | 工作区恢复复制/替换删除 `workflows`、`fine_tuning_jobs` 行 | 两表退出备份恢复面：旧归档中的对应分段被跳过（数据保留在归档内），替换恢复不再删除目标工作区的这两类行 |
 

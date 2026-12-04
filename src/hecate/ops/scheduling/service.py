@@ -119,6 +119,17 @@ class ScheduledTaskService:
         if (task.execution_config or {}).get("retired") is not None:
             raise ScheduleTargetError(GRAPH_SCHEDULE_RETIRED)
 
+    @staticmethod
+    def _assert_workflow_handler_pinned(execution_config: object) -> None:
+        """Validate the declaration used to execute a workflow-bound schedule."""
+        from hecate.execution.fixed_process import normalize_handler_declaration
+
+        handler = execution_config.get("handler") if isinstance(execution_config, dict) else None
+        try:
+            normalize_handler_declaration(handler, source="schedule binding")
+        except ValueError as exc:
+            raise ScheduleTargetError(f"{exc} (reason: {GRAPH_SCHEDULE_RETIRED})") from exc
+
     async def _assert_agent_binding_alive(
         self,
         *,
@@ -127,11 +138,8 @@ class ScheduledTaskService:
     ) -> None:
         """Explicit agent bindings must be live rows owned by this workspace.
 
-        Workflow bindings are not validated against the graph tables any
-        more (M1-T3 / B): migrated schedules keep their historical
-        workflow_id and run on their pinned handler, retired rows carry
-        the stable refusal in ``execution_config``, and new workflow
-        targets are refused at creation before this check runs.
+        Workflow IDs are historical markers. Fixed processes run on the
+        handler declaration stored in the schedule's execution config.
         """
         if workspace_id is None:
             return  # Historical organization-level internal schedules have no workspace binding.
@@ -170,28 +178,11 @@ class ScheduledTaskService:
         and execution_config are checked before persistence or registration.
         Internal organization-level callers retain their explicit org_id.
 
-        Workflow targets are refused with the stable ``graph_workflow_retired``
-        reason (M1-T3 / B): a new binding could never execute — migrated
-        schedules run on their pinned handler and retired rows stay
-        deactivated — and the graph tables no longer answer liveness.
+        A workflow ID requires a pinned fixed-process handler. A missing
+        or malformed declaration yields ``graph_workflow_retired``.
         """
         if workflow_id is not None:
-            # Lazy sibling-domain import: the ops domain must not import the
-            # execution domain at module level (tests/test_layering_domain.py).
-            from hecate.execution.fixed_process import normalize_handler_declaration
-
-            # The migration contract (M1-T3 / B): a workflow target is
-            # accepted only with a pinned handler declaration — the shape
-            # ``migrate_graph_schedules`` stamps onto migrated schedules
-            # and the only shape the executor runs. A bare workflow target
-            # could never execute and is refused with the stable reason.
-            try:
-                normalize_handler_declaration(
-                    (execution_config or {}).get("handler"),
-                    source="new schedule handler binding",
-                )
-            except ValueError as exc:
-                raise ScheduleTargetError(f"{exc} (reason: {GRAPH_SCHEDULE_RETIRED})") from exc
+            self._assert_workflow_handler_pinned(execution_config)
         if workspace_id is not None:
             org_id = await self._db.scalar(
                 select(WorkspaceModel.org_id).where(
@@ -287,10 +278,13 @@ class ScheduledTaskService:
         task = await self._resolve_visible(task_id, workspace_id=workspace_id)
         if task is None:
             return None
+        execution_config = kwargs.get("execution_config")
         if workspace_id is not None:
-            self._reject_reserved_config(kwargs.get("execution_config"))
+            self._reject_reserved_config(execution_config)
         self._assert_not_retired(task)
         await self._assert_agent_binding_alive(workspace_id=task.workspace_id, agent_id=task.agent_id)
+        if task.workflow_id is not None and execution_config is not None:
+            self._assert_workflow_handler_pinned(execution_config)
 
         for key, value in kwargs.items():
             if value is not None and hasattr(task, key):
