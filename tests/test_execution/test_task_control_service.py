@@ -18,6 +18,7 @@ from typing import Any
 
 import pytest
 from sqlalchemy import event, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from hecate.contracts.execution.durable import CommandState, ControlCommandKind, TaskLifecycleState
@@ -272,22 +273,68 @@ async def test_submit_idempotent_replay_returns_original(harness):
 async def test_concurrent_same_key_submissions_share_task_and_run(harness, monkeypatch):
     """Two request sessions converge on the same durable submission and registration."""
     from hecate.execution import task_control as task_control_module
+    from hecate.execution.task_run_registry import TaskRunRegistry
 
     monkeypatch.setattr(task_control_module, "_spawn_background", lambda coro: coro.close())
     ready = asyncio.Barrier(2)
+    original_create = TaskRunRegistry.create_task
+
+    async def create_after_both_miss(self, **kwargs):
+        await ready.wait()
+        return await original_create(self, **kwargs)
+
+    monkeypatch.setattr(TaskRunRegistry, "create_task", create_after_both_miss)
 
     async def submit():
         async with harness["session_factory"]() as db:
-            await ready.wait()
             return await _submit(harness, db, idempotency_key="concurrent-key", wait=False)
 
-    first, second = await asyncio.gather(submit(), submit())
+    first, second = await asyncio.wait_for(asyncio.gather(submit(), submit()), timeout=30)
     assert first.replayed != second.replayed
     assert first.task_ref == second.task_ref
     assert first.run_ref == second.run_ref
     async with harness["session_factory"]() as db:
         detail = await _service(harness, db).get_task_detail(WS, uuid.UUID(first.task_ref.id))
         assert len(detail["runs"]) == 1
+
+
+async def test_submission_registration_preserves_integrity_error_without_winner(harness, monkeypatch):
+    """A failed Run insert rolls back its Task and exposes the original integrity error."""
+    from hecate.execution.task_run_registry import TaskRunRegistry
+    from hecate.models.task import TaskModel
+
+    error = IntegrityError(None, None, ValueError("invalid run insert"))
+
+    async def fail_create_run(self, **kwargs):
+        raise error
+
+    monkeypatch.setattr(TaskRunRegistry, "create_run", fail_create_run)
+    async with harness["session_factory"]() as db:
+        with pytest.raises(IntegrityError) as caught:
+            await _submit(harness, db, idempotency_key="invalid-run-insert")
+    assert caught.value is error
+    (durable_task,) = harness["store"].list_tasks()
+    async with harness["session_factory"]() as db:
+        assert await db.get(TaskModel, uuid.UUID(durable_task.task_ref.id)) is None
+
+
+async def test_submission_replay_refuses_mismatched_run_binding(harness, monkeypatch):
+    """An existing Run ID cannot substitute a different frozen backend binding."""
+    from hecate.execution import task_control as task_control_module
+    from hecate.execution.task_run_registry import TaskRunValidationError
+    from hecate.models.run import RunModel
+
+    monkeypatch.setattr(task_control_module, "_spawn_background", lambda coro: coro.close())
+    async with harness["session_factory"]() as db:
+        first = await _submit(harness, db, idempotency_key="conflicting-run-binding", wait=False)
+        run = await db.get(RunModel, uuid.UUID(first.run_ref.id))
+        assert run is not None
+        run.backend_ref = {**run.backend_ref, "id": str(uuid.uuid4())}
+        await db.commit()
+
+    async with harness["session_factory"]() as db:
+        with pytest.raises(TaskRunValidationError, match="registered run binding differs"):
+            await _submit(harness, db, idempotency_key="conflicting-run-binding", wait=False)
 
 
 async def test_submit_conflicting_replay_rejected(harness):

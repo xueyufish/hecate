@@ -219,13 +219,18 @@ class EvaluationEngine:
             # The anchor admission scopes to the evaluation dataset's
             # workspace: the dataset is the retained resource this run
             # belongs to, and graph rows no longer define tenancy.
-            dataset = await self.db.get(EvaluationDatasetModel, dataset_id)
-            if dataset is not None:
-                workflow_workspace_id = dataset.workspace_id
+            workflow_workspace_id = await self.db.scalar(
+                select(EvaluationDatasetModel.workspace_id).where(
+                    EvaluationDatasetModel.id == dataset_id, ~EvaluationDatasetModel.deleted
+                )
+            )
             # step5d correlation anchor: one internal task for the whole
             # evaluation run — item executions attach runs/associations to
             # it instead of minting a task per item. Best-effort (fail-open).
-            workflow_correlation_task_id = await self._ensure_workflow_task(dataset_id, workflow_id)
+            if workflow_workspace_id is not None:
+                workflow_correlation_task_id = await self._ensure_workflow_task(
+                    dataset_id, workflow_id, workflow_workspace_id
+                )
 
         # step11: bind the run to a committed agent version BEFORE any answer
         # generation — the pinned identity on the run row is what the publish
@@ -912,23 +917,17 @@ class EvaluationEngine:
             logger.warning("Pipeline answer generation failed: %s", e)
             return ""
 
-    async def _ensure_workflow_task(self, dataset_id: uuid.UUID, workflow_id: uuid.UUID) -> uuid.UUID | None:
+    async def _ensure_workflow_task(
+        self, dataset_id: uuid.UUID, workflow_id: uuid.UUID, workspace_id: uuid.UUID
+    ) -> uuid.UUID | None:
         """Create the evaluation run's single internal correlation task.
 
         Best-effort by contract (step5d): a registry failure leaves the
         evaluation uncorrelated (logged) instead of failing the run.
         """
-        from hecate.models.dataset import DatasetModel
-
         try:
             from hecate.execution.task_run_registry import TaskRunRegistry
 
-            row = await self.db.execute(
-                select(DatasetModel.workspace_id).where(DatasetModel.id == dataset_id, ~DatasetModel.deleted)
-            )
-            workspace_id = row.scalar_one_or_none()
-            if workspace_id is None:
-                return None
             registry = TaskRunRegistry(self.db)
             initiator_ref = {
                 "initiator": None,
@@ -983,7 +982,9 @@ class EvaluationEngine:
         del workflow_id
         from hecate.execution.task_run_registry import TaskRunRegistry, TaskRunRegistryError
 
-        if workspace_id is not None and correlation_task_id is not None:
+        if correlation_task_id is not None:
+            if workspace_id is None:
+                raise ValueError("evaluation task anchor requires a workspace")
             try:
                 await TaskRunRegistry(self.db).get_task(correlation_task_id, workspace_id)
             except TaskRunRegistryError as exc:

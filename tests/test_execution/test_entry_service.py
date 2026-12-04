@@ -398,7 +398,8 @@ async def test_evaluation_refuses_graph_workflow_submission(db_session, workspac
     assert StubExecService.instances == []
 
 
-async def test_evaluation_rejects_cross_workspace_anchor(db_session, workspace_id):
+@pytest.mark.parametrize("omit_workspace", [False, True])
+async def test_evaluation_rejects_unscoped_or_cross_workspace_anchor(db_session, workspace_id, omit_workspace):
     from hecate.models.task import TaskModel
     from hecate.models.workflow import WorkflowModel
     from hecate.ops.evaluation.engine import EvaluationEngine
@@ -407,7 +408,8 @@ async def test_evaluation_rejects_cross_workspace_anchor(db_session, workspace_i
     task = TaskModel(goal="foreign", workspace_id=uuid.uuid4(), initiator_ref={}, issuer_domain="hecate")
     db_session.add_all([workflow, task])
     await db_session.flush()
-    with pytest.raises(ValueError, match="same workspace"):
+    reason = "requires a workspace" if omit_workspace else "same workspace"
+    with pytest.raises(ValueError, match=reason):
         await EvaluationEngine(db_session)._generate_answer_via_workflow(
             query="hello",
             workflow_id=workflow.id,
@@ -415,6 +417,6 @@ async def test_evaluation_rejects_cross_workspace_anchor(db_session, workspace_i
             item_id=uuid.uuid4(),
             repetitions=1,
             correlation_task_id=task.id,
-            workspace_id=workspace_id,
+            workspace_id=None if omit_workspace else workspace_id,
         )
     assert StubExecService.instances == []

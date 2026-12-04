@@ -224,6 +224,13 @@ async def test_queued_run_fails_closed_with_stable_reason_without_graph_rows(
     )
 
     assert run.status == "completed"
+    from hecate.models.task import TaskModel
+
+    anchor = await db_session.scalar(
+        select(TaskModel).where(TaskModel.goal == f"Evaluation of workflow {run.workflow_id} (dataset {dataset.id})")
+    )
+    assert anchor is not None
+    assert anchor.workspace_id == ws.id
     scores = (
         (await db_session.execute(select(EvaluationScoreModel).where(EvaluationScoreModel.run_id == run.id)))
         .scalars()
