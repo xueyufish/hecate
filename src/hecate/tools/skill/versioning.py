@@ -35,11 +35,11 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from hecate.core.canonical_hash import canonical_hash
-from hecate.core.storage import ObjectNotFoundError, ObjectStorage, create_object_storage
+from hecate.core.storage import LOGICAL_SKILL_PACKAGES, ObjectNotFoundError, ObjectStorage, create_object_storage
 from hecate.models.skill import SkillModel
 from hecate.models.skill_version import SkillVersionModel
 
@@ -74,25 +74,10 @@ def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _apply_package_binding(version: SkillVersionModel, package: SkillPackageReference) -> None:
-    """Record a package reference on a version row (bind or refuse).
-
-    Once set the reference is part of the version's immutability
-    promise: a version already carrying a binding resolves through it
-    forever, so re-binding is refused rather than silently replaced.
-    """
-    if (
-        version.package_storage is not None
-        or version.package_object_key is not None
-        or version.package_sha256 is not None
-    ):
-        raise SkillPackageBindingError(
-            f"Version {version.version} already carries a package binding "
-            f"({version.package_storage}/{version.package_object_key}); bound references are immutable"
-        )
-    version.package_storage = package.storage
-    version.package_object_key = package.object_key
-    version.package_sha256 = package.sha256
+def _validate_package_workspace(object_key: str, workspace_id: uuid.UUID) -> None:
+    """Require a key under the version's workspace UUID."""
+    if not object_key.startswith(f"{workspace_id}/"):
+        raise SkillPackageBindingError("package object key must be scoped to the version's workspace")
 
 
 @dataclass(frozen=True)
@@ -102,7 +87,7 @@ class SkillPackageReference:
     ``storage`` is a logical storage name (``hecate.core.storage.factory``),
     ``object_key`` addresses the immutable body inside it, and ``sha256``
     is the hex digest of the exact stored bytes. Callers own the object
-    write and the naming convention inside the namespace; the version row
+    write and choose the path after the workspace UUID prefix. The version row
     only records the reference so consumers can re-locate and verify the
     body (M2-T5 package resolution builds on this).
     """
@@ -112,8 +97,15 @@ class SkillPackageReference:
     sha256: str
 
     def __post_init__(self) -> None:
-        if not self.storage or not self.object_key:
-            raise ValueError("package reference needs a logical storage name and an object key")
+        if self.storage != LOGICAL_SKILL_PACKAGES:
+            raise ValueError("package reference must use the skill-packages logical storage")
+        if (
+            len(self.object_key) > 512
+            or "\\" in self.object_key
+            or "\x00" in self.object_key
+            or any(part in ("", ".", "..") for part in self.object_key.split("/"))
+        ):
+            raise ValueError("package object key must be a relative path of at most 512 characters")
         if len(self.sha256) != 64 or any(c not in "0123456789abcdef" for c in self.sha256):
             raise ValueError("package sha256 must be a 64-character lowercase hex digest")
 
@@ -213,7 +205,7 @@ class SkillVersionService:
         Raises:
             SkillVersionNotFoundError: If the skill does not exist.
             SkillNotVersionableError: If the skill is plugin-sourced.
-            ValueError: If the package reference is malformed.
+            SkillPackageBindingError: If the object key belongs to another workspace.
         """
         skill = await self._get_skill(skill_id)
         if skill.provider is None:
@@ -243,14 +235,19 @@ class SkillVersionService:
             workspace_id=skill.workspace_id,
         )
         if package is not None:
-            _apply_package_binding(version, package)
+            _validate_package_workspace(package.object_key, skill.workspace_id)
+            version.package_storage = package.storage
+            version.package_object_key = package.object_key
+            version.package_sha256 = package.sha256
         self.db.add(version)
         await self.db.flush()
         await self.db.refresh(version)
         logger.info("Committed version %s for skill %s", next_version, skill_id)
         return self._version_detail(version)
 
-    async def bind_package(self, skill_id: uuid.UUID, version: int, package: SkillPackageReference) -> dict[str, Any]:
+    async def bind_package(
+        self, skill_id: uuid.UUID, version: int, package: SkillPackageReference, *, workspace_id: uuid.UUID
+    ) -> dict[str, Any]:
         """Bind an existing version to its immutable package body.
 
         The caller uploads the package bytes to controlled storage first
@@ -259,15 +256,34 @@ class SkillVersionService:
         forever, so re-binding raises :class:`SkillPackageBindingError`.
 
         Raises:
-            SkillVersionNotFoundError: If the skill or version does not exist.
+            SkillVersionNotFoundError: If the version does not exist in the caller's workspace.
             SkillPackageBindingError: If the version is already bound or
                 the reference is malformed.
         """
         record = await self._get_version(skill_id, version)
-        if record is None:
+        if record is None or record.workspace_id != workspace_id:
             raise SkillVersionNotFoundError(f"Version {version} not found for skill {skill_id}")
-        _apply_package_binding(record, package)
-        await self.db.flush()
+        _validate_package_workspace(package.object_key, workspace_id)
+        # Check the binding in the update so a racing writer cannot overwrite it.
+        result = await self.db.execute(
+            update(SkillVersionModel)
+            .where(
+                SkillVersionModel.id == record.id,
+                SkillVersionModel.workspace_id == workspace_id,
+                ~SkillVersionModel.deleted,
+                SkillVersionModel.package_storage.is_(None),
+                SkillVersionModel.package_object_key.is_(None),
+                SkillVersionModel.package_sha256.is_(None),
+            )
+            .values(
+                package_storage=package.storage,
+                package_object_key=package.object_key,
+                package_sha256=package.sha256,
+            )
+            .returning(SkillVersionModel.id)
+        )
+        if result.scalar_one_or_none() is None:
+            raise SkillPackageBindingError(f"Version {version} cannot be bound; check for an existing binding")
         await self.db.refresh(record)
         logger.info(
             "Bound package %s/%s to skill %s version %s", package.storage, package.object_key, skill_id, version
@@ -306,22 +322,24 @@ class SkillVersionService:
         record = await self.get_version_content(skill_id, version)
         if record is None:
             raise SkillVersionNotFoundError(f"Version {version} not found for skill {skill_id}")
+        if workspace_id != record.workspace_id and record.workspace_id != _ZERO_WORKSPACE:
+            raise LookupError("skill version package belongs to a different workspace")
         if record.package_storage is None or record.package_object_key is None or record.package_sha256 is None:
             raise SkillPackageNotBoundError(
                 f"Version {version} of skill {skill_id} has no package body; resolve content from the snapshot"
             )
-        if workspace_id != record.workspace_id and record.workspace_id != _ZERO_WORKSPACE:
-            raise LookupError("skill version package belongs to a different workspace")
+        package = SkillPackageReference(record.package_storage, record.package_object_key, record.package_sha256)
+        _validate_package_workspace(package.object_key, record.workspace_id)
 
-        adapter = storage if storage is not None else create_object_storage(record.package_storage)
+        adapter = storage if storage is not None else create_object_storage(package.storage)
         try:
-            data = await adapter.download(record.package_object_key)
+            data = await adapter.download(package.object_key)
         except ObjectNotFoundError as exc:
             raise SkillPackageUnavailableError(
                 f"Package object {record.package_storage}/{record.package_object_key} for skill "
                 f"{skill_id} version {version} is missing from storage"
             ) from exc
-        if sha256_hex(data) != record.package_sha256:
+        if sha256_hex(data) != package.sha256:
             raise SkillPackageDigestError(
                 f"Package body for skill {skill_id} version {version} does not match the bound digest"
             )

@@ -35,4 +35,3 @@ def downgrade() -> None:
     op.drop_column(_TABLE, "package_sha256")
     op.drop_column(_TABLE, "package_object_key")
     op.drop_column(_TABLE, "package_storage")
-
