@@ -61,7 +61,7 @@ async def env(tmp_path):
     store.apply_task_state(t, TaskLifecycleState.RUNNING)
     store.apply_task_state(t, TaskLifecycleState.FAILED)
 
-    yield {"store": store, "session_factory": session_factory}
+    yield {"store": store, "session_factory": session_factory, "engine": async_engine}
 
     await async_engine.dispose()
     store.dispose()
@@ -339,7 +339,20 @@ async def _emit_terminal(env, workspace_id: uuid.UUID, run_id: uuid.UUID) -> Non
     )
 
 
-async def test_relay_replay_skips_converged_terminal_projection(env, monkeypatch):
+@pytest.fixture
+def run_updates(env):
+    """Record persisted SQL updates to the platform Run table."""
+    updates: list[str] = []
+
+    @sa_event.listens_for(env["engine"].sync_engine, "before_cursor_execute")
+    def record_update(_conn, _cursor, statement, _parameters, _context, _executemany):
+        if statement.startswith("UPDATE runs SET "):
+            updates.append(statement)
+
+    return updates
+
+
+async def test_relay_replay_skips_converged_terminal_projection(env, run_updates):
     """After the dispatcher's direct write, the relay replay performs NO
     second projection write: identical facts stay read-only."""
     from hecate.execution.task_run_registry import TaskRunRegistry
@@ -350,25 +363,17 @@ async def test_relay_replay_skips_converged_terminal_projection(env, monkeypatch
     )
     await _emit_terminal(env, workspace_id, run_id)
 
-    calls: list[dict] = []
-
-    original = TaskRunRegistry.update_projection
-
-    async def spy(self, run_id_, workspace_id_, *, projection):
-        calls.append({"run_id": str(run_id_), "projection": projection})
-        return await original(self, run_id_, workspace_id_, projection=projection)
-
-    monkeypatch.setattr(TaskRunRegistry, "update_projection", spy)
+    run_updates.clear()
     relay = OutboxRelay(env["store"].session_factory, PlatformOutboxProjector(env["store"], env["session_factory"]))
     assert await relay.pump_once() >= 1
 
-    assert calls == [], "a converged terminal projection must not be written again"
+    assert run_updates == [], "a converged terminal projection must not be written again"
     async with env["session_factory"]() as db:
         run = await TaskRunRegistry(db).get_run(run_id, workspace_id)
         assert run.projection["state"] == "succeeded"
 
 
-async def test_relay_replay_converges_interrupted_terminal_projection(env, monkeypatch):
+async def test_relay_replay_converges_interrupted_terminal_projection(env, run_updates):
     """A dispatcher crash between the durable commit and its projection
     write is healed by the relay: divergent facts converge exactly once."""
     from hecate.execution.task_run_registry import TaskRunRegistry
@@ -376,20 +381,11 @@ async def test_relay_replay_converges_interrupted_terminal_projection(env, monke
     workspace_id, run_id = await _seed_platform_run(env, projection={"state": "running"})
     await _emit_terminal(env, workspace_id, run_id)
 
-    calls: list[dict] = []
-
-    original = TaskRunRegistry.update_projection
-
-    async def spy(self, run_id_, workspace_id_, *, projection):
-        calls.append({"run_id": str(run_id_), "projection": projection})
-        return await original(self, run_id_, workspace_id_, projection=projection)
-
-    monkeypatch.setattr(TaskRunRegistry, "update_projection", spy)
+    run_updates.clear()
     relay = OutboxRelay(env["store"].session_factory, PlatformOutboxProjector(env["store"], env["session_factory"]))
     assert await relay.pump_once() >= 1
 
-    assert len(calls) == 1, "the interrupted write converges exactly once"
-    assert calls[0]["projection"]["state"] == "succeeded"
+    assert len(run_updates) == 1, "the interrupted write converges exactly once"
     async with env["session_factory"]() as db:
         run = await TaskRunRegistry(db).get_run(run_id, workspace_id)
         assert run.projection == {
@@ -398,3 +394,25 @@ async def test_relay_replay_converges_interrupted_terminal_projection(env, monke
             "error_category": None,
             "result_preview": "ok",
         }
+
+
+async def test_stale_dispatcher_skips_terminal_projection_applied_by_relay(env, run_updates):
+    """The dispatcher refreshes its cached Run before comparing terminal facts."""
+    from hecate.execution.task_run_registry import TaskRunRegistry
+
+    workspace_id, run_id = await _seed_platform_run(env, projection={"state": "running"})
+    await _emit_terminal(env, workspace_id, run_id)
+    run_updates.clear()
+
+    async with env["session_factory"]() as dispatch_db:
+        registry = TaskRunRegistry(dispatch_db)
+        run = await registry.get_run(run_id, workspace_id)
+        relay = OutboxRelay(env["store"].session_factory, PlatformOutboxProjector(env["store"], env["session_factory"]))
+        assert await relay.pump_once() >= 1
+        assert run.projection == {"state": "running"}
+        await registry.converge_terminal_projection(
+            run_id, workspace_id, state="succeeded", outcome={"status": "succeeded", "content": "ok"}
+        )
+        await dispatch_db.commit()
+        assert run.projection["state"] == "succeeded"
+    assert len(run_updates) == 1

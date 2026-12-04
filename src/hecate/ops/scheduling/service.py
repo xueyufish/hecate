@@ -119,12 +119,11 @@ class ScheduledTaskService:
         if (task.execution_config or {}).get("retired") is not None:
             raise ScheduleTargetError(GRAPH_SCHEDULE_RETIRED)
 
-    async def _assert_binding_alive(
+    async def _assert_agent_binding_alive(
         self,
         *,
         workspace_id: uuid.UUID | None,
         agent_id: uuid.UUID | None = None,
-        workflow_id: uuid.UUID | None = None,
     ) -> None:
         """Explicit agent bindings must be live rows owned by this workspace.
 
@@ -177,8 +176,6 @@ class ScheduledTaskService:
         deactivated — and the graph tables no longer answer liveness.
         """
         if workflow_id is not None:
-            from hecate.ops.scheduling.retirement import GRAPH_SCHEDULE_RETIRED
-
             raise ScheduleTargetError(GRAPH_SCHEDULE_RETIRED)
         if workspace_id is not None:
             org_id = await self._db.scalar(
@@ -191,7 +188,7 @@ class ScheduledTaskService:
             self._reject_reserved_config(execution_config)
         elif org_id is None:
             raise ValueError("org_id is required for an internal organization-level schedule")
-        await self._assert_binding_alive(workspace_id=workspace_id, agent_id=agent_id, workflow_id=workflow_id)
+        await self._assert_agent_binding_alive(workspace_id=workspace_id, agent_id=agent_id)
 
         next_run: datetime | None = None
         if self._scheduler:
@@ -278,9 +275,7 @@ class ScheduledTaskService:
         if workspace_id is not None:
             self._reject_reserved_config(kwargs.get("execution_config"))
         self._assert_not_retired(task)
-        await self._assert_binding_alive(
-            workspace_id=task.workspace_id, agent_id=task.agent_id, workflow_id=task.workflow_id
-        )
+        await self._assert_agent_binding_alive(workspace_id=task.workspace_id, agent_id=task.agent_id)
 
         for key, value in kwargs.items():
             if value is not None and hasattr(task, key):
@@ -352,9 +347,7 @@ class ScheduledTaskService:
         if task is None:
             return None
         self._assert_not_retired(task)
-        await self._assert_binding_alive(
-            workspace_id=task.workspace_id, agent_id=task.agent_id, workflow_id=task.workflow_id
-        )
+        await self._assert_agent_binding_alive(workspace_id=task.workspace_id, agent_id=task.agent_id)
         task = await self._apply_state(task, ScheduleState.ACTIVE)
 
         # Re-register with scheduler
@@ -414,9 +407,7 @@ class ScheduledTaskService:
         if task is None:
             return None
         self._assert_not_retired(task)
-        await self._assert_binding_alive(
-            workspace_id=task.workspace_id, agent_id=task.agent_id, workflow_id=task.workflow_id
-        )
+        await self._assert_agent_binding_alive(workspace_id=task.workspace_id, agent_id=task.agent_id)
 
         execution = ScheduledTaskExecutionModel(
             task_id=task_id,

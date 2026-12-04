@@ -82,30 +82,11 @@ class PlatformOutboxProjector:
                 try:
                     await events.append_resequenced(stored, workspace_id=workspace_id)
                     if event_type == "run_terminal" and workspace_id is not None:
-                        from hecate.execution.delivery_acceptance_view import delivery_projection
                         from hecate.execution.task_run_registry import TaskRunRegistry
 
-                        registry = TaskRunRegistry(db)
-                        run_id = uuid.UUID(envelope.run_ref.id)
-                        recorded = await registry.get_run(run_id, workspace_id)
-                        projection = {
-                            "state": payload["status"],
-                            "error": payload.get("error"),
-                            "error_category": payload.get("error_category"),
-                            **delivery_projection(payload, recorded.projection or {}),
-                        }
-                        # Convergence, not a second write (M1-T3 / B review
-                        # P1): the dispatcher's _finish already lands these
-                        # facts in its own session at terminal time; the
-                        # relay writes only when the stored projection
-                        # diverges — the dispatcher-interrupted recovery
-                        # window. Identical facts stay read-only.
-                        if projection != (recorded.projection or {}):
-                            await registry.update_projection(
-                                run_id,
-                                workspace_id,
-                                projection=projection,
-                            )
+                        await TaskRunRegistry(db).converge_terminal_projection(
+                            uuid.UUID(envelope.run_ref.id), workspace_id, state=payload["status"], outcome=payload
+                        )
                     await db.commit()
                 except IntegrityError:
                     await db.rollback()

@@ -38,6 +38,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from hecate.contracts.execution.identity import IdentityChain
 from hecate.contracts.execution.references import BackendRef, RefKind, require_kind
+from hecate.execution.delivery_acceptance_view import delivery_projection
 from hecate.execution.registry_support import is_workspace_admin, registry_audit, require_workspace
 from hecate.models.agent import AgentModel
 from hecate.models.agent_deployment import AgentDeploymentModel
@@ -285,9 +286,9 @@ class TaskRunRegistry:
     ) -> RunModel:
         """Platform-side observation update: touches projection fields only.
 
-        This is the one write path into the projection field group; the
-        executor-owned lifecycle is not represented here at all, so the
-        platform cannot overwrite facts it does not store.
+        This replaces the observed snapshot. Durable terminal delivery and
+        replay use `converge_terminal_projection`. Executor-owned lifecycle
+        state stays in its authoritative store.
         """
         run = await self._locked_run(run_id, workspace_id)
         if not isinstance(projection, dict):
@@ -301,6 +302,22 @@ class TaskRunRegistry:
             run.event_cursor = event_cursor
         await self._session.flush()
         return run
+
+    async def converge_terminal_projection(
+        self, run_id: uuid.UUID, workspace_id: uuid.UUID, *, state: str, outcome: dict[str, Any]
+    ) -> None:
+        """Apply terminal facts once, whether completion or outbox replay arrives first."""
+        run = await self._locked_run(run_id, workspace_id)
+        previous = run.projection or {}
+        projection = {
+            "state": state,
+            "error": outcome.get("error"),
+            "error_category": outcome.get("error_category"),
+            **delivery_projection(outcome, previous),
+        }
+        if projection != previous:
+            run.projection = deepcopy(projection)
+            await self._session.flush()
 
     async def finalize_run(
         self,
