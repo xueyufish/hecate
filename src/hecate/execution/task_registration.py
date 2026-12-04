@@ -6,6 +6,7 @@ import uuid
 from typing import Any
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from hecate.contracts.execution.identity import IdentityChain
@@ -36,22 +37,37 @@ async def ensure_submission_registration(
     try:
         task = await registry.get_task(uuid.UUID(task_ref.id), workspace)
     except TaskNotFoundError:
-        task = await registry.create_task(
-            task_id=uuid.UUID(task_ref.id),
-            goal=payload["goal"],
-            initiator_ref=chain.to_dict(),
-            workspace_id=workspace,
-        )
+        try:
+            task = await registry.create_task(
+                task_id=uuid.UUID(task_ref.id),
+                goal=payload["goal"],
+                initiator_ref=chain.to_dict(),
+                workspace_id=workspace,
+            )
+        except IntegrityError:
+            # A concurrent registration of the same submission won the
+            # primary-key race. The durable row lock serializes this on
+            # PostgreSQL; backends without SELECT ... FOR UPDATE (the
+            # SQLite test tier) leave a narrow window. The contract is
+            # idempotent materialization — fall back to the winner's row
+            # instead of surfacing a conflict.
+            await db.rollback()
+            task = await registry.get_task(uuid.UUID(task_ref.id), workspace)
     try:
         run = await registry.get_run(uuid.UUID(payload["platform_run_id"]), workspace)
     except TaskNotFoundError:
-        run = await registry.create_run(
-            task_id=task.id,
-            workspace_id=workspace,
-            deployment_id=uuid.UUID(payload["deployment_id"]),
-            identity_chain=chain,
-            backend_run_ref=BackendRef.from_dict(payload["backend_run_ref"]),
-            run_id=uuid.UUID(payload["platform_run_id"]),
-        )
+        try:
+            run = await registry.create_run(
+                task_id=task.id,
+                workspace_id=workspace,
+                deployment_id=uuid.UUID(payload["deployment_id"]),
+                identity_chain=chain,
+                backend_run_ref=BackendRef.from_dict(payload["backend_run_ref"]),
+                run_id=uuid.UUID(payload["platform_run_id"]),
+            )
+        except IntegrityError:
+            # Same race as above, on the run row: converge on the winner.
+            await db.rollback()
+            run = await registry.get_run(uuid.UUID(payload["platform_run_id"]), workspace)
     await db.commit()
     return task, run

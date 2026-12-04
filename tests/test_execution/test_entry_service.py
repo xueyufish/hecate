@@ -392,6 +392,7 @@ async def test_evaluation_refuses_graph_workflow_submission(db_session, workspac
             item_id=uuid.uuid4(),
             repetitions=2,
             correlation_task_id=task.id,
+            workspace_id=workspace_id,
         )
     assert excinfo.value.reason == GRAPH_MODE_RETIRED
     assert StubExecService.instances == []
@@ -414,5 +415,6 @@ async def test_evaluation_rejects_cross_workspace_anchor(db_session, workspace_i
             item_id=uuid.uuid4(),
             repetitions=1,
             correlation_task_id=task.id,
+            workspace_id=workspace_id,
         )
     assert StubExecService.instances == []
