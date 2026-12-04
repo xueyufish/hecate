@@ -13,7 +13,12 @@ from uuid import UUID
 
 
 class SkillRefType(StrEnum):
-    """Types of skill references that can be resolved by SkillRegistry."""
+    """Types of skill references that can be resolved by SkillRegistry.
+
+    ``WORKFLOW`` remains a valid enum member for request compatibility:
+    resolving or invoking one refuses with the stable retirement reason
+    instead of reading the retired graph tables (M1-T3 / B).
+    """
 
     TOOL = "tool"
     SKILL = "skill"
@@ -21,6 +26,23 @@ class SkillRefType(StrEnum):
     WORKFLOW = "workflow"
     AGENT = "agent"
     REMOTE_AGENT = "remote_agent"
+
+
+class SkillWorkflowRetiredError(Exception):
+    """A workflow skill reference targets the retired graph stack.
+
+    Carries the stable ``graph_workflow_retired`` reason so API surfaces
+    can return the auditable retirement envelope (410) without reading
+    the retired graph tables.
+    """
+
+    reason = "graph_workflow_retired"
+
+    def __init__(self, ref_id: str | UUID) -> None:
+        self.ref_id = str(ref_id)
+        super().__init__(
+            f"workflow skill reference {self.ref_id} executed only on the retired graph stack (reason: {self.reason})"
+        )
 
 
 @dataclass(frozen=True)

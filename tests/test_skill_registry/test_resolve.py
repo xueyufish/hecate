@@ -11,9 +11,8 @@ from hecate.models.agent import AgentModel
 from hecate.models.knowledge import KnowledgeBaseModel
 from hecate.models.skill import SkillModel
 from hecate.models.tool import ToolModel
-from hecate.models.workflow import WorkflowModel
 from hecate.tools.skill_registry.registry import SkillRegistry
-from hecate.tools.skill_registry.types import SkillNotFoundError, SkillRef, SkillRefType
+from hecate.tools.skill_registry.types import SkillNotFoundError, SkillRef, SkillRefType, SkillWorkflowRetiredError
 
 
 @pytest.fixture
@@ -61,19 +60,6 @@ async def sample_kb(db_session: AsyncSession) -> KnowledgeBaseModel:
 
 
 @pytest.fixture
-async def sample_workflow(db_session: AsyncSession) -> WorkflowModel:
-    """Create a sample workflow for testing."""
-    wf = WorkflowModel(
-        workspace_id=uuid.UUID("00000000-0000-0000-0000-000000000000"),
-        name="data_pipeline",
-        execution_mode="task",
-    )
-    db_session.add(wf)
-    await db_session.flush()
-    return wf
-
-
-@pytest.fixture
 async def sample_agent(db_session: AsyncSession) -> AgentModel:
     """Create a sample agent for testing."""
     agent = AgentModel(
@@ -118,14 +104,14 @@ async def test_resolve_knowledge(db_session: AsyncSession, sample_kb: KnowledgeB
     assert results[0].source == SkillRefType.KNOWLEDGE
 
 
-async def test_resolve_workflow(db_session: AsyncSession, sample_workflow: WorkflowModel) -> None:
-    """Test resolving a workflow reference."""
+async def test_resolve_workflow_refuses_retired_graph_target(db_session: AsyncSession) -> None:
+    """Workflow references refuse with the stable retirement reason — no
+    graph-table read (M1-T3 / B)."""
     registry = SkillRegistry(db_session)
-    ref = SkillRef(ref_type=SkillRefType.WORKFLOW, ref_id=str(sample_workflow.id))
-    results = await registry.resolve([ref])
-    assert len(results) == 1
-    assert results[0].name == "data_pipeline"
-    assert results[0].source == SkillRefType.WORKFLOW
+    ref = SkillRef(ref_type=SkillRefType.WORKFLOW, ref_id=str(uuid.uuid4()))
+    with pytest.raises(SkillWorkflowRetiredError) as excinfo:
+        await registry.resolve([ref])
+    assert excinfo.value.reason == "graph_workflow_retired"
 
 
 async def test_resolve_agent(db_session: AsyncSession, sample_agent: AgentModel) -> None:

@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from hecate.core.database import get_db
 from hecate.tools.skill_registry.registry import SkillRegistry
-from hecate.tools.skill_registry.types import SkillNotFoundError, SkillRef, SkillRefType
+from hecate.tools.skill_registry.types import SkillNotFoundError, SkillRef, SkillRefType, SkillWorkflowRetiredError
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +76,17 @@ async def resolve_skills(
 
     try:
         resolved = await registry.resolve(refs)
+    except SkillWorkflowRetiredError as e:
+        raise HTTPException(
+            status_code=410,
+            detail={
+                "error": {
+                    "code": SkillWorkflowRetiredError.reason,
+                    "message": str(e),
+                    "details": None,
+                }
+            },
+        ) from e
     except SkillNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
 

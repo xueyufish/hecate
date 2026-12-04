@@ -1,26 +1,14 @@
 """Retired graph workflow ORM models (zombie tables, pending C-package drop).
 
-Graph execution (Pregel stack) was retired in M1-T2; no production code
-writes new graph definitions. The retained entries below still READ these
-rows for audit, refusal, and frozen-definition semantics:
-
-- ``studio/agents/versioning.py`` pins workflow versions when committing
-  graph-era agent definitions (frozen bindings stay resolvable);
-- ``core/composition/agent_execution_port.py`` validates frozen
-  workflow-mode definitions before the stable ``graph_workflow_retired``
-  refusal;
-- ``ops/evaluation/engine.py`` resolves the workflow row for workspace
-  admission before refusing graph-era evaluation, and resolves
-  ``current_version`` for historical run rows;
-- ``ops/scheduling/service.py`` checks explicit workflow bindings stay
-  live rows of the owning workspace;
-- ``tools/skill_registry/registry.py`` resolves workflow skill
-  references (name/mode metadata for existing skill rows);
-- ``ops/api/evaluation_tasks.py`` resolves the workflow row to scope the
-  workspace of ad-hoc graph-era evaluation tasks (execution refuses).
-
-Writes: none — the last graph-table write path (agent import) was
-removed in M1-T3 / B. Physical table drop belongs to the C package.
+Graph execution (Pregel stack) was retired in M1-T2, and M1-T3 / B
+exited the last business entry points from these tables: agent import /
+export, agent-version pinning, frozen-definition validation, evaluation
+admissions and the ad-hoc evaluation trigger, schedule binding checks,
+skill-registry resolution, the model-provider delete guard, and the
+workspace backup / restore surface all refuse or proceed without any
+graph read now. Historical rows keep their audit value in existing
+backup archives; nothing in ``src/`` reads or writes these tables, so
+the C package can drop them with the other zombie tables.
 """
 
 from __future__ import annotations

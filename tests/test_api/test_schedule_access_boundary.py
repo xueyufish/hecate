@@ -551,12 +551,21 @@ class TestCreateBoundary:
         assert scheduler.calls == []
         assert await _snapshot() == before
 
-    async def test_workflow_binding_in_owned_workspace_accepted(self, env: SimpleNamespace) -> None:
+    async def test_workflow_binding_refused_retired_graph_target(self, env: SimpleNamespace) -> None:
+        """New workflow-target schedules refuse with the stable retirement
+        reason (M1-T3 / B): a fresh binding could never execute — migrated
+        schedules run on their pinned handler and retired rows stay
+        deactivated — and the graph tables no longer answer liveness."""
         scheduler = StubScheduleManager()
+        before = await _snapshot()
         async with _client_for(_ws_ctx(env.ws_a1, WorkspaceRole.EDITOR), scheduler) as client:
             response = await client.post("/api/schedules", json=_create_body(workflow_id=str(env.wf_a1.id)))
-        assert response.status_code == 201, response.text
-        assert response.json()["workflow_id"] == str(env.wf_a1.id)
+        assert response.status_code == 422, response.text
+        error = response.json()["detail"]["error"]
+        assert error["code"] == "INVALID_TARGET_BINDING"
+        assert "graph_workflow_retired" in error["message"]
+        assert scheduler.calls == []
+        assert await _snapshot() == before
 
     async def test_bindingless_create_succeeds(self, env: SimpleNamespace) -> None:
         """No new target-selection rule: a schedule without an explicit

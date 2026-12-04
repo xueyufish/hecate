@@ -29,7 +29,6 @@ from hecate.models.scheduled_task import (
     ScheduleState,
     TriggerType,
 )
-from hecate.models.workflow import WorkflowModel
 from hecate.models.workspace import WorkspaceModel
 from hecate.ops.scheduling.manager import ScheduleManager
 from hecate.ops.scheduling.retirement import GRAPH_SCHEDULE_RETIRED
@@ -127,19 +126,25 @@ class ScheduledTaskService:
         agent_id: uuid.UUID | None = None,
         workflow_id: uuid.UUID | None = None,
     ) -> None:
-        """Explicit bindings must be live rows owned by this workspace."""
+        """Explicit agent bindings must be live rows owned by this workspace.
+
+        Workflow bindings are not validated against the graph tables any
+        more (M1-T3 / B): migrated schedules keep their historical
+        workflow_id and run on their pinned handler, retired rows carry
+        the stable refusal in ``execution_config``, and new workflow
+        targets are refused at creation before this check runs.
+        """
         if workspace_id is None:
             return  # Historical organization-level internal schedules have no workspace binding.
-        for model, target_id in ((AgentModel, agent_id), (WorkflowModel, workflow_id)):
-            if target_id is None:
-                continue
-            found = await self._db.scalar(
-                select(model.id).where(
-                    model.id == target_id, model.workspace_id == workspace_id, model.deleted.is_(False)
-                )
+        if agent_id is None:
+            return
+        found = await self._db.scalar(
+            select(AgentModel.id).where(
+                AgentModel.id == agent_id, AgentModel.workspace_id == workspace_id, AgentModel.deleted.is_(False)
             )
-            if found is None:
-                raise ScheduleTargetError()
+        )
+        if found is None:
+            raise ScheduleTargetError()
 
     # ------------------------------------------------------------------
     # CRUD
@@ -165,7 +170,16 @@ class ScheduledTaskService:
         REST attribution comes from the live workspace row. Binding liveness
         and execution_config are checked before persistence or registration.
         Internal organization-level callers retain their explicit org_id.
+
+        Workflow targets are refused with the stable ``graph_workflow_retired``
+        reason (M1-T3 / B): a new binding could never execute — migrated
+        schedules run on their pinned handler and retired rows stay
+        deactivated — and the graph tables no longer answer liveness.
         """
+        if workflow_id is not None:
+            from hecate.ops.scheduling.retirement import GRAPH_SCHEDULE_RETIRED
+
+            raise ScheduleTargetError(GRAPH_SCHEDULE_RETIRED)
         if workspace_id is not None:
             org_id = await self._db.scalar(
                 select(WorkspaceModel.org_id).where(
