@@ -176,7 +176,22 @@ class ScheduledTaskService:
         deactivated — and the graph tables no longer answer liveness.
         """
         if workflow_id is not None:
-            raise ScheduleTargetError(GRAPH_SCHEDULE_RETIRED)
+            # Lazy sibling-domain import: the ops domain must not import the
+            # execution domain at module level (tests/test_layering_domain.py).
+            from hecate.execution.fixed_process import normalize_handler_declaration
+
+            # The migration contract (M1-T3 / B): a workflow target is
+            # accepted only with a pinned handler declaration — the shape
+            # ``migrate_graph_schedules`` stamps onto migrated schedules
+            # and the only shape the executor runs. A bare workflow target
+            # could never execute and is refused with the stable reason.
+            try:
+                normalize_handler_declaration(
+                    (execution_config or {}).get("handler"),
+                    source="new schedule handler binding",
+                )
+            except ValueError as exc:
+                raise ScheduleTargetError(f"{exc} (reason: {GRAPH_SCHEDULE_RETIRED})") from exc
         if workspace_id is not None:
             org_id = await self._db.scalar(
                 select(WorkspaceModel.org_id).where(

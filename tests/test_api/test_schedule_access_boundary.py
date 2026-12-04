@@ -552,10 +552,9 @@ class TestCreateBoundary:
         assert await _snapshot() == before
 
     async def test_workflow_binding_refused_retired_graph_target(self, env: SimpleNamespace) -> None:
-        """New workflow-target schedules refuse with the stable retirement
-        reason (M1-T3 / B): a fresh binding could never execute — migrated
-        schedules run on their pinned handler and retired rows stay
-        deactivated — and the graph tables no longer answer liveness."""
+        """A bare workflow target refuses with the stable retirement reason
+        (M1-T3 / B): without a pinned handler binding it could never
+        execute, and the graph tables no longer answer liveness."""
         scheduler = StubScheduleManager()
         before = await _snapshot()
         async with _client_for(_ws_ctx(env.ws_a1, WorkspaceRole.EDITOR), scheduler) as client:
@@ -564,6 +563,41 @@ class TestCreateBoundary:
         error = response.json()["detail"]["error"]
         assert error["code"] == "INVALID_TARGET_BINDING"
         assert "graph_workflow_retired" in error["message"]
+        assert scheduler.calls == []
+        assert await _snapshot() == before
+
+    async def test_workflow_binding_with_pinned_handler_accepted(self, env: SimpleNamespace) -> None:
+        """The migration contract: a workflow binding WITH a pinned handler
+        declaration is the shape ``migrate_graph_schedules`` stamps and the
+        only workflow shape the executor runs — creation is accepted and
+        the pin persists verbatim."""
+        scheduler = StubScheduleManager()
+        handler = {"name": "overlap_probe", "version": 1, "digest": "d"}
+        async with _client_for(_ws_ctx(env.ws_a1, WorkspaceRole.EDITOR), scheduler) as client:
+            response = await client.post(
+                "/api/schedules",
+                json=_create_body(workflow_id=str(env.wf_a1.id), execution_config={"handler": handler}),
+            )
+        assert response.status_code == 201, response.text
+        assert response.json()["workflow_id"] == str(env.wf_a1.id)
+        assert response.json()["execution_config"]["handler"] == handler
+        assert len(scheduler.calls) == 1
+
+    async def test_workflow_binding_with_malformed_handler_refused(self, env: SimpleNamespace) -> None:
+        """A malformed handler declaration never half-pins a schedule: the
+        workflow target refuses with the stable retirement reason."""
+        scheduler = StubScheduleManager()
+        before = await _snapshot()
+        async with _client_for(_ws_ctx(env.ws_a1, WorkspaceRole.EDITOR), scheduler) as client:
+            response = await client.post(
+                "/api/schedules",
+                json=_create_body(
+                    workflow_id=str(env.wf_a1.id),
+                    execution_config={"handler": {"name": "overlap_probe", "version": 0, "digest": "d"}},
+                ),
+            )
+        assert response.status_code == 422, response.text
+        assert "graph_workflow_retired" in response.json()["detail"]["error"]["message"]
         assert scheduler.calls == []
         assert await _snapshot() == before
 
