@@ -13,8 +13,8 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from hecate.models.evolution import SkillUsageEventModel
 from hecate.models.skill import SkillModel
+from hecate.models.skill_usage import SkillUsageEventModel
 from hecate.tools.skill.loader import (
     SkillLoader,
     SkillNotAdvertisedError,

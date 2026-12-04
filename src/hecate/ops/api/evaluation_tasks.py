@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import logging
 import uuid
-from types import SimpleNamespace
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
@@ -44,26 +43,21 @@ from hecate.core.deps_workspace import (
     get_auth_context,
 )
 from hecate.models.evaluation import (
-    EvaluationRunModel,
     EvaluationRunReadSchema,
     EvaluationTaskCreateSchema,
     EvaluationTaskModel,
     EvaluationTaskReadSchema,
     EvaluationTaskScoreReadSchema,
     EvaluationTaskUpdateSchema,
-    TaskType,
 )
 from hecate.ops.api.evaluation import _forbidden, _no_workspace
 from hecate.ops.evaluation.tasks.runner import (
-    CostGuardrailExceededError,
     OfflineTaskRunner,
 )
 from hecate.ops.evaluation.tasks.service import (
     EvaluationTaskNotFoundError,
     EvaluationTaskService,
     EvaluationTaskValidationError,
-    build_task_config,
-    validate_task,
 )
 
 logger = logging.getLogger(__name__)
@@ -398,7 +392,7 @@ class WorkflowEvaluationTriggerRequest(BaseModel):
 
 @router.post(
     "/workflow-evaluations/{workflow_version}/runs",
-    status_code=status.HTTP_202_ACCEPTED,
+    status_code=status.HTTP_410_GONE,
 )
 async def trigger_workflow_evaluation(
     workflow_version: int,
@@ -407,207 +401,28 @@ async def trigger_workflow_evaluation(
     db: Annotated[AsyncSession, Depends(get_db)],
     ctx: Annotated[AuthContext, Depends(get_auth_context)],
 ) -> dict:
-    """Create an ad-hoc workflow-evaluation task and queue a run (7.3).
+    """Retired with the graph stack (M1-T2 / M1-T3 / B).
 
-    The endpoint is a shortcut for the typical publish-prep flow: pick a
-    workflow version, pick a dataset, pick evaluators, get back a run id.
-    A persistent :class:`EvaluationTaskModel` is created so callers can
-    list runs / compare against future versions via the regular task API.
-    The pre-flight cost guardrail check is performed synchronously and
-    returns 400 with the offending total when ``items × repetitions``
-    exceeds ``max_total_executions`` (default 1000).
-
-    Scoped behind the workflow-evaluation trigger boundary: the workflow
-    resolves first and defines the target workspace; the dataset, the
-    optional dataset version, and the optional baseline run must each be
-    visible in that workspace (one constant 404 across missing,
-    soft-deleted, and wrong-workspace — system scope cannot stitch
-    resources across workspaces either). The EDITOR floor applies after
-    resolution and before config validation, item counting, the cost
-    guardrail, task/run creation, the commit, and the background handoff;
-    visible-but-mismatched bindings (version↔dataset, baseline↔dataset)
-    surface as 400 after the role floor.
+    The endpoint queued ad-hoc runs of graph-era workflow evaluations;
+    every queued run refused at execution with the stable retirement
+    reason. Graph rows no longer define the target workspace, so the
+    trigger refuses up front: one stable 410 for every identity, with
+    no resource resolution and no rows created. Historical queued runs
+    (rows created before the retirement) keep failing closed in the
+    offline runner with the same reason.
     """
-    from sqlalchemy import func
-    from sqlalchemy import select as sa_select
-
-    from hecate.models.evaluation import (
-        EvaluationDatasetModel,
-        EvaluationDatasetVersionModel,
-        EvaluationItemModel,
+    del workflow_version, body, response, db, ctx
+    raise HTTPException(
+        status_code=status.HTTP_410_GONE,
+        detail={
+            "error": {
+                "code": "graph_workflow_retired",
+                "message": "ad-hoc workflow evaluation executed only on the retired graph stack "
+                "(reason: graph_workflow_retired)",
+                "details": None,
+            }
+        },
     )
-    from hecate.models.workflow import WorkflowModel
-
-    # Resource resolution: every missing, soft-deleted, or wrong-workspace
-    # resource shares one constant 404 before any role denial.
-    if not ctx.is_system_scope and ctx.workspace_id is None:
-        raise _not_found()
-    workflow_row = (
-        await db.execute(
-            sa_select(WorkflowModel).where(
-                WorkflowModel.id == body.workflow_id,
-                ~WorkflowModel.deleted,
-            )
-        )
-    ).scalar_one_or_none()
-    if workflow_row is None or (not ctx.is_system_scope and workflow_row.workspace_id != ctx.workspace_id):
-        raise _not_found()
-    target_workspace = workflow_row.workspace_id
-
-    dataset_row = (
-        await db.execute(
-            sa_select(EvaluationDatasetModel).where(
-                EvaluationDatasetModel.id == body.dataset_id,
-                ~EvaluationDatasetModel.deleted,
-            )
-        )
-    ).scalar_one_or_none()
-    if dataset_row is None or dataset_row.workspace_id != target_workspace:
-        raise _not_found()
-
-    # Version binding (7.3b): when supplied, the run is pinned to a named
-    # version. The version must exist and be visible in the target
-    # workspace; its dataset binding is checked after the role floor.
-    dataset_version_row = None
-    if body.dataset_version_id is not None:
-        dataset_version_row = (
-            await db.execute(
-                sa_select(EvaluationDatasetVersionModel).where(
-                    EvaluationDatasetVersionModel.id == body.dataset_version_id,
-                    ~EvaluationDatasetVersionModel.deleted,
-                )
-            )
-        ).scalar_one_or_none()
-        if dataset_version_row is None or dataset_version_row.workspace_id != target_workspace:
-            raise _not_found()
-
-    baseline_row = None
-    if body.baseline_run_id is not None:
-        baseline_row = (
-            await db.execute(
-                sa_select(EvaluationRunModel).where(
-                    EvaluationRunModel.id == body.baseline_run_id,
-                    ~EvaluationRunModel.deleted,
-                )
-            )
-        ).scalar_one_or_none()
-        if baseline_row is None or baseline_row.workspace_id != target_workspace:
-            raise _not_found()
-
-    try:
-        ensure_workspace_role(ctx, WorkspaceRole.EDITOR)
-    except WorkspaceRoleRequiredError as e:
-        raise _forbidden(e) from e
-
-    if workflow_version < 1:
-        raise _validation_error("workflow_version must be >= 1")
-    if dataset_version_row is not None and dataset_version_row.dataset_id != dataset_row.id:
-        raise _validation_error("dataset_version_id does not belong to the request's dataset")
-    if baseline_row is not None and baseline_row.dataset_id != dataset_row.id:
-        raise _validation_error("baseline_run_id must reference the request's dataset")
-
-    current_version = workflow_row.current_version
-    if current_version is not None and workflow_version > current_version:
-        raise _validation_error(f"workflow_version={workflow_version} exceeds current_version={current_version}")
-
-    payload = SimpleNamespace(
-        task_type=TaskType.OFFLINE.value,
-        evaluators=body.evaluators,
-        dataset_id=body.dataset_id,
-        answer_source="workflow",
-        threshold=body.threshold,
-        baseline_run_id=body.baseline_run_id,
-        regression_threshold=body.regression_threshold,
-        tags=None,
-        workflow_id=body.workflow_id,
-        workflow_version=workflow_version,
-        repetitions=body.repetitions,
-        max_total_executions=body.max_total_executions,
-        max_in_flight=body.max_in_flight,
-        agent_id=None,
-    )
-
-    config: dict
-    try:
-        config = build_task_config(payload)
-        repetitions = int(config.get("repetitions", 1))
-        max_total = int(config.get("max_total_executions", 1000))
-
-        # Item count for the guardrail comes from the frozen version when
-        # pinned, otherwise from the dataset's live items — historical
-        # items participate via their parent dataset, not their own
-        # workspace column.
-        if dataset_version_row is not None:
-            item_count = len(dataset_version_row.items or [])
-        else:
-            item_count = int(
-                (
-                    await db.execute(
-                        sa_select(func.count())
-                        .select_from(EvaluationItemModel)
-                        .where(
-                            EvaluationItemModel.dataset_id == body.dataset_id,
-                            ~EvaluationItemModel.deleted,
-                        )
-                    )
-                ).scalar_one()
-                or 0
-            )
-        if item_count * repetitions > max_total:
-            raise CostGuardrailExceededError(
-                f"cost guardrail: {item_count} items x {repetitions} repetitions = "
-                f"{item_count * repetitions} > max_total_executions={max_total}"
-            )
-    except EvaluationTaskValidationError as exc:
-        raise _validation_error(str(exc)) from exc
-    except CostGuardrailExceededError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        ) from exc
-
-    task = EvaluationTaskModel(
-        task_type=TaskType.OFFLINE.value,
-        name=f"workflow-eval-{body.workflow_id}-{workflow_version}",
-        description="ad-hoc workflow evaluation (7.3)",
-        status="active",
-        evaluator_configs=body.evaluators,
-        config=config,
-        workspace_id=target_workspace,
-    )
-    try:
-        validate_task(task)
-    except EvaluationTaskValidationError as exc:
-        raise _validation_error(str(exc)) from exc
-    db.add(task)
-    await db.flush()
-
-    run = EvaluationRunModel(
-        dataset_id=body.dataset_id,
-        dataset_version_id=body.dataset_version_id,
-        task_id=task.id,
-        evaluator_configs=list(body.evaluators),
-        workflow_id=body.workflow_id,
-        workflow_version=workflow_version,
-        repetitions=repetitions,
-        status="pending",
-        workspace_id=target_workspace,
-    )
-    db.add(run)
-    await db.flush()
-
-    # The background runner opens its own session — the queued rows must
-    # be committed before the handoff (same flow as the task-run API).
-    await db.commit()
-
-    await OfflineTaskRunner(db).run_in_background(run.id, task.id)
-    return {
-        "run_id": str(run.id),
-        "task_id": str(task.id),
-        "workflow_id": str(body.workflow_id),
-        "workflow_version": workflow_version,
-        "status": run.status,
-    }
 
 
 def _not_found() -> HTTPException:

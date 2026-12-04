@@ -240,42 +240,22 @@ class AgentVersionService:
     # --- snapshot construction -------------------------------------------
 
     async def _build_pinned_refs(self, agent: AgentModel) -> list[dict[str, Any]]:
-        """Pin the referenced workflow to a concrete version at commit time.
+        """Record the agent's workflow binding for audit at commit time.
 
-        The workflow's ``published_version`` is pinned when set, falling
-        back to its highest version — a workflow that never published
-        keeps today's behavior (its latest graph) at the moment of the
-        commit.
+        The graph tables are retired (M1-T3 / B) and no longer resolve a
+        version to pin: the binding is recorded without one, the frozen
+        definition stays readable, and workflow-mode definitions refuse
+        at execution with the stable ``graph_workflow_retired`` reason.
+        Versions committed before the retirement keep their recorded
+        pin; resolution reads only this stored manifest.
         """
         if agent.mode != "workflow" or not agent.workflow_id:
             return []
-        from hecate.models.workflow import WorkflowModel
-
-        result = await self.db.execute(
-            select(WorkflowModel).where(
-                WorkflowModel.id == agent.workflow_id,
-                ~WorkflowModel.deleted,
-            )
-        )
-        workflow = result.scalar_one_or_none()
-        if workflow is None:
-            return []
-        pinned = workflow.published_version
-        if pinned is None:
-            from hecate.models.workflow import WorkflowVersionModel
-
-            latest = await self.db.execute(
-                select(func.max(WorkflowVersionModel.version)).where(
-                    WorkflowVersionModel.workflow_id == workflow.id,
-                    ~WorkflowVersionModel.deleted,
-                )
-            )
-            pinned = latest.scalar_one()
         return [
             {
                 "resource_type": "workflow",
-                "resource_id": str(workflow.id),
-                "version": pinned,
+                "resource_id": str(agent.workflow_id),
+                "version": None,
             }
         ]
 

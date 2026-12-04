@@ -15,6 +15,7 @@ import uuid
 import pytest
 from hecate_durable.storage import SqlDurableStore
 from hecate_durable.worker import OutboxRelay
+from sqlalchemy import delete
 from sqlalchemy import event as sa_event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
@@ -23,6 +24,7 @@ from hecate.contracts.execution.references import BackendRef, RefKind, run_ref, 
 from hecate.core.database import Base
 from hecate.execution.event_relay import PlatformOutboxProjector
 from hecate.execution.governance_events import TASK_STATE_CHANGED, TASK_SUBMITTED, PlatformEventService
+from hecate.models.platform_event import PlatformEventModel
 
 WS = uuid.uuid4()
 
@@ -59,7 +61,7 @@ async def env(tmp_path):
     store.apply_task_state(t, TaskLifecycleState.RUNNING)
     store.apply_task_state(t, TaskLifecycleState.FAILED)
 
-    yield {"store": store, "session_factory": session_factory}
+    yield {"store": store, "session_factory": session_factory, "engine": async_engine}
 
     await async_engine.dispose()
     store.dispose()
@@ -107,6 +109,58 @@ async def test_relay_outage_then_recovery_projects_everything(env):
             BackendRef(RefKind.RUN, "host", "relay-run"), workspace_id=WS
         )
         assert len(list(page.events)) == 3
+
+
+async def test_relay_retries_after_projection_commits_before_acknowledgement(env):
+    """Replay the committed event when the relay could not acknowledge it."""
+    store = env["store"]
+    projector = PlatformOutboxProjector(store, env["session_factory"])
+    attempts = []
+
+    async def interrupt_after_first_projection(envelope: dict) -> None:
+        attempts.append(envelope["event_id"])
+        await projector(envelope)
+        if len(attempts) == 1:
+            raise RuntimeError("interrupted before acknowledging durable cursor")
+
+    ref = BackendRef(RefKind.RUN, "host", "relay-run")
+    relay = OutboxRelay(store.session_factory, interrupt_after_first_projection, relay_key="ack-retry")
+    assert await relay.pump_once() == 0
+    async with env["session_factory"]() as db:
+        service = PlatformEventService(db)
+        committed = (await service.read_run_events(ref, workspace_id=WS)).events
+        assert len(committed) == 1
+        assert not (await service.read_run_events(ref, workspace_id=uuid.uuid4())).events
+
+    assert await relay.pump_once() == 3
+    assert await relay.pump_once() == 0
+    assert attempts[0] == attempts[1]
+    async with env["session_factory"]() as db:
+        page = await PlatformEventService(db).read_run_events(ref, workspace_id=WS)
+        assert len({event.event_id for event in page.events}) == len(page.events) == 3
+        assert page.events[0].event_id == committed[0].event_id
+        assert page.events[0].source_sequence == committed[0].source_sequence
+
+
+async def test_durable_governance_projection_can_be_rebuilt(env):
+    """Replay a Durable event family into a fresh read model."""
+    store = env["store"]
+    sessions = env["session_factory"]
+    projector = PlatformOutboxProjector(store, sessions)
+    ref = BackendRef(RefKind.RUN, "host", "relay-run")
+    assert await OutboxRelay(store.session_factory, projector, relay_key="initial").pump_once() == 3
+
+    async with sessions() as db:
+        original = (await PlatformEventService(db).read_run_events(ref, workspace_id=WS)).events
+        await db.execute(delete(PlatformEventModel).where(PlatformEventModel.workspace_id == WS))
+        await db.commit()
+
+    assert await OutboxRelay(store.session_factory, projector, relay_key="rebuild").pump_once() == 3
+    async with sessions() as db:
+        rebuilt = (await PlatformEventService(db).read_run_events(ref, workspace_id=WS)).events
+        assert [(item.event_id, item.source_sequence, item.payload) for item in rebuilt] == [
+            (item.event_id, item.source_sequence, item.payload) for item in original
+        ]
 
 
 async def test_acceptance_terminal_projects_once_through_outage(env):
@@ -174,3 +228,191 @@ async def test_acceptance_terminal_projects_once_through_outage(env):
         assert len(terminals) == 1
         assert terminals[0].payload["acceptance"] == acceptance
         assert terminals[0].payload["content"] == '{"answer": "ok"}'
+
+
+# --- run terminal projection convergence (M1-T3 / B review P1) -------------
+
+
+async def _seed_platform_run(env, *, projection: dict | None) -> tuple[uuid.UUID, uuid.UUID]:
+    """One platform Task + Run pair with a UUID id, mirroring the
+    dispatcher's registration; ``projection`` presets the stored view.
+    Returns ``(workspace_id, run_id)``."""
+    from hecate.contracts.execution.identity import IdentityChain, WorkloadIdentity
+    from hecate.contracts.execution.references import deployment_ref
+    from hecate.execution.task_run_registry import TaskRunRegistry
+    from hecate.models.agent import AgentModel
+    from hecate.models.agent_deployment import AccessMode, AgentDeploymentModel, BackendType
+    from hecate.models.agent_principal import AgentPrincipalModel
+    from hecate.models.agent_version import AgentVersionModel
+    from hecate.models.organization import OrganizationModel
+    from hecate.models.user import UserModel
+    from hecate.models.workspace import WorkspaceModel
+
+    async with env["session_factory"]() as db:
+        suffix = uuid.uuid4().hex[:8]
+        owner = UserModel(email=f"relay-{suffix}@example.com", hashed_password=uuid.uuid4().hex)
+        db.add(owner)
+        await db.flush()
+        org = OrganizationModel(name=f"relay-org-{suffix}", slug=f"relay-org-{suffix}", owner_id=owner.id)
+        db.add(org)
+        await db.flush()
+        ws = WorkspaceModel(org_id=org.id, name=f"relay-ws-{suffix}", slug=f"relay-ws-{suffix}")
+        db.add(ws)
+        await db.flush()
+        agent = AgentModel(workspace_id=ws.id, name=f"agent-{suffix}")
+        db.add(agent)
+        await db.flush()
+        version = AgentVersionModel(
+            agent_id=agent.id,
+            version=1,
+            config_snapshot={"model": "stub"},
+            content_hash="a" * 64,
+        )
+        db.add(version)
+        await db.flush()
+        db.add(
+            AgentPrincipalModel(
+                id=agent.id,
+                agent_id=agent.id,
+                workspace_id=ws.id,
+                organization_id=org.id,
+                owner_user_id=owner.id,
+            )
+        )
+        await db.flush()
+        deployment = AgentDeploymentModel(
+            agent_id=agent.id,
+            agent_version_id=version.id,
+            workspace_id=ws.id,
+            backend_type=BackendType.BUILTIN,
+            access_mode=AccessMode.IN_PROCESS,
+            issuer_domain="hecate",
+            capability_snapshot={},
+            axes_harness="hecate",
+            axes_environment="none",
+            axes_tool_execution="hecate_gateway",
+        )
+        db.add(deployment)
+        await db.flush()
+
+        chain = IdentityChain(
+            initiator=str(owner.id),
+            principal_id=str(agent.id),
+            workload=WorkloadIdentity(
+                deployment=deployment_ref("hecate", str(deployment.id)),
+                workload_id="workload-1",
+            ),
+            audience="enterprise-tools",
+        )
+        registry = TaskRunRegistry(db)
+        task = await registry.create_task(goal="relay-terminal", initiator_ref=chain.to_dict(), workspace_id=ws.id)
+        run = await registry.create_run(
+            task_id=task.id,
+            workspace_id=ws.id,
+            deployment_id=deployment.id,
+            identity_chain=chain,
+            backend_run_ref=BackendRef(RefKind.RUN, "backend", "br-1"),
+        )
+        if projection is not None:
+            await registry.update_projection(run.id, ws.id, projection=projection)
+        await db.commit()
+        return ws.id, run.id
+
+
+async def _emit_terminal(env, workspace_id: uuid.UUID, run_id: uuid.UUID) -> None:
+    """Commit a durable terminal whose run linkage carries the platform run id."""
+    store = env["store"]
+    payload_workspace = str(workspace_id)
+    t = task_ref("host", f"terminal-task-{run_id}")
+    r = run_ref("hecate", str(run_id))
+    store.submit_task(
+        key=IdempotencyKey(key=f"terminal-{run_id}", subject="s", workspace=payload_workspace, request_digest="d" * 8),
+        task_ref=t,
+        run_ref=r,
+        input_payload={"goal": "terminal", "workspace_id": payload_workspace},
+    )
+    store.apply_task_state(t, TaskLifecycleState.RUNNING)
+    store.apply_task_state(
+        t,
+        TaskLifecycleState.SUCCEEDED,
+        terminal_payload={"status": "succeeded", "content": "ok"},
+    )
+
+
+@pytest.fixture
+def run_updates(env):
+    """Record persisted SQL updates to the platform Run table."""
+    updates: list[str] = []
+
+    @sa_event.listens_for(env["engine"].sync_engine, "before_cursor_execute")
+    def record_update(_conn, _cursor, statement, _parameters, _context, _executemany):
+        if statement.startswith("UPDATE runs SET "):
+            updates.append(statement)
+
+    return updates
+
+
+async def test_relay_replay_skips_converged_terminal_projection(env, run_updates):
+    """After the dispatcher's direct write, the relay replay performs NO
+    second projection write: identical facts stay read-only."""
+    from hecate.execution.task_run_registry import TaskRunRegistry
+
+    workspace_id, run_id = await _seed_platform_run(
+        env,
+        projection={"state": "succeeded", "error": None, "error_category": None, "result_preview": "ok"},
+    )
+    await _emit_terminal(env, workspace_id, run_id)
+
+    run_updates.clear()
+    relay = OutboxRelay(env["store"].session_factory, PlatformOutboxProjector(env["store"], env["session_factory"]))
+    assert await relay.pump_once() >= 1
+
+    assert run_updates == [], "a converged terminal projection must not be written again"
+    async with env["session_factory"]() as db:
+        run = await TaskRunRegistry(db).get_run(run_id, workspace_id)
+        assert run.projection["state"] == "succeeded"
+
+
+async def test_relay_replay_converges_interrupted_terminal_projection(env, run_updates):
+    """A dispatcher crash between the durable commit and its projection
+    write is healed by the relay: divergent facts converge exactly once."""
+    from hecate.execution.task_run_registry import TaskRunRegistry
+
+    workspace_id, run_id = await _seed_platform_run(env, projection={"state": "running"})
+    await _emit_terminal(env, workspace_id, run_id)
+
+    run_updates.clear()
+    relay = OutboxRelay(env["store"].session_factory, PlatformOutboxProjector(env["store"], env["session_factory"]))
+    assert await relay.pump_once() >= 1
+
+    assert len(run_updates) == 1, "the interrupted write converges exactly once"
+    async with env["session_factory"]() as db:
+        run = await TaskRunRegistry(db).get_run(run_id, workspace_id)
+        assert run.projection == {
+            "state": "succeeded",
+            "error": None,
+            "error_category": None,
+            "result_preview": "ok",
+        }
+
+
+async def test_stale_dispatcher_skips_terminal_projection_applied_by_relay(env, run_updates):
+    """The dispatcher refreshes its cached Run before comparing terminal facts."""
+    from hecate.execution.task_run_registry import TaskRunRegistry
+
+    workspace_id, run_id = await _seed_platform_run(env, projection={"state": "running"})
+    await _emit_terminal(env, workspace_id, run_id)
+    run_updates.clear()
+
+    async with env["session_factory"]() as dispatch_db:
+        registry = TaskRunRegistry(dispatch_db)
+        run = await registry.get_run(run_id, workspace_id)
+        relay = OutboxRelay(env["store"].session_factory, PlatformOutboxProjector(env["store"], env["session_factory"]))
+        assert await relay.pump_once() >= 1
+        assert run.projection == {"state": "running"}
+        await registry.converge_terminal_projection(
+            run_id, workspace_id, state="succeeded", outcome={"status": "succeeded", "content": "ok"}
+        )
+        await dispatch_db.commit()
+        assert run.projection["state"] == "succeeded"
+    assert len(run_updates) == 1

@@ -1,10 +1,11 @@
-"""Evolution loop ORM models and schemas.
+"""Retired evolution loop ORM models (zombie tables, pending C-package drop).
 
-Persistence for the self-evolution closed loop (1.3.6f): learning inputs
-harvested from completed conversations, evolution runs that batch-attribute
-those inputs, and candidate skills awaiting validation and human review.
-
-Behaviour contract: ``openspec/changes/skill-evolution-loop/specs/``.
+The self-evolution closed loop (1.3.6f) has exited: no production code
+creates or reads these rows any more. ``SkillUsageEventModel`` moved to
+:mod:`hecate.models.skill_usage` (M1-T3 / B) — the one table with a live
+writer (the SkillLoader). The remaining models here have no consumers in
+``src/``; they stay only so the ORM metadata and the historical alembic
+chain keep matching until the C package physically drops the tables.
 """
 
 from __future__ import annotations
@@ -152,29 +153,6 @@ class SkillCandidateModel(BaseModel):
         Index("idx_skill_candidates_workspace_status", "workspace_id", "status"),
         Index("idx_skill_candidates_workspace_name", "workspace_id", "name"),
     )
-
-
-class SkillUsageEventModel(BaseModel):
-    """One skill usage observation (L1 catalog served / L2 content loaded).
-
-    Written best-effort by the SkillLoader; powers the effect-feedback
-    statistics (trigger counts, per-skill session quality comparison) and
-    the 5.9c discovery-provenance split (bound vs auto_detected loads).
-    """
-
-    __tablename__ = "skill_usage_events"
-
-    workspace_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
-    agent_id: Mapped[uuid.UUID | None] = mapped_column(nullable=True, default=None)
-    session_id: Mapped[uuid.UUID | None] = mapped_column(nullable=True, default=None)
-    skill_id: Mapped[uuid.UUID | None] = mapped_column(nullable=True, default=None)
-    skill_name: Mapped[str] = mapped_column(String(255), nullable=False)
-    event_type: Mapped[str] = mapped_column(String(20), nullable=False)
-    # 5.9c: "bound" (explicit binding or auto_load path) / "auto_detected"
-    # (discovered pool). NULL on pre-5.9c rows is read as "bound".
-    detected_via: Mapped[str | None] = mapped_column(String(20), nullable=True, default=None)
-
-    __table_args__ = (Index("idx_skill_usage_workspace_skill", "workspace_id", "skill_name", "created_at"),)
 
 
 class EvolutionGoldenSubsetModel(BaseModel):

@@ -18,12 +18,12 @@ from hecate.models.agent import AgentModel
 from hecate.models.knowledge import KnowledgeBaseModel
 from hecate.models.skill import SkillModel
 from hecate.models.tool import ToolModel
-from hecate.models.workflow import WorkflowModel
 from hecate.tools.skill_registry.types import (
     ResolvedSkill,
     SkillNotFoundError,
     SkillRef,
     SkillRefType,
+    SkillWorkflowRetiredError,
 )
 
 logger = logging.getLogger(__name__)
@@ -125,21 +125,13 @@ class SkillRegistry:
         )
 
     async def _resolve_workflow(self, ref_id: str | UUID) -> ResolvedSkill:
-        """Resolve a workflow reference by UUID."""
-        wf_id = ref_id if isinstance(ref_id, UUID) else UUID(str(ref_id))
-        result = await self._db.execute(
-            select(WorkflowModel).where(WorkflowModel.id == wf_id, WorkflowModel.deleted.is_(False))
-        )
-        wf = result.scalar_one_or_none()
-        if wf is None:
-            raise SkillNotFoundError(SkillRefType.WORKFLOW, ref_id)
-        return ResolvedSkill(
-            name=wf.name,
-            description=f"Workflow: {wf.name} (mode: {wf.execution_mode})",
-            source=SkillRefType.WORKFLOW,
-            parameters=None,
-            metadata={"execution_mode": wf.execution_mode, "current_version": wf.current_version},
-        )
+        """Refuse a workflow reference (graph stack retired, M1-T3 / B).
+
+        Resolution used to read the retired graph tables for name/mode
+        metadata; the stable retirement refusal replaces it without any
+        graph access.
+        """
+        raise SkillWorkflowRetiredError(ref_id)
 
     async def _resolve_agent(self, ref_id: str | UUID) -> ResolvedSkill:
         """Resolve an agent reference by UUID."""
@@ -189,10 +181,9 @@ class SkillRegistry:
                 kb_id = ref.ref_id if isinstance(ref.ref_id, UUID) else UUID(str(ref.ref_id))
                 return await port.knowledge_query(context.get("query", ""), [kb_id])
             case SkillRefType.WORKFLOW:
-                if port is None:
-                    raise ValueError("RuntimePort required for workflow execution")
-                wf_id = ref.ref_id if isinstance(ref.ref_id, UUID) else UUID(str(ref.ref_id))
-                return await port.workflow_execute(wf_id, context.get("input", {}), context)
+                # The graph stack is retired (M1-T3 / B): the stable
+                # refusal replaces the execution path, no graph access.
+                raise SkillWorkflowRetiredError(ref.ref_id)
             case SkillRefType.AGENT:
                 if port is None:
                     raise ValueError("RuntimePort required for agent execution")

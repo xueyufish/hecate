@@ -19,6 +19,7 @@ from .s3 import S3ObjectStorage
 LOGICAL_BACKUP = "backup"  # Backup artifacts and manifests (BACKUP_* settings)
 LOGICAL_PRIMARY_DATA = "primary-data"  # Business originals (MINIO_BUCKET)
 LOGICAL_AUDIT_ARCHIVE = "audit-archive"  # Cold audit log archives (AUDIT_ARCHIVE_BUCKET)
+LOGICAL_SKILL_PACKAGES = "skill-packages"  # Published skill-version packages (SKILL_PACKAGES_BUCKET)
 
 AWS_S3_ENDPOINT = "s3.amazonaws.com"
 
@@ -95,6 +96,16 @@ def resolve_logical_storage(logical_name: str) -> ResolvedStorageConfig:
             access_key=settings.MINIO_ACCESS_KEY,
             secret_key=settings.MINIO_SECRET_KEY,
             bucket=settings.AUDIT_ARCHIVE_BUCKET,
+            region=None,
+            ensure_bucket=True,
+        )
+    if logical_name == LOGICAL_SKILL_PACKAGES:
+        return ResolvedStorageConfig(
+            endpoint=settings.MINIO_URL,
+            secure=False,
+            access_key=settings.MINIO_ACCESS_KEY,
+            secret_key=settings.MINIO_SECRET_KEY,
+            bucket=settings.SKILL_PACKAGES_BUCKET,
             region=None,
             ensure_bucket=True,
         )

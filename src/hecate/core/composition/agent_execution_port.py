@@ -333,9 +333,14 @@ class AgentExecutionPort(RuntimePort):
         }
 
     async def _validate_version_resources(self, agent, definition) -> None:
-        """Reject unresolved or foreign references instead of silently falling back to live content."""
+        """Reject unresolved or foreign references instead of silently falling back to live content.
+
+        Workflow-mode bindings are not validated here: the graph tables
+        are retired (M1-T3 / B) and every workflow-mode definition
+        refuses at execution with the stable ``graph_workflow_retired``
+        reason, so there is no graph state left to validate against.
+        """
         from hecate.models.skill_version import SkillVersionModel
-        from hecate.models.workflow import WorkflowModel, WorkflowVersionModel
 
         for entry in definition.ref_manifest:
             if entry.get("resource_type") != "skill" or entry.get("version") is None:
@@ -356,20 +361,6 @@ class AgentExecutionPort(RuntimePort):
             kb = await self._db.get(KnowledgeBaseModel, UUID(str(kb_id)))
             if kb is None or kb.deleted or kb.workspace_id != agent.workspace_id:
                 raise ValueError("version-bound knowledge base does not resolve in the agent workspace")
-        if definition.mode == "workflow":
-            workflow = await self._db.get(WorkflowModel, definition.workflow_id) if definition.workflow_id else None
-            record = (
-                await self._db.execute(
-                    select(WorkflowVersionModel).where(
-                        WorkflowVersionModel.workflow_id == definition.workflow_id,
-                        WorkflowVersionModel.workspace_id == agent.workspace_id,
-                        WorkflowVersionModel.version == definition.workflow_version,
-                        ~WorkflowVersionModel.deleted,
-                    )
-                )
-            ).scalar_one_or_none()
-            if workflow is None or workflow.deleted or workflow.workspace_id != agent.workspace_id or record is None:
-                raise ValueError("pinned workflow version does not resolve in the agent workspace")
 
     async def _execute_versioned_mode(self, agent, definition, messages, tools) -> dict:
         """Refuse retired graph-era modes (M1-T2): never submit them.

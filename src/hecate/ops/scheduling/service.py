@@ -29,7 +29,6 @@ from hecate.models.scheduled_task import (
     ScheduleState,
     TriggerType,
 )
-from hecate.models.workflow import WorkflowModel
 from hecate.models.workspace import WorkspaceModel
 from hecate.ops.scheduling.manager import ScheduleManager
 from hecate.ops.scheduling.retirement import GRAPH_SCHEDULE_RETIRED
@@ -120,26 +119,39 @@ class ScheduledTaskService:
         if (task.execution_config or {}).get("retired") is not None:
             raise ScheduleTargetError(GRAPH_SCHEDULE_RETIRED)
 
-    async def _assert_binding_alive(
+    @staticmethod
+    def _assert_workflow_handler_pinned(execution_config: object) -> None:
+        """Validate the declaration used to execute a workflow-bound schedule."""
+        from hecate.execution.fixed_process import normalize_handler_declaration
+
+        handler = execution_config.get("handler") if isinstance(execution_config, dict) else None
+        try:
+            normalize_handler_declaration(handler, source="schedule binding")
+        except ValueError as exc:
+            raise ScheduleTargetError(f"{exc} (reason: {GRAPH_SCHEDULE_RETIRED})") from exc
+
+    async def _assert_agent_binding_alive(
         self,
         *,
         workspace_id: uuid.UUID | None,
         agent_id: uuid.UUID | None = None,
-        workflow_id: uuid.UUID | None = None,
     ) -> None:
-        """Explicit bindings must be live rows owned by this workspace."""
+        """Explicit agent bindings must be live rows owned by this workspace.
+
+        Workflow IDs are historical markers. Fixed processes run on the
+        handler declaration stored in the schedule's execution config.
+        """
         if workspace_id is None:
             return  # Historical organization-level internal schedules have no workspace binding.
-        for model, target_id in ((AgentModel, agent_id), (WorkflowModel, workflow_id)):
-            if target_id is None:
-                continue
-            found = await self._db.scalar(
-                select(model.id).where(
-                    model.id == target_id, model.workspace_id == workspace_id, model.deleted.is_(False)
-                )
+        if agent_id is None:
+            return
+        found = await self._db.scalar(
+            select(AgentModel.id).where(
+                AgentModel.id == agent_id, AgentModel.workspace_id == workspace_id, AgentModel.deleted.is_(False)
             )
-            if found is None:
-                raise ScheduleTargetError()
+        )
+        if found is None:
+            raise ScheduleTargetError()
 
     # ------------------------------------------------------------------
     # CRUD
@@ -165,7 +177,12 @@ class ScheduledTaskService:
         REST attribution comes from the live workspace row. Binding liveness
         and execution_config are checked before persistence or registration.
         Internal organization-level callers retain their explicit org_id.
+
+        A workflow ID requires a pinned fixed-process handler. A missing
+        or malformed declaration yields ``graph_workflow_retired``.
         """
+        if workflow_id is not None:
+            self._assert_workflow_handler_pinned(execution_config)
         if workspace_id is not None:
             org_id = await self._db.scalar(
                 select(WorkspaceModel.org_id).where(
@@ -177,7 +194,7 @@ class ScheduledTaskService:
             self._reject_reserved_config(execution_config)
         elif org_id is None:
             raise ValueError("org_id is required for an internal organization-level schedule")
-        await self._assert_binding_alive(workspace_id=workspace_id, agent_id=agent_id, workflow_id=workflow_id)
+        await self._assert_agent_binding_alive(workspace_id=workspace_id, agent_id=agent_id)
 
         next_run: datetime | None = None
         if self._scheduler:
@@ -261,12 +278,13 @@ class ScheduledTaskService:
         task = await self._resolve_visible(task_id, workspace_id=workspace_id)
         if task is None:
             return None
+        execution_config = kwargs.get("execution_config")
         if workspace_id is not None:
-            self._reject_reserved_config(kwargs.get("execution_config"))
+            self._reject_reserved_config(execution_config)
         self._assert_not_retired(task)
-        await self._assert_binding_alive(
-            workspace_id=task.workspace_id, agent_id=task.agent_id, workflow_id=task.workflow_id
-        )
+        await self._assert_agent_binding_alive(workspace_id=task.workspace_id, agent_id=task.agent_id)
+        if task.workflow_id is not None and execution_config is not None:
+            self._assert_workflow_handler_pinned(execution_config)
 
         for key, value in kwargs.items():
             if value is not None and hasattr(task, key):
@@ -338,9 +356,7 @@ class ScheduledTaskService:
         if task is None:
             return None
         self._assert_not_retired(task)
-        await self._assert_binding_alive(
-            workspace_id=task.workspace_id, agent_id=task.agent_id, workflow_id=task.workflow_id
-        )
+        await self._assert_agent_binding_alive(workspace_id=task.workspace_id, agent_id=task.agent_id)
         task = await self._apply_state(task, ScheduleState.ACTIVE)
 
         # Re-register with scheduler
@@ -400,9 +416,7 @@ class ScheduledTaskService:
         if task is None:
             return None
         self._assert_not_retired(task)
-        await self._assert_binding_alive(
-            workspace_id=task.workspace_id, agent_id=task.agent_id, workflow_id=task.workflow_id
-        )
+        await self._assert_agent_binding_alive(workspace_id=task.workspace_id, agent_id=task.agent_id)
 
         execution = ScheduledTaskExecutionModel(
             task_id=task_id,

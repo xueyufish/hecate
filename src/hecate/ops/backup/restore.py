@@ -29,7 +29,6 @@ TENANT_SCOPED_TABLES = [
     "messages",
     "knowledge_bases",
     "documents",
-    "workflows",
     "tools",
     "skills",
     "prompts",
@@ -60,10 +59,14 @@ TENANT_SCOPED_TABLES = [
     "conversation_turn_scores",
     "conversation_clusters",
     "inference_endpoints",
-    "fine_tuning_jobs",
     "agent_card_keys",
     "traces",
 ]
+# Retired-feature tables are no longer part of the workspace backup /
+# restore surface (M1-T3 / B): ``workflows`` and ``fine_tuning_jobs``
+# have no production writer or reader any more. Old backup archives
+# keep their rows; a restore skips those sections, and the physical
+# drop belongs to the C package.
 
 
 @dataclass

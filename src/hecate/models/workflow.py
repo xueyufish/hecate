@@ -1,19 +1,21 @@
-"""Workflow ORM models and Pydantic schemas.
+"""Retired graph workflow ORM models (zombie tables, pending C-package drop).
 
-Defines the persistence layer (SQLAlchemy) and API schemas (Pydantic) for
-workflows — directed graphs that define agent execution flows. Workflows
-are versioned: each save creates an immutable version with the graph DSL
-and compiled graph.
+Graph execution (Pregel stack) was retired in M1-T2, and M1-T3 / B
+exited the last business entry points from these tables: agent import /
+export, agent-version pinning, frozen-definition validation, evaluation
+admissions and the ad-hoc evaluation trigger, schedule binding checks,
+skill-registry resolution, the model-provider delete guard, and the
+workspace backup / restore surface all refuse or proceed without any
+graph read now. Historical rows keep their audit value in existing
+backup archives; nothing in ``src/`` reads or writes these tables, so
+the C package can drop them with the other zombie tables.
 """
 
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel as PydanticBase
-from pydantic import ConfigDict, Field, model_validator
 from sqlalchemy import ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.types import JSON
@@ -137,142 +139,8 @@ class WorkflowRunModel(BaseModel):
 
 
 # --- Pydantic Schemas ---
-
-
-class EvaluationGateConfigSchema(PydanticBase):
-    """Publish evaluation gate configuration (7.3a).
-
-    ``mode="warn"`` computes and reports the gate verdict without blocking;
-    ``mode="require"`` rejects the publish with 409 when any enabled signal
-    fails. A require-mode configuration must enable at least one signal —
-    a gate that gates nothing is rejected at configuration time.
-    """
-
-    model_config = ConfigDict(extra="forbid")
-
-    mode: str = Field(..., pattern="^(warn|require)$")
-    min_pass_rate: float | None = Field(None, ge=0.0, le=1.0)
-    block_on_regression: bool = False
-    block_on_drift: bool = False
-    require_run: bool = False
-    require_dataset_version: bool = False
-
-    @model_validator(mode="after")
-    def _require_mode_needs_a_signal(self) -> EvaluationGateConfigSchema:
-        if self.mode == "require" and not (
-            self.min_pass_rate is not None
-            or self.block_on_regression
-            or self.block_on_drift
-            or self.require_run
-            or self.require_dataset_version
-        ):
-            msg = "evaluation_gate mode='require' needs at least one enabled signal"
-            raise ValueError(msg)
-        return self
-
-
-class WorkflowCreateSchema(PydanticBase):
-    """Schema for creating a new workflow."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    name: str = Field(..., min_length=1, max_length=255)
-    graph_dsl: dict[str, Any] = Field(..., description="Graph DSL definition")
-    change_summary: str = Field(default="", max_length=1000)
-    execution_mode: str = Field(default="conversational", pattern="^(conversational|task)$")
-
-
-class WorkflowUpdateSchema(PydanticBase):
-    """Schema for updating an existing workflow.
-
-    ``evaluation_gate`` accepts a full gate configuration or ``None``.
-    Passing ``None`` explicitly clears the gate (turns it off); omitting
-    the field leaves the stored configuration untouched.
-    """
-
-    model_config = ConfigDict(extra="forbid")
-
-    name: str | None = Field(None, min_length=1, max_length=255)
-    graph_dsl: dict[str, Any] | None = Field(None, description="Updated graph DSL definition")
-    change_summary: str = Field(default="", max_length=1000)
-    execution_mode: str | None = Field(None, pattern="^(conversational|task)$")
-    evaluation_gate: EvaluationGateConfigSchema | None = None
-
-
-class WorkflowReadSchema(PydanticBase):
-    """Schema for reading workflow data."""
-
-    model_config = ConfigDict(from_attributes=True)
-
-    id: uuid.UUID
-    workspace_id: uuid.UUID
-    name: str
-    current_version: int
-    execution_mode: str
-    published_version: int | None
-    evaluation_gate: dict | None = None
-    created_at: datetime
-    updated_at: datetime
-    deleted: bool | None = False
-    deleted_at: datetime | None
-
-
-class WorkflowVersionReadSchema(PydanticBase):
-    """Schema for reading workflow version data."""
-
-    model_config = ConfigDict(from_attributes=True)
-
-    id: uuid.UUID
-    workflow_id: uuid.UUID
-    version: int
-    graph_dsl: dict[str, Any]
-    compiled_graph: dict[str, Any]
-    change_summary: str
-    labels: list[str]
-    workspace_id: uuid.UUID
-    created_at: datetime
-
-
-class WorkflowDetailSchema(PydanticBase):
-    """Schema for reading workflow with current version details.
-
-    The ``evaluation_report`` field is populated only on the publish
-    response (7.3) — it summarizes the latest evaluation run for the
-    publishing version, including a comparison block against the
-    currently-published version's most recent run. ``None`` on every
-    other read path so existing consumers are unaffected.
-    """
-
-    model_config = ConfigDict(from_attributes=True)
-
-    id: uuid.UUID
-    workspace_id: uuid.UUID
-    name: str
-    current_version: int
-    execution_mode: str
-    published_version: int | None
-    created_at: datetime
-    updated_at: datetime
-    deleted: bool | None = False
-    deleted_at: datetime | None
-    version: WorkflowVersionReadSchema | None = None
-    evaluation_report: dict | None = None
-    evaluation_gate: dict | None = None
-
-
-class WorkflowRunReadSchema(PydanticBase):
-    """Schema for reading workflow test run data."""
-
-    model_config = ConfigDict(from_attributes=True)
-
-    id: uuid.UUID
-    workflow_id: uuid.UUID
-    run_id: uuid.UUID
-    status: str
-    mock: bool
-    input_data: dict[str, Any]
-    node_results: list[dict[str, Any]]
-    total_duration_ms: int
-    error: str | None
-    workspace_id: uuid.UUID
-    created_at: datetime
+# The graph-era CRUD Pydantic schemas were removed with their last
+# consumer (the Studio workflow API, M1-T2). EvaluationGateConfigSchema
+# moved to hecate.models.agent (M1-T3 / B): the publish gate is an
+# agent-publishing concern, and the graph-era evaluation_gate column
+# keeps storing the same JSON shape.

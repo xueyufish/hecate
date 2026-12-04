@@ -51,7 +51,6 @@ from hecate.execution.agent_child import (
     agent_child_policy,
     agent_child_stamp,
 )
-from hecate.execution.delivery_acceptance_view import delivery_projection
 from hecate.execution.entry_events import RunEventMapper
 from hecate.execution.governance_events import PlatformEventService
 from hecate.execution.task_input import human_input_contract, input_wait_timeout, plain_human_input_wait
@@ -3656,16 +3655,11 @@ class PlatformTaskDispatcher:
             ),
         )
         try:
-            projection = {
-                "state": terminal.value,
-                "error": outcome.get("error"),
-                "error_category": outcome.get("error_category"),
-                **delivery_projection(outcome, run.projection or {}),
-            }
-            await TaskRunRegistry(db).update_projection(
+            await TaskRunRegistry(db).converge_terminal_projection(
                 run.id,
                 context.workspace_id,
-                projection=projection,
+                state=terminal.value,
+                outcome=outcome,
             )
         except TaskRunRegistryError:
             logger.warning("task %s run projection update skipped", task_ref.id)

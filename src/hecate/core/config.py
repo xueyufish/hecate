@@ -573,6 +573,11 @@ class Settings(BaseSettings):
     AUDIT_ARCHIVE_PATH: str = "audit-archives"
     AUDIT_ARCHIVE_BUCKET: str = "hecate-audit-archive"
 
+    # Skill package storage (M1-T3 / B): controlled bucket for immutable
+    # published skill-version package bodies, addressed through the
+    # ``skill-packages`` logical storage name.
+    SKILL_PACKAGES_BUCKET: str = "hecate-skill-packages"
+
     # Prompt management
     PROTECTED_PROMPT_LABELS: list[str] = ["production"]
 

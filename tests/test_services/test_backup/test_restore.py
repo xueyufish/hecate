@@ -43,7 +43,12 @@ def test_restore_conflict_enum():
 
 
 def test_tenant_scoped_tables_includes_core_models():
-    """TENANT_SCOPED_TABLES includes expected table names."""
+    """TENANT_SCOPED_TABLES includes expected table names.
+
+    Retired-feature tables are excluded (M1-T3 / B): ``workflows`` and
+    ``fine_tuning_jobs`` lost their last production reader and left the
+    workspace backup / restore surface.
+    """
     from hecate.ops.backup.restore import TENANT_SCOPED_TABLES
 
     assert "agents" in TENANT_SCOPED_TABLES
@@ -51,7 +56,8 @@ def test_tenant_scoped_tables_includes_core_models():
     assert "messages" in TENANT_SCOPED_TABLES
     assert "knowledge_bases" in TENANT_SCOPED_TABLES
     assert "documents" in TENANT_SCOPED_TABLES
-    assert "workflows" in TENANT_SCOPED_TABLES
+    assert "workflows" not in TENANT_SCOPED_TABLES
+    assert "fine_tuning_jobs" not in TENANT_SCOPED_TABLES
     assert "organizations" not in TENANT_SCOPED_TABLES
     assert "workspaces" not in TENANT_SCOPED_TABLES
     assert "users" not in TENANT_SCOPED_TABLES

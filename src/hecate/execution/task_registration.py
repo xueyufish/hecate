@@ -6,11 +6,12 @@ import uuid
 from typing import Any
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from hecate.contracts.execution.identity import IdentityChain
 from hecate.contracts.execution.references import BackendRef
-from hecate.execution.task_run_registry import TaskNotFoundError, TaskRunRegistry
+from hecate.execution.task_run_registry import TaskNotFoundError, TaskRunRegistry, TaskRunValidationError
 from hecate.models.run import RunModel
 from hecate.models.task import TaskModel
 
@@ -33,25 +34,61 @@ async def ensure_submission_registration(
     registry = TaskRunRegistry(db)
     workspace = uuid.UUID(payload["workspace_id"])
     chain = IdentityChain.from_dict(payload["identity_chain"])
+    identity = chain.to_dict()
+    task_id = uuid.UUID(task_ref.id)
+    run_id = uuid.UUID(payload["platform_run_id"])
+    deployment_id = uuid.UUID(payload["deployment_id"])
+    backend_run_ref = BackendRef.from_dict(payload["backend_run_ref"])
     try:
-        task = await registry.get_task(uuid.UUID(task_ref.id), workspace)
+        task = await registry.get_task(task_id, workspace)
     except TaskNotFoundError:
-        task = await registry.create_task(
-            task_id=uuid.UUID(task_ref.id),
-            goal=payload["goal"],
-            initiator_ref=chain.to_dict(),
-            workspace_id=workspace,
-        )
+        try:
+            task = await registry.create_task(
+                task_id=task_id,
+                goal=payload["goal"],
+                initiator_ref=identity,
+                workspace_id=workspace,
+            )
+        except IntegrityError as exc:
+            # A concurrent registration of the same submission won the
+            # primary-key race. The durable row lock serializes this on
+            # PostgreSQL; backends without SELECT ... FOR UPDATE (the
+            # SQLite test tier) leave a narrow window. The contract is
+            # idempotent materialization — fall back to the winner's row
+            # instead of surfacing a conflict.
+            await db.rollback()
+            try:
+                task = await registry.get_task(task_id, workspace)
+            except TaskNotFoundError:
+                raise exc from None
+    if task.initiator_ref != identity:
+        raise TaskRunValidationError("registered task identity differs from the durable submission")
     try:
-        run = await registry.get_run(uuid.UUID(payload["platform_run_id"]), workspace)
+        run = await registry.get_run(run_id, workspace)
     except TaskNotFoundError:
-        run = await registry.create_run(
-            task_id=task.id,
-            workspace_id=workspace,
-            deployment_id=uuid.UUID(payload["deployment_id"]),
-            identity_chain=chain,
-            backend_run_ref=BackendRef.from_dict(payload["backend_run_ref"]),
-            run_id=uuid.UUID(payload["platform_run_id"]),
-        )
+        try:
+            run = await registry.create_run(
+                task_id=task_id,
+                workspace_id=workspace,
+                deployment_id=deployment_id,
+                identity_chain=chain,
+                backend_run_ref=backend_run_ref,
+                run_id=run_id,
+            )
+        except IntegrityError as exc:
+            # Same race as above, on the run row: converge on the winner.
+            await db.rollback()
+            try:
+                run = await registry.get_run(run_id, workspace)
+            except TaskNotFoundError:
+                raise exc from None
+            task = await registry.get_task(task_id, workspace)
+    if (
+        run.task_id != task_id
+        or run.deployment_id != deployment_id
+        or run.identity_chain != identity
+        or run.backend_ref != backend_run_ref.to_dict()
+    ):
+        raise TaskRunValidationError("registered run binding differs from the durable submission")
     await db.commit()
     return task, run

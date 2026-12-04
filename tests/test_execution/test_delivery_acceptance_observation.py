@@ -297,7 +297,7 @@ async def test_relay_recovers_the_projection_after_a_lost_dispatcher_write(harne
         pass
 
     calls = {"n": 0}
-    original = TaskRunRegistry.update_projection
+    original = TaskRunRegistry.converge_terminal_projection
 
     async def fail_first(self, *args, **kwargs):  # noqa: ANN001, ANN003
         calls["n"] += 1
@@ -305,12 +305,12 @@ async def test_relay_recovers_the_projection_after_a_lost_dispatcher_write(harne
             raise _ProjectionDownError("projection write lost (simulated crash)")
         return await original(self, *args, **kwargs)
 
-    monkeypatch.setattr(TaskRunRegistry, "update_projection", fail_first)
+    monkeypatch.setattr(TaskRunRegistry, "converge_terminal_projection", fail_first)
     port = ScriptedLoopPort(final_text=json.dumps({"answer": "three items in stock"}))
     record, _t_ref, _port = await _dispatch_to_completion(harness, port=port, acceptance=_DECLARED)
     assert record.lifecycle_state is TaskLifecycleState.SUCCEEDED  # durable terminal committed
     assert calls["n"] == 1  # ...but its projection write was lost
-    monkeypatch.setattr(TaskRunRegistry, "update_projection", original)
+    monkeypatch.setattr(TaskRunRegistry, "converge_terminal_projection", original)
 
     run_id = await _sole_run_id(harness)
     assert not (await _projection_of(harness, run_id))  # nothing projected yet

@@ -220,8 +220,14 @@ class TestDeleteGuard:
         refs = error["details"]["references"]
         assert {"type": "agent", "name": "Guarded Agent"} in [{"type": r["type"], "name": r["name"]} for r in refs]
 
-    async def test_delete_refused_while_workflow_references_model(self, client, db_session) -> None:
-        """A graph DSL containing the model id blocks deletion."""
+    async def test_delete_ignores_retired_workflow_references(self, client, db_session) -> None:
+        """Graph-era workflow rows no longer block deletion (M1-T3).
+
+        The graph stack is retired (M1-T2): a workflow row whose DSL
+        mentions the model cannot execute it any more, so the delete
+        guard stopped scanning graph tables and the model deletes even
+        while such a row exists.
+        """
         from hecate.models.workflow import WorkflowModel, WorkflowVersionModel
 
         model = await _seed_provider_and_model(client)
@@ -241,9 +247,7 @@ class TestDeleteGuard:
         await db_session.flush()
 
         resp = await client.delete(f"/api/models/{model['id']}")
-        assert resp.status_code == 409
-        refs = resp.json()["detail"]["error"]["details"]["references"]
-        assert {"type": "workflow", "name": "Guarded Flow"} in [{"type": r["type"], "name": r["name"]} for r in refs]
+        assert resp.status_code == 204, "retired graph-era references must not block deletion"
 
     async def test_delete_allows_unreferenced_model(self, client) -> None:
         """An unreferenced model deletes cleanly and leaves both surfaces."""
@@ -256,23 +260,18 @@ class TestDeleteGuard:
         assert UNPUB_MODEL not in [m["model_id"] for g in listed.json()["items"] for m in g["models"]]
 
     async def test_delete_matches_exact_ids_not_prefixes(self, client, db_session) -> None:
-        """A graph referencing 'pub-model-2' must not guard 'pub-model'."""
-        from hecate.models.workflow import WorkflowModel, WorkflowVersionModel
-
+        """Agent bindings match the exact model id — 'pub-model-2' does not guard 'pub-model'."""
         model = await _seed_provider_and_model(client, model_id="pub-model")
         other = await _seed_provider_and_model(client, model_id="pub-model-2")
 
-        workflow = WorkflowModel(workspace_id=uuid.UUID(int=0), name="Prefix Flow", current_version=1)
-        db_session.add(workflow)
-        await db_session.flush()
+        from hecate.models.agent import AgentModel
+
         db_session.add(
-            WorkflowVersionModel(
-                workflow_id=workflow.id,
-                version=1,
-                graph_dsl={"nodes": [{"id": "n1", "config": {"model": "pub-model-2"}}]},
-                compiled_graph={},
-                change_summary="",
+            AgentModel(
                 workspace_id=uuid.UUID(int=0),
+                name="Prefix Agent",
+                model_config_db={"model": "pub-model-2"},
+                mode="chat",
             )
         )
         await db_session.flush()

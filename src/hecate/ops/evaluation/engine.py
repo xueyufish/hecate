@@ -204,20 +204,33 @@ class EvaluationEngine:
             await self.db.flush()
 
         workflow_correlation_task_id: uuid.UUID | None = None
+        workflow_workspace_id: uuid.UUID | None = None
         if answer_source == AnswerSource.WORKFLOW:
             # Pin workflow_version once on the run row so downstream consumers
             # (diff, summary, publish report) see the same value the
-            # engine actually executed against.
+            # engine actually executed against. The graph tables are
+            # retired (M1-T3 / B): an unpinned version stays NULL and the
+            # graph-era path refuses at item execution with the stable
+            # reason — the run row keeps its historical audit value.
             if workflow_version is not None:
                 run.workflow_version = workflow_version
-            elif run.workflow_version is None:
-                run.workflow_version = await self._resolve_latest_workflow_version(workflow_id)
             run.repetitions = repetitions
             await self.db.flush()
+            # The anchor admission scopes to the evaluation dataset's
+            # workspace: the dataset is the retained resource this run
+            # belongs to, and graph rows no longer define tenancy.
+            workflow_workspace_id = await self.db.scalar(
+                select(EvaluationDatasetModel.workspace_id).where(
+                    EvaluationDatasetModel.id == dataset_id, ~EvaluationDatasetModel.deleted
+                )
+            )
             # step5d correlation anchor: one internal task for the whole
             # evaluation run — item executions attach runs/associations to
             # it instead of minting a task per item. Best-effort (fail-open).
-            workflow_correlation_task_id = await self._ensure_workflow_task(dataset_id, workflow_id)
+            if workflow_workspace_id is not None:
+                workflow_correlation_task_id = await self._ensure_workflow_task(
+                    dataset_id, workflow_id, workflow_workspace_id
+                )
 
         # step11: bind the run to a committed agent version BEFORE any answer
         # generation — the pinned identity on the run row is what the publish
@@ -301,6 +314,7 @@ class EvaluationEngine:
                             agent_definition=agent_definition,
                             rollout_capture=rollout_capture,
                             correlation_task_id=workflow_correlation_task_id,
+                            workflow_workspace_id=workflow_workspace_id,
                         )
                         item_scores[str(item.id)] = scores
                         if traj:
@@ -325,6 +339,7 @@ class EvaluationEngine:
                                 agent_definition=agent_definition,
                                 rollout_capture=rollout_capture,
                                 correlation_task_id=workflow_correlation_task_id,
+                                workflow_workspace_id=workflow_workspace_id,
                             )
                         )
                         for item in items
@@ -578,6 +593,7 @@ class EvaluationEngine:
         agent_definition: Any | None = None,
         rollout_capture: list[dict] | None = None,
         correlation_task_id: uuid.UUID | None = None,
+        workflow_workspace_id: uuid.UUID | None = None,
     ) -> tuple[list[Score], list[dict]]:
         """Process a single dataset item: generate the answer and score it.
 
@@ -625,6 +641,7 @@ class EvaluationEngine:
                     item_id=item.id,
                     repetitions=repetitions,
                     correlation_task_id=correlation_task_id,
+                    workspace_id=workflow_workspace_id,
                 )
                 trajectory_rows.extend(traj)
                 return content
@@ -900,23 +917,17 @@ class EvaluationEngine:
             logger.warning("Pipeline answer generation failed: %s", e)
             return ""
 
-    async def _ensure_workflow_task(self, dataset_id: uuid.UUID, workflow_id: uuid.UUID) -> uuid.UUID | None:
+    async def _ensure_workflow_task(
+        self, dataset_id: uuid.UUID, workflow_id: uuid.UUID, workspace_id: uuid.UUID
+    ) -> uuid.UUID | None:
         """Create the evaluation run's single internal correlation task.
 
         Best-effort by contract (step5d): a registry failure leaves the
         evaluation uncorrelated (logged) instead of failing the run.
         """
-        from hecate.models.dataset import DatasetModel
-
         try:
             from hecate.execution.task_run_registry import TaskRunRegistry
 
-            row = await self.db.execute(
-                select(DatasetModel.workspace_id).where(DatasetModel.id == dataset_id, ~DatasetModel.deleted)
-            )
-            workspace_id = row.scalar_one_or_none()
-            if workspace_id is None:
-                return None
             registry = TaskRunRegistry(self.db)
             initiator_ref = {
                 "initiator": None,
@@ -945,21 +956,21 @@ class EvaluationEngine:
         item_id: uuid.UUID,
         repetitions: int,
         correlation_task_id: uuid.UUID | None = None,
+        workspace_id: uuid.UUID | None = None,
     ) -> tuple[str, list[dict]]:
         """Refuse graph-era workflow evaluation (M1-T2 graph retirement).
 
         Graph workflows executed only on the retired graph stack: this
         method never submits the refused ``workflow`` mode to the entry
-        service. The workspace/anchor admissions run first (their
-        validation history stays intact), then the stable refusal fires.
-        Migrated equivalents evaluate their pinned versioned handler.
+        service, and the graph tables are retired (M1-T3 / B) — no
+        workflow row is read. The anchor admission runs first against
+        the evaluation dataset's workspace (its validation history stays
+        intact), then the stable refusal fires. Migrated equivalents
+        evaluate their pinned versioned handler.
 
         Args:
-            query: The dataset item query.
-            workflow_id: The workflow under test (graph-era record).
-            workflow_version: The locked workflow version.
-            item_id: Dataset item UUID.
-            repetitions: How many times to execute the workflow.
+            workspace_id: The evaluation dataset's workspace — the
+                retained tenancy anchor (graph rows no longer define it).
             correlation_task_id: The run's internal task anchor (step5d);
                 validated (workspace scope) before the refusal.
 
@@ -968,14 +979,12 @@ class EvaluationEngine:
                 retired (stable reason ``graph_workflow_retired``).
         """
         del query, workflow_version, item_id, repetitions
+        del workflow_id
         from hecate.execution.task_run_registry import TaskRunRegistry, TaskRunRegistryError
-        from hecate.models.workflow import WorkflowModel
 
-        workflow = await self.db.get(WorkflowModel, workflow_id)
-        if workflow is None or workflow.deleted:
-            raise ValueError("evaluation workflow does not resolve")
-        workspace_id = workflow.workspace_id
         if correlation_task_id is not None:
+            if workspace_id is None:
+                raise ValueError("evaluation task anchor requires a workspace")
             try:
                 await TaskRunRegistry(self.db).get_task(correlation_task_id, workspace_id)
             except TaskRunRegistryError as exc:
@@ -992,28 +1001,6 @@ class EvaluationEngine:
             f"(reason: {GRAPH_MODE_RETIRED}); bind a versioned handler for fixed processes",
             GRAPH_MODE_RETIRED,
         )
-
-    async def _resolve_latest_workflow_version(
-        self,
-        workflow_id: uuid.UUID,
-    ) -> int | None:
-        """Resolve a workflow's current latest version number.
-
-        Reads ``WorkflowModel.current_version`` for the given workflow id;
-        returns ``None`` when the workflow does not exist (the run row
-        remains with ``workflow_version=NULL`` and downstream consumers
-        surface this as a configuration error).
-        """
-        from hecate.models.workflow import WorkflowModel
-
-        stmt = select(WorkflowModel.current_version).where(
-            WorkflowModel.id == workflow_id,
-            ~WorkflowModel.deleted,
-        )
-        row = (await self.db.execute(stmt)).first()
-        if row is None or row[0] is None:
-            return None
-        return int(row[0])
 
 
 def register_evaluators(registry: PluginRegistry) -> int:

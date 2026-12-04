@@ -3,10 +3,10 @@
 The authoritative acceptance record is produced once, by the shared runtime
 evaluation (``hecate_runtime.delivery_acceptance``), and committed with the
 durable terminal state. This module never re-evaluates, re-derives or
-re-interprets a verdict. Two writers copy the same recorded fact into the
-run projection — the dispatcher's direct projection and the outbox relay's
-recovery projection — so a terminal commit, a post-commit crash and a
-replay all land on identical run-level facts.
+re-interprets a verdict. The dispatcher and the outbox relay share a registry
+write path that compares the projection under the run row lock. Direct
+completion and recovery both expose the recorded fact, and a second delivery
+of the same facts leaves the row unchanged.
 
 Reading is passive but verified. The stored record is checked with the
 shared integrity validation (record digest and checker version) before its

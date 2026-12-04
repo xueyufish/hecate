@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from hecate.models.tool import ToolModel
 from hecate.tools.skill_registry.registry import SkillRegistry
-from hecate.tools.skill_registry.types import SkillRef, SkillRefType
+from hecate.tools.skill_registry.types import SkillRef, SkillRefType, SkillWorkflowRetiredError
 
 
 @pytest.fixture
@@ -66,14 +66,16 @@ async def test_invoke_knowledge(db_session: AsyncSession, mock_port: MagicMock) 
     assert result == [{"content": "doc chunk"}]
 
 
-async def test_invoke_workflow(db_session: AsyncSession, mock_port: MagicMock) -> None:
-    """Test invoking a workflow skill routes to workflow_execute."""
+async def test_invoke_workflow_refuses_retired_graph_target(db_session: AsyncSession, mock_port: MagicMock) -> None:
+    """Workflow invocation refuses with the stable retirement reason — no
+    graph access, no port call (M1-T3 / B)."""
     registry = SkillRegistry(db_session)
     wf_id = uuid.uuid4()
     ref = SkillRef(ref_type=SkillRefType.WORKFLOW, ref_id=str(wf_id))
-    result = await registry.invoke(ref, {"input": {"data": "test"}}, port=mock_port)
-    mock_port.workflow_execute.assert_called_once_with(wf_id, {"data": "test"}, {"input": {"data": "test"}})
-    assert result == {"output": "done"}
+    with pytest.raises(SkillWorkflowRetiredError) as excinfo:
+        await registry.invoke(ref, {"input": {"data": "test"}}, port=mock_port)
+    assert excinfo.value.reason == "graph_workflow_retired"
+    mock_port.workflow_execute.assert_not_called()
 
 
 async def test_invoke_agent(db_session: AsyncSession, mock_port: MagicMock) -> None:

@@ -818,6 +818,36 @@ async def test_workflow_agent_version_refuses_retired_graph_mode(client, db_sess
     assert captured == []
 
 
+async def test_workflow_mode_definition_refuses_without_graph_rows(client, db_session: AsyncSession) -> None:
+    """A frozen workflow-mode definition refuses with the stable reason.
+
+    Validation no longer touches the graph tables (M1-T3 / B): the
+    definition here carries a workflow binding whose rows do not exist,
+    and the port still refuses with ``graph_workflow_retired`` — the
+    retired mode never reaches the execution service.
+    """
+    from hecate.core.composition.agent_execution_port import AgentExecutionPort
+    from hecate.execution.controller_entry import GRAPH_MODE_RETIRED, RetiredFeatureError
+
+    agent = await _seed_agent(client, db_session)
+    definition = AgentVersionExecutionDefinition(
+        version=1,
+        prompt_override=None,
+        model_config={},
+        tools=[],
+        skills=[],
+        knowledge_base_ids=[],
+        workflow_version=None,
+        mode="workflow",
+        workflow_id=uuid.uuid4(),
+    )
+    with pytest.raises(RetiredFeatureError) as excinfo:
+        await AgentExecutionPort(db_session).agent_execute(
+            agent.id, [{"role": "user", "content": "q"}], {}, agent_definition=definition
+        )
+    assert excinfo.value.reason == GRAPH_MODE_RETIRED
+
+
 @pytest.mark.parametrize("resource", ["skill", "knowledge_base", "tool"])
 async def test_version_resources_do_not_fall_back_across_workspaces(client, db_session: AsyncSession, resource) -> None:
     from hecate.core.composition.agent_execution_port import AgentExecutionPort
