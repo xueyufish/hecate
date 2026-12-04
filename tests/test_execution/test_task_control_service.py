@@ -269,6 +269,27 @@ async def test_submit_idempotent_replay_returns_original(harness):
         stub.unpatch()
 
 
+async def test_concurrent_same_key_submissions_share_task_and_run(harness, monkeypatch):
+    """Two request sessions converge on the same durable submission and registration."""
+    from hecate.execution import task_control as task_control_module
+
+    monkeypatch.setattr(task_control_module, "_spawn_background", lambda coro: coro.close())
+    ready = asyncio.Barrier(2)
+
+    async def submit():
+        async with harness["session_factory"]() as db:
+            await ready.wait()
+            return await _submit(harness, db, idempotency_key="concurrent-key", wait=False)
+
+    first, second = await asyncio.gather(submit(), submit())
+    assert first.replayed != second.replayed
+    assert first.task_ref == second.task_ref
+    assert first.run_ref == second.run_ref
+    async with harness["session_factory"]() as db:
+        detail = await _service(harness, db).get_task_detail(WS, uuid.UUID(first.task_ref.id))
+        assert len(detail["runs"]) == 1
+
+
 async def test_submit_conflicting_replay_rejected(harness):
     stub = _EntryStub()
     stub.patch()

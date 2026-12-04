@@ -91,14 +91,21 @@ class PlatformOutboxProjector:
                         projection = {
                             "state": payload["status"],
                             "error": payload.get("error"),
+                            "error_category": payload.get("error_category"),
                             **delivery_projection(payload, recorded.projection or {}),
-                            **({"error_category": payload["error_category"]} if payload.get("error_category") else {}),
                         }
-                        await registry.update_projection(
-                            run_id,
-                            workspace_id,
-                            projection=projection,
-                        )
+                        # Convergence, not a second write (M1-T3 / B review
+                        # P1): the dispatcher's _finish already lands these
+                        # facts in its own session at terminal time; the
+                        # relay writes only when the stored projection
+                        # diverges — the dispatcher-interrupted recovery
+                        # window. Identical facts stay read-only.
+                        if projection != (recorded.projection or {}):
+                            await registry.update_projection(
+                                run_id,
+                                workspace_id,
+                                projection=projection,
+                            )
                     await db.commit()
                 except IntegrityError:
                     await db.rollback()
