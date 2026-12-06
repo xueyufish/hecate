@@ -76,11 +76,17 @@ async def _seed_fixed_process_rows(factory, *, org_id: uuid.UUID, ws_id: uuid.UU
     from hecate.models.tool_policy import ToolPolicyModel
     from hecate.models.user import UserModel
     from hecate.models.workspace import WorkspaceModel
+    from hecate.models.workspace_member import WorkspaceMemberModel
+    from hecate.models.workspace_member import WorkspaceRole as SeedWorkspaceRole
 
     async with factory() as db:
         db.add(OrganizationModel(id=org_id, name="e2e-fixed-org", slug="e2e-fixed-org", owner_id=user_id))
         db.add(WorkspaceModel(id=ws_id, org_id=org_id, name="e2e-fixed-ws", slug="e2e-fixed-ws"))
         db.add(UserModel(id=user_id, email="e2e-fixed@example.com", hashed_password=uuid.uuid4().hex))
+        # JWT authentication (the SSE stream's credential replay) resolves
+        # the caller through a live workspace membership; seed the admin
+        # member alongside the tenant rows.
+        db.add(WorkspaceMemberModel(user_id=user_id, workspace_id=ws_id, role=SeedWorkspaceRole.ADMIN))
         # The session orders plain-FK mappers alphabetically (AgentModel sorts
         # before WorkspaceModel), so flush the tenant rows before the rows
         # whose foreign keys point at them.
@@ -1076,6 +1082,24 @@ async def test_reference_task_on_real_platform_assembly_over_alembic_schema(alem
 
     monkeypatch.setitem(app.dependency_overrides, get_db, override_get_db)
     monkeypatch.setitem(app.dependency_overrides, get_auth_context, lambda: auth)
+    # The SSE stream's access guard re-verifies on a fresh session from the
+    # production session factory and replays the request's Bearer credential
+    # through the real auth chain: point the factory at the Alembic-built
+    # database and hand the client a real JWT for the submitter identity
+    # (workspace membership seeded above), so the periodic recheck holds
+    # under CI timing instead of ending the stream with a 401 frame.
+    import hecate.core.database as core_database
+
+    monkeypatch.setattr(core_database, "async_session_factory", stack["factory"])
+    from hecate.enterprise.auth.token import create_access_token
+
+    bearer_token = create_access_token(
+        user_id=stack["user_id"],
+        org_id=uuid.UUID(int=21),
+        workspace_id=stack["ws_id"],
+        role=WorkspaceRole.ADMIN.value,
+    )
+    stream_headers = {"Authorization": f"Bearer {bearer_token}"}
 
     from httpx import ASGITransport, AsyncClient
 
@@ -1176,13 +1200,18 @@ async def test_reference_task_on_real_platform_assembly_over_alembic_schema(alem
             assert event_kinds, "the run projection must carry events"
 
             # --- SSE stream view -----------------------------------------
-            stream_read = await client.get(f"/api/runs/{run_id}/events/stream")
+            # The Bearer credential lets the stream's periodic access
+            # re-verification replay the caller through the real auth chain
+            # (a DI-only identity cannot survive the replay on a slow
+            # runner).
+            stream_read = await client.get(f"/api/runs/{run_id}/events/stream", headers=stream_headers)
             assert stream_read.status_code == 200, stream_read.text
             stream_body = stream_read.text
             assert "data:" in stream_body, f"SSE stream carried no frames: {stream_body[:400]}"
             assert "task_submitted" in stream_body, "SSE stream missed the submission frame"
             assert "run_terminal" in stream_body, "SSE stream missed the terminal frame"
             assert "ticket:TCK-1" in stream_body, "SSE stream missed the write receipt"
+            assert "event: error" not in stream_body, f"SSE stream ended in an error frame: {stream_body[-400:]}"
 
             # --- action ledger: exactly one recorded protected write -----
             actions_read = await client.get(f"/api/runs/{run_id}/actions")
