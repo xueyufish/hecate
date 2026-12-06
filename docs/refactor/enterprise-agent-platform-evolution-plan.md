@@ -206,14 +206,14 @@ M1 删除独立图执行栈与全栈历史包袱、重建干净的数据基线�
 | --- | --------------------------------- | ----------- | ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | ☑   | M1-T1 · 退役遗留外围模块                  | 已完成         | 无                                   | [#418](https://github.com/xueyufish/hecate/pull/418) 退役旧 Prompt 自动优化，[#422](https://github.com/xueyufish/hecate/pull/422) 退役剩余外围模块并保留其现用依赖。Runner 旧安装器和原子指针冷切换已移除，改用锁定的 uv 缓存安装及显式签名 artifact 启动。无实际生产部署，部署迁移核查不适用 |
 | ☑   | M1-T2 · 退役图执行栈、画布与 runtime shim    | 已完成          | M1-T1                               | [#424](https://github.com/xueyufish/hecate/pull/424) 已合入。图执行栈、画布与 shim 已移除。固定流程版本绑定、旧图调度退役、PostgreSQL 审批与恢复、蓝绿调度属主接管已验证。合入 CI 通过，包括 PostgreSQL 进程矩阵、独立 runtime wheel 和 Runner 隔离网络安装 |
-| ☐   | M1-T3 · 收敛数据模型与 PostgreSQL 迁移基线   | 进行中         | M1-T1、M1-T2（均已完成）                   | [#426](https://github.com/xueyufish/hecate/pull/426) 已落地统一 [ObjectStorage](../../src/hecate/core/storage/base.py)（本地、内存与 S3 实现，已接入备份、知识原件与审计归档）；僵尸 ORM 清理、数据库事实归属、SQLite 生产路径退出、PostgreSQL 单一基线迁移与内存测试底座待完成 |
+| ☑   | M1-T3 · 收敛数据模型与 PostgreSQL 迁移基线   | 已完成         | M1-T1、M1-T2（均已完成）                   | [#426](https://github.com/xueyufish/hecate/pull/426) 落地统一 [ObjectStorage](../../src/hecate/core/storage/base.py)（本地、内存与 S3 实现，接入备份、知识原件与审计归档）；[#429](https://github.com/xueyufish/hecate/pull/429) 收敛[事实归属](m1-t3-fact-ownership.md)、迁出全部退役图表消费方并交付 `skill-packages` 受控对象引用与不可变包摘要契约；[#430](https://github.com/xueyufish/hecate/pull/430) 清理无消费僵尸 ORM 模型、将生产数据库收敛至 PostgreSQL、重建单一 [001_initial_schema.py](../../alembic/versions/001_initial_schema.py) 基线迁移与双向漂移门禁，并补齐内存/SQLite/PostgreSQL 三层契约等价与跨进程参考任务测试。`inference_endpoint`、`intent_package`、`conversation_cluster` 因仍有现行消费者暂留；Offload 逻辑存储归口 M2-T1 按需扩展；多引擎/重启测试保留必要的临时文件型 SQLite |
 | ☐   | M1-T4 · 清理过时文档与失效门禁               | 待核实         | 随 M1-T1 至 M1-T3 同步推进                | 按已退役范围分批清理，随退役工作收尾                                                                                                                                                                                                 |
 | ☐   | M1-T5 · 真实任务评测与凭据加固               | 未开始         | 无                                   | 已有可复用的技术基线，整项交付尚未启动                                                                                                                                                                                                |
 | ☐ | M2-T1 · 生产 Harness 接入与自研循环退役 | 可开始接入，退役待验收 | M1-T2；Offload 基于 #426 的 ObjectStorage 扩展，退役对照依赖 M1-T5 | 首选 Deep Agents，对照 `pi-coding-agent` SDK；现有控制器保留至入选实现通过全部生产门禁 |
-| ☐   | M2-T2 · 统一持久化执行层与入口               | 等待前置        | M1-T2 的无图入口、M1-T3 的事实归属、M1-T5 的业务基线 | —                                                                                                                                                                                                                  |
+| ☐   | M2-T2 · 统一持久化执行层与入口               | 等待前置        | M1-T2 的无图入口、M1-T3 的事实归属、M1-T5 的业务基线 | M1-T2 无图入口与 M1-T3 事实归属已就绪，等待 M1-T5 业务基线 |
 | ☐   | M2-T3 · 收敛动作权限链                   | 等待前置        | M1-T5                               | —                                                                                                                                                                                                                  |
 | ☐   | M2-T4 · 租户、Agent 与部署级紧急停止         | 待核实         | 无                                   | 与 M2-T3 通过撤权状态接口对接                                                                                                                                                                                                 |
-| ☐   | M2-T5 · Skill 资产包与 Rule of Two 门禁 | 包解析与静态门禁可先行 | 包体归档与发布集成依赖 M1-T3 交付的 SkillVersion 受控对象引用与不可变包摘要契约 | #426 底层 ObjectStorage 与 SkillVersionModel 已就绪 |
+| ☐   | M2-T5 · Skill 资产包与 Rule of Two 门禁 | 可开工         | M1-T3 的 SkillVersion 受控对象引用与不可变包摘要契约（已完成） | #426 底层 ObjectStorage、#429 `skill-packages` 受控对象引用与不可变包摘要契约均已就绪 |
 | ☐   | M3-T1 · 强制执行点与通用连接器契约             | 等待前置        | M2-T3                               | —                                                                                                                                                                                                                  |
 | ☐   | M3-T2 · 唤醒重验与撤权对账                 | 等待前置        | M2-T2                               | —                                                                                                                                                                                                                  |
 | ☐   | M3-T3 · 企业身份映射与 AI 身份披露           | 等待前置        | M1-T2                               | —                                                                                                                                                                                                                  |
@@ -232,7 +232,7 @@ M1 删除独立图执行栈与全栈历史包袱、重建干净的数据基线�
 
 ### M1 规划：全栈历史包袱出清、基线重建与真实任务评测
 
-> **并行度**：`M1-T1`（废弃外围模块清理）和 `M1-T2`（Pregel 图栈与 runtime shim 清理、合并 `hecate-ops`）已完成；`M1-T5`（真实任务/对抗基线与零明文凭据加固）可独立推进；`M1-T3`（Schema 收敛、SQLite 生产移除、重建迁移基线与内存测试底座）在旧模型消费者退出后落盘；`M1-T4`（文档与失效门禁清理）随退役同步推进。
+> **并行度**：`M1-T1`（废弃外围模块清理）、`M1-T2`（Pregel 图栈与 runtime shim 清理、合并 `hecate-ops`）和 `M1-T3`（Schema 收敛、SQLite 生产移除、重建迁移基线与契约测试底座）已完成；`M1-T4`（文档与失效门禁清理）可基于已完成退役范围收尾；`M1-T5`（真实任务/对抗基线与零明文凭据加固）可独立推进。
 
 #### Task M1-T1：物理退役遗留无门禁外围模块与多余路由
 - **前置依赖**：无（可立即启动）
@@ -387,7 +387,7 @@ M1 删除独立图执行栈与全栈历史包袱、重建干净的数据基线�
 - **独立验证命令**：`python -m pytest tests/test_execution/ -k "revocation or kill_switch" -q` 与 `npm --prefix web test -- run-action-evidence`
 
 #### Task M2-T5：完整 Skill 资产包（`SKILL.md` + 脚本 + 依赖）治理与 `Rule of Two` 有效能力组合门禁
-- **前置依赖**：包结构解析与静态 `Rule of Two` 能力组合检查无前置，可先行开发；包体归档与发布集成依赖 `M1-T3` 交付的“已发布 `SkillVersion` 定位受控 `ObjectStorage` 对象引用并验证不可变包摘要”契约（底层 `ObjectStorage` 与 `SkillVersionModel` 已就绪）
+- **前置依赖**：包结构解析与静态 `Rule of Two` 能力组合检查无前置；包体归档与发布集成依赖的 `M1-T3` 契约（`#426` `ObjectStorage` 与 `#429` `SkillVersion` 受控对象引用及不可变包摘要）均已就绪
 - **模块所有权（Hotspot）**：`src/hecate/tools/skill*`、`src/hecate/execution/skill_catalog.py`、`src/hecate/studio/api/agent_versions.py`
 - **删除（Delete）**：
   - 清理仅将 Skill 视为纯文本片段的狭隘校验逻辑与非标私有字段硬依赖。
