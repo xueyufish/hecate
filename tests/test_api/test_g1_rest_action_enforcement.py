@@ -152,7 +152,6 @@ async def test_viewer_agent_writes_return_403(
     from sqlalchemy import func, select
 
     from hecate.models.agent import AgentModel
-    from hecate.models.workflow import WorkflowModel
     from tests.conftest import test_session_factory
 
     path = path.format(agent_id=uuid.uuid4())
@@ -160,7 +159,6 @@ async def test_viewer_agent_writes_return_403(
     assert response.status_code == 403, response.text
     async with test_session_factory() as db:
         assert (await db.execute(select(func.count()).select_from(AgentModel))).scalar_one() == 0
-        assert (await db.execute(select(func.count()).select_from(WorkflowModel))).scalar_one() == 0
 
 
 async def test_editor_create_agent_succeeds(editor_role_client: AsyncClient) -> None:

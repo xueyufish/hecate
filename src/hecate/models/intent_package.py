@@ -175,6 +175,9 @@ class IntentPackageVersionModel(BaseModel):
     __table_args__ = (
         UniqueConstraint("package_id", "name", name="uq_intent_package_versions_name"),
         Index("idx_intent_package_versions_workspace", "workspace_id", "deleted"),
+        # Restored with the M1-T3 / C baseline: the package-version listing
+        # filters per package excluding soft-deleted rows.
+        Index("idx_intent_package_versions_package", "package_id", "deleted"),
     )
 
 

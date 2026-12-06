@@ -58,7 +58,26 @@ def _wire_tool_registry() -> None:
     entry_assembly.build_tool_registry = _build
 
 
+async def _serve_platform_worker() -> None:
+    from fastapi import FastAPI
+
+    from hecate.core.composition.wiring import attach_state_stores, start_durable_worker, stop_durable_worker
+
+    app = FastAPI()
+    attach_state_stores(app)
+    await start_durable_worker(app)
+    try:
+        print(f"platform worker ready pid={os.getpid()}", flush=True)
+        await asyncio.gather(app.state.durable_worker_task, app.state.durable_relay_task)
+    finally:
+        await stop_durable_worker(app)
+
+
 async def _serve() -> None:
+    if os.environ.get("HECATE_E2E_PLATFORM_WORKER") == "1":
+        await _serve_platform_worker()
+        return
+
     from hecate_durable.storage import SqlDurableStore
     from hecate_durable.worker import DurableWorker, OutboxRelay
 

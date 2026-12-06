@@ -417,6 +417,8 @@ async def test_app_lifecycle_owns_one_scheduler_and_recovers_persisted_jobs(disp
         db.add(OrganizationModel(id=org_id, name="sched-org", slug=f"org-{org_id.hex[:12]}", owner_id=owner_id))
         db.add(WorkspaceModel(id=ws_id, org_id=org_id, name="sched-ws", slug=f"ws-{ws_id.hex[:12]}"))
         db.add(UserModel(id=owner_id, email="sched@example.com", hashed_password=uuid.uuid4().hex))
+        # Plain-FK mappers flush alphabetically; tenant rows go first.
+        await db.flush()
         db.add(AgentModel(id=agent_id, workspace_id=ws_id, name="sched-api-agent"))
         await db.commit()
 

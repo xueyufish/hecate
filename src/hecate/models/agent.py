@@ -12,7 +12,7 @@ from datetime import datetime
 
 from pydantic import BaseModel as PydanticBase
 from pydantic import ConfigDict, Field, model_validator
-from sqlalchemy import Boolean, Index, Integer, String
+from sqlalchemy import Boolean, ForeignKey, Index, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.types import JSON
 
@@ -91,6 +91,7 @@ class AgentModel(BaseModel):
     __tablename__ = "agents"
 
     workspace_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("workspaces.id"),
         nullable=False,
         default=uuid.UUID("00000000-0000-0000-0000-000000000000"),
     )

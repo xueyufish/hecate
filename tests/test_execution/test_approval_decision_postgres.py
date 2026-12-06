@@ -71,6 +71,10 @@ async def _tenant(harness) -> None:
         db.add(WorkspaceModel(id=WS, org_id=ORG, name="approval-pg-ws", slug=f"approval-pg-{WS.hex[:12]}"))
         db.add(UserModel(id=ADMIN, email="approval-admin@example.com", hashed_password=uuid.uuid4().hex))
         db.add(UserModel(id=INITIATOR, email="approval-initiator@example.com", hashed_password=uuid.uuid4().hex))
+        # The session orders plain-FK mappers alphabetically (AgentModel sorts
+        # before WorkspaceModel), so flush the tenant rows before the agent
+        # whose workspace foreign key points at them.
+        await db.flush()
         agent = AgentModel(workspace_id=WS, name="approval-decision-pg-agent")
         db.add(agent)
         await db.flush()

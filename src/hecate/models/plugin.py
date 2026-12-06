@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 
-from sqlalchemy import ForeignKey, String
+from sqlalchemy import ForeignKey, Index, String
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.types import JSON
 
@@ -27,3 +27,8 @@ class PluginModel(BaseModel):
     origin: Mapped[str | None] = mapped_column(String(1024), nullable=True, default=None)
     content_hash: Mapped[str | None] = mapped_column(String(128), nullable=True, default=None)
     scan_result: Mapped[dict | None] = mapped_column(JSON, nullable=True, default=None)
+
+    __table_args__ = (
+        Index("idx_plugins_name", "name"),
+        Index("idx_plugins_workspace", "workspace_id"),
+    )

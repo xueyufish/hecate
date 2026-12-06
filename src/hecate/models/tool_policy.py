@@ -12,7 +12,7 @@ from datetime import datetime
 
 from pydantic import BaseModel as PydanticBase
 from pydantic import ConfigDict, Field
-from sqlalchemy import JSON, Index, Integer, String
+from sqlalchemy import JSON, ForeignKey, Index, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from hecate.models.base import BaseModel
@@ -57,8 +57,14 @@ class ToolPolicyRuleModel(BaseModel):
 
     __tablename__ = "tool_policy_rules"
 
-    workspace_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
-    agent_id: Mapped[uuid.UUID | None] = mapped_column(nullable=True)
+    workspace_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("workspaces.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    agent_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("agents.id", ondelete="CASCADE"),
+        nullable=True,
+    )
     tool_pattern: Mapped[str] = mapped_column(String(500), nullable=False)
     action: Mapped[str] = mapped_column(String(20), nullable=False)
     priority: Mapped[int] = mapped_column(Integer, default=0)
@@ -72,8 +78,15 @@ class AgentPolicyConfigModel(BaseModel):
 
     __tablename__ = "agent_policy_configs"
 
-    workspace_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
-    agent_id: Mapped[uuid.UUID] = mapped_column(nullable=False, unique=True)
+    workspace_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("workspaces.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    agent_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("agents.id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+    )
     mode: Mapped[str] = mapped_column(String(20), default="default")
     tool_allowlist: Mapped[list] = mapped_column(JSON, default=list)
     tool_denylist: Mapped[list] = mapped_column(JSON, default=list)

@@ -37,7 +37,6 @@ import tests.conftest  # noqa: F401  (registers the full model set)
 from hecate.core.database import Base
 from hecate.models.organization import OrganizationModel
 from hecate.models.scheduled_task import ScheduledTaskModel
-from hecate.models.workflow import WorkflowModel
 from hecate.ops.scheduling.executors import ExecutorRegistry, TaskExecutor
 from hecate.ops.scheduling.manager import ScheduleManager, ScheduleOwnership, set_executor_registry
 
@@ -167,15 +166,14 @@ async def test_blue_green_overlap_delivers_once_and_the_follower_takes_over(owne
         from hecate.ops.scheduling.service import ScheduledTaskService
 
         async with stack["factory"]() as db:
-            workflow = WorkflowModel(name=f"overlap-wf-{uuid.uuid4().hex[:6]}", workspace_id=WS)
-            db.add(workflow)
-            await db.flush()
+            # Workflow targets are historical UUID markers (graph tables gone).
+            workflow_id = uuid.uuid4()
             service = ScheduledTaskService(db, follower_manager)
             task = await service.create_task(
                 org_id=ORG,
                 name=f"overlap-{uuid.uuid4().hex[:6]}",
                 cron_expression="* * * * *",
-                workflow_id=workflow.id,
+                workflow_id=workflow_id,
                 execution_config={"handler": {"name": "overlap_probe", "version": 1, "digest": "d"}},
                 max_concurrent_runs=5,
             )

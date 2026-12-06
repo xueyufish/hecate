@@ -10,7 +10,7 @@ from datetime import datetime
 
 from pydantic import BaseModel as PydanticBase
 from pydantic import ConfigDict, Field
-from sqlalchemy import Boolean, Index, Integer, String
+from sqlalchemy import Boolean, ForeignKey, Index, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from hecate.models.base import BaseModel
@@ -32,8 +32,14 @@ class HookConfigModel(BaseModel):
 
     __tablename__ = "hook_configs"
 
-    workspace_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
-    agent_id: Mapped[uuid.UUID | None] = mapped_column(nullable=True)
+    workspace_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("workspaces.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    agent_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("agents.id", ondelete="CASCADE"),
+        nullable=True,
+    )
     event: Mapped[str] = mapped_column(String(50), nullable=False)
     matcher: Mapped[str | None] = mapped_column(String(500), nullable=True)
     command: Mapped[str] = mapped_column(String(1000), nullable=False)

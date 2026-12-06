@@ -38,7 +38,7 @@ The `Settings` class (pydantic-settings) SHALL include `VECTOR_STORE_TYPE` (defa
 - **THEN** the `TimescaleMetricsStore` SHALL be used, connecting to the configured `DATABASE_URL`
 
 ### Requirement: Async database engine with auto-commit session
-The `engine` module SHALL create an async SQLAlchemy engine from `DATABASE_URL` using a factory function that applies dialect-appropriate pool settings. PostgreSQL and MySQL SHALL use pool_size=20, max_overflow=10. SQLite SHALL use no connection pooling (StaticPool for in-memory, default for file-based). The `get_db()` FastAPI dependency SHALL remain unchanged — it SHALL auto-commit on success and auto-rollback on error.
+The `engine` module SHALL create an async SQLAlchemy engine from `DATABASE_URL`. PostgreSQL is the production dialect and SHALL use pool_size=20, max_overflow=10. For development, `HECATE_ALLOW_NON_PG=1` SHALL allow SQLite with StaticPool for in-memory databases and default pooling for file-based databases. The `get_db()` FastAPI dependency SHALL auto-commit on success and auto-rollback on error.
 
 #### Scenario: Successful request commits session
 - **WHEN** a FastAPI handler completes without exception using `get_db()` dependency
@@ -49,15 +49,15 @@ The `engine` module SHALL create an async SQLAlchemy engine from `DATABASE_URL` 
 - **THEN** the session SHALL be rolled back and the exception re-raised
 
 #### Scenario: PostgreSQL engine creation
-- **WHEN** `DATABASE_URL` starts with `postgresql+asyncpg://`
+- **WHEN** `DATABASE_URL` starts with `postgresql+asyncpg://` (or another PostgreSQL scheme)
 - **THEN** the engine SHALL be created with `pool_size=20, max_overflow=10`
 
-#### Scenario: MySQL engine creation
-- **WHEN** `DATABASE_URL` starts with `mysql+aiomysql://`
-- **THEN** the engine SHALL be created with `pool_size=20, max_overflow=10`
+#### Scenario: Non-PostgreSQL production refusal
+- **WHEN** `DATABASE_URL` is a MySQL URL, or is a SQLite URL without `HECATE_ALLOW_NON_PG`
+- **THEN** an `UnsupportedProductionDialectError` SHALL be raised before engine creation with instructions to configure a PostgreSQL URL
 
 #### Scenario: SQLite in-memory engine creation
-- **WHEN** `DATABASE_URL` is `sqlite+aiosqlite://`
+- **WHEN** `DATABASE_URL` is `sqlite+aiosqlite://` and the development opt-in is set
 - **THEN** the engine SHALL be created with `connect_args={"check_same_thread": False}` and `poolclass=StaticPool`
 
 #### Scenario: SQLite file-based engine creation

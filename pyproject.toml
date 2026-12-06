@@ -143,9 +143,6 @@ observability = [
     "opentelemetry-exporter-otlp-proto-http>=1.20.0",
     "aiosmtplib>=3.0.0",
 ]
-mysql = [
-    "aiomysql>=0.2",
-]
 scheduling = [
     "apscheduler~=3.10",
     "croniter~=2.0",

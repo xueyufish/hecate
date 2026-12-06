@@ -12,7 +12,7 @@ from datetime import datetime
 
 from pydantic import BaseModel as PydanticBase
 from pydantic import ConfigDict, Field
-from sqlalchemy import Index, Integer, String
+from sqlalchemy import ForeignKey, Index, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from hecate.models.base import BaseModel
@@ -47,6 +47,7 @@ class DocumentModel(BaseModel):
     parsing_error: Mapped[str | None] = mapped_column(nullable=True)
     chunk_count: Mapped[int] = mapped_column(Integer, default=0)
     workspace_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("workspaces.id"),
         nullable=False,
         default=lambda: uuid.UUID("00000000-0000-0000-0000-000000000000"),
     )

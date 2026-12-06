@@ -1,37 +1,88 @@
-"""Fresh-database migration smoke + schema/model drift gate (PostgreSQL).
+"""Fresh-database migration baseline gate (PostgreSQL).
 
-Runs the full alembic chain against a throwaway PostgreSQL database and
-compares the resulting schema with the ORM metadata. Unit tests build
-their schema via ``Base.metadata.create_all``, which by construction
-cannot observe migration drift — this module is the suite's only guard
-against the schema/ORM drift bug class (missing tables, missing
-columns, broken migration graph) that broke fresh deployments before
-PR #87.
+Runs the single-baseline Alembic migration (``001_initial_schema``) against a
+throwaway PostgreSQL database and asserts the migrated schema matches BOTH
+ORM metadatas — the platform ``Base`` and the durable core's package-owned
+``Base`` — with no unexpected leftover tables, the retained key constraints
+from the M1-T3 / B keep-list, and an idempotent second ``upgrade head``.
 
-PostgreSQL is required because production migrations include
-hand-written constraint operations that only the PostgreSQL dialect
-supports. The test skips when no local PostgreSQL is reachable and
-runs in CI via the postgres service container.
+Unit tests build their schema via ``Base.metadata.create_all``, which by
+construction cannot observe migration drift — this module is the suite's
+guard against the schema/ORM drift bug class (missing tables, missing
+columns, broken migration graph) that broke fresh deployments before PR #87.
+
+PostgreSQL is required because the baseline includes hand-written
+PostgreSQL-only constructs (partial unique indexes). The test skips when no
+local PostgreSQL is reachable and runs in CI via the postgres service
+container.
 """
 
 from __future__ import annotations
 
 import asyncio
 import os
+import uuid
 from pathlib import Path
 
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy.ext.asyncio import create_async_engine
-
-from hecate.core.database import Base
+from alembic.script import ScriptDirectory
+from sqlalchemy.engine import make_url
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 ADMIN_URL = os.environ.get("DRIFT_ADMIN_URL", "postgresql://hecate:hecate@localhost:5432/postgres")
-DRIFT_DB = "hecate_drift_test"
-DRIFT_ASYNC_URL = os.environ.get("DRIFT_DATABASE_URL", f"postgresql+asyncpg://hecate:hecate@localhost:5432/{DRIFT_DB}")
+DRIFT_DB = f"hecate_drift_test_{uuid.uuid4().hex}"
+DRIFT_ASYNC_URL = (
+    make_url(os.environ.get("DRIFT_DATABASE_URL", ADMIN_URL))
+    .set(drivername="postgresql+asyncpg", database=DRIFT_DB)
+    .render_as_string(hide_password=False)
+)
+
+BOOKKEEPING_TABLES = frozenset({"alembic_version"})
+
+# The retained structures the review matrix depends on (M1-T3 / B keep-list):
+# event position uniqueness (platform + durable), the quota reservation
+# partial unique index, the Skill version uniqueness binding, and the durable
+# budget reservation partial unique index.
+KEY_UNIQUE_CONSTRAINTS = {
+    ("platform_events", "uq_platform_events_run_position"): (
+        "workspace_id",
+        "run_issuer_domain",
+        "run_ref_id",
+        "source_sequence",
+    ),
+    ("platform_events", "uq_platform_events_unscoped_position"): ("run_issuer_domain", "run_ref_id", "source_sequence"),
+    ("quota_reservations", "uq_quota_reservations_open"): ("invocation_key",),
+    ("skill_versions", "uq_skill_versions_skill_version"): ("skill_id", "version"),
+    ("durable_event_log", "uq_event_stream_position"): ("run_issuer", "run_id", "source", "source_sequence"),
+    ("durable_budget_reservations", "uq_durable_budget_open"): ("invocation_key",),
+    ("durable_local_approvals", "uq_durable_local_approvals_approval_ref"): ("approval_ref",),
+    ("skills", "idx_skills_ws_name_provider"): ("workspace_id", "name", "provider", "deleted", "deleted_at"),
+    ("skills", "idx_skills_ws_name_unranked"): ("workspace_id", "name", "deleted", "deleted_at"),
+}
+
+DURABLE_TABLES: frozenset[str] = frozenset(
+    {
+        "durable_accepted_decision",
+        "durable_action_intent",
+        "durable_action_outcome",
+        "durable_budget_reservations",
+        "durable_budget_scope",
+        "durable_checkpoint",
+        "durable_command",
+        "durable_event_log",
+        "durable_input_revision",
+        "durable_lease",
+        "durable_local_approvals",
+        "durable_outbox_cursor",
+        "durable_outbox_receipt",
+        "durable_run_sequence",
+        "durable_submission",
+        "durable_task_state",
+    }
+)
 
 
 def _pg_available() -> bool:
@@ -48,13 +99,11 @@ def _pg_available() -> bool:
     return asyncio.run(probe())
 
 
-async def _recreate_drift_db() -> None:
+async def _create_drift_db() -> None:
     import asyncpg
 
     conn = await asyncpg.connect(ADMIN_URL)
     try:
-        await conn.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1", DRIFT_DB)
-        await conn.execute(f'DROP DATABASE IF EXISTS "{DRIFT_DB}"')  # noqa: S608 — DRIFT_DB is a module constant
         await conn.execute(f'CREATE DATABASE "{DRIFT_DB}"')  # noqa: S608 — DDL cannot be parameterized
     finally:
         await conn.close()
@@ -65,24 +114,61 @@ async def _drop_drift_db() -> None:
 
     conn = await asyncpg.connect(ADMIN_URL)
     try:
-        await conn.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1", DRIFT_DB)
-        await conn.execute(f'DROP DATABASE IF EXISTS "{DRIFT_DB}"')  # noqa: S608 — DRIFT_DB is a module constant
+        await conn.execute(f'DROP DATABASE "{DRIFT_DB}"')  # noqa: S608 — DRIFT_DB has an internally generated name
     finally:
         await conn.close()
 
 
-async def _inspect_migrated_schema() -> dict[str, set[str]]:
+def _make_config(monkeypatch: pytest.MonkeyPatch) -> Config:
+    cfg = Config(str(REPO_ROOT / "alembic.ini"))
+    cfg.set_main_option("script_location", str(REPO_ROOT / "alembic"))
+    monkeypatch.setenv("DATABASE_URL", DRIFT_ASYNC_URL)
+    return cfg
+
+
+class _SchemaSnapshot:
+    """Tables with columns, unique index names, and unique constraints."""
+
+    def __init__(
+        self,
+        tables: dict[str, set[str]],
+        uniques: dict[tuple[str, str], tuple[str | None, ...]],
+        foreign_keys: set[tuple[str, str, str, str]],
+    ):
+        self.tables = tables
+        self.uniques = uniques
+        # (table, column, target table, ondelete) — the restored reference
+        # semantics the historical chain enforced by hand.
+        self.foreign_keys = foreign_keys
+
+
+async def _inspect_migrated_schema() -> _SchemaSnapshot:
+    from sqlalchemy import inspect
+    from sqlalchemy.ext.asyncio import create_async_engine
+
     engine = create_async_engine(DRIFT_ASYNC_URL)
     try:
 
-        def _inspect_sync(conn):
-            from sqlalchemy import inspect
-
+        def _inspect_sync(conn) -> _SchemaSnapshot:
             inspector = inspect(conn)
-            return {
+            tables = {
                 table: {column["name"] for column in inspector.get_columns(table)}
                 for table in inspector.get_table_names()
             }
+            uniques: dict[tuple[str, str], tuple[str | None, ...]] = {}
+            foreign_keys: set[tuple[str, str, str, str]] = set()
+            for table in tables:
+                for index in inspector.get_indexes(table):
+                    if index.get("unique") and (name := index.get("name")):
+                        uniques[table, name] = tuple(index["column_names"])
+                for constraint in inspector.get_unique_constraints(table):
+                    if name := constraint.get("name"):
+                        uniques[table, name] = tuple(constraint["column_names"])
+                for fk in inspector.get_foreign_keys(table):
+                    ondelete = fk.get("options", {}).get("ondelete") or "NO ACTION"
+                    for column in fk["constrained_columns"]:
+                        foreign_keys.add((table, column, fk["referred_table"], ondelete))
+            return _SchemaSnapshot(tables, uniques, foreign_keys)
 
         async with engine.connect() as conn:
             return await conn.run_sync(_inspect_sync)
@@ -91,42 +177,207 @@ async def _inspect_migrated_schema() -> dict[str, set[str]]:
 
 
 @pytest.mark.skipif(not _pg_available(), reason="PostgreSQL not reachable; set DRIFT_ADMIN_URL or start docker compose")
-def test_alembic_upgrade_head_matches_models(monkeypatch):
-    # Import the app so its production import chain registers every model on
-    # Base.metadata before the comparison below. (Function-level on purpose:
-    # top-level placement trips differing isort verdicts between ruff 0.11
-    # and 0.15.)
-    import hecate.main  # noqa: F401
-
-    asyncio.run(_recreate_drift_db())
-
-    cfg = Config(str(REPO_ROOT / "alembic.ini"))
-    cfg.set_main_option("script_location", str(REPO_ROOT / "alembic"))
-    monkeypatch.setenv("DATABASE_URL", DRIFT_ASYNC_URL)
+def test_single_head_and_upgrade_twice_is_idempotent(monkeypatch: pytest.MonkeyPatch):
+    """One head, a fresh-database upgrade, and a no-op second upgrade."""
+    asyncio.run(_create_drift_db())
+    cfg = _make_config(monkeypatch)
     try:
+        heads = ScriptDirectory.from_config(cfg).get_heads()
+        assert heads == ["001_initial_schema"], f"expected exactly one head, got {heads}"
+
         command.upgrade(cfg, "head")
-        migrated_columns = asyncio.run(_inspect_migrated_schema())
+        # The second run must be a clean no-op: bookkeeping is stable and no
+        # DDL re-executes (transactional DDL makes any re-run fail loudly).
+        command.upgrade(cfg, "head")
     finally:
         asyncio.run(_drop_drift_db())
 
-    # Tables that exist in models but are intentionally absent from the
-    # migration chain — historically created by older migrations, dropped
-    # by a later cleanup migration (13.4a-7 / C2 for ``checkpoints``).
-    # Such tables are documented here as they're removed; once the
-    # corresponding ORM models are also dropped, this exception set is
-    # expected to remain empty (all models backed by migrations).
-    tables_dropped_by_cleanup: set[str] = set()
+
+@pytest.mark.skipif(not _pg_available(), reason="PostgreSQL not reachable; set DRIFT_ADMIN_URL or start docker compose")
+def test_baseline_schema_matches_both_metadatas(monkeypatch: pytest.MonkeyPatch):
+    """Migrated schema == platform metadata ∪ durable metadata, no leftovers."""
+    # Import the app so its production import chain registers every platform
+    # model on Base.metadata before the comparison below. (Function-level on
+    # purpose: top-level placement trips differing isort verdicts between
+    # ruff 0.11 and 0.15.)
+    from hecate_durable.storage import Base as DurableBase
+
+    import hecate.main  # noqa: F401
+    from hecate.core.database import Base
+
+    asyncio.run(_create_drift_db())
+    cfg = _make_config(monkeypatch)
+    try:
+        command.upgrade(cfg, "head")
+        snapshot = asyncio.run(_inspect_migrated_schema())
+    finally:
+        asyncio.run(_drop_drift_db())
+
+    expected: dict[str, set[str]] = {}
+    for metadata in (Base.metadata, DurableBase.metadata):
+        for table in metadata.sorted_tables:
+            expected[table.name] = {column.name for column in table.columns}
 
     drift: list[str] = []
-    for table in Base.metadata.sorted_tables:
-        if table.name in tables_dropped_by_cleanup:
-            continue
-        migrated = migrated_columns.get(table.name)
+    migrated_names = set(snapshot.tables)
+    for name, columns in expected.items():
+        migrated = snapshot.tables.get(name)
         if migrated is None:
-            drift.append(f"table '{table.name}' exists in models but no migration creates it")
+            drift.append(f"table '{name}' exists in models but the baseline does not create it")
             continue
-        for column in table.columns:
-            if column.name not in migrated:
-                drift.append(f"column '{table.name}.{column.name}' exists in models but no migration adds it")
+        for column in sorted(columns - migrated):
+            drift.append(f"column '{name}.{column}' exists in models but the baseline does not create it")
+        for column in sorted(migrated - columns):
+            drift.append(f"column '{name}.{column}' exists in the baseline but is absent from the models")
 
-    assert not drift, "Schema/ORM drift detected (run alembic revision to close the gap):\n" + "\n".join(drift)
+    leftovers = sorted(migrated_names - set(expected) - BOOKKEEPING_TABLES)
+    if leftovers:
+        drift.append(f"unexpected tables left in the schema: {leftovers}")
+
+    # Retired-feature tables (graph workflows, evolution loop, prompt
+    # optimization, dataset synthesis, fine tuning) must not linger.
+    retired = sorted(
+        name
+        for name in migrated_names
+        if name
+        in {
+            "workflows",
+            "workflow_versions",
+            "workflow_runs",
+            "evolution_learning_inputs",
+            "evolution_runs",
+            "skill_candidates",
+            "evolution_golden_subsets",
+            "prompt_optimization_runs",
+            "prompt_optimization_candidates",
+            "dataset_synthesis_jobs",
+            "fine_tuning_jobs",
+        }
+    )
+    if retired:
+        drift.append(f"retired tables came back: {retired}")
+
+    for (table, constraint), columns in KEY_UNIQUE_CONSTRAINTS.items():
+        actual = snapshot.uniques.get((table, constraint))
+        if actual != columns:
+            drift.append(f"unique '{table}.{constraint}' expected on {columns}, found {actual}")
+
+    missing_durable = sorted(DURABLE_TABLES - migrated_names)
+    if missing_durable:
+        drift.append(f"durable tables missing from the migrated schema: {missing_durable}")
+
+    assert not drift, (
+        "Schema/ORM drift detected (the baseline must stay in lockstep with both metadatas):\n" + "\n".join(drift)
+    )
+
+
+# Reference semantics the historical chain enforced by hand and the M1-T3 / C
+# baseline restores at the model level: (table, column, target, ondelete).
+# The cascade groups govern agent deletion; the plain workspace keys are the
+# tenant integrity guards.
+RESTORED_FOREIGN_KEYS: tuple[tuple[str, str, str, str], ...] = (
+    ("agents", "workspace_id", "workspaces", "NO ACTION"),
+    ("agent_policy_configs", "agent_id", "agents", "CASCADE"),
+    ("agent_policy_configs", "workspace_id", "workspaces", "CASCADE"),
+    ("hook_configs", "agent_id", "agents", "CASCADE"),
+    ("hook_configs", "workspace_id", "workspaces", "CASCADE"),
+    ("tool_policy_rules", "agent_id", "agents", "CASCADE"),
+    ("tool_policy_rules", "workspace_id", "workspaces", "CASCADE"),
+    ("budget_snapshots", "workspace_id", "workspaces", "NO ACTION"),
+    ("conversations", "workspace_id", "workspaces", "NO ACTION"),
+    ("documents", "workspace_id", "workspaces", "NO ACTION"),
+    ("evidences", "workspace_id", "workspaces", "NO ACTION"),
+    ("messages", "workspace_id", "workspaces", "NO ACTION"),
+    ("prompt_versions", "workspace_id", "workspaces", "NO ACTION"),
+    ("sessions", "workspace_id", "workspaces", "NO ACTION"),
+    ("skills", "workspace_id", "workspaces", "NO ACTION"),
+    ("tools", "workspace_id", "workspaces", "NO ACTION"),
+)
+
+# Partial unique indexes whose predicate is part of the contract (the B
+# keep-list): the predicate decides which rows compete for uniqueness.
+PARTIAL_INDEX_PREDICATES = {
+    "uq_quota_reservations_open": "released = false AND settled = false",
+    "uq_durable_budget_open": "released = false AND settled = false",
+    "uq_platform_events_unscoped_position": "workspace_id IS NULL",
+    "idx_skills_ws_name_unranked": "provider IS NULL",
+}
+
+
+@pytest.mark.skipif(not _pg_available(), reason="PostgreSQL not reachable; set DRIFT_ADMIN_URL or start docker compose")
+def test_baseline_restores_reference_semantics_and_seed_data(monkeypatch: pytest.MonkeyPatch):
+    """Foreign keys, partial-index predicates, and reference seed rows.
+
+    The historical chain enforced tenant integrity and cascade deletion by
+    hand and shipped reference rows (default organization/workspace, stock
+    model pricings, the Standard Escalation policy). The baseline must keep
+    those semantics — the drift gate makes each one explicit.
+    """
+    import asyncpg
+
+    asyncio.run(_create_drift_db())
+    cfg = _make_config(monkeypatch)
+    try:
+        command.upgrade(cfg, "head")
+
+        async def _collect() -> tuple[set[tuple[str, str, str, str]], dict[str, str], dict[str, int]]:
+            conn = await asyncpg.connect(DRIFT_ASYNC_URL.replace("+asyncpg://", "://"))
+            try:
+                fk_rows = await conn.fetch(
+                    "SELECT tc.table_name, kcu.column_name, ccu.table_name AS target, "
+                    "rc.delete_rule FROM information_schema.table_constraints tc "
+                    "JOIN information_schema.key_column_usage kcu "
+                    "ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema "
+                    "JOIN information_schema.constraint_column_usage ccu "
+                    "ON tc.constraint_name = ccu.constraint_name AND tc.table_schema = ccu.table_schema "
+                    "JOIN information_schema.referential_constraints rc "
+                    "ON tc.constraint_name = rc.constraint_name AND tc.constraint_schema = rc.constraint_schema "
+                    "WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_schema = 'public'"
+                )
+                foreign_keys = {
+                    (row["table_name"], row["column_name"], row["target"], row["delete_rule"]) for row in fk_rows
+                }
+                predicates: dict[str, str] = {}
+                for name in PARTIAL_INDEX_PREDICATES:
+                    predicate = await conn.fetchval(
+                        "SELECT pg_get_expr(i.indpred, i.indrelid) FROM pg_class c "
+                        "JOIN pg_index i ON i.indexrelid = c.oid "
+                        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                        "WHERE c.relname = $1 AND n.nspname = 'public'",
+                        name,
+                    )
+                    predicates[name] = predicate or ""
+                counts: dict[str, int] = {}
+                for table in ("organizations", "workspaces", "model_pricings", "escalation_policies"):
+                    counts[table] = await conn.fetchval(f"SELECT count(*) FROM {table}")  # noqa: S608 — fixed table names
+                return foreign_keys, predicates, counts
+            finally:
+                await conn.close()
+
+        foreign_keys, predicates, counts = asyncio.run(_collect())
+    finally:
+        asyncio.run(_drop_drift_db())
+
+    drift: list[str] = []
+    for table, column, target, ondelete in RESTORED_FOREIGN_KEYS:
+        if (table, column, target, ondelete) not in foreign_keys:
+            found = sorted(fk for fk in foreign_keys if fk[0] == table and fk[1] == column)
+            drift.append(f"foreign key {table}.{column} -> {target} ({ondelete}) missing; found: {found}")
+
+    for index_name, expected in PARTIAL_INDEX_PREDICATES.items():
+        actual = predicates[index_name].replace("(", "").replace(")", "")
+        if actual != expected:
+            drift.append(f"index '{index_name}' predicate drift: expected {expected!r}, found {actual!r}")
+
+    expected_seed_counts = {
+        "organizations": 1,
+        "workspaces": 1,
+        "model_pricings": 8,
+        "escalation_policies": 1,
+    }
+    for table, expected_count in expected_seed_counts.items():
+        actual = counts.get(table)
+        if actual != expected_count:
+            drift.append(f"seed data drift: {table} has {actual} rows, expected {expected_count}")
+
+    assert not drift, "Reference semantics drift detected:\n" + "\n".join(drift)

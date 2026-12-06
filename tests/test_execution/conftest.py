@@ -477,6 +477,10 @@ async def harness(tmp_path):
         )
         db.add(WorkspaceModel(id=HARNESS_WS, org_id=HARNESS_ORG, name="ws", slug=f"ws-{HARNESS_WS.hex}"))
         db.add(UserModel(id=HARNESS_OWNER, email="owner@example.com", hashed_password=_uuid_mod.uuid4().hex))
+        # Plain-FK mappers flush alphabetically (AgentModel before
+        # WorkspaceModel); flush the tenant rows before the agent's
+        # workspace foreign key needs them.
+        await db.flush()
         agent = AgentModel(workspace_id=HARNESS_WS, name="orch-agent")
         db.add(agent)
         await db.flush()

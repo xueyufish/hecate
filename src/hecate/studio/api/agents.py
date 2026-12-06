@@ -693,12 +693,10 @@ async def import_agent(
     _import_ws = uuid.UUID(int=0) if ctx.is_system_scope else ctx.workspace_id
 
     # Graph-era exports may carry a ``workflow`` block (graph DSL for the
-    # retired stack). The old branch wrote WorkflowModel/WorkflowVersion
-    # rows and crashed on an unknown ``description`` kwarg; graph tables
-    # have no writer any more (M1-T3 / B), so the block is ignored and
-    # the agent imports without a workflow binding. A workflow-mode
-    # binding would get the stable ``graph_workflow_retired`` refusal at
-    # execution/publish time.
+    # retired stack). The graph tables no longer exist (M1-T3 / C): the
+    # block is ignored and the agent imports without a workflow binding.
+    # A workflow-mode binding gets the stable ``graph_workflow_retired``
+    # refusal at execution/publish time.
     if data.workflow:
         logger.info("Ignoring graph-era workflow block on agent import (graph stack retired)")
 

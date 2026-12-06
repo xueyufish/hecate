@@ -773,33 +773,25 @@ async def test_workflow_agent_version_refuses_retired_graph_mode(client, db_sess
     """A pinned graph-era workflow version refuses with the auditable M1-T2 reason.
 
     Version-bound ``workflow`` definitions executed only on the retired
-    graph stack. The evaluation resolves the version's FROZEN binding
-    (workflow version 1 — the workflow has moved to 2 without a row) and
-    then refuses with ``graph_workflow_retired`` BEFORE anything reaches
-    the execution service. A wrong binding would surface the resolution
-    ``ValueError`` instead, so the mode refusal also proves the pinned
-    binding was honored.
+    graph stack. The FROZEN version snapshot carries the ``workflow`` mode
+    binding (a historical UUID — the graph tables are gone since M1-T3 / C),
+    and the evaluation refuses with ``graph_workflow_retired`` BEFORE
+    anything reaches the execution service, even though the live agent row
+    has already moved back to chat mode.
     """
     from types import SimpleNamespace
 
     from hecate.execution.controller_entry import GRAPH_MODE_RETIRED, RetiredFeatureError
     from hecate.execution.entry_service import EntryExecutionService
-    from hecate.models.workflow import WorkflowModel, WorkflowVersionModel
 
     agent = await _seed_agent(client, db_session)
-    workflow = WorkflowModel(name="frozen-workflow", current_version=1, workspace_id=agent.workspace_id)
-    db_session.add(workflow)
-    await db_session.flush()
-    db_session.add(
-        WorkflowVersionModel(workflow_id=workflow.id, version=1, graph_dsl={}, workspace_id=agent.workspace_id)
-    )
     agent.mode = "workflow"
-    agent.workflow_id = workflow.id
+    agent.workflow_id = uuid.uuid4()  # historical marker; no graph row exists any more
     await db_session.flush()
     version = await _commit_version(db_session, agent)
-    workflow.current_version = 2
     agent.workflow_id = None
     agent.mode = "chat"
+    await db_session.flush()
     dataset, _item = await _seed_dataset_with_answer(db_session, agent)
     captured = []
 

@@ -11,7 +11,7 @@ from datetime import datetime
 
 from pydantic import BaseModel as PydanticBase
 from pydantic import ConfigDict, Field
-from sqlalchemy import Date, Float, Index, Integer, String
+from sqlalchemy import Date, Float, ForeignKey, Index, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from hecate.models.base import BaseModel
@@ -38,6 +38,7 @@ class BudgetSnapshotModel(BaseModel):
     tokens_remaining: Mapped[int] = mapped_column(Integer, nullable=False)
     degradation_level: Mapped[str] = mapped_column(String(20), default="none")
     workspace_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("workspaces.id"),
         nullable=False,
         default=lambda: uuid.UUID("00000000-0000-0000-0000-000000000000"),
     )

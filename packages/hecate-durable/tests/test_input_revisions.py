@@ -380,49 +380,11 @@ def test_revision_boundary_is_selected_inside_acceptance_transaction(database) -
     assert backend.list_input_revisions(SQL_TASK, SQL_RUN)[0]["effective_turn"] == 1
 
 
-def test_migration_upgrade_and_downgrade_preserve_accepted_history(database, monkeypatch) -> None:
-    """Platform DDL matches standalone storage and refuses to discard facts.
-
-    The platform chain is 020 (base table) + 023 (pending live-supplement
-    delivery columns); both are applied so the migrated DDL matches the
-    current storage model exactly.
-    """
-    import importlib.util
-    from pathlib import Path
-
-    from alembic.migration import MigrationContext
-    from alembic.operations import Operations
-
-    backend, _clock, _url = database
-    versions = Path(__file__).resolve().parents[3] / "alembic/versions"
-    migrations = []
-    for name in ("020_durable_input_revision.py", "023_task_live_input_delivery.py"):
-        spec = importlib.util.spec_from_file_location(name.removesuffix(".py"), versions / name)
-        assert spec is not None and spec.loader is not None
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        migrations.append(module)
-    with backend.engine.begin() as connection:
-        operations = Operations(MigrationContext.configure(connection))
-        for module in migrations:
-            monkeypatch.setattr(module, "op", operations)
-        migrations[1].downgrade()  # expand-only, no-op on the current empty table
-        migrations[0].downgrade()  # fixture-owned, empty table only
-        migrations[0].upgrade()
-        migrations[1].upgrade()
-    prepare_decision_run(backend, RUN)
-    backend.apply_task_state(
-        SQL_TASK, TaskLifecycleState.RUNNING, input_revision=_revision("keep-history", {"region": "EU"}, 1)
-    )
-    with backend.engine.begin() as connection:
-        operations = Operations(MigrationContext.configure(connection))
-        for module in migrations:
-            monkeypatch.setattr(module, "op", operations)
-        migrations[1].downgrade()  # no settled facts yet; restores the 020 shape
-        with pytest.raises(RuntimeError, match="input history must be retained"):
-            migrations[0].downgrade()
-        migrations[1].upgrade()  # converge back to the model's shape for the read
-    assert backend.list_input_revisions(SQL_TASK)[0]["content"] == {"region": "EU"}
+# The chain-bound migration tests (020/023 upgrade & destructive-downgrade
+# guards) were retired with the historical platform chain (M1-T3 / C): the
+# single baseline builds the durable tables from the package metadata, the
+# drift gate asserts DDL == metadata, and `alembic downgrade base`
+# intentionally drops the schema — see docs/migrations/README.md.
 
 
 # ---------------------------------------------------------------------------

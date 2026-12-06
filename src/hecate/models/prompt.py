@@ -76,6 +76,7 @@ class PromptVersionModel(BaseModel):
     # unchanged; manual versions leave it unset. Stored as "metadata" in the DB.
     metadata_: Mapped[dict | None] = mapped_column("metadata", JSON, nullable=True, default=None)
     workspace_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("workspaces.id"),
         nullable=False,
         default=lambda: uuid.UUID("00000000-0000-0000-0000-000000000000"),
     )

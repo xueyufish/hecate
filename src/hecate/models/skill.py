@@ -13,7 +13,7 @@ from typing import Any
 
 from pydantic import BaseModel as PydanticBase
 from pydantic import ConfigDict, Field, field_validator, model_validator
-from sqlalchemy import JSON, Boolean, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import JSON, Boolean, ForeignKey, Index, Integer, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from hecate.models.base import BaseModel
@@ -58,6 +58,7 @@ class SkillModel(BaseModel):
     __tablename__ = "skills"
 
     workspace_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("workspaces.id"),
         nullable=False,
         default=uuid.UUID("00000000-0000-0000-0000-000000000000"),
     )
@@ -95,12 +96,23 @@ class SkillModel(BaseModel):
 
     __table_args__ = (
         Index(
-            "idx_skills_workspace_name",
+            "idx_skills_ws_name_provider",
+            "workspace_id",
+            "name",
+            "provider",
+            "deleted",
+            "deleted_at",
+            unique=True,
+        ),
+        Index(
+            "idx_skills_ws_name_unranked",
             "workspace_id",
             "name",
             "deleted",
             "deleted_at",
             unique=True,
+            postgresql_where=text("provider IS NULL"),
+            sqlite_where=text("provider IS NULL"),
         ),
     )
 

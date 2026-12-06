@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from sqlalchemy import JSON, BigInteger, DateTime, String, Text
+from sqlalchemy import JSON, BigInteger, DateTime, Index, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from hecate.core.database import Base
@@ -35,5 +35,7 @@ class FeatureFlagModel(Base):
         default=lambda: datetime.now(UTC),
         onupdate=lambda: datetime.now(UTC),
     )
+
+    __table_args__ = (Index("idx_feature_flags_status", "status"),)
     evaluation_count: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     last_true_count: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)

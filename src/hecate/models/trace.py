@@ -13,7 +13,7 @@ from typing import Any
 
 from pydantic import BaseModel as PydanticBase
 from pydantic import ConfigDict, Field
-from sqlalchemy import DateTime, String
+from sqlalchemy import DateTime, Index, String
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.types import JSON
 
@@ -73,6 +73,12 @@ class TraceModel(BaseModel):
     status: Mapped[str] = mapped_column(String(16), nullable=False, default=SpanStatus.STARTED)
     start_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     end_time: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        # Restored with the M1-T3 / C baseline: the ops trace listing filters
+        # by type/status ordered by recency.
+        Index("idx_traces_type_status_time", "type", "status", "created_at"),
+    )
 
 
 class TraceCreateSchema(PydanticBase):

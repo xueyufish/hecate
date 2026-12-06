@@ -220,35 +220,6 @@ class TestDeleteGuard:
         refs = error["details"]["references"]
         assert {"type": "agent", "name": "Guarded Agent"} in [{"type": r["type"], "name": r["name"]} for r in refs]
 
-    async def test_delete_ignores_retired_workflow_references(self, client, db_session) -> None:
-        """Graph-era workflow rows no longer block deletion (M1-T3).
-
-        The graph stack is retired (M1-T2): a workflow row whose DSL
-        mentions the model cannot execute it any more, so the delete
-        guard stopped scanning graph tables and the model deletes even
-        while such a row exists.
-        """
-        from hecate.models.workflow import WorkflowModel, WorkflowVersionModel
-
-        model = await _seed_provider_and_model(client)
-        workflow = WorkflowModel(workspace_id=uuid.UUID(int=0), name="Guarded Flow", current_version=1)
-        db_session.add(workflow)
-        await db_session.flush()
-        db_session.add(
-            WorkflowVersionModel(
-                workflow_id=workflow.id,
-                version=1,
-                graph_dsl={"nodes": [{"id": "n1", "config": {"model": UNPUB_MODEL}}]},
-                compiled_graph={},
-                change_summary="",
-                workspace_id=uuid.UUID(int=0),
-            )
-        )
-        await db_session.flush()
-
-        resp = await client.delete(f"/api/models/{model['id']}")
-        assert resp.status_code == 204, "retired graph-era references must not block deletion"
-
     async def test_delete_allows_unreferenced_model(self, client) -> None:
         """An unreferenced model deletes cleanly and leaves both surfaces."""
         model = await _seed_provider_and_model(client)

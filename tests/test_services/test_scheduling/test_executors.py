@@ -88,6 +88,8 @@ async def _durable_harness(tmp_path, db_session: AsyncSession, workspace_id: uui
         db.add(OrganizationModel(id=org_id, name="sched-org", slug=f"org-{org_id.hex[:12]}", owner_id=owner_id))
         db.add(WorkspaceModel(id=workspace_id, org_id=org_id, name="sched-ws", slug=f"ws-{workspace_id.hex[:12]}"))
         db.add(UserModel(id=owner_id, email="sched@example.com", hashed_password=uuid.uuid4().hex))
+        # Plain-FK mappers flush alphabetically; tenant rows go first.
+        await db.flush()
         db.add(AgentModel(id=agent_id, workspace_id=workspace_id, name="sched-dispatch-agent"))
         await db.flush()
         version = AgentVersionModel(
@@ -519,15 +521,15 @@ async def _scheduled_row(db_session: AsyncSession, workspace_id: uuid.UUID, conf
 
 
 async def test_scheduled_graph_target_refuses_uniformly_without_dispatch(db_session, default_workspace):
-    """Foreign and nonexistent graph targets produce the same stable response, without dispatch."""
-    from hecate.models.workflow import WorkflowModel
+    """Foreign and nonexistent graph targets produce the same stable response, without dispatch.
 
-    foreign = WorkflowModel(name="foreign private workflow", workspace_id=uuid.uuid4())
-    db_session.add(foreign)
-    await db_session.flush()
+    The graph tables are gone (M1-T3 / C): a schedule pointing at an arbitrary
+    `workflow_id` UUID — bound or never-bound — is retired uniformly.
+    """
+    foreign_id = uuid.uuid4()
     with patch("hecate.execution.entry_service.EntryExecutionService") as entry:
         result = await WorkflowExecutor().execute(
-            uuid.uuid4(), {"workflow_id": str(foreign.id)}, workspace_id=default_workspace.id
+            uuid.uuid4(), {"workflow_id": str(foreign_id)}, workspace_id=default_workspace.id
         )
     assert result["status"] == "failed"
     assert result["retired"] is True

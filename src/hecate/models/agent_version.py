@@ -80,6 +80,10 @@ class AgentVersionModel(BaseModel):
     __table_args__ = (
         Index("idx_agent_versions_agent", "agent_id", "deleted"),
         Index("idx_agent_versions_workspace", "workspace_id", "deleted"),
+        # The historical chain enforced per-agent version uniqueness with this
+        # unique index (version numbers are monotonically increasing per
+        # agent); the M1-T3 / C baseline restores it at the model level.
+        Index("uq_agent_versions_agent_version", "agent_id", "version", unique=True),
     )
 
 
