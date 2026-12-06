@@ -351,9 +351,25 @@ async def test_pg_entry_maps_owned_artifacts_and_rejects_foreign_refs(
     pg_stack, pg_client, pg_agent, stub_provider, monkeypatch, stream
 ):
     from hecate.models.evidence import EvidenceModel
+    from hecate.models.workspace import WorkspaceModel
+
+    # The foreign evidence must belong to a REAL other workspace: the
+    # baseline enforces workspace foreign keys, and the access boundary
+    # under test is ownership, not row existence.
+    foreign_workspace = uuid.uuid4()
+    async with pg_stack.factory() as session:
+        session.add(
+            WorkspaceModel(
+                id=foreign_workspace,
+                org_id=uuid.uuid4(),
+                name="foreign-ws",
+                slug=f"foreign-{foreign_workspace.hex[:12]}",
+            )
+        )
+        await session.commit()
 
     own = EvidenceModel(session_id=uuid.uuid4(), workspace_id=_WORKSPACE, tool_name="report")
-    foreign = EvidenceModel(session_id=uuid.uuid4(), workspace_id=uuid.uuid4(), tool_name="foreign-report")
+    foreign = EvidenceModel(session_id=uuid.uuid4(), workspace_id=foreign_workspace, tool_name="foreign-report")
     deleted = EvidenceModel(session_id=uuid.uuid4(), workspace_id=_WORKSPACE, tool_name="deleted-report", deleted=True)
     missing_id = str(uuid.uuid4())
     async with pg_stack.factory() as session:
