@@ -123,6 +123,7 @@ async def stack(tmp_path: Path, monkeypatch):
         db.add(OrganizationModel(id=org_id, name="wr-org", slug="wr-org", owner_id=user_id))
         db.add(WorkspaceModel(id=ws_id, org_id=org_id, name="wr-ws", slug="wr-ws"))
         db.add(UserModel(id=user_id, email="wr@example.com", hashed_password=uuid.uuid4().hex))
+        await db.flush()
         agent = AgentModel(workspace_id=ws_id, name="wait-resource-agent")
         db.add(agent)
         await db.flush()
@@ -334,6 +335,8 @@ def _child_env(stack: dict[str, Any], mode: str, role: str, extra: dict[str, str
             "PYTHONPATH": str(_REPO),
         }
     )
+    if stack["database_url"].startswith("sqlite+aiosqlite://"):
+        env["HECATE_ALLOW_NON_PG"] = "1"
     env.update(extra or {})
     return env
 

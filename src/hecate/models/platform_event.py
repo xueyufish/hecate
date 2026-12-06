@@ -66,6 +66,15 @@ class PlatformEventModel(BaseModel):
             postgresql_where=text("workspace_id IS NULL"),
             sqlite_where=text("workspace_id IS NULL"),
         ),
+        # Restored with the M1-T3 / C baseline: the relay/governance queries
+        # page positions per (workspace, run, source).
+        Index(
+            "idx_platform_events_workspace_run_source",
+            "workspace_id",
+            "run_issuer_domain",
+            "run_ref_id",
+            "source_sequence",
+        ),
         Index("ix_platform_events_task_ref", "task_issuer_domain", "task_ref_id"),
     )
 

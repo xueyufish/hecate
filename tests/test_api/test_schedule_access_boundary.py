@@ -38,7 +38,6 @@ from hecate.models.scheduled_task import (
     ScheduledTaskModel,
     ScheduleState,
 )
-from hecate.models.workflow import WorkflowModel
 from hecate.models.workspace import WorkspaceModel
 from hecate.models.workspace_member import WorkspaceRole
 from hecate.ops.api.schedules import get_schedule_manager, router
@@ -213,7 +212,9 @@ async def env() -> AsyncGenerator[SimpleNamespace, None]:
     agent_dead = AgentModel(
         id=uuid.uuid4(), workspace_id=ws_a1.id, name="agent-a1-dead", deleted=True, deleted_at=datetime.now(UTC)
     )
-    wf_a1 = WorkflowModel(id=uuid.uuid4(), workspace_id=ws_a1.id, name="wf-a1")
+    # Workflow targets are historical UUID markers now (the graph tables are
+    # gone): schedules bind bare ids and refuse at runtime without a pin.
+    wf_a1 = uuid.uuid4()
 
     def _sched(ws: WorkspaceModel, **kwargs: Any) -> ScheduledTaskModel:
         base: dict[str, Any] = {
@@ -258,7 +259,6 @@ async def env() -> AsyncGenerator[SimpleNamespace, None]:
                 agent_a1,
                 agent_a2,
                 agent_dead,
-                wf_a1,
                 sched_live,
                 sched_paused,
                 sched_dead_binding,
@@ -558,7 +558,7 @@ class TestCreateBoundary:
         scheduler = StubScheduleManager()
         before = await _snapshot()
         async with _client_for(_ws_ctx(env.ws_a1, WorkspaceRole.EDITOR), scheduler) as client:
-            response = await client.post("/api/schedules", json=_create_body(workflow_id=str(env.wf_a1.id)))
+            response = await client.post("/api/schedules", json=_create_body(workflow_id=str(env.wf_a1)))
         assert response.status_code == 422, response.text
         error = response.json()["detail"]["error"]
         assert error["code"] == "INVALID_TARGET_BINDING"
@@ -593,7 +593,7 @@ class TestCreateBoundary:
             response = await client.post(
                 "/api/schedules",
                 json=_create_body(
-                    workflow_id=str(env.wf_a1.id),
+                    workflow_id=str(env.wf_a1),
                     execution_config={"handler": {"name": "overlap_probe", "version": 0, "digest": "d"}},
                 ),
             )
@@ -955,9 +955,8 @@ def _denial_cases(env: SimpleNamespace) -> list[tuple[str, AuthContext, str, str
 
 
 class TestServiceRevalidation:
-    @pytest.mark.parametrize("kind", ["agent", "workflow"])
-    async def test_binding_check_ignores_cached_liveness(self, env, db_session, kind):
-        model, target_id = (AgentModel, env.agent_a1.id) if kind == "agent" else (WorkflowModel, env.wf_a1.id)
+    async def test_binding_check_ignores_cached_liveness(self, env, db_session):
+        model, target_id = AgentModel, env.agent_a1.id
         cached = await db_session.get(model, target_id)
         assert cached is not None and not cached.deleted
         await db_session.execute(
@@ -969,8 +968,21 @@ class TestServiceRevalidation:
                 workspace_id=env.ws_a1.id,
                 name="stale binding",
                 cron_expression="0 9 * * *",
-                agent_id=target_id if kind == "agent" else None,
-                workflow_id=target_id if kind == "workflow" else None,
+                agent_id=target_id,
+            )
+        assert scheduler.calls == []
+
+    async def test_workflow_target_refuses_without_pinned_handler(self, env, db_session):
+        """A bare workflow UUID is a historical marker: creation refuses with
+        the stable retirement reason unless a pinned handler is declared —
+        there is no graph row to liveness-check any more (M1-T3 / C)."""
+        scheduler = StubScheduleManager()
+        with pytest.raises(ScheduleTargetError):
+            await ScheduledTaskService(db_session, scheduler).create_task(
+                workspace_id=env.ws_a1.id,
+                name="unpinned legacy marker",
+                cron_expression="0 9 * * *",
+                workflow_id=env.wf_a1,
             )
         assert scheduler.calls == []
 

@@ -98,6 +98,10 @@ async def restart_stack(tmp_path: Path, request):
         db.add(OrganizationModel(id=org_id, name="e2e-org", slug="e2e-org", owner_id=user_id))
         db.add(WorkspaceModel(id=ws_id, org_id=org_id, name="e2e-ws", slug="e2e-ws"))
         db.add(UserModel(id=user_id, email="e2e@example.com", hashed_password=uuid.uuid4().hex))
+        # Plain-FK mappers flush alphabetically (AgentModel before
+        # WorkspaceModel); flush the tenant rows before the agent's
+        # workspace foreign key needs them.
+        await db.flush()
         agent = AgentModel(workspace_id=ws_id, name="approval-e2e-agent")
         db.add(agent)
         await db.flush()

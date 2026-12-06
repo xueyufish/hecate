@@ -65,27 +65,8 @@ async def _create_database(base_url: str, name: str) -> str:
     return make_url(base_url).set(database=name).render_as_string(hide_password=False)
 
 
-@pytest.fixture
-async def fixed_stack(tmp_path: Path):
-    """Unique database + durable store + seeded tenant/agent/policy rows."""
-
-    db_name = "e2e_fixed_" + uuid.uuid4().hex[:10]
-    async_url = await _create_database(PG_URL.replace("+psycopg", "+asyncpg"), db_name)
-    sync_url = async_url.replace("+asyncpg", "+psycopg")
-
-    from hecate_durable.storage import SqlDurableStore
-
-    store = SqlDurableStore(sync_url, source="platform")
-    store.create_schema()
-
-    engine = create_async_engine(async_url)
-    from hecate.studio.event_state import models as event_state_models  # noqa: F401
-    from hecate.studio.session_state import models as session_state_models  # noqa: F401
-    from tests.conftest import Base
-
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+async def _seed_fixed_process_rows(factory, *, org_id: uuid.UUID, ws_id: uuid.UUID, user_id: uuid.UUID) -> uuid.UUID:
+    """Seed the tenant/agent/policy rows the fixed-process flow needs."""
 
     from hecate.models.agent import AgentModel
     from hecate.models.agent_deployment import AccessMode, AgentDeploymentModel, BackendType
@@ -95,14 +76,21 @@ async def fixed_stack(tmp_path: Path):
     from hecate.models.tool_policy import ToolPolicyModel
     from hecate.models.user import UserModel
     from hecate.models.workspace import WorkspaceModel
+    from hecate.models.workspace_member import WorkspaceMemberModel
+    from hecate.models.workspace_member import WorkspaceRole as SeedWorkspaceRole
 
-    org_id = uuid.UUID(int=11)
-    ws_id = uuid.UUID(int=12)
-    user_id = uuid.UUID(int=13)
     async with factory() as db:
         db.add(OrganizationModel(id=org_id, name="e2e-fixed-org", slug="e2e-fixed-org", owner_id=user_id))
         db.add(WorkspaceModel(id=ws_id, org_id=org_id, name="e2e-fixed-ws", slug="e2e-fixed-ws"))
         db.add(UserModel(id=user_id, email="e2e-fixed@example.com", hashed_password=uuid.uuid4().hex))
+        # JWT authentication (the SSE stream's credential replay) resolves
+        # the caller through a live workspace membership; seed the admin
+        # member alongside the tenant rows.
+        db.add(WorkspaceMemberModel(user_id=user_id, workspace_id=ws_id, role=SeedWorkspaceRole.ADMIN))
+        # The session orders plain-FK mappers alphabetically (AgentModel sorts
+        # before WorkspaceModel), so flush the tenant rows before the rows
+        # whose foreign keys point at them.
+        await db.flush()
         agent = AgentModel(workspace_id=ws_id, name="fixed-process-e2e-agent")
         db.add(agent)
         await db.flush()
@@ -148,7 +136,54 @@ async def fixed_stack(tmp_path: Path):
             )
         )
         await db.commit()
-        agent_id = agent.id
+        return agent.id
+
+
+async def _dispose_fixed_stack(stack: dict[str, Any], db_name: str) -> None:
+    for process in stack["workers"]:
+        if process.poll() is None:
+            process.kill()
+        await asyncio.to_thread(process.wait, 15)
+    await stack["engine"].dispose()
+    stack["store"].dispose()
+    sync_admin = (
+        make_url(PG_URL).set(drivername="postgresql", database="postgres").render_as_string(hide_password=False)
+    )
+    import psycopg
+
+    def _drop():
+        with psycopg.connect(sync_admin, autocommit=True) as conn:
+            conn.execute(psycopg.sql.SQL("DROP DATABASE {} WITH (FORCE)").format(psycopg.sql.Identifier(db_name)))
+
+    await asyncio.to_thread(_drop)
+
+
+@pytest.fixture
+async def fixed_stack(tmp_path: Path):
+    """Unique database + durable store + seeded tenant/agent/policy rows."""
+
+    db_name = "e2e_fixed_" + uuid.uuid4().hex[:10]
+    async_url = await _create_database(PG_URL.replace("+psycopg", "+asyncpg"), db_name)
+    sync_url = async_url.replace("+asyncpg", "+psycopg")
+
+    from hecate_durable.storage import SqlDurableStore
+
+    store = SqlDurableStore(sync_url, source="platform")
+    store.create_schema()
+
+    engine = create_async_engine(async_url)
+    from hecate.studio.event_state import models as event_state_models  # noqa: F401
+    from hecate.studio.session_state import models as session_state_models  # noqa: F401
+    from tests.conftest import Base
+
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+    org_id = uuid.UUID(int=11)
+    ws_id = uuid.UUID(int=12)
+    user_id = uuid.UUID(int=13)
+    agent_id = await _seed_fixed_process_rows(factory, org_id=org_id, ws_id=ws_id, user_id=user_id)
 
     counter_file = tmp_path / "side_effects.jsonl"
     counter_file.write_text("", encoding="utf-8")
@@ -167,22 +202,70 @@ async def fixed_stack(tmp_path: Path):
     try:
         yield state
     finally:
-        for process in state["workers"]:
-            if process.poll() is None:
-                process.kill()
-            await asyncio.to_thread(process.wait, 15)
-        await engine.dispose()
-        store.dispose()
-        sync_admin = (
-            make_url(PG_URL).set(drivername="postgresql", database="postgres").render_as_string(hide_password=False)
-        )
-        import psycopg
+        await _dispose_fixed_stack(state, db_name)
 
-        def _drop():
-            with psycopg.connect(sync_admin, autocommit=True) as conn:
-                conn.execute(psycopg.sql.SQL("DROP DATABASE {} WITH (FORCE)").format(psycopg.sql.Identifier(db_name)))
 
-        await asyncio.to_thread(_drop)
+@pytest.fixture
+async def alembic_fixed_stack(tmp_path: Path):
+    """The same stack on a schema built ONLY by ``alembic upgrade head``.
+
+    The M1-T3 / C acceptance path: neither the platform ``create_all`` nor
+    the durable store's ``create_schema`` runs — the migration baseline is
+    the single schema authority, and the reference task (submit → approval
+    park → real cross-process wake → exactly-once write → receipt) must run
+    end to end on the migrated schema.
+    """
+
+    db_name = "e2e_alembic_" + uuid.uuid4().hex[:10]
+    async_url = await _create_database(PG_URL.replace("+psycopg", "+asyncpg"), db_name)
+    sync_url = async_url.replace("+asyncpg", "+psycopg")
+
+    from alembic import command
+    from alembic.config import Config
+
+    cfg = Config(str(_REPO / "alembic.ini"))
+    cfg.set_main_option("script_location", str(_REPO / "alembic"))
+    previous_url = os.environ.get("DATABASE_URL")
+    os.environ["DATABASE_URL"] = async_url
+    try:
+        # env.py drives the upgrade with asyncio.run(); this fixture already
+        # runs inside the test's event loop, so migrate from a worker thread.
+        await asyncio.to_thread(command.upgrade, cfg, "head")
+    finally:
+        if previous_url is None:
+            os.environ.pop("DATABASE_URL", None)
+        else:
+            os.environ["DATABASE_URL"] = previous_url
+
+    from hecate_durable.storage import SqlDurableStore
+
+    store = SqlDurableStore(sync_url, source="platform")
+    engine = create_async_engine(async_url)
+    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+    org_id = uuid.UUID(int=21)
+    ws_id = uuid.UUID(int=22)
+    user_id = uuid.UUID(int=23)
+    agent_id = await _seed_fixed_process_rows(factory, org_id=org_id, ws_id=ws_id, user_id=user_id)
+
+    counter_file = tmp_path / "side_effects.jsonl"
+    counter_file.write_text("", encoding="utf-8")
+    state = {
+        "async_url": async_url,
+        "sync_url": sync_url,
+        "factory": factory,
+        "store": store,
+        "engine": engine,
+        "ws_id": ws_id,
+        "user_id": user_id,
+        "agent_id": agent_id,
+        "counter_file": str(counter_file),
+        "workers": [],
+    }
+    try:
+        yield state
+    finally:
+        await _dispose_fixed_stack(state, db_name)
 
 
 class _RequeueWorker:
@@ -220,16 +303,25 @@ def _child_env(stack: dict[str, Any]) -> dict[str, str]:
     return env
 
 
-def _spawn_worker(stack: dict[str, Any]) -> subprocess.Popen:
+def _spawn_worker(stack: dict[str, Any], *, platform: bool = False) -> subprocess.Popen:
     # Import the worker under its canonical module path (not ``-m``'s
     # ``__main__``) so the pinned handler binding digest — which folds in
     # ``func.__module__`` — is identical in every process.
     log = Path(stack["counter_file"]).with_name(f"worker-{len(stack['workers'])}.log")
+    env = _child_env(stack)
+    if platform:
+        env.update(
+            HECATE_E2E_PLATFORM_WORKER="1",
+            HECATE_DURABLE_BACKEND="postgres",
+            HECATE_DURABLE_WORKER="on",
+            EVENT_STORE_BACKEND="postgres",
+            SESSION_STATE_STORE_BACKEND="postgres",
+        )
     with log.open("wb") as output:
         process = subprocess.Popen(
             [sys.executable, "-c", "from tests.scenarios.fixed_process_worker import main; raise SystemExit(main())"],
             cwd=str(_REPO),
-            env=_child_env(stack),
+            env=env,
             stdout=output,
             stderr=subprocess.STDOUT,
         )
@@ -888,3 +980,245 @@ async def test_manager_entry_serializes_concurrent_fires_against_the_same_quota(
         stack["store"].submission_for_key(f"schedule:{schedule_id}:{fire.isoformat()}") for fire in (fire_one, fire_two)
     ]
     assert sum(association is not None for association in associations) == 1
+
+
+# --- M1-T3 / C: the reference task on an Alembic-built schema --------------------
+
+
+async def test_reference_task_runs_on_alembic_baseline_schema(alembic_fixed_stack) -> None:
+    """Submit → approval park → real cross-process wake → exactly-once write,
+    entirely on the schema ``alembic upgrade head`` built (no create_all, no
+    create_schema anywhere in the path — platform or durable)."""
+
+    stack = alembic_fixed_stack
+    from tests.scenarios.fixed_process_worker import BINDING
+
+    worker_a = _spawn_worker(stack)
+    task_uuid = await _submit_fixed(
+        stack,
+        name=BINDING.to_dict()["handler"],
+        version=BINDING.to_dict()["handler_version"],
+        digest=BINDING.to_dict()["handler_digest"],
+        inputs={"title": "migrate the ladder"},
+        approval_wait=True,
+    )
+    try:
+        wait = await _wait_contract(stack, task_uuid)
+        await _decide(stack, wait["contract_ref"]["approval_ref"], approved=True)
+        worker_a.kill()  # real process death before the resume is consumed
+        await asyncio.to_thread(worker_a.wait, 15)
+
+        issued = await _resume(stack, task_uuid, wait["wait_token"], wait["contract_ref"]["approval_ref"])
+        assert issued.record.state is CommandState.APPLIED, issued.detail
+
+        _spawn_worker(stack)
+        record = await _poll_task_state(stack, task_uuid, "succeeded", "failed", "reconciliation_required")
+        assert record.lifecycle_state.value == "succeeded", record.extra
+    finally:
+        if worker_a.poll() is None:
+            worker_a.kill()
+
+    executions = _counter_lines(stack)
+    assert len(executions) == 1, executions
+    assert executions[0]["tool"] == "stub_ticket"
+
+    from sqlalchemy import select
+
+    from hecate.models.run import RunModel
+
+    async with stack["factory"]() as db:
+        runs = (await db.execute(select(RunModel).where(RunModel.task_id == task_uuid))).scalars().all()
+    assert len(runs) == 1, "the cross-process wake continues the parked attempt"
+    actions = stack["store"].list_run_actions(run_ref("hecate", str(runs[0].id)))
+    assert len(actions) == 1, actions
+    assert actions[0]["intent"]["action_name"] == "stub_ticket"
+    assert ((record.extra or {}).get("result") or {}).get("content", "").startswith("ticket:TCK-1")
+
+
+async def test_reference_task_on_real_platform_assembly_over_alembic_schema(alembic_fixed_stack, monkeypatch) -> None:
+    """Submit through the platform API and resume on a new production worker process."""
+    stack = alembic_fixed_stack
+
+    import hecate.execution.task_control as task_control
+    from hecate.core.composition import durable_platform, entry_assembly
+    from hecate.core.database import get_db
+    from hecate.core.deps_workspace import AuthContext, get_auth_context
+    from hecate.execution import run_stream_guard
+    from hecate.main import app
+    from hecate.models.workspace_member import WorkspaceRole
+    from hecate.studio.event_state.postgres_store import PostgresEventStore
+    from hecate.studio.session_state.postgres_store import PostgresSessionStateStore
+    from tests.scenarios.fixed_process_worker import BINDING
+
+    monkeypatch.setattr(durable_platform.settings, "DATABASE_URL", stack["async_url"])
+    monkeypatch.setattr(durable_platform.settings, "HECATE_DURABLE_BACKEND", "postgres")
+    monkeypatch.setattr(durable_platform, "_suite", None)
+    event_store = PostgresEventStore(async_session_factory=stack["factory"])
+    session_store = PostgresSessionStateStore(async_session_factory=stack["factory"])
+    monkeypatch.setattr(entry_assembly, "_shared_event_store", event_store)
+    monkeypatch.setattr(entry_assembly, "_shared_session_state_store", session_store)
+    monkeypatch.setattr(entry_assembly, "_shared_registry_session_factory", stack["factory"])
+    monkeypatch.setattr(app.state, "event_store", event_store, raising=False)
+    monkeypatch.setattr(app.state, "session_state_store", session_store, raising=False)
+    # Keep the HTTP process in queue-only mode so both claims happen in workers.
+    monkeypatch.setattr(task_control, "_spawn_background", lambda coroutine: coroutine.close())
+
+    auth = AuthContext(
+        user_id=stack["user_id"],
+        org_id=uuid.UUID(int=21),
+        workspace_id=stack["ws_id"],
+        role=WorkspaceRole.ADMIN,
+        auth_method="jwt",
+        api_key_scope=None,
+    )
+
+    async def override_get_db():
+        async with stack["factory"]() as session:
+            try:
+                yield session
+                await session.commit()
+            except Exception:
+                await session.rollback()
+                raise
+
+    monkeypatch.setitem(app.dependency_overrides, get_db, override_get_db)
+    monkeypatch.setitem(app.dependency_overrides, get_auth_context, lambda: auth)
+    # The SSE stream's access guard re-verifies on a fresh session from the
+    # production session factory and replays the request's Bearer credential
+    # through the real auth chain: point the factory at the Alembic-built
+    # database and hand the client a real JWT for the submitter identity
+    # (workspace membership seeded above), so the periodic recheck holds
+    # under CI timing instead of ending the stream with a 401 frame.
+    import hecate.core.database as core_database
+
+    monkeypatch.setattr(core_database, "async_session_factory", stack["factory"])
+    from hecate.enterprise.auth.token import create_access_token
+
+    bearer_token = create_access_token(
+        user_id=stack["user_id"],
+        org_id=uuid.UUID(int=21),
+        workspace_id=stack["ws_id"],
+        role=WorkspaceRole.ADMIN.value,
+    )
+    stream_headers = {"Authorization": f"Bearer {bearer_token}"}
+
+    from httpx import ASGITransport, AsyncClient
+
+    suite = durable_platform.get_durable_suite()
+    try:
+        first_worker = _spawn_worker(stack, platform=True)
+        transport = ASGITransport(app=app, raise_app_exceptions=False)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            submit = await client.post(
+                "/api/tasks",
+                json={
+                    "goal": "run the pinned fixed process through the platform assembly",
+                    "agent_id": str(stack["agent_id"]),
+                    "input": {
+                        "handler": {
+                            "name": BINDING.to_dict()["handler"],
+                            "version": BINDING.to_dict()["handler_version"],
+                            "digest": BINDING.to_dict()["handler_digest"],
+                            "inputs": {"title": "platform assembly"},
+                        },
+                        "approval_wait": True,
+                    },
+                },
+            )
+            assert submit.status_code == 201, submit.text
+            submitted = submit.json()
+            task_id = uuid.UUID(submitted["task_id"])
+
+            # --- approval park: the whitelisted contract view ------------
+            contract: dict = {}
+            deadline = asyncio.get_running_loop().time() + 90
+            while asyncio.get_running_loop().time() < deadline:
+                view = await client.get(f"/api/tasks/{task_id}/approval")
+                assert view.status_code == 200, view.text
+                contract = view.json()
+                if (contract.get("wait") or {}).get("wait_token"):
+                    break
+                await asyncio.sleep(0.4)
+            wait = contract.get("wait") or {}
+            assert wait.get("wait_token"), f"approval wait never surfaced: {contract}"
+            approval_ref = (contract.get("contract") or {}).get("approval_ref")
+            assert approval_ref, contract
+            assert first_worker.poll() is None
+            first_worker.kill()
+            await asyncio.to_thread(first_worker.wait, 15)
+            assert _counter_lines(stack) == []
+
+            # --- decide through the API (a SECOND workspace admin: the
+            # self-approval ban refuses the submitter's own identity) ------
+            approver = AuthContext(
+                user_id=uuid.UUID(int=24),
+                org_id=uuid.UUID(int=21),
+                workspace_id=stack["ws_id"],
+                role=WorkspaceRole.ADMIN,
+                auth_method="jwt",
+                api_key_scope=None,
+            )
+            monkeypatch.setitem(app.dependency_overrides, get_auth_context, lambda: approver)
+            decided = await client.post(
+                f"/api/tasks/{task_id}/approval",
+                json={
+                    "operation_id": f"platform-assembly-{task_id}",
+                    "approval_ref": approval_ref,
+                    "decision": "approve",
+                    "reason": "platform assembly reference task",
+                    "wait_token": wait["wait_token"],
+                    "expected_revision": contract.get("revision"),
+                },
+            )
+            assert decided.status_code == 200, decided.text
+            monkeypatch.setitem(app.dependency_overrides, get_auth_context, lambda: auth)
+            _spawn_worker(stack, platform=True)
+
+            # --- the real worker drives the run to terminal --------------
+            status_payload: dict = {}
+            deadline = asyncio.get_running_loop().time() + 120
+            while asyncio.get_running_loop().time() < deadline:
+                read = await client.get(f"/api/tasks/{task_id}")
+                assert read.status_code == 200, read.text
+                status_payload = read.json()
+                if status_payload.get("lifecycle_state") in ("succeeded", "failed", "reconciliation_required"):
+                    break
+                await asyncio.sleep(0.4)
+            assert status_payload.get("lifecycle_state") == "succeeded", status_payload
+
+            runs_read = await client.get(f"/api/tasks/{task_id}/runs")
+            assert runs_read.status_code == 200, runs_read.text
+            runs = runs_read.json()
+            assert len(runs.get("items", [])) == 1, "the platform wake continues the parked attempt"
+            run_id = runs["items"][0]["run_id"]
+
+            # --- event projection (read API) -----------------------------
+            events_read = await client.get(f"/api/runs/{run_id}/events")
+            assert events_read.status_code == 200, events_read.text
+            event_kinds = [
+                event.get("type") or event.get("event_type") for event in events_read.json().get("events", [])
+            ]
+            assert event_kinds, "the run projection must carry events"
+
+            # --- SSE stream view -----------------------------------------
+            # Exercise real credential replay even when the whole stream
+            # finishes within the normal recheck interval.
+            monkeypatch.setattr(run_stream_guard, "RECHECK_INTERVAL_SECONDS", 0.0)
+            stream_read = await client.get(f"/api/runs/{run_id}/events/stream", headers=stream_headers)
+            assert stream_read.status_code == 200, stream_read.text
+            stream_body = stream_read.text
+            assert "data:" in stream_body, f"SSE stream carried no frames: {stream_body[:400]}"
+            assert "task_submitted" in stream_body, "SSE stream missed the submission frame"
+            assert "run_terminal" in stream_body, "SSE stream missed the terminal frame"
+            assert "ticket:TCK-1" in stream_body, "SSE stream missed the write receipt"
+            assert "event: error" not in stream_body, f"SSE stream ended in an error frame: {stream_body[-400:]}"
+
+            # --- action ledger: exactly one recorded protected write -----
+            actions_read = await client.get(f"/api/runs/{run_id}/actions")
+            assert actions_read.status_code == 200, actions_read.text
+            actions = actions_read.json()
+            assert len(actions.get("actions", [])) == 1, actions
+            assert actions["actions"][0]["tool_name"] == "stub_ticket"
+            assert [entry["tool"] for entry in _counter_lines(stack)] == ["stub_ticket"]
+    finally:
+        suite.store.dispose()

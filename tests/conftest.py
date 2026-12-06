@@ -66,7 +66,6 @@ from hecate.models import (  # noqa: F401
     trace,
     trust_root,
     user,
-    workflow,
     workspace,
     workspace_member,
 )
@@ -405,7 +404,16 @@ async def admin_client(auth_context: AuthContext) -> AsyncGenerator[AsyncClient,
 
 @pytest_asyncio.fixture
 async def governance_session_factory(tmp_path, db_session):
-    """Provide independent SQLite connections for transaction race regressions."""
+    """Provide independent SQLite connections for transaction race regressions.
+
+    The M1-T3 / C review asked to migrate this onto the shared in-memory
+    base; the migration was attempted and verified NOT equivalent: aiosqlite
+    in-memory engines share one pooled connection (no independent
+    transactions), and a shared-cache ``:memory:`` database lost the
+    file-locking semantics these CAS races measure (both racing claimants /
+    budget reservations succeeded). The per-test file database remains the
+    smallest honest implementation of independent transactions.
+    """
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'governance.db'}")
     async with engine.begin() as connection:
         tables = [

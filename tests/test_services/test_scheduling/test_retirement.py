@@ -30,7 +30,6 @@ from hecate.models.scheduled_task import (
     ScheduledTaskModel,
     ScheduleState,
 )
-from hecate.models.workflow import WorkflowModel
 from hecate.ops.scheduling.executors import ExecutorRegistry, TaskExecutor
 from hecate.ops.scheduling.manager import ScheduleManager, set_executor_registry
 from hecate.ops.scheduling.retirement import GRAPH_SCHEDULE_RETIRED, migrate_graph_schedules
@@ -75,10 +74,10 @@ async def _seed_legacy_schedule(
 
     async with factory() as db:
         if workflow_id is None:
-            workflow = WorkflowModel(name=f"graph-wf-{uuid.uuid4().hex[:6]}", workspace_id=WS)
-            db.add(workflow)
-            await db.flush()
-            workflow_id = workflow.id
+            # The graph tables are gone; the legacy schedule rows survive as
+            # plain UUID bindings on scheduled_tasks (no FK), which is exactly
+            # what the retirement sweep reads.
+            workflow_id = uuid.uuid4()
         task = ScheduledTaskModel(
             org_id=ORG,
             workspace_id=WS,

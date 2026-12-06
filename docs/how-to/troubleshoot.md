@@ -8,17 +8,15 @@ Common failure modes, their error signatures, and how to fix them. Organized by 
 
 ## Installation and startup
 
-### `Unsupported database dialect: ...`
+### `UnsupportedProductionDialectError` at startup
 
 **Source**: `core/database.py`
 
-Hecate's async engine supports PostgreSQL (`postgresql+asyncpg`) and SQLite (`sqlite+aiosqlite`). MySQL requires the `[mysql]` extra:
-
-```bash
-uv pip install -e ".[mysql]"
-```
-
-The MySQL error message tells you exactly this: *"MySQL support requires aiomysql. Install with: pip install hecate[mysql]"*.
+Hecate runs on PostgreSQL — the engine factory refuses SQLite and MySQL URLs
+before creating an engine. Point `DATABASE_URL` at a PostgreSQL instance (see
+[docs/migrations/README.md](../migrations/README.md)). For a local
+development-only SQLite database, set `HECATE_ALLOW_NON_PG=1` explicitly.
+The PostgreSQL Durable backend and Alembic require PostgreSQL URLs.
 
 ### Port already in use (8000)
 

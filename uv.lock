@@ -238,18 +238,6 @@ wheels = [
 ]
 
 [[package]]
-name = "aiomysql"
-version = "0.3.2"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "pymysql" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/29/e0/302aeffe8d90853556f47f3106b89c16cc2ec2a4d269bdfd82e3f4ae12cc/aiomysql-0.3.2.tar.gz", hash = "sha256:72d15ef5cfc34c03468eb41e1b90adb9fd9347b0b589114bd23ead569a02ac1a", size = 108311, upload-time = "2025-10-22T00:15:21.278Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/4c/af/aae0153c3e28712adaf462328f6c7a3c196a1c1c27b491de4377dd3e6b52/aiomysql-0.3.2-py3-none-any.whl", hash = "sha256:c82c5ba04137d7afd5c693a258bea8ead2aad77101668044143a991e04632eb2", size = 71834, upload-time = "2025-10-22T00:15:15.905Z" },
-]
-
-[[package]]
 name = "aiosignal"
 version = "1.4.0"
 source = { registry = "https://pypi.org/simple" }
@@ -2289,9 +2277,6 @@ dev = [
 llm = [
     { name = "litellm" },
 ]
-mysql = [
-    { name = "aiomysql" },
-]
 observability = [
     { name = "aiosmtplib" },
     { name = "opentelemetry-api" },
@@ -2352,7 +2337,6 @@ lint = [
 requires-dist = [
     { name = "a2a-sdk", marker = "extra == 'tools'", specifier = ">=1.1.0" },
     { name = "aiodocker", marker = "extra == 'tools'", specifier = ">=0.23.0" },
-    { name = "aiomysql", marker = "extra == 'mysql'", specifier = ">=0.2" },
     { name = "aiosmtplib", marker = "extra == 'observability'", specifier = ">=3.0.0" },
     { name = "aiosqlite", marker = "extra == 'dev'", specifier = ">=0.20" },
     { name = "alembic", specifier = ">=1.14.0" },
@@ -2438,7 +2422,7 @@ requires-dist = [
     { name = "wrapt", marker = "extra == 'dev'", specifier = ">=1.13.0" },
     { name = "wrapt", marker = "extra == 'observability'", specifier = ">=1.13.0" },
 ]
-provides-extras = ["postgres", "llm", "temporal", "rag", "security", "tools", "redis", "observability", "mysql", "scheduling", "dev"]
+provides-extras = ["postgres", "llm", "temporal", "rag", "security", "tools", "redis", "observability", "scheduling", "dev"]
 
 [package.metadata.requires-dev]
 lint = [
@@ -6107,15 +6091,6 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/bb/27/2707d1dba764495f3d54ae75a28e07f9e6090da224598df3551153ce07f2/pymilvus-3.0.2.tar.gz", hash = "sha256:607ac1bcc96719c1716e0027d4a59c6411ad783fb934cbe0618b6d6c0831550d", size = 376724, upload-time = "2026-09-18T08:54:14.014Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/88/76/7155ce419d3a4525571b27e317c80b2f69b874ce75bdecfb9ffe3fe3b6ab/pymilvus-3.0.2-py3-none-any.whl", hash = "sha256:0ec7ca3a7d24d2ce13b2610c577f0978b08f461176222ea4dc1440375efc1cea", size = 417694, upload-time = "2026-09-18T08:54:12.848Z" },
-]
-
-[[package]]
-name = "pymysql"
-version = "1.2.0"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/c9/bc/1c6a92f385940f727daeecf3bacaf186e03875dff57197801046c583bcf0/pymysql-1.2.0.tar.gz", hash = "sha256:6c7b17ca686988104d7426c27895b455cdeea3e9d3ceb1270f0c3704fead8c33", size = 49021, upload-time = "2026-05-19T08:26:22.302Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/c4/bd/2534e130295c8cfd4f0a2e31623baab7502278f1e97bcfe61db75656a77f/pymysql-1.2.0-py3-none-any.whl", hash = "sha256:62169ce6d5510f08e140c5e7990ee884a9764024e4a9a27b2cc11f1099322ae0", size = 45716, upload-time = "2026-05-19T08:26:20.974Z" },
 ]
 
 [[package]]

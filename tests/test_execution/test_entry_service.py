@@ -362,15 +362,15 @@ async def test_default_entry_stores_are_shared_even_without_tools(db_session, wo
 
 
 async def test_evaluation_refuses_graph_workflow_submission(db_session, workspace_id):
-    """M1-T2: graph-era workflow evaluation refuses BEFORE any submission."""
+    """M1-T2: graph-era workflow evaluation refuses BEFORE any submission.
+
+    The graph tables are gone (M1-T3 / C); a workflow UUID is now a bare
+    historical marker, and the refusal fires on the retired mode itself.
+    """
     from hecate.execution.controller_entry import GRAPH_MODE_RETIRED, RetiredFeatureError
     from hecate.execution.task_run_registry import TaskRunRegistry
-    from hecate.models.workflow import WorkflowModel
     from hecate.ops.evaluation.engine import EvaluationEngine
 
-    workflow = WorkflowModel(name="evaluation", workspace_id=workspace_id)
-    db_session.add(workflow)
-    await db_session.flush()
     task = await TaskRunRegistry(db_session).create_task(
         goal="evaluate",
         workspace_id=workspace_id,
@@ -387,7 +387,7 @@ async def test_evaluation_refuses_graph_workflow_submission(db_session, workspac
     with pytest.raises(RetiredFeatureError) as excinfo:
         await EvaluationEngine(db_session)._generate_answer_via_workflow(
             query="hello",
-            workflow_id=workflow.id,
+            workflow_id=uuid.uuid4(),
             workflow_version=2,
             item_id=uuid.uuid4(),
             repetitions=2,
@@ -401,18 +401,16 @@ async def test_evaluation_refuses_graph_workflow_submission(db_session, workspac
 @pytest.mark.parametrize("omit_workspace", [False, True])
 async def test_evaluation_rejects_unscoped_or_cross_workspace_anchor(db_session, workspace_id, omit_workspace):
     from hecate.models.task import TaskModel
-    from hecate.models.workflow import WorkflowModel
     from hecate.ops.evaluation.engine import EvaluationEngine
 
-    workflow = WorkflowModel(name="evaluation", workspace_id=workspace_id)
     task = TaskModel(goal="foreign", workspace_id=uuid.uuid4(), initiator_ref={}, issuer_domain="hecate")
-    db_session.add_all([workflow, task])
+    db_session.add(task)
     await db_session.flush()
     reason = "requires a workspace" if omit_workspace else "same workspace"
     with pytest.raises(ValueError, match=reason):
         await EvaluationEngine(db_session)._generate_answer_via_workflow(
             query="hello",
-            workflow_id=workflow.id,
+            workflow_id=uuid.uuid4(),
             workflow_version=1,
             item_id=uuid.uuid4(),
             repetitions=1,

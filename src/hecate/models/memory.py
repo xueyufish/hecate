@@ -406,6 +406,7 @@ class ConsolidationRunModel(BaseModel):
         JSON().with_variant(JSONB(), "postgresql"), nullable=False, default=list
     )
     error: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+    reflection_type: Mapped[str | None] = mapped_column(String(20), nullable=True)
 
     __table_args__ = (
         Index("idx_consolidation_runs_workspace", "workspace_id", "deleted"),

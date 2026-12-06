@@ -7,42 +7,28 @@ from sqlalchemy import pool
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from alembic import context
-from hecate.core.database import Base
-from hecate.db.migrations.expand_contract import build_split_directives
+# Registers the full platform model set (including the studio engine-layer
+# tables) on Base.metadata — plain `alembic upgrade head` loads only this
+# file, and the baseline must build every retained table without help from
+# the application import graph.
+import hecate.models  # noqa: F401
+
+from hecate.core.database import Base, async_postgresql_url
+from hecate_durable.storage import Base as DurableBase
 
 config = context.config
-config.set_main_option(
-    "sqlalchemy.url",
-    os.getenv("DATABASE_URL") or config.get_main_option("sqlalchemy.url"),
-)
+database_url = os.getenv("DATABASE_URL") or config.get_main_option("sqlalchemy.url") or ""
+config.set_main_option("sqlalchemy.url", async_postgresql_url(database_url, entry_point="Alembic").replace("%", "%%"))
 
 if config.config_file_name is not None:
     fileConfig(config.config_file_name, disable_existing_loggers=False)
 
-target_metadata = Base.metadata
+# The baseline owns both schemas: the platform tables and the durable-execution
+# core's package-owned tables. Autogenerate and the drift gate compare against
+# the pair together.
+target_metadata = [Base.metadata, DurableBase.metadata]
 
 LOCK_TIMEOUT_SECONDS = os.getenv("ALEMBIC_LOCK_TIMEOUT", "2s")
-
-
-def process_revision_directives(context_, revision, directives):
-    """Alembic autogenerate hook: split mixed ops into expand + contract."""
-    if not directives:
-        return
-    script = directives[0]
-    parent_revision = revision[1] if isinstance(revision, tuple) and len(revision) > 1 else None
-    if parent_revision is None:
-        from alembic.script import ScriptDirectory
-
-        parent_revision = ScriptDirectory.from_config(config).get_current_head()
-    split = build_split_directives(
-        upgrade_ops=script.upgrade_ops,
-        base_rev_id=script.rev_id,
-        parent_revision=parent_revision,
-        message=getattr(script, "message", ""),
-    )
-    if split is not None and len(split) == 2:
-        directives.clear()
-        directives.extend(split)
 
 
 def _apply_lock_timeout(connection):
@@ -60,7 +46,6 @@ def run_migrations_offline():
         url=url,
         target_metadata=target_metadata,
         literal_binds=True,
-        process_revision_directives=process_revision_directives,
     )
     with context.begin_transaction():
         context.run_migrations()
@@ -71,8 +56,6 @@ def do_run_migrations(connection):
     context.configure(
         connection=connection,
         target_metadata=target_metadata,
-        process_revision_directives=process_revision_directives,
-        render_as_batch=connection.dialect.name == "sqlite",
     )
     with context.begin_transaction():
         context.run_migrations()
@@ -91,8 +74,15 @@ async def run_async_migrations():
 
 def run_migrations_online():
     import asyncio
+    import sys
 
-    asyncio.run(run_async_migrations())
+    if sys.platform == "win32":
+        # psycopg requires a selector loop on Windows. Keep that local to
+        # Alembic so an in-process command leaves the caller's policy intact.
+        with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as runner:
+            runner.run(run_async_migrations())
+    else:
+        asyncio.run(run_async_migrations())
 
 
 if context.is_offline_mode():

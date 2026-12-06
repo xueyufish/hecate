@@ -77,7 +77,6 @@ def _register_commands() -> None:
     from hecate.cli.commands.skill import app as skill_app
     from hecate.cli.commands.template import app as template_app
     from hecate.cli.commands.tool import app as tool_app
-    from hecate.cli.commands.workflow import app as workflow_app
 
     app.add_typer(config_app, name="config", help="Manage CLI configuration")
     app.add_typer(auth_app, name="auth", help="Authentication")
@@ -87,7 +86,6 @@ def _register_commands() -> None:
     app.add_typer(kb_app, name="kb", help="Knowledge base operations")
     app.add_typer(tool_app, name="tool", help="Tool operations")
     app.add_typer(skill_app, name="skill", help="Skill CRUD operations")
-    app.add_typer(workflow_app, name="workflow", help="Workflow CRUD and execution")
     app.add_typer(prompt_app, name="prompt", help="Prompt CRUD and versioning")
     app.add_typer(memory_app, name="memory", help="Memory management")
     app.add_typer(template_app, name="template", help="Agent/orchestration templates")

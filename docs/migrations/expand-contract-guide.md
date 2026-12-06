@@ -19,35 +19,34 @@ Safe: yes                Safe: yes               Safe: yes              Safe: on
                                                                     pods upgraded
 ```
 
-## How Alembic autogenerate splits revisions
+## How to split revisions
 
-`alembic/env.py` registers a `process_revision_directives` hook. When you run `alembic revision --autogenerate -m "add user_avatar_url"`, the hook inspects the detected operations:
+`alembic revision --autogenerate` emits **one** revision file containing
+everything the metadata comparison detects. Review each generated operation
+to decide which phase it belongs to, including the operations nested under
+changes to an existing table:
 
-| Operation class                           | Phase    |
-|-------------------------------------------|----------|
-| `CreateTableOp`                           | expand   |
-| `AddColumnOp`                             | expand   |
-| `CreateIndexOp`                           | expand   |
-| `CreateConstraintOp`                      | expand   |
-| `DropTableOp`                             | contract |
-| `DropColumnOp`                            | contract |
-| `DropIndexOp`                             | contract |
-| `DropConstraintOp`                        | contract |
-| `AlterColumnOp`                           | contract |
-| Anything else                             | `NotImplementedError` |
+1. Generate as usual: `alembic revision --autogenerate -m "add user_avatar_url"`.
+2. If the generated `upgrade()` mixes additive and destructive operations,
+   split it into two linked files by hand:
+   - `xxxx_expand.py` — additive changes, `down_revision` = previous head
+   - `xxxx_contract.py` — destructive changes, `down_revision` = the expand
+     revision
+3. Keep `alembic heads` at exactly one head (the contract revision).
 
-A mixed revision (expand + contract detected in the same `--autogenerate` run) is split into two linked files:
-- `xxxx_expand.py` — additive changes, `down_revision` = previous head
-- `xxxx_contract.py` — destructive changes, `down_revision` = expand
-
-The CLI flag `--autogenerate` is required to trigger the split. Hand-written migrations are not split (you control the phasing manually).
+(The historical in-hook auto-split — `env.py` rewriting
+`process_revision_directives` into a pair of scripts — was retired with the
+single-baseline rework: Alembic 1.18 renders generated revisions through
+`upgrade_ops_list`, which the old rewrite did not provide. The pure
+classifier stays available; the phasing decision is explicit and
+reviewable.)
 
 ## When to skip autogenerate
 
 Write a single manual migration when:
 - The change is purely additive (add column + index only) → one expand revision is enough
 - The change is purely destructive and you have already done the expand in a prior release
-- The operation is non-classifiable (e.g. `CreateSequenceOp`) → write manually, the hook will raise `NotImplementedError` if you try to autogenerate it
+- The operation is non-classifiable (e.g. `CreateSequenceOp`) → write manually
 
 ## `lock_timeout` safety net
 
@@ -57,8 +56,7 @@ Write a single manual migration when:
 
 ```
 Day 0: Deploy expand revision
-       ├─ hecate-migrate --expand-only (or just `hecate-migrate`)
-       ├─ Run Alembic expand revision
+       ├─ hecate-migrate (runs `alembic upgrade head`)
        ├─ Old code keeps working (new column nullable, ignored)
        └─ New code starts writing the new column
 
@@ -69,9 +67,12 @@ Day 2: Deploy code that reads from new column
        └─ Old code paths still work (reads fallback to old column)
 
 Day N (after stable): Deploy contract revision
-       ├─ hecate-migrate --contract-only
-       └─ Run Alembic contract revision (drop old column, SET NOT NULL)
+       └─ hecate-migrate (drop old column, SET NOT NULL)
 ```
+
+(`hecate-migrate --expand-only` / `--contract-only` select Alembic branch
+labels that a future expand/contract pair may declare; the baseline chain
+has no such labels, so plain upgrades run everything.)
 
 ## Acceptance criteria for a safe migration
 

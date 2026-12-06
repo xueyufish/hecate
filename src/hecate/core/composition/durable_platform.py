@@ -107,7 +107,12 @@ def _build_suite() -> DurableSuite:
     if backend == POSTGRES_BACKEND:
         from hecate_durable.storage import SqlDurableStore
 
-        store = SqlDurableStore(to_sync_database_url(settings.DATABASE_URL), source="platform")
+        from hecate.core.database import require_postgresql_url
+
+        url = settings.DATABASE_URL
+        require_postgresql_url(url, entry_point="HECATE_DURABLE_BACKEND=postgres")
+
+        store = SqlDurableStore(to_sync_database_url(url), source="platform")
         return DurableSuite(
             store=store,
             recorder=store,

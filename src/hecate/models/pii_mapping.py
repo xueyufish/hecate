@@ -21,6 +21,7 @@ class PIIMappingModel(BaseModel):
 
     __tablename__ = "pii_mappings"
 
+    workspace_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
     session_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
     placeholder: Mapped[str] = mapped_column(String(255), nullable=False)
     encrypted_value: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import importlib.util
 import json
 import os
 import subprocess
@@ -24,7 +23,7 @@ from hecate_runtime.accepted_decision import (
     canonical_decision_digest,
 )
 from hecate_runtime.decision_step import DecisionProposal, DecisionResponder, DecisionStep
-from sqlalchemy import inspect, text
+from sqlalchemy import text
 
 POSTGRES_URL = os.environ.get("DURABLE_TEST_POSTGRES_URL", "")
 pytestmark = pytest.mark.skipif(not POSTGRES_URL, reason="Real PostgreSQL acceptance NOT run; skipping is not passing")
@@ -195,50 +194,3 @@ os._exit(0)
     assert written["record"] == recovered["record"]
     assert written["calls"] == 1 and not written["resumed"]
     assert recovered["calls"] == 0 and recovered["resumed"]
-
-
-def test_migration_matches_metadata_and_refuses_destructive_downgrade(pg):
-    from alembic.migration import MigrationContext
-    from alembic.operations import Operations
-    from hecate_durable.storage.models import AcceptedDecisionRow
-
-    backend, _, _ = pg
-    path = Path(__file__).resolve().parents[3] / "alembic/versions/b5c6d7e8f9a0_add_accepted_decision_table.py"
-    spec = importlib.util.spec_from_file_location("decision_migration", path)
-    revision = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(revision)
-    with backend.engine.begin() as connection:
-        # This schema belongs only to this test and contains no accepted decisions.
-        AcceptedDecisionRow.__table__.drop(connection)
-        context = MigrationContext.configure(connection)
-        with Operations.context(context):
-            revision.upgrade()
-            connection.execute(
-                AcceptedDecisionRow.__table__.insert().values(
-                    id="preserved",
-                    issuer_domain="pg",
-                    run_id="migration",
-                    decision_step_id="step",
-                    schema_version=1,
-                    input_refs={"config": "v1"},
-                    accepted_output={"answer": "original"},
-                    actions=[{"action_key": "stable", "tool": "biz", "arguments": {}, "side_effect_class": "unknown"}],
-                    content_digest="a" * 64,
-                    fence_holder="worker",
-                    fence_token=1,
-                    accepted_at="2026-01-01T00:00:00Z",
-                )
-            )
-            with pytest.raises(NotImplementedError, match="durable facts"):
-                revision.downgrade()
-            assert connection.scalar(text("SELECT count(*) FROM durable_accepted_decision")) == 1
-        columns = {column["name"]: column for column in inspect(connection).get_columns("durable_accepted_decision")}
-        expected = AcceptedDecisionRow.__table__
-        assert set(columns) == set(expected.columns.keys())
-        for name, column in expected.columns.items():
-            assert columns[name]["nullable"] == column.nullable
-            assert str(columns[name]["type"]) == str(column.type)
-        assert any(
-            constraint["column_names"] == ["issuer_domain", "run_id", "decision_step_id"]
-            for constraint in inspect(connection).get_unique_constraints("durable_accepted_decision")
-        )

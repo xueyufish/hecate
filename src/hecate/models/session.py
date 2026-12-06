@@ -12,7 +12,7 @@ from datetime import datetime
 
 from pydantic import BaseModel as PydanticBase
 from pydantic import ConfigDict, Field
-from sqlalchemy import Index, String
+from sqlalchemy import ForeignKey, Index, String
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.types import JSON
 
@@ -51,6 +51,7 @@ class SessionModel(BaseModel):
     checkpoint_id: Mapped[uuid.UUID | None] = mapped_column(nullable=True)
     metadata_: Mapped[dict] = mapped_column("metadata", JSON, default=dict)
     workspace_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("workspaces.id"),
         nullable=False,
         default=lambda: uuid.UUID("00000000-0000-0000-0000-000000000000"),
     )
@@ -62,6 +63,14 @@ class SessionModel(BaseModel):
         Index("idx_sessions_agent", "agent_id"),
         Index("idx_sessions_conversation", "conversation_id"),
         Index("idx_sessions_workspace", "workspace_id", "deleted"),
+        # Restored with the M1-T3 / C baseline: the channel-filtered listing
+        # query for multi-channel provenance.
+        Index(
+            "idx_sessions_workspace_channel",
+            "workspace_id",
+            "source_channel",
+            "deleted",
+        ),
     )
 
 
