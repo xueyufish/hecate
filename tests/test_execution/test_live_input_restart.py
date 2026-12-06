@@ -141,6 +141,7 @@ async def stack(tmp_path, monkeypatch, request):
         db.add(WorkspaceMemberModel(user_id=OWNER, workspace_id=WS, role=WorkspaceRole.EDITOR))
         db.add(WorkspaceMemberModel(user_id=OWNER, workspace_id=other_workspace, role=WorkspaceRole.EDITOR))
         db.add(WorkspaceMemberModel(user_id=viewer, workspace_id=WS, role=WorkspaceRole.VIEWER))
+        await db.flush()
         agent = AgentModel(workspace_id=WS, name="live-input-agent")
         db.add(agent)
         await db.flush()

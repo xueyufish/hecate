@@ -1043,6 +1043,7 @@ async def test_reference_task_on_real_platform_assembly_over_alembic_schema(alem
     from hecate.core.composition import durable_platform, entry_assembly
     from hecate.core.database import get_db
     from hecate.core.deps_workspace import AuthContext, get_auth_context
+    from hecate.execution import run_stream_guard
     from hecate.main import app
     from hecate.models.workspace_member import WorkspaceRole
     from hecate.studio.event_state.postgres_store import PostgresEventStore
@@ -1200,10 +1201,9 @@ async def test_reference_task_on_real_platform_assembly_over_alembic_schema(alem
             assert event_kinds, "the run projection must carry events"
 
             # --- SSE stream view -----------------------------------------
-            # The Bearer credential lets the stream's periodic access
-            # re-verification replay the caller through the real auth chain
-            # (a DI-only identity cannot survive the replay on a slow
-            # runner).
+            # Exercise real credential replay even when the whole stream
+            # finishes within the normal recheck interval.
+            monkeypatch.setattr(run_stream_guard, "RECHECK_INTERVAL_SECONDS", 0.0)
             stream_read = await client.get(f"/api/runs/{run_id}/events/stream", headers=stream_headers)
             assert stream_read.status_code == 200, stream_read.text
             stream_body = stream_read.text
