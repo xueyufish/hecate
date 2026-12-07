@@ -343,9 +343,9 @@ Key points:
 - Return `ALLOW` for the happy path, `BLOCK` with a reason to halt execution, or `SANITIZE` with `modified_data` to rewrite the arguments and continue.
 - The hook is async — you can call out to a database, a remote policy engine, or an LLM inside the hook.
 
-### Wiring a custom hook into a Worker
+### Wiring a custom hook into the chain
 
-How custom hooks reach a running Worker depends on your integration layer. The built-in security hooks are wired by `create_security_hooks()` based on the agent's `guardrail_config`. For your own hooks, the standard pattern is to construct a `SecurityHookSet` (or a similar tuple) at Worker build time and pass it into the Worker constructor. See the [Engine Design doc](../design/engine-design.md) for the Worker lifecycle, and the [Extension Points reference](../reference/extension-points.md) for the full interface inventory.
+How custom hooks reach the execution loop depends on your integration layer. The built-in security hooks are wired by `create_security_hooks()` based on the agent's `guardrail_config`, and production bundles come from `assemble_guardrails`, which adapts the hook ABCs as stages of the ordered middleware chain. For your own hooks, the standard pattern is to construct a `SecurityHookSet` (or individual hook instances) and pass them through the same assembly. See the [Extension Points reference](../reference/extension-points.md) for the full interface inventory.
 
 > **The four hook ABCs are stable contract.** Subclasses are how Hecate itself implements PII masking, injection detection, toxicity scoring, and tool-result scanning. The same mechanism is available to you with no special registration — just construct and pass.
 
@@ -369,7 +369,7 @@ Every chat request passes through the same pipeline. Each hook has a fixed inter
                    └─────────────────┬─────────────┘     raw user prompt
                                      ▼
               ╔═══════════════════════════════════╗
-              ║   Pregel superstep loop           ║
+              ║   Governed execution loop         ║
               ║                                   ║
               ║   ┌─────────────────────────┐     ║
               ║   │  PreLLMHook             │     ║  ── PII mask, injection check
@@ -465,7 +465,7 @@ You now know how to:
 
 ## Next steps
 
-- **[Multi-Agent Orchestration](04-multi-agent.md)** — Use guardrails inside graph-based multi-agent workflows.
+- **[Configure tool permissions](../how-to/configure-tool-permissions.md)** — workspace baselines, per-agent rules, and allow/deny lists.
 - **[Security Architecture](../design/security-architecture.md)** — The 670-line design doc covering PII pipeline internals, streaming placeholder restoration, and audit trail design.
 - **[Extension Points](../reference/extension-points.md)** — The four guardrail hook ABCs and their method signatures.
 - **[ADR 008: Security via Hooks](../design/adr/008-security-via-hooks.md)** — The original rationale for choosing hooks over middleware.

@@ -181,6 +181,5 @@ The audit catches semantic drift (README vs `pyproject.toml` / `LICENSE`); the l
 |-----------|---------|
 | Spec linting | Catch common anti-patterns (vague SHALL statements, missing WHEN/THEN). |
 | Symbol drift | Scan `src/hecate/` for function/class names referenced in README but not in code. |
-| Changelog generation | Read `openspec/changes/archive/` and emit a release-notes draft to paste into `docs/about/changelog.md`. |
 
 All would remain **stdout-only** — no file writes under `docs/` or `README.md`.

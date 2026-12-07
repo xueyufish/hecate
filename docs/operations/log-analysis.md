@@ -14,7 +14,7 @@ Hecate does not ship a custom JSON log formatter. Application logs go through Py
 | **uvicorn error log** | Unhandled exceptions, startup/shutdown events | stdout |
 | **Application loggers** (`logging.getLogger(__name__)`) | Event-style messages from every module | stdout |
 | **Audit middleware** | Every HTTP request captured as a structured audit event | PostgreSQL (async batch writer), not stdout |
-| **OpenTelemetry spans** | Distributed traces across LLM calls, tool executions, supersteps | DB export (optional) + console |
+| **OpenTelemetry spans** | Distributed traces across LLM calls and tool executions | DB export (optional) + console |
 
 To follow logs from a running server:
 
@@ -99,7 +99,7 @@ The OTel attribute middleware (`_OTelAttributeMiddleware` in `main.py`) stamps t
 | `X-Session-ID` | `session.id` |
 | `X-User-ID` | `user.id` |
 
-If you send these headers from your client (or inject them at your ingress), every span for that request — the HTTP handler, the LLM call, the tool execution, the superstep — carries the same agent/session/user identifiers. This is how you reconstruct a multi-superstep workflow run.
+If you send these headers from your client (or inject them at your ingress), every span for that request — the HTTP handler, the LLM call, the tool execution — carries the same agent/session/user identifiers. This is how you reconstruct a multi-turn run.
 
 ### Trace export
 
@@ -115,7 +115,7 @@ With DB export on, the `HecateTraceSpanProcessor` writes spans to PostgreSQL, wh
 ### Inspecting a trace
 
 1. Capture the `trace_id` (from a response header, a client log, or by querying `/api/traces` for a given session/agent).
-2. Query the trace — all spans with that `trace_id` form the full request timeline, including LLM latency, tool-execution time, and superstep barriers.
+2. Query the trace — all spans with that `trace_id` form the full request timeline, including LLM latency and tool-execution time.
 3. Cross-reference: the same `trace_id` lets you find the matching audit records and application-log timestamps.
 
 ---

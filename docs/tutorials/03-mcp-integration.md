@@ -220,7 +220,7 @@ curl -X POST http://localhost:8000/v1/agents/<AGENT_ID>/chat/completions \
 
 What happens behind the scenes:
 
-1. **Pregel runtime** loads the agent config and resolves `search_repositories` to the MCP-discovered tool
+1. **The governed tool pipeline** loads the agent config and resolves `search_repositories` to the MCP-discovered tool
 2. The agent's prompt is sent to the LLM with `search_repositories`'s JSON Schema as a tool definition
 3. The LLM decides to call `search_repositories(query="python mcp server", sort="stars", limit=3)`
 4. Hecate's MCP client looks up the tool's `mcp_server` (`github`) and **acquires a connection from the pool**
@@ -421,5 +421,5 @@ You now know how to:
 
 - **[Enable MCP Server](../how-to/enable-mcp-server.md)** — flip the direction: expose Hecate as an MCP server for Claude Desktop, Cursor, or custom clients.
 - **[Tutorial: Knowledge Base and RAG](02-knowledge-base.md)** — give your agents domain expertise with RAG.
-- **[Tutorial: Multi-Agent Orchestration](04-multi-agent.md)** — coordinate multiple agents with shared MCP tools.
+- **[Agents and Execution Modes](../concepts/agents.md)** — how agent child runs coordinate work across agents.
 - **[Tool Platform Design](../design/tool-platform-design.md)** — architecture-level details on the tool system.

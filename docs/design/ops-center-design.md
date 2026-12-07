@@ -61,7 +61,7 @@ Traces are stored in TimescaleDB with hypertable partitioning for time-range que
 - **Latency breakdown** — Per-node duration with p50/p90/p99 percentiles
 - **Token consumption** — Input/output tokens per LLM call, aggregated per trace
 - **Error context** — Exception type, message, stack trace, and recovery action
-- **Channel state snapshots** — Channel values at each BSP superstep barrier
+- **Execution state snapshots** — recorded state at each turn boundary
 
 ### Metrics Collection
 
@@ -527,7 +527,7 @@ This catches quality regressions in real-time, complementing offline batch evalu
 
 ### Data-to-Decision Full-Chain Traceability (OE4)
 
-Extends Decision Lineage (6.21) to ontology-level provenance:
+Extends Decision Lineage to full-chain data provenance:
 
 ```
 Data Source Version → Transformation Logic → Model Version → Prompt Version → Decision Result → Feedback
@@ -568,21 +568,21 @@ Reorganizes the 40+ built-in evaluators (7.2a) into three structured dimensions:
 | Dimension | Evaluators | Purpose |
 |-----------|-----------|---------|
 | **Effectiveness** | Task completion rate, answer accuracy, RAG quality (faithfulness, context recall, relevance) | "Is the agent doing the right thing?" |
-| **Efficiency** | Reasoning rounds (superstep count), tool call frequency, per-task cost, cache hit rate | "Is the agent doing it efficiently?" |
+| **Efficiency** | Reasoning rounds (controller turn count), tool call frequency, per-task cost, cache hit rate | "Is the agent doing it efficiently?" |
 | **Safety** | Content violation rate, unauthorized operations, jailbreak pass rate, PII leakage | "Is the agent doing it safely?" |
 
 The Testing Center dashboard groups evaluators by dimension, enabling operators to quickly identify which quality axis needs attention.
 
 ### Reasoning Efficiency Evaluator (OE9)
 
-A new evaluator leveraging Hecate's Pregel runtime internals:
+A proposed evaluator measuring autonomous execution efficiency:
 
-- **Superstep Count** — Number of BSP supersteps (= reasoning rounds). High count indicates decision redundancy.
-- **Tool Call Frequency** — Number of Tool Call Spans per trace. Excessive calls indicate inefficient tool selection.
+- **Turn Count** — Number of controller turns per run (= reasoning rounds). A high count indicates decision redundancy.
+- **Tool Call Frequency** — Number of tool-call spans per run. Excessive calls indicate inefficient tool selection.
 - **Token Efficiency** — Output quality per token consumed. Measures cost-effectiveness.
 - **Cache Utilization** — Response cache hit rate for repeated queries.
 
-These metrics are Hecate-specific advantages — the Pregel runtime exposes superstep counts that other platforms cannot observe.
+These metrics are Hecate-specific advantages — the durable execution records expose turn and tool-call counts that other platforms cannot observe.
 
 ### CI/CD Evaluation Gating (OE1)
 

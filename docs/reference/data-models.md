@@ -1,6 +1,6 @@
 # Data Model Reference
 
-Every Hecate entity persists to PostgreSQL via SQLAlchemy 2.0 async ORM models. This page is a map of all 69 tables, grouped by domain, with the key relationships that govern how data flows between them.
+Every Hecate entity persists to PostgreSQL via SQLAlchemy 2.0 async ORM models. This page is a map of the platform tables, grouped by domain, with the key relationships that govern how data flows between them.
 
 > For entity-level definitions (fields, types, constraints), see the [Core Concepts design doc](../design/concepts.md) or the interactive Swagger UI at `/docs`. This page intentionally stays at the table-group level.
 
@@ -20,7 +20,7 @@ Every concrete model inherits from `BaseModel` (`models/base.py`), which provide
 
 Queries apply `WHERE deleted = false` — soft-deleted rows stay in the database but are excluded from results. Composite indexes include the `deleted` column for efficient filtering.
 
-> **Exception**: `CheckpointModel` does **not** inherit `BaseModel` — it has its own `id`, `created_at`, and no `updated_at`/`deleted_at` (checkpoint rows are immutable). Per [Log-as-Truth (ADR-030)](../design/adr/030-event-sourced-execution-state.md), checkpoints are **materialized caches** of the event log — the `execution-state-log` (EventStore) table is the source of truth, and the `checkpoints` table is scheduled for hard removal once cached state is migrated.
+> **Execution-state truth** is the event log (see [Log-as-Truth (ADR-030)](../design/adr/030-event-sourced-execution-state.md)); durable task, decision, action, lease, and event storage lives in `packages/hecate-durable/`.
 
 ---
 
@@ -47,23 +47,22 @@ See [Multi-Tenancy](../concepts/multi-tenancy.md) and [Authentication and Identi
 | `sessions` | Conversation sessions (`active`/`interrupted`/`completed`) | `agent_id`, `workspace_id` |
 | `conversations` | Conversation threads within sessions | `session_id` |
 | `messages` | Individual messages (role, content, tool calls) | `session_id`, `conversation_id` |
-| `checkpoints` | Materialized caches of execution state (`channel_state` + `log_version` cursor), materialized at turn end / interrupt / every N supersteps; **not** the source of truth — the event log is | `session_id` |
 | `evidences` | Evidence tracking for context engineering | `session_id` |
 | `approval_records` | Human-in-the-loop approval decisions | `session_id` |
 
-All execution tables carry `workspace_id` for tenant isolation. See [The Execution Engine](../concepts/engine.md).
+All execution tables carry `workspace_id` for tenant isolation.
 
 ---
 
-## Domain 3: Workflows
+## Domain 3: Workflow and Run Records
 
-| Table | Purpose | Key FK |
-|-------|---------|--------|
-| `workflows` | Graph DSL definitions (JSON) | `workspace_id` |
-| `workflow_versions` | Immutable version snapshots | `workflow_id` |
-| `workflow_runs` | Execution records for workflow runs | `workflow_id`, `session_id` |
+Deterministic workflow runs are platform tasks: the parent task, its child
+tasks, accepted decisions, action results, and run events persist as durable
+execution facts in `packages/hecate-durable/` (schema in the package's
+migrations). Workflow definitions remain versioned agent configuration.
 
-See [Workflows](../concepts/workflows.md).
+See [Agents and Execution Modes](../concepts/agents.md) and
+[Observe parent-child task relationships](../how-to/observe-parent-child-tasks.md).
 
 ---
 

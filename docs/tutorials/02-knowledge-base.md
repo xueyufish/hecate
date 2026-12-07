@@ -153,11 +153,11 @@ Save some sample text (or use any existing `.md`, `.txt`, or `.pdf`):
 cat > /tmp/hecate-overview.md << 'EOF'
 # Hecate Agent Platform
 
-Hecate is an enterprise-grade, multi-tenant Agent platform with a self-developed Pregel execution runtime.
+Hecate is an enterprise-grade, multi-tenant Agent platform with recoverable agent execution and durable task records.
 
 ## Architecture
 
-Hecate uses a five-layer architecture: engine, services, api, models, core. The engine layer has zero external dependencies and defines 26 extension interfaces + multiple plugin SPI types.
+Hecate is a modular monolith: product domains (studio, ops, tools, enterprise, channel) around an execution control plane, with the runtime kernel, durable storage, and the standalone runner as separately consumable packages.
 
 ## Multi-tenancy
 
@@ -334,7 +334,7 @@ curl -X POST http://localhost:8000/v1/chat/completions \
   }'
 ```
 
-Hecate's Pregel runtime inserts a `KnowledgeWorker` step before the LLM call. The worker retrieves the top-K chunks from the agent's `knowledge_base_ids` using the KB's configured `search_mode` and `sparse_weight`, then injects them into the LLM prompt as context.
+Before the LLM call, Hecate retrieves the top-K chunks from the agent's `knowledge_base_ids` using the KB's configured `search_mode` and `sparse_weight`, then injects them into the LLM prompt as context.
 
 ### What the agent sees
 
@@ -369,14 +369,14 @@ curl -X POST http://localhost:8000/v1/agents/<AGENT_ID>/chat/completions \
   -H "Authorization: Bearer dev-key-change-me" \
   -H "Content-Type: application/json" \
   -d '{
-    "messages": [{"role": "user", "content": "What does the engine ADR-005 say about worker pools?"],
+    "messages": [{"role": "user", "content": "What does the memory system doc say about retrieval quality?"],
     "kb_ids": ["<some-other-kb-id>"]
   }'
 ```
 
 This bypasses the agent's `knowledge_base_ids` and uses only the KBs in `kb_ids`. Useful for routing different question types to specialized KBs.
 
-> The `kb_ids` field triggers the **enhanced execution path** in `/v1/chat/completions`, which runs through `WorkflowExecutionService` + Pregel. For pure LLM calls without retrieval, omit both `kb_ids` and the agent's `knowledge_base_ids`.
+> The `kb_ids` field enables **retrieval for that request** in `/v1/chat/completions`. For pure LLM calls without retrieval, omit both `kb_ids` and the agent's `knowledge_base_ids`.
 
 ---
 
@@ -401,7 +401,7 @@ Each chunk returns its content, metadata (source filename, URL, page number), an
 └──────────────────────┬───────────────────────────────────┘
                        ▼
 ┌──────────────────────────────────────────────────────────┐
-│  Pregel Runtime (Superstep Loop)                         │
+│  Governed execution loop                                 │
 │                                                          │
 │   ┌────────────────┐     ┌──────────┐     ┌───────────┐  │
 │   │ KnowledgeWorker│────▶│  LLM     │────▶│ Response  │  │
@@ -478,14 +478,14 @@ You now know how to:
 - **Create knowledge bases** with configurable chunking, embedding, and retrieval
 - **Ingest documents** via file upload or URL crawling
 - **Hit-test retrieval** with `/search` and `/compare` endpoints
-- **Attach KBs to agents** so the Pregel runtime retrieves before answering
+- **Attach KBs to agents** so retrieval happens automatically before answering
 - **Override KBs per request** via the `kb_ids` chat parameter
 - **Tune retrieval quality** by adjusting chunk strategy and search mode
 
 ## Next steps
 
 - **[MCP Tool Integration](03-mcp-integration.md)** — connect Hecate to external MCP servers as a tool provider or expose Hecate itself as an MCP server.
-- **[Multi-Agent Orchestration](04-multi-agent.md)** — build workflows where multiple agents collaborate, each with their own KBs.
+- **[Observe parent-child task relationships](../how-to/observe-parent-child-tasks.md)** — how delegated runs that share knowledge are recorded.
 - **[Enable MCP Server](../how-to/enable-mcp-server.md)** — expose KB operations (`knowledge_search`, `knowledge_ingest`) as MCP tools for Claude Desktop.
 - **[RAG Pipeline Design](../design/rag-pipeline-design.md)** — architecture-level details on the parsing, chunking, embedding, and retrieval stages.
 - **[Tutorial: Build Your First Agent](01-first-agent.md)** — back to basics if you skipped ahead.

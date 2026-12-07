@@ -60,10 +60,7 @@ This is an **approximate count** — exact numbers depend on the version.
 | `session.resumed` | Session resumed after approval | `{session_id, decision, approver_id}` |
 | `session.completed` | Session reached terminal state | `{session_id, duration_ms, message_count}` |
 | `session.failed` | Session terminated due to error | `{session_id, error_code, error_message}` |
-| `workflow.created` | New workflow created | `{workflow_id, name, dsl_hash}` |
-| `workflow.versioned` | New workflow version saved | `{workflow_id, version}` |
 
-> **Engine execution events** (the Log-as-Truth event log — `CHANNEL_WRITE`, `STEP_END`, `INTERRUPT`, `EVICTION`, `CHANNEL_WRITE_REJECTED`, `SUBGRAPH_START`/`SUBGRAPH_END`, etc.) are a separate namespace from the business/audit events above. They are the **source of truth for execution state** (replayable, value-carrying) and are documented in [ADR-030](../design/adr/030-event-sourced-execution-state.md) and [Engine Design](../design/engine-design.md#event-store).
 
 ---
 
@@ -80,18 +77,9 @@ This is an **approximate count** — exact numbers depend on the version.
 
 ---
 
-## Workflow events
+## Workflow run events
 
-| Event name | When | Payload |
-|---|---|---|
-| `workflow.execution.started` | Run begins | `{execution_id, workflow_id, version, input_hash}` |
-| `workflow.execution.superstep` | Each superstep completes | `{execution_id, superstep_n, duration_ms, node_count}` |
-| `workflow.execution.completed` | Successful completion | `{execution_id, duration_ms, artifact_count}` |
-| `workflow.execution.failed` | Execution failed | `{execution_id, error_node, error_message}` |
-| `workflow.execution.canceled` | Canceled by user | `{execution_id, canceled_by, reason}` |
-| `workflow.execution.interrupted` | Paused for HITL | `{execution_id, interrupt_node, prompt}` |
-| `workflow.execution.paused` | Paused (broker unavailable) | `{execution_id, reason}` |
-| `workflow.execution.resumed` | Resumed after pause | `{execution_id}` |
+A workflow parent advances after verified child callbacks. Use the run event stream and child task records to observe progress. See [Observe parent-child tasks](../how-to/observe-parent-child-tasks.md).
 
 ---
 
@@ -168,26 +156,7 @@ This is an **approximate count** — exact numbers depend on the version.
 
 ## Engine event log (event-sourced state)
 
-Since [1.3.19](../design/adr/030-event-sourced-execution-state.md), the engine emits a stream of typed events into the `EventStore`. These are the source of truth for replay, audit, and the guardrail invariants. Surface below lists the event types added or made first-class by [guardrail-upgrade-trio](../../openspec/changes/archive/2026-08-21-guardrail-upgrade-trio/):
-
-| Event type | When | Payload |
-|---|---|---|
-| `APPROVAL_ASKED` | PreToolHook returned `REQUIRE_APPROVAL` and the wired `ApprovalCallback` was consulted | `{tool_name, tool_call_id, risk_level, log_schema_version}` |
-| `APPROVAL_DECIDED` | The `ApprovalCallback` returned a decision (including the no-answerer fail-closed path) | `{tool_call_id, approved, reason, scope, log_schema_version}` |
-| `TURN_START` | First event of a user turn (Pregel `execute()` entry / path-A loop entry) | `{log_schema_version}` |
-| `TURN_END` | Closing event of a user turn (`reason`: `graph_complete` or `interrupt`) | `{log_schema_version, reason}` |
-| `CHANNEL_WRITE_REJECTED` | A guardrail or policy blocked a write that would have happened on a tool call | `{channel, value, reason, source, log_schema_version}` |
-| `ORCHESTRATOR_DECISION` | A COORDINATOR node emitted (or revised) the runtime task DAG during dynamic orchestration (1.3.18) | `{plan_revision, dag, reasoning, log_schema_version}` — `dag` is the TaskDAG dump, `None` on verification-failure paths |
-| `ORCHESTRATOR_EVALUATION` | The evaluator model judged a completed sub-task (1.3.18) | `{verdict, blocker, stop_reason, guidance_string, log_schema_version}` — `verdict` from the additive `EVAL_VERDICTS` set (`satisfied` / `needs_user_input` / `missing_evidence` / …); legacy readers fall back to `"stalled"` for unknown values |
-
-**Invariants** (fail-stop during `_assert_projection_equivalent`):
-
-- `TOOL.PAIRING` — every `TOOL_CALL` (keyed by `tool_call_id`) is paired with a `TOOL_RESULT` before `STEP_END`.
-- `MONOTONIC.DENIAL` — a denied tool call is never followed by a `TOOL_CALL` execution for the same `tool_call_id`. Resurrection is a bug.
-- `STEP.BOUNDARY` — every superstep with `CHANNEL_WRITE` closes with `STEP_END` or `INTERRUPT`.
-- `DISPATCH.TREE` — `SUBGRAPH_START` / `SUBGRAPH_END` are balanced.
-
-Approval pairs MUST be enclosed by a `TURN_START` / `TURN_END` window. Cross-turn pairs are reported as violations.
+The [runtime event store](../../packages/hecate-runtime/src/hecate_runtime/eventstore.py) defines record names used by the runtime, including approval and message events. Its enum also retains identifiers for reading older records. For durable run events, see the [durable event contract](../../packages/hecate-durable/src/hecate_durable/contracts/events.py) and the [parent-child observation guide](../how-to/observe-parent-child-tasks.md).
 
 ---
 

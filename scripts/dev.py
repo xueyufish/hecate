@@ -33,7 +33,6 @@ CHECK_TARGETS = (
     "src/hecate/",
     "packages/",
     "tests/",
-    "scripts/feature_inventory.py",
     "scripts/dev.py",
 )
 CHECKS = {

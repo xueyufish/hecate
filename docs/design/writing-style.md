@@ -2,11 +2,10 @@
 
 ## No specific numbers or dates as descriptive markers
 
-`README.md` and `docs/**` (temporarily exempt: `docs/design/adr/`,
-`docs/features/`) must not contain specific counts or dates as
-descriptive/marketing markers — e.g. "32 ADRs", "1713 tests",
-"shipped 2026-08-22". Use vague qualifiers (`many`, `several`, `recent`) or
-drop the number.
+`README.md` and `docs/**` (temporarily exempt: `docs/design/adr/`) must not
+contain specific counts or dates as descriptive/marketing markers — e.g.
+"32 ADRs", "1713 tests", "shipped 2026-08-22". Use vague qualifiers (`many`,
+`several`, `recent`) or drop the number.
 
 **Rationale**: counts and dates go stale; a number that is wrong is worse
 than no number.

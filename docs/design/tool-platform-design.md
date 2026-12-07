@@ -2,7 +2,7 @@
 
 > Deep dive into Hecate's tool ecosystem: MCP integration, plugin architecture, tool operations, security, observability, and AI-native tools. For a system overview, see [Architecture](architecture.md). For the architecture decisions behind these enhancements, see [ADR-023](adr/023-tool-platform-enhancement.md).
 >
-> **2026-08-18 update**: SKILL.md-aware ingestion added — `agent-plugins-ingestion` capability (5.5c) ingests Agent Plugins 1.0 packages as a single atomic unit (plugin.json + skills/ + mcp.json), projects `source="plugin"` rows into SkillModel and `<plugin>__<server>` MCP registrations, and enforces component-level trust dispatch (skills → T4, http/sse MCP → T2, stdio MCP → T1 in 9.4c container sandbox). See [ADR-029](adr/029-trust-tiered-kernel-plugin-architecture.md) and the implementation change at `openspec/changes/archive/2026-08-18-agent-plugins-ingestion/`. Bare-SKILL.md directories (Claude Code ecosystem) are accepted as virtual packages.
+> **2026-08-18 update**: SKILL.md-aware ingestion added — `agent-plugins-ingestion` capability (5.5c) ingests Agent Plugins 1.0 packages as a single atomic unit (plugin.json + skills/ + mcp.json), projects `source="plugin"` rows into SkillModel and `<plugin>__<server>` MCP registrations, and enforces component-level trust dispatch (skills → T4, http/sse MCP → T2, stdio MCP → T1 in 9.4c container sandbox). See [ADR-029](adr/029-trust-tiered-kernel-plugin-architecture.md) and the agent-plugins-ingestion implementation change. Bare-SKILL.md directories (Claude Code ecosystem) are accepted as virtual packages.
 
 ---
 
@@ -633,7 +633,6 @@ Session Lifecycle:
 
 - [ADR-023: Tool Platform Enhancement Architecture](adr/023-tool-platform-enhancement.md) — Architecture decisions for TP1-TP6
 - [Architecture Overview](architecture.md) — System-level architecture
-- [Engine Design](engine-design.md) — Pregel runtime and EnginePort tool execution
 - [Security Architecture](security-architecture.md) — Guardrails, PII masking, sandbox execution, risk authorization
 - [Ops Center Design](ops-center-design.md) — Shared composition pattern; Tool Execution Analytics (TP2) integrates with Ops Center
 - [Model Hub Design](model-hub-design.md) — Parallel enhancement pattern for gap closure

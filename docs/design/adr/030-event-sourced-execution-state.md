@@ -19,7 +19,7 @@ Meanwhile the downstream feature queue locks on this dependency:
 - **8.20 Run Replay** needs a value-carrying, boundary-anchored log to replay.
 - **8.21 Projection Registry** needs `derive_messages()` as a first-class projection function.
 
-All five are sequenced after 1.3.19 in Sprint 7. The roadmap (`docs/features/roadmap.md` Sprint 7 ordering note) is explicit: **1.3.19 must land first.**
+All five are sequenced after 1.3.19 in Sprint 7. The roadmap ordering note recorded in the evolution plan is explicit: **1.3.19 must land first.**
 
 ## Decision
 

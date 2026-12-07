@@ -2,7 +2,7 @@
 
 <div align="center">
 
-**A self-hosted, MIT-licensed platform for enterprise agents and workflows — Python APIs, a visual canvas, and execution governance.**
+**A self-hosted, MIT-licensed platform for enterprise agents and workflows — Python APIs, an agent-native execution model, and execution governance.**
 
 [![CI](https://github.com/xueyufish/hecate/actions/workflows/ci.yml/badge.svg)](https://github.com/xueyufish/hecate/actions/workflows/ci.yml)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue.svg)](https://www.python.org/downloads/)
@@ -23,11 +23,11 @@
 
 ## Why Hecate?
 
-Hecate brings agent execution, workflow design, and enterprise management into a modular platform for building intelligent applications:
+Hecate brings agent execution, workflow orchestration, and enterprise management into a modular platform for building intelligent applications:
 
-- **High-code + low-code, one workflow** — Python API for engineers; drag-and-drop visual canvas for business users. Bidirectional JSON graph DSL sync — what you build visually is the same code-defined workflow.
-- **Event-sourced execution (Log-as-Truth)** — Execution event logs, configurable checkpoint storage, and time-travel replay. Inspect recorded session timelines via `GET /api/sessions/{id}/replay`.
-- **Recoverable agent execution** — An opt-in autonomous controller persists accepted decisions and reuses recorded action results across restarts. Durable retry, waiting, and approval support depend on the execution path and configured storage.
+- **Agent-native execution** — an opt-in recoverable Agent Controller drives open tasks through a durable model/action loop, persisting accepted decisions and recorded action results across restarts. Direct chat loops remain available for simple request/response paths.
+- **Deterministic workflows** — explicit, versioned step sequences whose steps run as real child tasks with verified callbacks; progress is re-derived from persisted facts, never re-executed after a restart.
+- **Event-sourced execution (Log-as-Truth)** — execution state lives in an append-only event log; checkpoints are discardable materialized caches ([ADR-030](docs/design/adr/030-event-sourced-execution-state.md)). Durable waits for approvals, inputs, and timers park tasks and wake them from persisted facts.
 - **Enterprise governance capabilities** — Multi-tenant Org → Workspace → RBAC, SSO (OIDC/SAML/LDAP) + SCIM v2, audit trails, PII redaction, and sandbox integrations. Install and configure the capabilities required by your deployment.
 - **Protocol-native** — MCP (server + client) + A2A (server + client) + OpenAI-compatible API. Wire-compatible with existing OpenAI clients.
 - **Self-hosted storage and service choices** — Run Hecate on your infrastructure and choose cloud or local models. Conversation state, execution records, and evidence may be retained by configured stores; external model and tool calls follow the selected providers' data policies.
@@ -36,18 +36,18 @@ Hecate brings agent execution, workflow design, and enterprise management into a
 
 ## At a glance
 
-![Hecate Architecture Overview](docs/design/images/hecate_architecture_overview.png)
+See the [architecture overview](docs/design/architecture.md) for execution paths and module boundaries.
 
 <sub>For the comprehensive L1 architecture with sub-components, see [architecture.md](docs/design/architecture.md).</sub>
 
 ### Current delivery and deployment options
 
-Hecate remains **alpha**. The recoverable Agent Controller and the Pregel workflow executor are separate execution mechanisms that share execution and action components. Enable the controller with `"controller_loop": true` in a platform task's input or a Runner's `runner.json`; the Runner also requires its durable profile. Existing direct chat and graph paths remain in use; controller delivery does not switch all API entry points to the new loop.
+Hecate remains **alpha**. The recoverable Agent Controller and the deterministic workflow path are separate execution mechanisms that share the governed model and tool execution machinery. Enable the controller with `"controller_loop": true` in a platform task's input or a Runner's `runner.json`; the Runner also requires its durable profile. Existing direct chat paths remain in use; controller delivery does not switch all API entry points to the new loop.
 
 | Component | Current scope |
 |---|---|
 | [Management platform](src/hecate/) | FastAPI APIs, Studio, tenant administration, and Task/Run submission, control, and observation |
-| [hecate-runtime](packages/hecate-runtime/) | Independently consumable kernel with the Agent Controller, Pregel executor, and shared execution assembly |
+| [hecate-runtime](packages/hecate-runtime/) | Independently consumable kernel with the Agent Controller and shared execution assembly |
 | [hecate-durable](packages/hecate-durable/) | Persistent task, accepted-decision, action, lease, and event storage used by execution hosts |
 | [hecate-runner](packages/hecate-runner/) | Standalone execution host that starts without platform management tables; technical preview with optional durable and managed profiles |
 
@@ -60,8 +60,8 @@ Development defaults use in-memory session/event stores and a stub durable backe
 | Dimension | **Hecate** | Dify | LangGraph | n8n | CrewAI |
 |---|---|---|---|---|---|
 | **Deployment** | Self-hosted OSS (MIT) | Cloud + self-host | OSS library | Cloud + self-host (Fair-code) | Cloud + enterprise |
-| **Primary UX** | Code (Python) + Visual | Visual-first | Code (Python) | Visual + code | Code + Visual |
-| **Engine** | Opt-in recoverable Agent Controller + **Pregel/BSP** workflows | DAG-based | Pregel (Google) inspired | DAG-based | Custom |
+| **Primary UX** | Code (Python) + management dashboard | Visual-first | Code (Python) | Visual + code | Code + Visual |
+| **Engine** | Opt-in recoverable Agent Controller + **deterministic workflows** | DAG-based | Pregel (Google) inspired | DAG-based | Custom |
 | **MCP server + client** | ✅ Bidirectional (latest spec) | ✅ Client only | Partial | ✅ | ✅ |
 | **A2A protocol** | ✅ (server + client) | ❌ | ❌ | ❌ | Partial |
 | **OpenAI-compatible API** | ✅ Wire-compatible | ❌ | ❌ | ❌ | ❌ |
@@ -76,7 +76,7 @@ Development defaults use in-memory session/event stores and a stub durable backe
 - ✅ **Self-hosted is required** (data residency, compliance, or cost reasons)
 - ✅ **Multi-tenancy is required** (you build a platform for many teams / customers)
 - ✅ **Protocol surface matters** (you need MCP, A2A, and OpenAI-compatible — not just one)
-- ✅ **Engine-level extensibility is required** (you'll write a custom scheduler, guardrail hooks, or checkpoint store)
+- ✅ **Engine-level extensibility is required** (you'll write custom execution adapters, guardrail hooks, or state stores)
 - ✅ **MIT-licensed OSS is required** (no per-seat fees, no telemetry)
 
 ### Pick something else when…
@@ -97,12 +97,12 @@ Development defaults use in-memory session/event stores and a stub durable backe
 | Goal | Where to start |
 |---|---|
 | 🧑‍💻 Build an agent runtime (Python API) | [One-command install](#one-command-install-recommended) below |
-| 🎨 Compose workflows visually | [Start the visual dashboard](#start-the-visual-dashboard) after starting the backend |
+| 🏗️ Observe durable task runs | [Parent-child task observation](docs/how-to/observe-parent-child-tasks.md) after starting the backend |
 | 📦 Embed an execution service in a business application | [Standalone Runner](packages/hecate-runner/) — technical preview |
 | 🔌 Add MCP / A2A integration | [Enable MCP Server](docs/how-to/enable-mcp-server.md) · [Enable A2A Server](docs/how-to/enable-a2a-server.md) |
 | 🏢 Deploy to production (K8s / multi-tenant) | [Deploy to production](docs/how-to/deploy-production.md) |
 
-**Prerequisites**: Docker, Python 3.12+, [`uv`](https://docs.astral.sh/uv/), and credentials for your chosen LLM provider (OpenAI, Anthropic, DeepSeek, Qwen, GLM, Ollama, or any [LiteLLM-supported provider](https://docs.litellm.ai/docs/providers)); local providers may not require an API key. The visual dashboard also requires Node.js 20+ and npm. **System requirements**: 2 CPU cores, 4 GB RAM (8 GB recommended), 10 GB disk. macOS, Linux, and WSL2 supported; native Windows is experimental. Full guide: [Quickstart](docs/getting-started/quickstart.md).
+**Prerequisites**: Docker, Python 3.12+, [`uv`](https://docs.astral.sh/uv/), and credentials for your chosen LLM provider (OpenAI, Anthropic, DeepSeek, Qwen, GLM, Ollama, or any [LiteLLM-supported provider](https://docs.litellm.ai/docs/providers)); local providers may not require an API key. The management dashboard also requires Node.js 20+ and npm. **System requirements**: 2 CPU cores, 4 GB RAM (8 GB recommended), 10 GB disk. macOS, Linux, and WSL2 supported; native Windows is experimental. Full guide: [Quickstart](docs/getting-started/quickstart.md).
 
 ### One-command install (recommended)
 
@@ -212,7 +212,7 @@ print(resp.choices[0].message.content)
 
 Also works with `litellm`, `langchain-openai`, `instructor`, `vllm`, `llama-index` — any client that speaks OpenAI's wire protocol.
 
-### Start the visual dashboard
+### Start the management dashboard
 
 Keep the backend running, then open another terminal from the repository root:
 
@@ -223,7 +223,7 @@ npm ci
 npm run dev
 ```
 
-`NEXT_PUBLIC_API_URL` in `web/.env.local` selects the backend and defaults to `http://localhost:8000`. Open [http://localhost:3000](http://localhost:3000), register an account or sign in, then open **Workflows** to create or edit a workflow on the visual canvas. See the [visual canvas tutorial](docs/tutorials/11-visual-canvas.md) for workflow design.
+`NEXT_PUBLIC_API_URL` in `web/.env.local` selects the backend and defaults to `http://localhost:8000`. Open [http://localhost:3000](http://localhost:3000), register an account or sign in, then use **Tasks** and **Agents** to submit platform tasks, watch runs, and administer the deployment.
 
 ### Troubleshooting
 
@@ -242,9 +242,9 @@ npm run dev
 - [Build your first agent](docs/tutorials/01-first-agent.md) — code-first Python walkthrough
 - [Add a knowledge base](docs/tutorials/02-knowledge-base.md) — RAG walkthrough
 - [Connect an MCP server](docs/tutorials/03-mcp-integration.md) — extend with external tools
+- [Guardrails and hooks](docs/tutorials/05-guardrails-hooks.md) — PII masking and injection defense
 - [A2A Protocol](docs/tutorials/09-a2a-protocol.md) — cross-agent orchestration
 - [OpenAI SDK compatibility](docs/tutorials/10-openai-compatibility.md) — use Hecate as a drop-in for OpenAI
-- [Visual canvas](docs/tutorials/11-visual-canvas.md) — drag-and-drop workflow design
 
 **Use cases** — end-to-end business scenarios:
 
@@ -276,19 +276,17 @@ Hecate includes the following tool implementations. Availability depends on the 
 
 Browser tools run inside a dedicated Docker sandbox with per-environment domain allow-lists enforced fail-closed. See [Browser automation guide](docs/how-to/browser-automation.md).
 
-### Graph collaboration patterns
+### Delegation and orchestration patterns
 
-Compose multi-agent workflows with graph templates. These patterns run on the workflow executor; the autonomous controller can advance without building a graph:
+Compose multi-agent work through recorded delegation facts — the durable parent-child primitives:
 
 | Pattern | When |
 |---|---|
-| **Sequential** | Linear pipeline: each step feeds the next |
-| **Parallel** | Fan-out / fan-in: independent tasks merged at the end |
-| **Handoff** | Agent decides who handles the next turn |
-| **Broadcast** | Multiple agents read/write a shared topic channel |
-| **Negotiation** | Agents negotiate until a condition resolves |
-| **Debate** | Agents argue in rounds until a winner emerges |
-| **Dynamic** | A COORDINATOR node emits a TaskDAG at runtime |
+| **Agent child runs** | The controller delegates bounded sub-work to a specialist agent, recorded as a real child task |
+| **Deterministic workflow steps** | Explicit step sequences run as child tasks with verified callbacks — never LLM-decided |
+| **Durable waits** | Approval, input, and timer waits park the parent and wake it from persisted facts |
+
+See [Parent-child task observation](docs/how-to/observe-parent-child-tasks.md) and [Agents and execution modes](docs/concepts/agents.md).
 
 ### Engine extension interfaces and plugin SPI types
 
@@ -308,18 +306,18 @@ Organized by layer:
 
 ### Engine layer
 
-- **Agent Controller and Workflow Executor** — The opt-in controller drives a recoverable model/action loop without graph compilation. Pregel/BSP executes explicit workflow graphs. Both use shared execution components; existing chat routes retain their configured execution paths.
+- **Agent Controller and deterministic workflows** — The opt-in controller drives a recoverable model/action loop. Deterministic workflows run explicit step sequences as child tasks. Both use shared governed execution components; existing chat routes retain their configured execution paths.
 - **Execution Guardrails** — Pre/post LLM and tool hooks support PII masking, audit logging, and human-in-the-loop flows. Coverage and enforcement depend on the selected execution path and configured policies.
 - **Context Engineering** — An extensible pipeline (assembler, evidence tracker, phase detector, token budget, provider shaping, message prioritization, tool filtering, offloader) that keeps long-running agents on-budget and on-task.
-- **Execution Replay** — Trace-partitioned timelines and time-travel state inspection over recorded execution events (Log-as-Truth, [ADR-030](docs/design/adr/030-event-sourced-execution-state.md)) via `GET /api/sessions/{id}/replay`. Timeline retention depends on the configured event store.
+- **Event-sourced execution state** — Append-only execution event logs with checkpoints as discardable materialized caches (Log-as-Truth, [ADR-030](docs/design/adr/030-event-sourced-execution-state.md)); durable tasks persist accepted decisions and action results for recovery.
 - **Sandbox Integrations** — Configurable local or Docker agent environments with permission scopes; browser tools use a dedicated Chromium sandbox with per-environment domain allow-lists. General agent environments default to the local backend.
 - **Task/Run Control** — Task submission, run observation, control commands, and reconciliation APIs connect execution facts to the platform. Durable hosts retain accepted decisions and action results for recovery; a model's final answer is distinct from task acceptance.
 
 ### Platform layer
 
 - **Multi-Tenant** — Organization → Workspace → RBAC with `workspace_id` on **many data models** for tenant isolation. SSO via OIDC/SAML/LDAP, SCIM v2 provisioning.
-- **Visual Canvas** — Drag-and-drop workflow editor in `web/` (React Flow + Next.js). Bidirectional sync with the JSON graph DSL — what you build visually is the same code-defined workflow.
-- **Multi-Agent Orchestration** — Static collaboration templates and dynamic TaskDAG orchestration on the workflow executor (see above).
+- **Management dashboard** — Agent, task, run, and platform administration in `web/` (Next.js) over the management APIs.
+- **Parent-child orchestration** — Agent child runs and deterministic workflow child steps with durable waits, verified callbacks, and restart-safe progress re-derivation.
 - **Plugin System** — Multiple plugin types (Tool / Extension / Trigger / Model / Channel / Evaluator / Auth / Secret) with hot-reload, declared permissions, and versioned manifests.
 - **Embeddable Web Widget** — Drop an agent chat into any web page via the `/embed/chat` iframe ([ADR-031](docs/design/adr/031-web-widget-iframe-architecture.md)), reusing the dashboard chat components with existing JWT auth.
 
@@ -336,7 +334,7 @@ Hecate's execution design combines these disciplines:
 
 - **Harness engineering** — context assembly, model invocation, tool selection, and policy hooks support execution. Their composition follows the selected execution path.
 - **Loop engineering** — the Agent Controller rebuilds continuation from persisted accepted decisions and recorded action results. It stops on a final answer, a wait, or explicit limits; the host owns task lifecycle and acceptance. Legacy chat loops remain available during entry-point migration.
-- **Graph engineering** — a JSON DSL describes workflow nodes and edges; the compiler emits an executable `CompiledGraph` for Pregel. Static collaboration templates and runtime-generated TaskDAGs provide structured orchestration strategies.
+- **Process engineering** — deterministic workflows bind explicit step sequences to versioned handler facts; recovery resolves by the recorded binding, so a redefinition can never silently reinterpret a committed run.
 
 ---
 
@@ -366,10 +364,10 @@ The optional [hecate-runner](packages/hecate-runner/) package adds the **`hecate
 ## Documentation
 
 - **[Getting Started](docs/getting-started/)** — install Hecate locally and send your first chat request.
-- **[Tutorials](docs/tutorials/)** — many end-to-end tutorials (first agent, knowledge base, MCP, multi-agent, A2A, OpenAI SDK, visual canvas, plus use cases).
+- **[Tutorials](docs/tutorials/)** — many end-to-end tutorials (first agent, knowledge base, MCP, guardrails, A2A, OpenAI SDK, plus use cases).
 - **[How-to Guides](docs/how-to/)** — many task-oriented recipes (LLM providers, deployment, MCP, A2A, SSO, backups, webhooks, troubleshooting).
 - **[Concepts](docs/concepts/)** — many explanatory articles that help you understand Hecate's core ideas before building.
-- **[Reference](docs/reference/)** — REST API, CLI, Graph DSL, plugin manifest, event catalog, extension points, data models.
+- **[Reference](docs/reference/)** — REST API, CLI, plugin manifest, event catalog, extension points, data models.
 - **[Architecture Center](docs/design/)** — many architecture deep dives + many ADRs + ADR index, plus [Positioning & Competitive Landscape](docs/design/positioning.md) and [Reference Architectures](docs/design/reference-architectures.md).
 - **[Use Cases](docs/use-cases/)** — end-to-end business scenarios (customer support bot, code review agent, research team).
 - **[Migrations](docs/migrations/)** — schema migration guides (expand-contract pattern, 0.1 → 0.2 upgrade).

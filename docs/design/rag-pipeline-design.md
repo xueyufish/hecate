@@ -172,7 +172,7 @@ The RAG pipeline is accessed by the execution engine via the `EnginePort.knowled
 3. Prepends retrieved chunks to the LLM context as system messages
 4. Passes citations through to the response as annotations
 
-This integration is transparent to the Graph DSL — knowledge retrieval is a capability provided by the service layer, not a node type in the engine.
+This integration is transparent to the execution path — knowledge retrieval is a capability provided by the service layer, applied automatically when a knowledge base is bound to an agent.
 
 ---
 
@@ -182,7 +182,7 @@ The RAG pipeline will evolve beyond single-shot vector retrieval to support stru
 
 ### Knowledge Graph & GraphRAG
 
-A **Knowledge Graph** with `GraphStore` ABC (Neo4j + in-memory backends) will complement vector-based retrieval. LLM-powered entity/relation extraction populates typed entities and relationships. Community detection (Leiden) clusters related entities, enabling **GraphRAG** — community-level retrieval that provides broader context for "big picture" questions. See [ADR-017](adr/017-knowledge-graph-architecture.md).
+A **Knowledge Graph** with `GraphStore` ABC (Neo4j + in-memory backends) will complement vector-based retrieval. LLM-powered entity/relation extraction populates typed entities and relationships. Community detection clustering related entities would enable GraphRAG-style community-level retrieval for broader "big picture" context; no GraphStore layer ships today.
 
 **GraphRAG Query Engine (3.5.4 · P4)** will support four search modes:
 
@@ -222,13 +222,13 @@ Cost is proportional to usage. Cold corpora stay cheap; hot subgraphs converge t
 
 Standard GraphRAG traversal uses semantic similarity to guide search. In dense enterprise KGs, high-degree attribute nodes ("semantic supernodes" like `Status: Active` connected to 10,000 entities) cause uncontrolled search expansion.
 
-**Schema-aware traversal** integrates SHACL/ontology constraints as structural gates:
+**Schema-aware traversal** integrates declared schema constraints as structural gates:
 
 ```
 Query → Extract topic entities
     │
     ▼
-SHACL Shape Lookup: allowed relationship types per entity type
+Schema Lookup: allowed relationship types per entity type
     │
     ▼ (only schema-valid paths traversed)
 Traversal Guards: block paths to high-degree attribute nodes
@@ -239,34 +239,6 @@ Semantic Scoring: score remaining schema-valid paths
 
 Structure-first retrieval: schema constraints prune the search space BEFORE semantic scoring. This prevents semantic supernodes from causing uncontrolled expansion — a problem identified by SCAIR (ACL 2026) in real enterprise CMDB deployments.
 
-### Ontology-Augmented Generation (OAG)
-
-**OAG** combines three layers into a closed-loop reasoning system:
-
-1. **Retrieval** (existing RAG) — find relevant knowledge
-2. **Logic** (ontology functions) — apply business rules and reasoning
-3. **Actions** (ontology actions) — execute decisions and write back to source systems
-
-This enables agents to not just retrieve information but also act on it, with full decision lineage for compliance. See [ADR-015](adr/015-ontology-augmented-generation.md) and [ADR-014](adr/014-ontology-action-system.md).
-
-### Agentic RAG
-
-**Agentic RAG** transforms retrieval from single-shot search to multi-step retrieval with reasoning:
-
-- **Iterative retrieval**: Agent retrieves, evaluates, and retrieves again based on intermediate results
-- **Query decomposition**: Complex questions are broken into sub-queries, each retrieved independently
-- **Self-correction**: Agent evaluates retrieval quality and reformulates queries if results are insufficient
-- **Cross-source fusion**: Combines vector search, graph traversal, and structured queries
-
-### Advanced Retrieval Techniques
-
-Planned retrieval enhancements to improve relevance and recall:
-
-- **HyDE** (Hypothetical Document Embedding) — Generate a hypothetical answer, embed it, and use it for retrieval
-- **Multi-Query** — LLM generates multiple query variants, retrieves for each, and fuses results
-- **Reranking** — Cross-encoder reranking of initial retrieval results for precision
-- **Contextual Compression** — LLM-based compression of retrieved chunks to extract only relevant portions
-
 ---
 
 ## Further Reading
@@ -274,10 +246,7 @@ Planned retrieval enhancements to improve relevance and recall:
 | Document | Description |
 |----------|-------------|
 | [ADR-024: Knowledge & Memory Enhancement](adr/024-knowledge-memory-enhancement.md) | Architecture decisions for KM1-KM6 (temporal memory, lazy GraphRAG, DRIFT search, schema-aware traversal, sleep-time consolidation, work context graph) |
-| [Knowledge & Memory Design](knowledge-memory-design.md) | P5 target state for memory system, KG integration, ontology system, detailed KM1-KM6 sections |
+| [Knowledge & Memory Design](knowledge-memory-design.md) | Knowledge retrieval and the multi-level memory architecture |
 | [Architecture](architecture.md) | System overview, module architecture |
 | [Security Architecture](security-architecture.md) | PII masking, guardrail hooks for RAG security |
 | [Core Concepts](concepts.md) | KnowledgeBase, Document, Chunk, Knowledge Graph entity definitions |
-| [Engine Design](engine-design.md) | EnginePort interface for knowledge_query, Knowledge Graph integration |
-| [ADR-015: OAG](adr/015-ontology-augmented-generation.md) | Ontology-Augmented Generation decision record |
-| [ADR-017: Knowledge Graph](adr/017-knowledge-graph-architecture.md) | GraphStore ABC + Neo4j architecture decision |

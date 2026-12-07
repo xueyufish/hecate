@@ -15,7 +15,7 @@ The access channel has four layers:
 1. **Consumers** — Who calls the platform (developers, end users, ops admins, external agents)
 2. **Channel Adapters** — How requests arrive inbound (REST, CLI, MCP, A2A, IM bots, WebSocket, Web Widget) and how outbound notifications dispatch (Email, Webhook → NotifierABC → Channel SPI)
 3. **Gateway Control Plane** — What gates every request (auth, RBAC, rate limit, quota, governance)
-4. **API Surface** — Where requests land inbound (`/v1/`, `/api/`, `/mcp`, `/.well-known/`, `/health`, `/metrics`) and where outbound notifications fire (Webhooks per [14.2](../../features/feature-catalog.md))
+4. **API Surface** — Where requests land inbound (`/v1/`, `/api/`, `/mcp`, `/.well-known/`, `/health`, `/metrics`) and where outbound notifications fire (Webhooks)
 
 All inbound requests are uniformly wrapped as `ExecutionRequest` objects and flow down to the Agent Engine. Outbound notifications flow back through the gateway's audit + governance layers before reaching the dispatcher.
 
@@ -347,8 +347,8 @@ Clients can subscribe to multiple stream modes simultaneously, receiving differe
 
 | Mode | Output Content | Use Case |
 |------|---------------|----------|
-| `values` | Complete state after each superstep | Debugging, full state monitoring |
-| `updates` | Incremental diffs per superstep | Progress display, change tracking |
+| `values` | Complete state after each turn boundary | Debugging, full state monitoring |
+| `updates` | Incremental diffs per turn | Progress display, change tracking |
 | `messages` | LLM token stream | Frontend real-time response display |
 | `debug` | Node events, channel changes, tool calls | Development debugging, trace analysis |
 
@@ -397,8 +397,8 @@ Consumer (Developer / End User / A2A Agent / MCP Client / ...)
 └──────────────────────────┬───────────────────────────────┘
                            │
     ▼
-                   Agent Engine
-            (Pregel Runtime + Workers)
+                   Execution runtime
+            (governed model and tool loop)
 ```
 
 ### ExecutionRequest Object
@@ -424,7 +424,6 @@ The `request_context` carries the authenticated identity (App-level + User-level
 |----------|-------------|
 | [Architecture](architecture.md) | System overview, module architecture |
 | [Security Architecture](security-architecture.md) | Guardrail hooks, PII anonymization, audit system, Zero Trust Identity |
-| [Engine Design](engine-design.md) | ExecutionRequest processing, Pregel runtime, streaming modes |
 | [Core Concepts](concepts.md) | Zero Trust Identity, Agent Card, Task Lifecycle entity definitions |
 | [ADR-009](adr/009-dual-api-design.md) | Four API surfaces decision |
 | [ADR-011](adr/011-a2a-protocol-adoption.md) | A2A protocol adoption |

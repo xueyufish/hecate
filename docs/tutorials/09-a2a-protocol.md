@@ -209,7 +209,7 @@ events:
   - type: a2a_task_completed  task_id: 7c3f...   state: completed
 ```
 
-The Pregel runtime appends every state change to the execution event log (Log-as-Truth) — failed or canceled tasks are fully reproducible and resumable.
+Execution state changes are recorded as durable run facts (Log-as-Truth, [ADR-030](../design/adr/030-event-sourced-execution-state.md)) — failed or canceled tasks are fully reproducible and resumable.
 
 ---
 
@@ -298,7 +298,7 @@ print(f"Verified agent: {remote_card['name']}")
 │                                                                  │
 │   ┌────────────┐    a2a_call    ┌──────────────────────────┐    │
 │   │  LLM node  │ ──────────────▶│  External A2A agent       │    │
-│   │  (Pregel)  │                │  (Hecate / LangGraph /    │    │
+│   │  (chat loop)│                │  (Hecate / LangGraph /    │    │
 │   │            │ ◀──────────────│   CrewAI / Autogen / …)   │    │
 │   └────────────┘    Artifact    └──────────────────────────┘    │
 │         │                                                       │
@@ -361,6 +361,6 @@ You now know how to:
 ## Next steps
 
 - **[OpenAI SDK Compatibility](10-openai-compatibility.md)** — use Hecate as a drop-in replacement for OpenAI in your existing code.
-- **[Multi-Agent Orchestration](04-multi-agent.md)** — wire A2A calls into a Hecate workflow alongside local agents.
+- **[Agents and Execution Modes](../concepts/agents.md)** — how external A2A agents relate to Hecate's own execution modes.
 - **[Enable A2A Server](../how-to/enable-a2a-server.md)** — operational checklist for production deployment (reverse proxy, TLS, signing keys).
 - **[A2A Protocol spec](https://a2a-protocol.org/)** — full protocol reference.

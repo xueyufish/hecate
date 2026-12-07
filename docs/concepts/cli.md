@@ -2,7 +2,7 @@
 
 Hecate ships three command-line entry points — `hecate`, `hecate-migrate`, and `hecate-flag-audit` — for managing agents, workflows, knowledge bases, and operations. The CLI is a **first-class interface**, not a thin wrapper over the API.
 
-This document explains the **conceptual model**: what the CLI is for, how the three entry points relate, and when to use the CLI vs the API vs the visual canvas. For the full command reference, see [CLI Reference](../reference/cli.md).
+This document explains the **conceptual model**: what the CLI is for, how the three entry points relate, and when to use the CLI vs the API vs the management dashboard. For the full command reference, see [CLI Reference](../reference/cli.md).
 
 ---
 

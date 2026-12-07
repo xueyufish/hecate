@@ -73,7 +73,7 @@ Before each LLM call, the engine runs the assembled context through a pipeline. 
 │  Final prompt (within budget)                            │
 └──────────────────────────────────────────────────────────┘
 
-When messages are dropped during assembly to stay within budget, the **Context Offloader** (run by the LLMWorker pipeline before the assembler) writes them to the AgentEnvironment filesystem as JSON and inserts a reference stub — see [Context offloading](#context-offloading-preserve-what-compression-would-lose) below.
+When messages are dropped during assembly to stay within budget, the **Context Offloader** (run by the context pipeline before the assembler) writes them to the AgentEnvironment filesystem as JSON and inserts a reference stub — see [Context offloading](#context-offloading-preserve-what-compression-would-lose) below.
 ```
 
 ---
@@ -130,10 +130,10 @@ Compression activates progressively as the window fills, so a conversation can r
 
 Compression is lossy: once a message is summarized, its full content is gone. For sessions where the agent might need to refer back to old content — long-running support conversations, code reviews, multi-step research — losing detail is unacceptable.
 
-Hecate resolves this with **Context Offloading**: when the LLMWorker pipeline drops messages to fit the token budget, the dropped messages are written to the AgentEnvironment filesystem as JSON files, and a compact **reference stub** replaces them in the live context. The agent can retrieve the full content on demand via the existing `read_file` tool — no new tool registration required.
+Hecate resolves this with **Context Offloading**: when the context pipeline drops messages to fit the token budget, the dropped messages are written to the AgentEnvironment filesystem as JSON files, and a compact **reference stub** replaces them in the live context. The agent can retrieve the full content on demand via the existing `read_file` tool — no new tool registration required.
 
 ```
-LLMWorker pipeline (5 steps)
+Context pipeline (5 steps)
     │
     ├── 1. Truncation  — shorten oversized tool results
     ├── 2. Estimation  — measure token cost
@@ -158,7 +158,7 @@ The reference stub contains a short topic summary plus the file path, so the LLM
 | An agent with many tools | Tool Filter exposes only the the relevant few to the current phase |
 | A tool returns a 5,000-line log | Evidence Tracker condenses it to a citation |
 | Switching from GPT-4o to a local model | Provider Shaping adapts the prompt format |
-| A workflow that runs 50 supersteps | Budget Manager prevents cumulative context bloat |
+| A long multi-turn autonomous run | Budget Manager prevents cumulative context bloat |
 
 You do not configure the pipeline per agent — it runs automatically. But knowing it exists helps you understand why an agent in a long session stays coherent, why tool output doesn't crowd out the system prompt, and why the same workflow works across providers.
 
@@ -167,7 +167,6 @@ You do not configure the pipeline per agent — it runs automatically. But knowi
 ## Further reading
 
 - [Extension Points](../reference/extension-points.md) — the `ContextEngine` ABC and its `select_messages`, `compress`, `estimate_tokens` methods
-- [Engine Design](../design/engine-design.md) — where the context pipeline plugs into the Pregel runtime
 - [Memory System](memory.md) — the four-level memory architecture and how L2 compression relates
 - [Agents and Execution Modes](agents.md) — how the pipeline applies in `chat`, `three_layer`, and `workflow` modes
 - [Knowledge & Memory Design](../design/knowledge-memory-design.md) — the full memory system design

@@ -147,7 +147,7 @@ Beyond calling tools, an agent can invoke another agent as if it were a tool. `A
 - **Model override** — run the sub-agent on a different model.
 - **Limits** — `max_turns` and `timeout_seconds` bound execution.
 
-This is how Hecate implements [multi-agent collaboration patterns](../tutorials/04-multi-agent.md) — Sequential, Parallel, Handoff, Broadcast, Negotiation, and Debate are all expressed as graphs whose nodes are `AgentTool` calls.
+This is how agent child runs and `AgentTool` delegation execute under the same governed tool pipeline — every delegated call is policy-gated and recorded like a direct one. See [Agents and Execution Modes](agents.md).
 
 ---
 

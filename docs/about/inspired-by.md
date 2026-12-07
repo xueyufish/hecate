@@ -11,13 +11,13 @@ The scope includes 17 projects from our research plus the core infrastructure th
 ### Core inspiration
 
 - **[Google Pregel](https://research.google/pubs/pub37252/)** — the original Bulk Synchronous Parallel (BSP) graph computation paper. Hecate's superstep loop is named after and directly inspired by Pregel. We use the same conceptual model: vertices compute, barrier, message passing, repeat.
-- **[LangGraph](https://github.com/langchain-ai/langgraph)** — pioneered channel/checkpoint/Pregel patterns in the Python agent ecosystem. Hecate borrows the conceptual model (channel types, checkpoint persistence, interrupt/resume) but **re-implements the runtime from scratch** with zero external framework dependencies. The rationale is in [ADR-001](../design/adr/001-graph-first-orchestration.md).
+- **[LangGraph](https://github.com/langchain-ai/langgraph)** — pioneered channel/checkpoint/Pregel patterns in the Python agent ecosystem. Hecate's execution model has since converged on event-sourced execution state (Log-as-Truth, [ADR-030](../design/adr/030-event-sourced-execution-state.md)) and the agent-native execution model ([ADR-037](../design/adr/037-agent-native-execution-model.md)).
 - **[Apache Beam](https://beam.apache.org/)** — the dataflow model that influenced how we think about bounded parallelism, watermarks, and event-time processing. Hecate's WorkerPool and asynchronous execution borrow from Beam's execution model.
 
 ### Related frameworks
 
 - **[LangChain](https://github.com/langchain-ai/langchain)** — the broader Python agent framework that LangGraph is built on. We borrow little from LangChain directly (Hecate is intentionally a smaller, more focused project), but we admire their abstractions for model + tool integration.
-- **[CrewAI](https://www.crewai.com/)** — pioneered the "crew of agents" mental model with role + task + delegation. Hecate's multi-agent orchestration patterns (Hierarchical, Handoff, Pipeline, Broadcast, Negotiation, Debate) are inspired by CrewAI's teams-framework but expressed as graph DSL, not Python classes.
+- **[CrewAI](https://www.crewai.com/)** — pioneered the "crew of agents" mental model with role + task + delegation. Hecate's multi-agent work — agent child runs and deterministic workflow steps — is inspired by CrewAI's teams-framework.
 - **[AutoGen](https://github.com/microsoft/autogen)** — Microsoft's multi-agent framework. We borrow the pattern of "executing agents collaborate via message passing" but reject AutoGen's dynamic code execution as a default (we require explicit configuration).
 
 ---
@@ -58,7 +58,7 @@ Hecate exposes this format at `/v1/chat/completions` (see [OpenAI Compatibility 
 
 ## Visual / UI
 
-- **[React Flow](https://reactflow.dev/)** — the open-source graph visualization library powering Hecate's visual canvas (`web/`). MIT-licensed, actively maintained, with custom node types and MiniMap/Controls out of the box. See [Visual Canvas Architecture](../design/visual-canvas-architecture.md) for the integration details.
+
 - **[Next.js](https://nextjs.org/)** — the React framework for the canvas UI. Picked over Remix for its maturity and ecosystem.
 - **[Tailwind CSS](https://tailwindcss.com/)** — utility-first CSS for the canvas UI.
 
@@ -66,15 +66,15 @@ Hecate exposes this format at `/v1/chat/completions` (see [OpenAI Compatibility 
 
 ## Multi-agent orchestration
 
-- **[LangGraph](https://github.com/langchain-ai/langgraph)** — the six collaboration patterns (Hierarchical / Handoff / Pipeline / Broadcast / Negotiation / Debate) are Hecate's implementation of multi-agent topology. See [Tutorial: Multi-Agent Orchestration](../tutorials/04-multi-agent.md).
-- **[CrewAI](https://www.crewai.com/)** — the role-playing-as-task mental model. Hecate represents the same idea but as a graph DSL, not Python classes — for explicitness and engine-level visibility.
-- **[AutoGen](https://github.com/microsoft/autogen)** — GroupChat pattern. Hecate's Broadcast pattern is a graphical equivalent.
+- **[LangGraph](https://github.com/langchain-ai/langgraph)** — pioneered graph-based agent orchestration in the Python agent ecosystem. Hecate's execution has since converged on the agent-native execution model ([ADR-037](../design/adr/037-agent-native-execution-model.md)).
+- **[CrewAI](https://www.crewai.com/)** — the role-playing-as-task mental model for multi-agent work.
+- **[AutoGen](https://github.com/microsoft/autogen)** — the GroupChat pattern for conversational multi-agent coordination.
 
 ---
 
 ## Monitoring and observability
 
-- **[OpenTelemetry](https://opentelemetry.io/)** — the standard for distributed tracing. Hecate's span bridge (`packages/hecate-ops/src/hecate_ops/span_processor.py`) converts OTel spans to Hecate's internal `TraceModel` for unified query.
+- **[OpenTelemetry](https://opentelemetry.io/)** — the standard for distributed tracing. Hecate's span bridge (`src/hecate/ops/span_processor.py`) converts OTel spans to Hecate's internal `TraceModel` for unified query.
 - **[Prometheus](https://prometheus.io/)** — the metrics exposition format. Hecate exposes ~30 standard metrics in Prometheus format.
 - **[LangSmith](https://www.langchain.com/langsmith)** — the LLM-observability platform. Hecate ships a `LangFuseTraceProvider` (LangSmith's sibling project) so you can forward spans to any LLM-observability backend.
 
@@ -87,7 +87,7 @@ These platforms inform Hecate's **positioning** rather than its **code**. We bui
 - **[Salesforce Agentforce](https://www.salesforce.com/agentforce/)** — informed the use-case decomposition in our docs (Service Agent, SDR, Buyer Agent, etc.) and the "named agent" mental model. Hecate targets engineering teams that want to build their own agents, not buy pre-built ones.
 - **[AWS Bedrock AgentCore](https://aws.amazon.com/bedrock/agentcore/)** — the "secure at scale" production runtime positioning. Hecate provides similar guarantees (multi-tenant, RBAC, observability) but self-hosted.
 - **[IBM watsonx](https://www.ibm.com/watsonx)** — the "trust + governance" framing. Hecate's audit pipeline and [Threat Model](../design/threat-model.md) draw from watsonx's compliance-first approach.
-- **[Palantir AIP](https://www.palantir.com/platforms/aip/)** — the "ontology + agents" combination. Hecate's ontology support ([ADR-014](../design/adr/014-ontology-action-system.md), [ADR-015](../design/adr/015-ontology-augmented-generation.md)) is more limited (1.x) but follows the same philosophy.
+- **[Palantir AIP](https://www.palantir.com/platforms/aip/)** — the "ontology + agents" combination. Hecate does not ship an ontology layer; its governance is expressed through execution governance semantics instead ([ADR-034](../design/adr/034-platform-governance-semantics.md)).
 - **[Google Gemini Enterprise](https://cloud.google.com/products/gemini)** — the "any model, any deployment" positioning. Hecate's model-agnostic routing comes from the same observation: enterprises want flexibility across providers.
 
 ### Where Hecate differs
@@ -95,7 +95,7 @@ These platforms inform Hecate's **positioning** rather than its **code**. We bui
 We deliberately chose **not** to be like these platforms:
 
 - **No managed cloud tier** — Hecate is self-hosted only. You don't get billed per agent or per token.
-- **No SaaS dashboard** — the visual canvas is open-source (`web/`), not a hosted product.
+- **No SaaS dashboard** — the management dashboard is open-source (`web/`), not a hosted product.
 - **No vendor lock-in** — replace underlying Postgres / Qdrant / MinIO anytime.
 
 ---
@@ -104,7 +104,7 @@ We deliberately chose **not** to be like these platforms:
 
 Hecate is developed independently of any major Chinese cloud vendor, but we learned from the Chinese agent ecosystem:
 
-- **[openjiuwen (华为)](https://openjiuwen.com/)** — pioneered the "Agent Swarm" + "Coordination Engineering" pattern for multi-agent collaboration. Hecate's multi-agent orchestration borrows the spirit (collaborative not authoritative) but implements it as graph DSL, not framework.
+- **[openjiuwen (华为)](https://openjiuwen.com/)** — pioneered the "Agent Swarm" + "Coordination Engineering" pattern for multi-agent collaboration. Hecate's multi-agent work borrows the spirit (collaborative not authoritative) but implements it as recorded parent-child delegation, not framework.
 - **[AgentScope (阿里 / DAMO)](https://github.com/agentscope-ai/agentscope)** — clean Python SDK design, "toolkit / memory / evaluator" architecture. Hecate's plugin structure mirrors AgentScope's mental model.
 - **[智果 AgentArts (华为云)](https://www.huaweicloud.com/product/agentarts.html)** — Skill marketplace + application templates pattern. Hecate has plugin registry but not a marketplace (post-1.0).
 - **[Meituan CatPaw](https://catpaw.meituan.com/)** — "Workspace + recording-as-skill" model. Hecate's multi-tenant workspace is similar; Hecate does not (yet) have recording-as-skill.

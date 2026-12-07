@@ -147,85 +147,9 @@ Imports agent JSON. IDs may be regenerated.
 
 ---
 
-## `hecate workflow` — Workflow CRUD
+## Platform tasks and workflow runs
 
-```bash
-hecate workflow --help
-```
-
-### `hecate workflow list`
-
-```bash
-hecate workflow list [--workspace <id>] [--tag <tag>] [--limit <n>] [--format <table|json>]
-```
-
-### `hecate workflow create`
-
-```bash
-hecate workflow create \
-  --name <name> \
-  --file <dsl.json> \
-  [--workspace <id>] \
-  [--description <text>]
-```
-
-The DSL file is the JSON graph format (see [Graph DSL](graph-dsl.md)).
-
-### `hecate workflow get`
-
-```bash
-hecate workflow get <workflow-id> [--version <v>]
-```
-
-### `hecate workflow update`
-
-```bash
-hecate workflow update <workflow-id> --file <new-dsl.json>
-```
-
-Creates a new version. Old versions remain accessible.
-
-### `hecate workflow delete`
-
-```bash
-hecate workflow delete <workflow-id> [--force]
-```
-
-### `hecate workflow validate`
-
-```bash
-hecate workflow validate --file <dsl.json>
-```
-
-Validates the DSL without creating. Returns exit code 0 on success, 1 on errors.
-
-### `hecate workflow run`
-
-```bash
-hecate workflow run <workflow-id> \
-  --input <input.json> \
-  [--session-id <id>]
-```
-
-Returns the execution ID; the workflow runs asynchronously.
-
-### `hecate workflow versions`
-
-```bash
-hecate workflow versions <workflow-id>
-```
-
-Lists all versions of a workflow.
-
-### `hecate workflow runs`
-
-```bash
-hecate workflow runs <workflow-id> [--limit <n>]
-```
-
-Lists execution history.
-
----
+Workflow-mode agents and platform tasks are driven through the management API and the ops console rather than a dedicated CLI namespace: submit a task with the desired step sequence, observe runs, and issue commands (resume, cancel) through the `/api` endpoints. See the [REST API reference](rest-api.md) and the how-to guides on [human input waits](../how-to/handle-task-input-waits.md) and [approval waits](../how-to/decide-task-approvals.md).
 
 ## `hecate chat` — Chat with agents
 

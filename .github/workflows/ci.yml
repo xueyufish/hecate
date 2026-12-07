@@ -8,10 +8,10 @@ on:
   merge_group:
 
 jobs:
-  # Docs-only changes (markdown, the inventory YAML, this workflow's own
-  # docs) skip the four heavy jobs below. The detection job always runs;
-  # on events where changed files cannot be determined (merge_group), it
-  # fails safe to "code: true" so the merge queue keeps running everything.
+  # Docs-only changes (markdown, this workflow's own docs) skip the four
+  # heavy jobs below. The detection job always runs; on events where changed
+  # files cannot be determined (merge_group), it fails safe to "code: true"
+  # so the merge queue keeps running everything.
   changes:
     runs-on: ubuntu-latest
     permissions:
@@ -53,15 +53,6 @@ jobs:
         run: python scripts/dev.py check lint
       - name: Format check
         run: python scripts/dev.py check format
-      - name: Feature inventory admission (changed entries strict; historical debt reported)
-        env:
-          INVENTORY_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
-        run: |
-          if [ -z "$INVENTORY_BASE_SHA" ] || [ "$INVENTORY_BASE_SHA" = "0000000000000000000000000000000000000000" ]; then
-            uv run --no-sync python scripts/feature_inventory.py check --strict
-          else
-            uv run --no-sync python scripts/feature_inventory.py check --base-ref "$INVENTORY_BASE_SHA"
-          fi
 
   typecheck:
     needs: changes

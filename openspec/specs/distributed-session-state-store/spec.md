@@ -792,6 +792,15 @@ The chat.py production path (`/v1/chat/completions`) already does NOT pass `stat
 
 ### Requirement: feature-catalog documents the deprecation status transition
 
+> **Historical status (M1-T4 docs cleanup)**: This requirement recorded the documentation
+> obligations of change `13.4a-6` against `docs/features/feature-catalog.md` and
+> `docs/features/roadmap.md`. Those feature-directory files were removed by the M1-T4
+> documentation cleanup; the current roadmap and acceptance boundaries live in the
+> [platform evolution plan](../../../docs/refactor/enterprise-agent-platform-evolution-plan.md),
+> and the deprecation facts plus the migration guide remain at
+> `docs/migrations/agent-state-store.md`. The text below is retained as a historical
+> record of `13.4a-6` and is no longer an enforced documentation obligation.
+
 `docs/features/feature-catalog.md` line 403 (the `13.4a | Distributed Session State Store (Redis)` row) SHALL be updated to:
 
 1. Mark the row's deprecation state in the description (e.g., add a sentence: "AgentStateStore ABC deprecated in `13.4a-6`; hard removal planned in `13.4a-7` (next minor version)").
@@ -814,6 +823,12 @@ The `13.4a-7` follow-up change SHALL be added to the roadmap under a new "Pendin
 - **THEN** a new entry `13.4a-7 | AgentStateStore hard removal` SHALL appear in a `Pending cleanups` or equivalent section, with note that it is scheduled ≥ 1 minor version after `13.4a-6`
 
 ### Requirement: 13.4a-7 hard removal is scheduled but not implemented by this change
+
+> **Historical status (M1-T4 docs cleanup)**: The roadmap-tracking obligation below pointed
+> at the retired `docs/features/roadmap.md` file. It is retained as a historical record of
+> change `13.4a-6`'s scope boundary. The
+> [migration guide](../../../docs/migrations/agent-state-store.md) records the
+> deprecation and the planned hard-removal follow-up.
 
 This change (`13.4a-6`) SHALL implement deprecation only — it SHALL NOT delete `AgentStateStore`, `InMemoryStateStore`, the `state_store` parameter on `WorkflowExecutionService`, or any related files. A follow-up change `13.4a-7` SHALL be the separate OpenSpec change that performs the hard removal.
 

@@ -12,22 +12,20 @@ minutes. Environment/git gotchas live in the root `AGENTS.md`.
 - **metadata_ alias** — 11 models across 10 modules map `metadata_` (Python)
   → `metadata` (SQL); ReadSchema uses `Field(validation_alias="metadata_")`.
 
-## Runtime engine semantics
+## Runtime semantics
 
-- **compiler._detect_unreachable()** uses BFS from entry; logs WARNING for
-  unreachable nodes (does not raise).
-- **ChannelManager**: `write()` silently skips unregistered channels;
-  `read()` raises KeyError (`ChannelNotFoundError`); `restore()` bypasses
-  write semantics and sets `_value` directly.
-- **StreamMode** has only VALUES, UPDATES, MESSAGES — DEBUG no longer exists.
-  MESSAGES is the SSE streaming mode.
-- **PERSISTENT_TOPIC** channel type is deprecated — auto-migrated to `topic`
-  + `persistent: true` by `studio/workflows/graph_dsl.py` (formerly
-  `services/workflow/graph_dsl.py`).
-- **Guardrail wiring** — hooks and middleware chains are assembled by
-  `src/hecate/runtime/security/guardrail_assembly.py` (formerly
-  `services/security/`), on both the Pregel path and the
-  `channel/api/v1/chat.py` direct tool loop.
+- **Guardrail wiring** — hooks and middleware chains are assembled by the
+  kernel facade `packages/hecate-runtime/src/hecate_runtime/security/guardrail_assembly.py`;
+  the platform bridge `src/hecate/core/composition/guardrail_platform.py`
+  loads agent config and workspace policy rows for the chat path, and the
+  platform task dispatcher reuses the same bundle.
+- **`SessionStateStore` backends** — production Redis / PostgreSQL / Tiered
+  implementations live in `src/hecate/studio/session_state/`; the kernel ABC
+  is `packages/hecate-runtime/src/hecate_runtime/session_state.py`.
+
+> The graph-era engine gotchas (compiler unreachable-node warnings,
+> ChannelManager semantics, StreamMode values, `PERSISTENT_TOPIC` migration)
+> were removed together with the retired graph stack (M1-T1..T4).
 
 ## Type checking
 
@@ -88,7 +86,7 @@ minutes. Environment/git gotchas live in the root `AGENTS.md`.
   `SkillLoader.format_skills()` returns an L1 catalog (name + description
   per bound skill); full instructions (L2) are served on demand via the
   `load_skill` built-in tool, which requires `agent_id`/`workspace_id` in
-  the tool context (chat path and ToolWorker thread them). Skills with
+  the tool context (the chat path and the governed tool pipeline thread them). Skills with
   `auto_load=True` keep full injection and are excluded from the catalog.
   Set `SKILL_PROGRESSIVE_DISCLOSURE=false` to restore the legacy
   inject-everything behaviour.
@@ -126,9 +124,9 @@ minutes. Environment/git gotchas live in the root `AGENTS.md`.
 
 ## Citation provenance (1.3.5e Stage 1)
 
-- **Markers live in channel state, raw content does not** — the ToolWorker
-  marks tool results at the single choke point in `execute()` (after
-  `asyncio.gather`), so the `【N-M】` prefixes are part of the persisted
+- **Markers live in channel state, raw content does not** — the governed
+  tool executor marks tool results at its single choke point, so the
+  `【N-M】` prefixes are part of the persisted
   message content. There is no `original_content` field: the registry
   (`CitationProvenanceManager.registry_for(session_id)`) carries the chunk
   texts, and rebuilds from `CITATION_REGISTERED` events after restarts.
@@ -145,7 +143,7 @@ minutes. Environment/git gotchas live in the root `AGENTS.md`.
   hallucination detection.
 - **Instruction message is a normal user message** — `[citation_instructions]`
   persists in history once and is re-appended transiently only when the
-  projection dropped it (presence check in LLMWorker). Do not move it into
+  projection dropped it (presence check in the chat loop). Do not move it into
   the system prompt; the hints-never-touch-system-prompt rule applies.
 - **Budget warn hints are a known trade-off, not an oversight** — Hermes
   deliberately removed context-pressure warnings because they caused
@@ -180,7 +178,7 @@ minutes. Environment/git gotchas live in the root `AGENTS.md`.
   the configured endpoint (contract:
   `docs/operations/grounding-nli-endpoint-contract.md`). Timeouts degrade
   per-pair, never fail the invocation.
-- **The LLM_RESPONSE chain now runs in LLMWorker** — `_finalize_response`
+- **The LLM_RESPONSE chain runs in the chat loop** — `_finalize_response`
   executes the chain (legacy hook participates via its adapter) and appends
   the scoring stage per invocation on a fresh `Chain` copy; the shared
   chain object is never mutated. BLOCK/SANITIZE semantics are identical to
@@ -215,7 +213,7 @@ minutes. Environment/git gotchas live in the root `AGENTS.md`.
 
 - **Memory tools fail closed on missing scope** — `memory_*` /
   `conversation_search` require `workspace_id` and `agent_id` in the tool
-  execution context. The chat path and ToolWorker thread them
+  execution context. The chat path and the governed tool executor thread them
   automatically; a custom executor call site that omits them gets a
   `missing_scope` structured error, not an implicit-tenant fallback.
 - **Memory tools need the backend wired at the construction site** —

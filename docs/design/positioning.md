@@ -4,13 +4,13 @@ This document explains **where Hecate sits in the agent platform landscape**, wh
 
 Hecate is currently in **alpha**. The governance and execution-model directions are accepted in ADR-034/035/037; implementation maturity and supported deployment profiles remain subject to evidence.
 
-The accepted strategic target is an **enterprise-grade, agent-native, persistent, strongly governed execution platform**: autonomous Agents, deterministic Workflows and their composition are first-class execution models on a built-in, independently deliverable Runtime, and the execution components can also be consumed by products without deploying the management plane. The autonomous Agent Controller for open tasks is accepted direction ([ADR-037](adr/037-agent-native-execution-model.md)) and **not yet delivered** — the current default paths remain the direct chat loop and Pregel graphs. This target records the accepted direction; the standalone execution component ships as a read-only technical preview, and production governance profiles are not yet granted. The [platform evolution plan](../refactor/enterprise-agent-platform-evolution-plan.md) tracks that work and its acceptance gates. The [step2 review](../refactor/step2-review-report.md) records planning corrections. Competitor comparisons below are historical context; provider selection requires a separate review of current official evidence.
+The accepted strategic target is an **enterprise-grade, agent-native, persistent, strongly governed execution platform**: autonomous Agents, deterministic Workflows and their composition are first-class execution models on a built-in, independently deliverable Runtime, and the execution components can also be consumed by products without deploying the management plane. The autonomous Agent Controller for open tasks is available as an opt-in execution path ([ADR-037](adr/037-agent-native-execution-model.md)). This target records the accepted direction; the standalone execution component ships as a read-only technical preview, and production governance profiles are not yet granted. The [platform evolution plan](../refactor/enterprise-agent-platform-evolution-plan.md) tracks that work and its acceptance gates. Competitor comparisons below are historical context; provider selection requires a separate review of current official evidence.
 
 ---
 
 ## Strategic summary
 
-> Hecate's target is an **open-source enterprise agent-native execution and governance platform**: a built-in Runtime treats autonomous Agents, deterministic Workflows and their composition as first-class execution models with unified reliable recovery, trusted actions, versioned release and human intervention, while products can consume the execution components separately without the management plane. The current implementation is Python-based and includes a Workflow/Pregel Runtime, APIs, MCP/A2A integrations, and enterprise capabilities at varying maturity; the autonomous Agent Controller is accepted direction (ADR-037) and not yet delivered. Hecate remains in alpha; the standalone execution component is delivered as a read-only technical preview, while the managed execution loop (M-A/I-Cb) and production support profiles still require the implementation and evidence in the evolution plan. Python, Pregel, and any one provider are reference choices, not requirements imposed on every connected Agent.
+> Hecate's target is an **open-source enterprise agent-native execution and governance platform**: a built-in Runtime treats autonomous Agents, deterministic Workflows and their composition as first-class execution models with unified reliable recovery, trusted actions, versioned release and human intervention, while products can consume the execution components separately without the management plane. The current implementation is Python-based and includes the execution Runtime, APIs, MCP/A2A integrations, and enterprise capabilities at varying maturity; the recoverable Agent Controller is available on supported opt-in paths. Hecate remains in alpha; the standalone execution component is delivered as a read-only technical preview, while the managed execution loop (M-A/I-Cb) and production support profiles still require the implementation and evidence in the evolution plan. Python and any one provider are reference choices, not requirements imposed on every connected Agent.
 
 ---
 
@@ -20,7 +20,7 @@ Hecate separates what it must guarantee (governance semantics, trust boundaries,
 
 | Delivery boundary | Minimum responsibility and callers | Optional parts and exclusions |
 |---|---|---|
-| Neutral contracts and clients | Publish schemas, request/event/receipt samples, and versioning rules per capability; usable by business apps, the management platform, and per-language adapters | SDKs are convenience wrappers — they never pull in full Hecate, the ORM, the Pregel DSL, or vendor-private state |
+| Neutral contracts and clients | Publish schemas, request/event/receipt samples, and versioning rules per capability; usable by business apps, the management platform, and per-language adapters | SDKs are convenience wrappers — they never pull in full Hecate, the ORM, or vendor-private state |
 | Standalone execution component | Built-in Runtime plus an execution host that loads definitions, assembles selected adapters, verifies caller identity and permissions, manages execution state and local evidence, and serves a business-app entry point | Model implementations, Memory/RAG, sandbox, persistence, and security services are configurable; the standalone host needs neither Studio, an org directory, nor the management platform to start |
 | Enterprise management platform | Registration/deployment, centralized admission, release, teams, human intervention, evaluation management, and evidence queries | Manages built-in execution deployments (external runtime integration is out of the current plan, ADR-037); customers never need the management platform just to use the reference execution component |
 
@@ -88,14 +88,14 @@ Hecate is **not** a coding assistant — it is a platform for building productio
 | Dimension | **Hecate** | Dify | LangGraph | CrewAI | Salesforce Agentforce | AWS Bedrock AgentCore | n8n |
 |---|---|---|---|---|---|---|---|
 | **Deployment** | Self-hosted OSS (MIT) | Cloud + self-host | OSS library | Cloud + enterprise | Cloud SaaS | Cloud (AWS) | Cloud + self-host (Fair-code) |
-| **Primary UX** | Code (Python) + Visual | Visual-first | Code (Python) | Code + Visual | Visual + code | Code (any framework) | Visual + code |
-| **Engine** | Built-in Runtime — deterministic Workflow on Pregel/BSP + event-sourced execution state (Log-as-Truth); the autonomous Agent Controller is accepted direction (ADR-037) and not yet delivered. External execution-backend contracts exist as draft schemas with a verified non-Python pilot; external runtime integration is out of the current plan | DAG-based | Pregel (Google) inspired | Custom | Atlas Reasoning Engine | Wraps frameworks | DAG-based |
+| **Primary UX** | Code (Python) + management dashboard | Visual-first | Code (Python) | Code + Visual | Visual + code | Code (any framework) | Visual + code |
+| **Engine** | Opt-in recoverable Agent Controller and deterministic child-step workflows | DAG-based | Pregel (Google) inspired | Custom | Atlas Reasoning Engine | Wraps frameworks | DAG-based |
 | **MCP server + client** | ✅ Bidirectional (latest spec) | ✅ Client only | Partial | ✅ | ✅ | ✅ | ✅ |
 | **A2A protocol** | ✅ (server + client) | ❌ | ❌ | Partial | ✅ | ✅ | ❌ |
 | **OpenAI-compatible API** | ✅ Wire-compatible | ❌ | ❌ | ❌ | ❌ | ✅ | ❌ |
 | **Multi-tenancy native** | ✅ Org → Workspace → RBAC | ✅ | ❌ Add-on | ✅ | ✅ | ✅ (AWS accounts) | ✅ |
-| **Visual canvas** | ✅ (`web/`) | ✅ | ❌ | ✅ | ✅ | ❌ | ✅ (primary UX) |
-| **Execution extensibility** | Built-in Workflow/Pregel Runtime today; autonomous Agent Controller pending (ADR-037); external runtime integration out of the current plan, draft contracts retained | Plugins | Library APIs | Framework APIs | Product-specific | Bring your framework | Nodes |
+| **Visual canvas** | ❌ | ✅ | ❌ | ✅ | ✅ | ❌ | ✅ (primary UX) |
+| **Execution extensibility** | Runtime ports and versioned process handlers | Plugins | Library APIs | Framework APIs | Product-specific | Bring your framework | Nodes |
 | **Self-evolution loop** | ✅ skill-package loop: eval-gate + human review before any learned skill persists (1.3.6f) | ❌ | ❌ | ❌ | Partial (frozen-weight whitepaper + observability) | ✅ prompt-optimization API (A/B + promote) | ❌ |
 | **Runtime hallucination mitigation** | ✅ citation provenance layer (tool-result chunk markers + session-resolvable registry + uncited-claim risk signal) + grounding scoring layer (dual-backend entailment seam, fallback retrieval, three-way verdicts, shadow disposition) (1.3.5e Stage 1-2); disposition actions staged next | ❌ | ❌ | ❌ | Partial (Einstein Trust Layer grounding, no public scoring API) | ✅ Guardrails contextual grounding check (caller supplies the grounding source) | ❌ |
 | **Target user** | Engineers building internal agent platforms | Business / non-developers | Engineers prototyping | Mixed business + engineers | Enterprise admins | AWS-native engineers | Ops + IT |
@@ -111,7 +111,7 @@ Hecate is **not** a coding assistant — it is a platform for building productio
 
 | | Dify | Hecate |
 |---|---|---|
-| **Mental model** | Visual canvas, drag nodes | Python API + optional visual canvas |
+| **Mental model** | Visual canvas, drag nodes | Python API + management dashboard |
 | **Who builds** | Business analysts, PMs | Engineers |
 | **When to choose Dify** | You want a team of non-developers shipping chatbots in a week | |
 | **When to choose Hecate** | | You need engine-level control (custom scheduler, custom guardrail hooks, custom checkpoint store) — Dify's DAG abstraction hides too much |
@@ -134,11 +134,10 @@ Hecate is **not** a coding assistant — it is a platform for building productio
 | **When to choose LangGraph** | You only need a Python library and want to deploy on LangChain's infrastructure | |
 | **When to choose Hecate** | | You need a self-hosted platform with MCP/A2A/multi-tenancy/OpenAI-API already wired |
 
-**Hecate's advantage**: It's a **platform**, not a library. Out of the box: 100+ LLM providers via LiteLLM, multi-tenancy, MCP server + client, A2A server + client, OpenAI-compatible API, visual canvas. With LangGraph, you build all of this yourself.
+**Hecate's advantage**: It's a **platform**, not a library. Out of the box: multiple model providers via LiteLLM, multi-tenancy, MCP server + client, A2A server + client, OpenAI-compatible API and a management dashboard. With LangGraph, you build all of this yourself.
 
 **LangGraph's advantage**: Ecosystem — LangSmith for observability, LangChain for integrations, LangGraph Studio for visual debugging. Production deploy path is well-trodden (Klarna, Uber, J.P. Morgan).
 
-**Interesting trivia**: LangGraph's docs explicitly say it's "inspired by [Pregel](https://research.google/pubs/pub37252/) and [Apache Beam](https://beam.apache.org/)". Hecate's runtime is also Pregel-inspired (and named for it) — but as a self-developed runtime, not a library.
 
 ---
 
@@ -146,7 +145,7 @@ Hecate is **not** a coding assistant — it is a platform for building productio
 
 | | CrewAI | Hecate |
 |---|---|---|
-| **Mental model** | "Role-playing crews" — declarative agent + task | Multi-agent orchestration via graph DSL or code |
+| **Mental model** | "Role-playing crews" — declarative agent + task | Durable parent-child task delegation |
 | **Status** | Commercial product with enterprise tier | OSS in alpha |
 | **Customers (claimed)** | DocuSign, Experian, Pepsico, IBM, ABInBev (65% Fortune 500) | None yet (alpha) |
 | **When to choose CrewAI** | You want a managed enterprise platform with sales motion | |
@@ -198,12 +197,12 @@ Hecate is **not** a coding assistant — it is a platform for building productio
 |---|---|---|
 | **Mental model** | General-purpose workflow automation with an AI feature | Agent platform |
 | **Primary use** | "Move data between SaaS apps" + now "build AI agents" | "Build agents that interact with LLM tools and data" |
-| **Visual model** | Workflow nodes (each does one thing) | Agent graph DSL (nodes are reasoning steps, not data transforms) |
+| **Visual model** | Workflow nodes (each does one thing) | Versioned workflows with explicit child steps |
 | **License** | Sustainable Use License (not OSI-approved) | MIT |
 | **When to choose n8n** | You need general workflow automation and AI agents are a feature among many | |
 | **When to choose Hecate** | | You are building an **agent-first** product where workflows serve the agent (not the other way around) |
 
-**Hecate's advantage**: Agent-first design — graph DSL is centered on reasoning, not data transforms. MIT license.
+**Hecate's advantage**: Governed Agent Controller runs and deterministic child-step workflows. MIT license.
 
 **n8n's advantage**: 200k stars, 500+ integrations, mature community. AI agents are a recent addition to a workflow tool.
 
@@ -225,7 +224,7 @@ Hecate's positioning line:
 |---|---|---|---|---|
 | **Origin** | Huawei (open-sourced) | Huawei Cloud (commercial) | Alibaba (DAMO) | Independent |
 | **Deployment** | OSS + cloud | Cloud only | OSS library | OSS |
-| **Visual canvas** | ✅ | ✅ | ❌ | ✅ |
+| **Visual canvas** | ❌ | ✅ | ❌ | ✅ |
 | **Engine-level SPI** | Limited | Limited | Limited | ✅ many (multiple Core + SPI) |
 | **Multi-tenancy** | Single-tenant | Multi-tenant | Single-tenant | ✅ Native |
 | **When to choose** | You want Huawei ecosystem + Chinese community | You want cloud-managed + Chinese compliance | You want Alibaba-aligned research | You want full control + open protocol surface |
@@ -264,15 +263,15 @@ Pick something else when:
 
 Hecate's target position is the **enterprise agent-native execution platform with a governance layer around Agents**, with an optional, independently consumable reference execution component. Organizations choose models, tools and languages for their Agents, and consistent identity, policy, approval, evidence, evaluation and lifecycle rules apply across the built-in execution paths. Integrating external runtimes or hosted Agent services is out of the current plan (ADR-037); the recorded registration semantics remain for a future proposal.
 
-The built-in Runtime — the autonomous Agent Controller (pending delivery), the Harness semantic layer and Workflow/Pregel per [ADR-037](adr/037-agent-native-execution-model.md) — remains a product capability and a reference implementation. Its event-sourced execution model, context processing, workflow tooling, and other engine features can differentiate Hecate's own Runtime; external Agents do not need to adopt its graph DSL or internal state model. The standalone execution profile ships as a read-only technical preview — the `hecate-runtime` wheel installs cleanly and the `hecate-runner` host cold-starts without the management plane, verified by CI and scenario tests — while scoped production support stays gated on the [evolution plan](../refactor/enterprise-agent-platform-evolution-plan.md)'s reliability and governance slices.
+The built-in runtime provides the opt-in recoverable Agent Controller, deterministic child-step workflows, and versioned process handlers. These capabilities use the execution contract and the boundaries recorded in [ADR-037](adr/037-agent-native-execution-model.md). The standalone execution profile ships as a read-only technical preview — the `hecate-runtime` wheel installs cleanly and the `hecate-runner` host cold-starts without the management plane, verified by CI and scenario tests — while scoped production support stays gated on the [evolution plan](../refactor/enterprise-agent-platform-evolution-plan.md)'s reliability and governance slices.
 
 Hecate's governing promise must follow evidence: registration is not production approval, a provider's declared feature is not enforcement, and a trace is not proof that an action was authorized. Each backend and deployment combination earns only the control and support level demonstrated by conformance tests. The platform may report limited observability or control for hosted systems rather than infer hidden provider behavior.
 
 ### Reading feature priorities and delivery status
 
-The **P1→P5 catalogue** remains in [feature-catalog.md](../features/feature-catalog.md), with sequencing in [roadmap.md](../features/roadmap.md). Those files contain historical implementation priorities and need the step2 reclassification defined in the evolution plan; their existing priority or ✅ markers do not certify a production capability, an independent package, or acceptance of the new target architecture. The current plan's first independent-consumer path is baseline → contracts → shared Runtime assembly → standalone preview → local reliability/governance → scoped production conformance. Team federation, public ecosystem distribution, and bounded self-governance are conditional follow-on work, not prerequisites for that first path.
+The historical P1→P5 catalogue and sequencing (retired feature-catalog and roadmap files) recorded implementation priorities that needed the reclassification defined in the evolution plan; their priority or ✅ markers never certified a production capability, an independent package, or acceptance of the new target architecture. The current plan's first independent-consumer path is baseline → contracts → shared Runtime assembly → standalone preview → local reliability/governance → scoped production conformance. Team federation, public ecosystem distribution, and bounded self-governance are conditional follow-on work, not prerequisites for that first path.
 
-**Observability differentiator (8.20 Execution Replay)**: On top of the event-sourced substrate, Hecate ships a built-in **execution replay dashboard** — trace-partitioned timeline (vocabulary: `session → trace → event`, aligning with LangFuse/LangSmith/IBM rather than the unanchored "runId" that competitors often leave ambiguous), DAG step-through, and fold-to-version time-travel ("show me what the model saw at step N"). Pure read-side consumer of the enriched log: zero schema change, tenant-scoped, no extra runtime hook. Guardrail blocks are derived from synthetic tool-error messages (Phase 1) and upgrade cleanly to the planned waterfall middleware stage events (1.3.5i E3) when shipped. Empty-log sessions (path A/C calls) hide the tab rather than render an empty view; UI labels coverage boundaries so users aren't misled about replay semantics. Time-travel reuses the same `fold_session` path that live mutation uses, eliminating projection drift between replay and execution.
+**Execution observability** combines run events, parent-child task relationships and audit evidence. See [Observe parent-child tasks](../how-to/observe-parent-child-tasks.md) for the published workflow.
 
 **Sandboxed browser automation (6.27)**: Agents drive a real headless Chromium (`browser_navigate/click/type/extract/screenshot/fill_form`) inside a dedicated Docker sandbox with per-environment domain allow-lists enforced fail-closed — navigation outside `allowedDomains` is refused before any network request leaves the container and upgrades the tool call to HIGH risk for approval. Framework-only competitors (LangGraph, CrewAI) leave browser tooling entirely to userland; SaaS competitors either omit it or run it outside the customer's trust boundary. Hecate's version inherits the platform's guardrail hooks, DLP scanning (text + screenshots), audit pipeline, and risk gating for free because it is a builtin tool on the standard `ToolRegistry` path.
 

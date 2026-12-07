@@ -15,7 +15,7 @@ Different readers want different starting points:
 | **Get Hecate running locally** | [Quickstart](quickstart.md) below |
 | **Understand Hecate's architecture first** | [Concepts > Overview](../concepts/overview.md) → [Architecture Center](../design/) |
 | **Evaluate Hecate for production** | [Positioning](../design/positioning.md) → [Reference Architectures](../design/reference-architectures.md) → [Threat Model](../design/threat-model.md) |
-| **Build a multi-agent workflow** | [Quickstart](quickstart.md) → [Tutorial 04: Multi-Agent](../tutorials/04-multi-agent.md) |
+| **Orchestrate parent-child tasks** | [Quickstart](quickstart.md) → [Parent-child task observation](../how-to/observe-parent-child-tasks.md) |
 | **Integrate Hecate with your existing OpenAI client** | [Quickstart](quickstart.md) → [Tutorial 10: OpenAI SDK Compatibility](../tutorials/10-openai-compatibility.md) |
 | **See real-world examples** | [Use Cases: customer support bot / code review / research team](../use-cases/README.md) |
 | **Extend Hecate with custom plugins** | [Concepts > Plugins](../concepts/plugins.md) → [Extension SPI Architecture](../design/extension-architecture.md) |
@@ -86,14 +86,13 @@ After the Quickstart, continue with:
 
 - **[Architecture Overview](../concepts/overview.md)** — five-layer architecture, ten modules, key concepts.
 - **[Positioning](../design/positioning.md)** — where Hecate fits among Dify, LangGraph, Agentforce, etc.
-- **[Roadmap](../features/roadmap.md)** — phases from Alpha to 1.0 GA and beyond.
+- **[Platform evolution plan](../refactor/enterprise-agent-platform-evolution-plan.md)** — the current roadmap, boundaries, and acceptance gates.
 - **[Threat Model](../design/threat-model.md)** — STRIDE analysis of Hecate's security posture.
 - **[Reference Architectures](../design/reference-architectures.md)** — deployment patterns and sizing.
 
 ### For developers
 
 - **[Plugins](../concepts/plugins.md)** — extend Hecate with custom code.
-- **[Visual Canvas](../tutorials/11-visual-canvas.md)** — drag-and-drop workflow design.
 - **[A2A Protocol](../concepts/a2a-protocol.md)** — cross-framework agent communication.
 - **[Extension Points](../reference/extension-points.md)** — the many engine extension interfaces + multiple plugin SPI types.
 

@@ -1,10 +1,6 @@
 # Guardrails and Hooks
 
-Every agent runtime has a trust problem: the LLM can produce harmful content, leak sensitive data, or call a dangerous tool. Most frameworks handle this by wrapping the LLM client or intercepting HTTP requests — solutions that are easy to bypass and hard to audit.
-
-Hecate takes a different approach. The execution engine defines **four hook types** at the only four points where trust boundaries are crossed: before and after every LLM call, and before and after every tool execution. Because these hooks live in the engine — not in a wrapper — they cannot be bypassed by a misconfigured agent or a clever prompt. Every execution path passes through them.
-
-> **Chain semantics** — since [guardrail-upgrade-trio](../../openspec/changes/archive/2026-08-21-guardrail-upgrade-trio/) (T1), each of the four positions is an **ordered middleware chain** rather than a single hook slot. Multiple hooks (PII masker, injection detection, DLP, content moderation, HITL clarification, etc.) compose via `next()` delegation; BLOCK short-circuits the chain with the originating stage's identity, SANITIZE flows modified data downstream. The single-hook construction parameters remain as backward-compatible adapters. See [Middleware chain](#middleware-chain-and-tool-policy) below.
+The runtime supplies hook points before and after model calls and tool execution. Each hook point can run an ordered middleware chain. BLOCK stops the chain at the originating stage. SANITIZE passes modified data to later stages. See [Middleware chain](#middleware-chain-and-tool-policy) for decision handling.
 
 > **Outbound detection** — the policy-driven PII/secrets/content scanning engine that powers PII masking and tool-result sanitization today is the [DLP engine](dlp.md). It plugs into these same hooks (plus the MCP egress filter) with configurable per-entity actions (`ALLOW`/`MASK`/`BLOCK`/`AUDIT`). Read [DLP](dlp.md) for the detection-and-policy layer; this page covers the hook interception points themselves.
 
@@ -12,7 +8,7 @@ Hecate takes a different approach. The execution engine defines **four hook type
 
 ## The four hook points
 
-The engine's Pregel superstep loop dispatches work to workers. Workers do two kinds of external work: calling an LLM, and executing a tool. Each of those has a "before" and "after" moment, giving four hooks:
+Each model and tool operation has a pre-call hook and a post-call hook.
 
 | Hook | Fires | Typical use |
 |------|-------|-------------|
@@ -31,19 +27,7 @@ Tool call →│              │ → │                │ → result used
            └──────────────┘   └────────────────┘
 ```
 
-Each hook receives the full execution context — the agent, the session, the messages or arguments, and the request metadata. A hook can inspect the data, modify it, or **veto** the operation by raising an exception that aborts the superstep.
-
----
-
-## Why engine-level, not wrapper-level
-
-The placement matters. Consider the alternatives:
-
-- **LLM-client wrappers** only intercept calls that go through the wrapped client. A workflow node that calls the LLM through a different path (a sub-agent, a code-execution node that builds its own request) bypasses the wrapper entirely.
-- **HTTP proxies** sit outside the application and cannot see the agent's intent, the session context, or which tool is being called. They can redact strings but cannot make risk-aware decisions.
-- **Prompt-level instructions** ("do not leak PII") are requests, not guarantees. They are ignored by design and trivially defeated.
-
-Hecate's hooks sit inside the engine's execution loop. Every LLM invocation and every tool execution — regardless of which node triggered it, whether it came from a sub-agent or a code-execution sandbox — passes through the same four hooks. There is no alternate code path.
+Each hook receives the inputs defined by its interface and returns a decision that the runtime applies at that interception point.
 
 ---
 
@@ -55,9 +39,8 @@ A hook implementation can:
 
 - **Inspect** the request or response (messages, tool name, arguments, result).
 - **Transform** the data before it continues (mask a credit card number, redact a secret).
-- **Block** the operation by raising an exception, which the engine converts into a failed superstep.
+- **Block** the operation by returning a BLOCK decision.
 - **Log** the event to the audit trail with the full context.
-- **Trigger** a human-approval flow by calling `interrupt()` inside the hook.
 
 This is how Hecate builds higher-level security features from the same four primitives:
 
@@ -67,7 +50,7 @@ This is how Hecate builds higher-level security features from the same four prim
 | **Audit logging** | All four hooks write structured events to the audit trail with agent, session, and user context |
 | **Content filtering (LLM Guard)** | `PreLLMHook` rejects prompt-injection attempts; `PostLLMHook` blocks toxic or policy-violating outputs |
 | **Tool permission enforcement** | `PreToolHook` checks the tool's risk level against the agent's permissions and the user's role |
-| **Human-in-the-loop approval** | `PreToolHook` calls `interrupt()` for `HIGH` or `CRITICAL` risk tools, pausing until a human approves via `Command` |
+| **Human-in-the-loop approval** | `PreToolHook` participates in tool policy evaluation. Durable platform approvals use a recorded decision and a qualifying wake |
 
 ---
 
@@ -119,7 +102,7 @@ A `PreToolHook` can use these to make decisions: a `LOW`-risk tool with `session
 
 ## Configuring hooks
 
-Hooks are registered per worker via the agent's `guardrail_config` JSON field, which is consumed by `create_security_hooks(...)` to assemble the four hook positions. The default configuration uses no-op hooks (everything passes through), which is appropriate for development. Production deployments register concrete implementations — PII maskers, audit loggers, content filters — either from Hecate's built-in implementations (`InputSecurityHook`, `OutputSecurityHook`, `ToolResultSecurityHook`) or custom code.
+Built-in hooks are selected from the agent's `guardrail_config` JSON field, which is consumed by `create_security_hooks(...)` to assemble the four hook positions. The default configuration uses no-op hooks (everything passes through), which is appropriate for development. Production deployments register concrete implementations — PII maskers, audit loggers, content filters — either from Hecate's built-in implementations (`InputSecurityHook`, `OutputSecurityHook`, `ToolResultSecurityHook`) or custom code.
 
 The same hook interface powers both built-in features and custom extensions. You do not need a separate "plugin system" for security — the four hook types are the extension point.
 
@@ -129,18 +112,13 @@ The same hook interface powers both built-in features and custom extensions. You
 
 The hook points above each host an **ordered middleware chain**. Every interceptor that needs to act at the same position (PII detection, prompt-injection screening, DLP, content moderation, HITL clarification, custom checks) registers as a stage. Stages run in declared order; `BLOCK` short-circuits the chain and returns the originating stage's identity and reason; `SANITIZE` propagates `modified_data` to the next stage. SANITIZE without `modified_data` is treated as a contract violation and surfaced as BLOCK with the stage's identity — silent fall-through to ALLOW is forbidden.
 
-Tool policy evaluation runs **inside** the `TOOL_PRE_EXECUTE` chain as the first stage, alongside other stages. The policy uses five-layer evaluation: built-in dangerous-pattern detection (shell-aware after [guardrail-upgrade-trio](../../openspec/changes/archive/2026-08-21-guardrail-upgrade-trio/) T3), user rules with `arg_conditions`, workspace boundary, risk-level fallback, and sandbox routing. A `REQUIRE_APPROVAL` decision consults the wired `ApprovalCallback`. If no callback is configured, the call is denied with a `Tool requires approval but no callback configured` error — **fail-closed**, not fail-open.
+Tool policy evaluation runs **inside** the `TOOL_PRE_EXECUTE` chain as the first stage, alongside other stages. The policy uses five-layer evaluation: built-in dangerous-pattern detection (shell-aware after the guardrail-upgrade-trio change, T3), user rules with `arg_conditions`, workspace boundary, risk-level fallback, and sandbox routing. A `REQUIRE_APPROVAL` decision consults the wired `ApprovalCallback`. If no callback is configured, the call is denied with a `Tool requires approval but no callback configured` error — **fail-closed**, not fail-open.
 
 ---
 
-## Coverage: every execution path
+## Platform execution paths
 
-The chain runs on **both** production execution paths:
-
-- **Pregel path** (`ToolWorker` / `LLMWorker` / `AgentExecutionPort`) — the chain is invoked inside the worker, around the real execution.
-- **Direct tool loop** (path A in `api/v1/chat.py`) — the same chain runs around `tool_registry.execute(...)`. Both paths route through `services/security/guardrail_assembly.py::assemble_guardrails`, which reads the agent's `guardrail_config` and the workspace's `ToolPolicyModel` / `ToolPolicyRuleModel` rows.
-
-Approval and turn boundaries are logged as `APPROVAL_ASKED` / `APPROVAL_DECIDED` / `TURN_START` / `TURN_END` events to the event store; rejected writes are logged as `CHANNEL_WRITE_REJECTED` (audit-only, fold-skipped). The `MONOTONIC.DENIAL` log invariant ensures a denial cannot be resurrected by a later stage.
+The [direct chat API](../../src/hecate/channel/api/v1/chat.py) and the [platform task dispatcher](../../src/hecate/execution/task_dispatcher.py) use platform guardrail assembly to resolve the agent configuration and workspace policy. See [Decide human approval waits](../how-to/decide-task-approvals.md) for the durable approval path.
 
 ---
 
@@ -150,5 +128,4 @@ Approval and turn boundaries are logged as `APPROVAL_ASKED` / `APPROVAL_DECIDED`
 - [Security Architecture](../design/security-architecture.md) — full L2 breakdown: guardrail hooks, PII anonymization, LLM Guard, JWT/API Key auth, audit trail
 - [ADR-008: Security via Hooks](../design/adr/008-security-via-hooks.md) — the decision record explaining why hooks live in the engine
 - [ADR-029 / ADR-030](../design/adr/) — chain semantics and event-log seam registry for the audit invariants
-- [The Execution Engine](engine.md) — where hooks fit in the superstep loop
 - [Configure SSO and SCIM](../how-to/configure-sso-scim.md) — wiring identity providers for production

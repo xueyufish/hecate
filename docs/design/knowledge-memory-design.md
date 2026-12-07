@@ -1,6 +1,6 @@
 # Knowledge & Memory Design
 
-> Deep dive into Hecate's knowledge management and memory system: RAG pipeline, knowledge graph, ontology system, and multi-level memory architecture. For a system overview, see [Architecture](architecture.md). For engine details, see [Engine Design](engine-design.md). For the architecture decisions behind these enhancements, see [ADR-024](adr/024-knowledge-memory-enhancement.md).
+> Deep dive into Hecate's knowledge management and memory system: RAG pipeline and multi-level memory architecture. For a system overview, see [Architecture](architecture.md). For the execution state model, see [ADR-030](adr/030-event-sourced-execution-state.md). For the architecture decisions behind these enhancements, see [ADR-024](adr/024-knowledge-memory-enhancement.md).
 
 > **Status note (2026-09-22)**: 4.21 (Task Memory + Tool Memory + KM6 Work Context Graph) and 4.23 (Cross-Thread Memory Store) are **shipped**. The `memory-storage-family` change introduces the new tables (`episodes`, `reflections`, `reflection_runs`, `work_context_nodes`, `work_context_edges`), extends `memories` / `knowledge_memories` with `team_id` + `actor_id` namespace columns, extends the `MemoryProvider` contract with tier-4 / tier-5 capabilities plus `end_episode` / `escalate_failure` lifecycle hooks, ships the `ReflectionEngine` (sister to the consolidation engine), and adds two new agent tools (`reflection_search` / `work_context_query`). All surfaces are gated on `REFLECTION_ENABLED=false` by default so the pre-change behavior is byte-identical. See the [Task Memory](#task-memory-421), [Cross-Thread Memory Store](#cross-thread-memory-store-423), and [Work Context Graph KM6](#work-context-graph-km6) sections below for the design summary; full requirements live under `openspec/changes/memory-storage-family/specs/`.
 
@@ -8,13 +8,7 @@
 
 ## Overview
 
-Hecate's Knowledge & Memory system provides agents with the ability to ingest, store, retrieve, and reason over enterprise knowledge. The system is built on three pillars:
-
-1. **RAG Pipeline** — Document ingestion, embedding, and retrieval
-2. **Knowledge Graph** — Structured entity/relationship modeling with ontology extensions
-3. **Memory System** — Multi-level agent memory (L1-L4 + advanced memory types)
-
-![Knowledge & Memory L2 Architecture](images/knowledge-memory-l2.png)
+Knowledge and memory support document retrieval and agent context. The knowledge pipeline retrieves source chunks for citations. Agent memory retains information across interactions and supports task, tool, and approved work-context records.
 
 ---
 
@@ -72,50 +66,6 @@ The Knowledge Graph models entities and their relationships:
 | Community Detection | Leiden algorithm + community summaries |
 | Knowledge Graph Visualization | Interactive graph browser with node expand/collapse |
 | Knowledge Graph UI Editor | Visual graph maintenance UI |
-
----
-
-## Ontology System
-
-The Ontology System extends the Knowledge Graph with formal schema definitions and executable actions.
-
-### Ontology Schema
-
-- **Class Hierarchies**: Inheritance (e.g., `Employee` is-a `Person`)
-- **Property Constraints**: Domain, range, cardinality validation
-- **Relationship Types**: Typed connections with constraints
-- **Schema Format**: JSON Schema definition aligned with KG Construction
-
-### Ontology Actions
-
-Actions define operations on ontology objects:
-
-- **Simple Actions**: Update a single property value
-- **Compound Actions**: Modify multiple objects in one transaction
-- **External Actions**: Write back to source systems
-- **LLM-Backed Actions**: Use LLM to determine action parameters
-
-Execution modes: Manual (human approval), Automatic (direct execution), Conditional (on conditions met)
-
-### Ontology Augmented Generation (OAG)
-
-OAG evolves RAG by combining retrieval + logic + actions:
-
-```
-Query → Retrieval (RAG) + Logic (Rules/ML) + Actions (Write-Back) → Response
-```
-
-### Planned Components
-
-| Feature | Description |
-|---------|-------------|
-| Ontology Schema Definition | Class hierarchies, property constraints, relationship types |
-| SHACL Validation | W3C SHACL-based graph data quality validation |
-| Ontology Import/Export | OWL 2/RDF/JSON-LD format support |
-| Ontology Versioning | Version snapshots, diff, backward compatibility |
-| Ontology Action System | Actions for modifying objects, Agent executes via Action Tool |
-| Decision Lineage | Record who decided what based on which data version |
-| OAG | RAG + Logic + Actions complete closed loop |
 
 ---
 
@@ -446,8 +396,8 @@ Task Memory (4.21) records task execution trajectories but as flat records. Perp
 
 The Knowledge & Memory system integrates with the Agent Engine through:
 
-- **EnginePort.knowledge_query()**: RAG retrieval during LLM execution
-- **EnginePort.memory_store/retrieve()**: Memory operations during agent execution
+- **RuntimePort.knowledge_query()**: RAG retrieval during LLM execution
+- **Memory providers**: Memory operations during agent execution
 - **ContextEngine**: Context assembly with memory and knowledge retrieval
 - **Guardrail Hooks**: Security filtering on retrieved content
 
@@ -493,8 +443,4 @@ The `work_context_query` agent tool reads `active=true` nodes only; superseded n
 | [ADR-024: Knowledge & Memory Enhancement](adr/024-knowledge-memory-enhancement.md) | Architecture decisions for KM1-KM6 |
 | [Architecture](architecture.md) | System overview, module architecture |
 | [RAG Pipeline Design](rag-pipeline-design.md) | RAG pipeline deep dive |
-| [Engine Design](engine-design.md) | Pregel runtime, worker pool |
-| [ADR-017: Knowledge Graph Architecture](adr/017-knowledge-graph-architecture.md) | GraphStore ABC and community detection |
-| [ADR-014: Ontology Action System](adr/014-ontology-action-system.md) | Action system for ontology |
-| [ADR-015: OAG](adr/015-ontology-augmented-generation.md) | Ontology-Augmented Generation |
 | [ADR-006: Four-Level Memory](adr/006-four-level-memory.md) | L1-L4 memory architecture |

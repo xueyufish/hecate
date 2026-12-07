@@ -48,7 +48,7 @@ A research analyst needs to write 5-10 brief reports per week. Each report:
 
 **Features combined**:
 
-- [Multi-Agent Orchestration](../tutorials/04-multi-agent.md) — sequential 3-stage pipeline
+- [Observe parent-child task relationships](../how-to/observe-parent-child-tasks.md) — pipeline stages recorded as child tasks
 - [OpenAI SDK Compatibility](../tutorials/10-openai-compatibility.md) — streaming via SSE
 - [Context Engineering](../tutorials/07-context-engineering.md) — offload long research sessions
 - [Evaluate an Agent](../tutorials/08-agent-evaluation.md) — quality scoring against expert-written summaries
@@ -290,5 +290,4 @@ For evaluation patterns, see [Evaluate an Agent](../tutorials/08-agent-evaluatio
 
 - **[Customer Support Bot](01-customer-support-bot.md)** — RAG + guardrails + HITL
 - **[Code Review Agent](02-code-review-agent.md)** — multi-agent + MCP
-- **[Multi-Agent Orchestration deep dive](../tutorials/04-multi-agent.md)**
 - **[Context Engineering](../tutorials/07-context-engineering.md)** — the offloading mechanism explained

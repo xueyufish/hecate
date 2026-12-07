@@ -73,7 +73,7 @@ Both endpoints share the same vhost — no separate reverse proxy path needed.
 ### Component layout
 
 ```
-src/hecate/a2a/
+src/hecate/channel/a2a/
 ├── __init__.py           # Public exports: AgentCard, Artifact, Message, Task, TaskState, TaskStatus
 ├── types.py              # Pydantic models wrapping a2a-sdk types (TaskState enum, etc.)
 ├── signing.py            # ES256 + JWS + RFC 8785 canonicalization
@@ -85,7 +85,7 @@ src/hecate/a2a/
     ├── app.py            # FastAPI router for /.well-known/ and /a2a/
     ├── auth.py           # X-API-Key + Bearer token verification
     ├── card.py           # AgentCard generation
-    ├── executor.py       # Task execution engine (delegates to Pregel)
+    ├── executor.py       # Task execution engine (delegates to the configured execution backend)
     ├── handler.py        # JSON-RPC 2.0 method dispatcher
     ├── streaming.py      # SSE event formatting (task_to_status_event, task_to_artifact_event)
     └── task_store.py     # Task state persistence (Postgres)
@@ -93,7 +93,7 @@ src/hecate/a2a/
 
 ### AgentCard schema
 
-Hecate's `AgentCard` (from `src/hecate/a2a/server/card.py`) is a Pydantic wrapper around the official a2a-sdk `AgentCard`. Fields:
+Hecate's `AgentCard` (from `src/hecate/channel/a2a/server/card.py`) is a Pydantic wrapper around the official a2a-sdk `AgentCard`. Fields:
 
 | Field | Source | Description |
 |---|---|---|
@@ -136,7 +136,7 @@ For production deployments, **always** place A2A behind TLS — the API keys are
 
 ### Task lifecycle state machine
 
-Every A2A task transitions through the states defined in `TaskState` (`src/hecate/a2a/types.py`):
+Every A2A task transitions through the states defined in `TaskState` (`src/hecate/channel/a2a/types.py`):
 
 ```
                     ┌──────────────┐
@@ -186,7 +186,7 @@ event: task.status
 data: {"task_id": "abc-123", "state": "completed", "timestamp": "2026-08-11T10:30:42Z"}
 ```
 
-Three event types (defined in `src/hecate/a2a/server/streaming.py`):
+Three event types (defined in `src/hecate/channel/a2a/server/streaming.py`):
 
 | Event | When | Fields |
 |---|---|---|
@@ -219,7 +219,7 @@ Remote A2A agents are registered as Hecate plugins of `type: a2a`:
 }
 ```
 
-When the plugin is enabled, Hecate's A2A client (`src/hecate/a2a/client/client.py`):
+When the plugin is enabled, Hecate's A2A client (`src/hecate/channel/a2a/client/client.py`):
 
 1. Fetches the remote AgentCard via `GET <entry>/.well-known/agent-card.json`
 2. Validates the signature (if the card is signed)
@@ -258,7 +258,7 @@ LLM → hecate_engine → a2a_<plugin>_<skill> → A2A client
                                          return Artifact to LLM
 ```
 
-The Pregel runtime handles the LLM ↔ tool iteration transparently — the engine doesn't know it's calling a remote A2A agent vs a local tool.
+The runtime handles the LLM ↔ tool iteration transparently — the execution path doesn't know it's calling a remote A2A agent vs a local tool.
 
 ### Error handling
 
@@ -286,7 +286,7 @@ AgentCard signing establishes trust between agents. Without signing, a calling a
 Hecate uses **ES256** (ECDSA P-256) + **JWS** (RFC 7515) + **JSON Canonicalization** (RFC 8785):
 
 ```python
-# From src/hecate/a2a/signing.py
+# From src/hecate/channel/a2a/signing.py
 from hecate.a2a.signing import generate_es256_keypair, sign_agent_card, verify_agent_card
 
 private_jwk, public_jwk = generate_es256_keypair()  # ECDSA P-256 key pair
@@ -387,7 +387,7 @@ Hecate can interoperate with any A2A-compliant client or server, including:
 - LangGraph A2A integration (when their A2A server ships)
 - CrewAI A2A integration (when it ships)
 
-Hecate's `src/hecate/a2a/types.py` uses Pydantic to wrap the official `a2a-sdk` types. This means Hecate stays in sync with protocol updates — bumping the `a2a-sdk` version brings the latest spec.
+Hecate's `src/hecate/channel/a2a/types.py` uses Pydantic to wrap the official `a2a-sdk` types. This means Hecate stays in sync with protocol updates — bumping the `a2a-sdk` version brings the latest spec.
 
 ---
 
@@ -519,18 +519,18 @@ These are deliberately deferred:
 
 For specific implementation details, see:
 
-- `src/hecate/a2a/types.py` — Pydantic models, TaskState enum, request/response types
-- `src/hecate/a2a/signing.py` — JWS signing, canonicalization, verification
-- `src/hecate/a2a/server/app.py` — FastAPI router and endpoints
-- `src/hecate/a2a/server/auth.py` — API key + bearer authentication
-- `src/hecate/a2a/server/card.py` — AgentCard generation
-- `src/hecate/a2a/server/handler.py` — JSON-RPC method dispatcher
-- `src/hecate/a2a/server/executor.py` — Task execution (delegates to Pregel)
-- `src/hecate/a2a/server/streaming.py` — SSE event formatting
-- `src/hecate/a2a/server/task_store.py` — Task state persistence
-- `src/hecate/a2a/client/client.py` — Connection pool, circuit breaker, retry
-- `src/hecate/a2a/client/discovery.py` — AgentCard fetching and caching
-- `src/hecate/a2a/client/push.py` — Push notification receiver (scaffolded)
+- `src/hecate/channel/a2a/types.py` — Pydantic models, TaskState enum, request/response types
+- `src/hecate/channel/a2a/signing.py` — JWS signing, canonicalization, verification
+- `src/hecate/channel/a2a/server/app.py` — FastAPI router and endpoints
+- `src/hecate/channel/a2a/server/auth.py` — API key + bearer authentication
+- `src/hecate/channel/a2a/server/card.py` — AgentCard generation
+- `src/hecate/channel/a2a/server/handler.py` — JSON-RPC method dispatcher
+- `src/hecate/channel/a2a/server/executor.py` — Task execution (delegates to the configured execution backend)
+- `src/hecate/channel/a2a/server/streaming.py` — SSE event formatting
+- `src/hecate/channel/a2a/server/task_store.py` — Task state persistence
+- `src/hecate/channel/a2a/client/client.py` — Connection pool, circuit breaker, retry
+- `src/hecate/channel/a2a/client/discovery.py` — AgentCard fetching and caching
+- `src/hecate/channel/a2a/client/push.py` — Push notification receiver (scaffolded)
 
 ## Related documents
 
@@ -538,5 +538,4 @@ For specific implementation details, see:
 - [Tutorial: A2A Protocol](../tutorials/09-a2a-protocol.md) — user-level usage
 - [How-to: Enable A2A Server](../how-to/enable-a2a-server.md) — operational recipe
 - [Positioning](positioning.md) — where A2A fits in the agent landscape
-- [Engine Design](engine-design.md) — how the Pregel runtime underpins A2A task execution
 - [Security Architecture](security-architecture.md) — A2A trust model in context

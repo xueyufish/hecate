@@ -79,23 +79,13 @@ Full list with defaults: [Environment Variables](env-vars.md).
 |------|-----------|-----------|
 | `chat` | Single LLM call | Direct Q&A, default |
 | `three_layer` | Guard → Plan → Execute | Built-in safety + planning |
-| `workflow` | Custom graph (JSON DSL) | Multi-agent, branching, parallel |
+| `workflow` | Deterministic child-step sequence | Auditable multi-step orchestration |
 
 See [Agents and Execution Modes](../concepts/agents.md).
 
 ---
 
-## Graph DSL: node and channel types
-
-**10 node types**: `conversation`, `tool-call`, `condition`, `agent`, `knowledge-retrieval`, `variable-set`, `fan-out`, `merge`, `suggestion`, `coordinator`
-
-**4 channel types**: `last_value` (overwrite), `topic` (append), `accumulator` (reduce), `persistent_topic` (deprecated → use `topic` + `persistent: true`)
-
-Full spec: [Graph DSL](graph-dsl.md). Concept: [Workflows](../concepts/workflows.md).
-
----
-
-## Four-level memory
+## Multi-level memory
 
 | Level | Name | Scope | Persists in |
 |-------|------|-------|-------------|
@@ -157,12 +147,12 @@ See [Model Hub](../concepts/model-hub.md).
 
 | What | Where |
 |------|-------|
-| Engine (Pregel runtime, compiler, channels) | `src/hecate/runtime/` |
+| Runtime kernel (ports, guardrails, middleware) | `packages/hecate-runtime/src/hecate_runtime/` |
 | Domains (studio, ops, tools, enterprise, channel) | `src/hecate/<domain>/`; extracted wheels under `packages/` (LLM, RAG, sandbox, enterprise, ops pipeline) |
-| API routes | `src/hecate/api/` |
+| Execution control plane | `src/hecate/execution/` |
+| API routes | `src/hecate/ops/api/`, `src/hecate/channel/api/`, `src/hecate/studio/api/` |
 | ORM models | `src/hecate/models/` |
 | Configuration | `src/hecate/core/config.py` |
-| Graph DSL JSON Schema | `src/hecate/runtime/graph-dsl.schema.json` |
 | App entrypoint | `src/hecate/main.py` |
 | Tests | `tests/` (mirrors `src/hecate/` structure) |
 

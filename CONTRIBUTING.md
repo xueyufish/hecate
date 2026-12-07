@@ -136,7 +136,7 @@ Follow [Conventional Commits](https://www.conventionalcommits.org/):
 Use the module name as scope when applicable:
 
 ```
-feat(engine): add ContextEngine integration to PregelRuntime
+feat(execution): add wait-resource recovery metrics
 fix(services): handle None values in LLMService.invoke
 docs(api): update OpenAI-compatible endpoint examples
 test(models): add tenant isolation edge case tests
@@ -169,7 +169,7 @@ All changes follow the OpenSpec workflow:
 5. **Verify** — Run all checks (ruff, mypy, pytest)
 6. **Archive** — Close with `/opsx-archive`
 
-See `openspec/specs/` for existing feature specifications and `openspec/changes/archive/` for completed changes.
+See `openspec/specs/` for existing feature specifications.
 
 ## Pull Request Process
 
@@ -184,4 +184,4 @@ See `openspec/specs/` for existing feature specifications and `openspec/changes/
 
 - Open a [GitHub Issue](https://github.com/xueyufish/hecate/issues) for bugs or feature requests
 - Read the [Architecture](docs/design/architecture.md) document for system overview
-- Check [Engine Design](docs/design/engine-design.md) for execution engine details
+- Check [ADR-037](docs/design/adr/037-agent-native-execution-model.md) for the execution model

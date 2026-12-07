@@ -49,7 +49,7 @@ Hecate consists of:
 | Component | Path | License |
 |---|---|---|
 | **Backend** (`src/hecate/`) | main Python package | MIT |
-| **Visual canvas** (`web/`) | Next.js frontend | MIT |
+| **Management dashboard** (`web/`) | Next.js frontend | MIT |
 | **Documentation** (`docs/`) | Markdown docs | MIT |
 | **Architecture diagrams** (`docs/design/hardware/*.drawio`) | drawio source | MIT |
 

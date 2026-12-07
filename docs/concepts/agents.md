@@ -2,7 +2,7 @@
 
 An **Agent** is Hecate's core execution unit — an autonomous entity configured with a persona, a model, tools, knowledge, and memory. When a user sends a message, the agent decides how to respond based on its configuration and its **execution mode**.
 
-Understanding the three execution modes is the single most important concept in Hecate. The mode determines what runs when a chat request arrives: a single LLM call, a preset three-stage pipeline, or a custom graph.
+Understanding the three execution modes is the single most important concept in Hecate. The mode determines what runs when a chat request arrives: a single LLM call, a preset three-stage pipeline, or a deterministic workflow of child steps.
 
 ---
 
@@ -52,29 +52,23 @@ User message → [Guard] → [Plan] → [Execute] → Response
                         feedback loop
 ```
 
-A condition node evaluates after each execution pass and decides whether to loop back to planning (if the task is incomplete) or finish.
+After each execution pass the pipeline evaluates whether the task is complete and decides whether to loop back to planning or finish.
 
 **Use it when:** a single LLM call is not enough and you want built-in safety checks and planning, but you do not need the full flexibility of a custom workflow.
 
-### `workflow` — custom graph
+### `workflow` — deterministic child steps
 
-The most powerful mode. The agent is bound to a **Workflow** — a directed graph you define via the visual canvas or the JSON DSL. Each node in the graph is a typed execution unit (`conversation`, `knowledge-retrieval`, `tool-call`, `agent`, `condition`, `variable-set`, `fan-out`, `merge`, `suggestion`, `coordinator`). Edges connect nodes and may carry conditional expressions for branching.
+The structured mode for deterministic, model-free orchestration. A platform task's input declares an explicit **step sequence** (`workflow.steps`) — each step is submitted as a real child task and the parent parks in a durable wait until the child's verified callback arrives. Steps never decide themselves via an LLM; an explicit `mode: "controller"` step runs a full durable Agent Controller child on the same agent, with tool feedback driving further turns inside the child.
 
 ```
-User message → [Compile graph] → Pregel superstep loop → Response
-                                    ┌─────────────────────────┐
-                                    │ Node A (conversation)   │
-                                    │ Node B (knowledge-     │
-                                    │           retrieval)   │
-                                    │ Node C (tool-call)     │
-                                    │ Node D (condition)     │
-                                    │ Node E (agent)         │
-                                    └─────────────────────────┘
+Task input → [Dispatcher] → Step 1 child task → verified callback
+                                 → Step 2 child task → verified callback
+                                     → ... → parent completes
 ```
 
-Workflows are versioned, support durable checkpoints, and can implement any topology — sequential pipelines, parallel fan-out, handoff routing, broadcast discussions, negotiation, debate, and dynamic orchestration, where a `coordinator` node emits a runtime task DAG from a goal plus an agent roster. See [The Execution Engine](engine.md) for how the runtime executes these graphs.
+Progress lives exclusively in persisted facts: a restarted dispatcher re-derives the next step from the task's persisted input and never re-submits a step. Delegation stays an Agent-child-only feature — a workflow step cannot mint further children. See the [execution mechanism matrix](../design/execution-mechanism-matrix.md) for how the workflow path compares with the direct chat loop and the standalone runner.
 
-**Use it when:** you need multi-agent coordination, structured decision flows, or any topology the preset three-layer pipeline does not cover. The [multi-agent tutorial](../tutorials/04-multi-agent.md) walks through the multiple static collaboration patterns; the seventh (`dynamic`) is covered in [ADR-032](../design/adr/032-dynamic-orchestration.md).
+**Use it when:** you need a deterministic, auditable, restart-safe pipeline of agent or controller steps. The [parent-child observation how-to](../how-to/observe-parent-child-tasks.md) walks through how delegated child runs are recorded on both task sides.
 
 ---
 
@@ -84,16 +78,14 @@ Workflows are versioned, support durable checkpoints, and can implement any topo
 |----------------|-----|
 | Direct Q&A with optional tools and knowledge | `chat` |
 | Built-in safety checks and planning for a single agent | `three_layer` |
-| Multiple agents, conditional branching, custom topologies | `workflow` |
-| A simple retry loop around a single LLM call | `chat` with a small workflow |
+| Deterministic multi-step orchestration with child tasks | `workflow` |
 
-All three modes share the same engine runtime, checkpoint system, and guardrail hooks. Moving from `chat` to `three_layer` to `workflow` is an increase in structure, not a change in platform — your tools, knowledge bases, and memory blocks carry over.
+All three modes share the same governed model access, tool execution machinery, and guardrail hooks. Moving from `chat` to `three_layer` to `workflow` is an increase in structure, not a change in platform — your tools, knowledge bases, and memory blocks carry over.
 
 ---
 
 ## Further reading
 
-- [The Execution Engine](engine.md) — how the Pregel runtime runs graphs as supersteps
 - [Core Concepts: Agent](../design/concepts.md#agent) — the full entity definition with all fields
 - [Build Your First Agent](../tutorials/01-first-agent.md) — hands-on tutorial using `chat` mode
-- [Multi-Agent Orchestration](../tutorials/04-multi-agent.md) — building `workflow`-mode agents
+- [Observe parent-child task relationships](../how-to/observe-parent-child-tasks.md) — reading delegation facts on both task sides

@@ -4,11 +4,11 @@ Task-oriented recipes for specific problems. Each guide is self-contained — ju
 
 ## Quick recipes
 
-- **[Cookbook](cookbook.md)** — copy-paste recipes for the most common patterns: web-search agent, knowledge-grounded Q&A, model fallback, streaming, multi-agent handoff, MCP integration, local models, and more.
+- **[Cookbook](cookbook.md)** — copy-paste recipes for the most common patterns: web-search agent, knowledge-grounded Q&A, model fallback, streaming, specialist delegation, MCP integration, local models, and more.
 
 ## Development
 
-- **[Develop custom extensions](develop-extensions.md)** — implement custom CheckpointStore, GuardrailHook, SchedulerStrategy, and other extension points. Three concrete code examples with wiring and testing patterns.
+- **[Develop custom extensions](develop-extensions.md)** — implement custom guardrail hook stages, retry and eviction policies, event and session-state stores, and other extension points. Three concrete code examples with wiring and testing patterns.
 - **[Use OpenSpec for change management](openspec-workflow.md)** — the eight-phase change lifecycle (explore → worktree → propose → apply → push → merge → archive), file lifecycle, git history, and the two safe archive workflows.
 
 ## Configuration
@@ -62,7 +62,6 @@ Task-oriented recipes for specific problems. Each guide is self-contained — ju
 
 ## Observability and debugging
 
-- **[Debug an agent run with execution replay](replay-debug-guide.md)** — open the Execution Replay tab, read trace segments, time-travel to any commit point, and use the replay REST API (8.20).
 - **[Observe a run's events live](observe-run-events-live.md)** — follow a Run's event stream in real time from the ops console, resume after disconnects from the last accepted event, and read the connection states honestly.
 - **[Inspect one action's evidence receipt](inspect-action-evidence.md)** — read a recorded action's evidence receipt: the recorded facts, the digest that was checked and what re-checking found, without ever presenting a matching digest as a passed goal.
 

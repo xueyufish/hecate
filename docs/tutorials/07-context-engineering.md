@@ -45,7 +45,7 @@ hecate chat start chat-assistant --session long-conv-1
 # Topic: ask 50 distinct questions about Python, web APIs, database design, etc.
 ```
 
-After the session grows past ~50 turns, the context window will start filling. The LLMWorker pipeline kicks in.
+After the session grows past ~50 turns, the context window will start filling. The context pipeline kicks in.
 
 ---
 
@@ -243,5 +243,5 @@ The same configuration applies across all three execution modes (`chat`, `three_
 - [Context Engineering](../concepts/context-engineering.md) — conceptual overview of the pipeline
 - [Extension Points](../reference/extension-points.md) — the `ContextEngine` ABC and its method signatures
 - [Memory System](../concepts/memory.md) — the four-level memory architecture and how L2 compression relates
-- [LLM Worker source](../../src/hecate/runtime/workers/llm_worker.py) — the 5-step pipeline implementation
-- [Context Offloader source](../../src/hecate/runtime/offloader.py) — the offload mechanism
+- [Context pipeline source](../../packages/hecate-runtime/src/hecate_runtime/context.py) — the kernel context pipeline implementation
+- [Context Offloader source](../../packages/hecate-runtime/src/hecate_runtime/offloader.py) — the offload mechanism
