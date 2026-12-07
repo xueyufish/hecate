@@ -6,31 +6,26 @@ For the canonical entity definitions (Agent, Workflow, Knowledge Base, Tool, etc
 
 ---
 
-## Execution Engine
+## Execution model
 
-- **Pregel** — Google's Bulk Synchronous Parallel graph-computation model. Hecate's execution engine borrows the superstep loop and channel/checkpoint patterns from it and re-implements the runtime from scratch with no external framework dependencies. See [The Execution Engine](../concepts/engine.md).
-- **BSP (Bulk Synchronous Parallel)** — an execution model where parallel workers run between synchronized barriers. In Hecate, each barrier is a superstep boundary where writes are consolidated and a checkpoint is persisted.
-- **Superstep** — one iteration of the Pregel loop: ready nodes read channels, the worker pool dispatches them, the runtime awaits all results, applies writes, appends a `STEP_END` commit event to the event log, and evaluates conditional edges. Execution ends when no more nodes are ready.
-- **Graph** — a directed structure of nodes and edges; the unit of work in `workflow` mode. Written as JSON conforming to the [Graph DSL](graph-dsl.md); the visual canvas and Python SDK emit the same JSON.
-- **Node** — a typed execution unit in a graph. Hecate defines ten node types: `conversation`, `tool-call`, `condition`, `agent`, `knowledge-retrieval`, `variable-set`, `fan-out`, `merge`, `suggestion`, `coordinator`. See [Graph DSL Reference](graph-dsl.md).
-- **Edge** — a connection between nodes. Unconditional edges are always taken; **conditional** edges are taken only when their expression evaluates true. Execution begins at the reserved node ID `__start__` and ends at `__end__`.
-- **Channel** — a typed state slot managed by the runtime. Nodes read from and write to channels rather than passing arguments directly, which makes state explicit and serializable. Four channel types: `last_value`, `topic`, `accumulator`, and the deprecated `persistent_topic` (auto-migrated to `topic` with `persistent: true`).
-- **Worker** — a stateless unit that executes a single node's work (calls an LLM, runs a tool, queries a knowledge base). It receives a read-only channel snapshot and returns the values to write. Workers never directly mutate state. See [Extension Points](extension-points.md#2-worker).
-- **WorkerPool** — dispatches ready workers each superstep. The default `DirectWorkerPool` runs in-process. See [Extension Points](extension-points.md#3-workerpool).
-- **Checkpoint** — a discardable **materialized cache** of execution state (channel values + `log_version` cursor) rebuilt by folding the event log. Not the source of truth — the event log is (Log-as-Truth, [ADR-030](../design/adr/030-event-sourced-execution-state.md)). Materialized at turn end / interrupt / every N supersteps. See [Extension Points](extension-points.md#4-checkpointstore).
-- **Compiler** — validates and transforms a JSON graph definition into a `CompiledGraph` the Pregel loop can execute. Stages: schema validation, dependency analysis, channel binding, optimization (dead-node elimination, parallel-branch detection).
-- **EnginePort** — the boundary interface (Ports and Adapters pattern) between the engine and external services (LLM providers, tool runners, knowledge bases, checkpoint and conversation storage, observability). The engine depends on the abstract port; production code supplies the adapter. See [Extension Points](extension-points.md#1-engineport).
-- **Extension Point** — an abstract interface (ABC) in the engine layer that lets you customize execution. Hecate defines many engine extension interfaces plus 6 optional SPI methods on `EnginePort`, and multiple plugin SPI types at the platform layer. See [Extension Points Reference](extension-points.md).
-- **SPI (Service Provider Interface)** — the 6 optional methods on `EnginePort` (`context_assemble`, `evidence_query`, `agent_execute`, `tool_execute_sandbox`, `workflow_execute`, `llm_invoke_structured`) that ship with default implementations and can be overridden by service-layer adapters.
-- **`interrupt()`** — pauses execution at a superstep barrier to wait for external input (typically human approval). The runtime commits the event log up to the interrupt point and stops; resources are released while paused.
-- **`Command`** — resumes an interrupted session by injecting the user's input and continuing the superstep loop from the log-derived pause point where it stopped.
+- **Agent Controller** — the opt-in autonomous execution loop for open tasks. It persists accepted decisions and recorded action results, and rebuilds continuation from those persisted facts across restarts. See [ADR-037](../design/adr/037-agent-native-execution-model.md).
+- **Fixed process** — a model-free business run bound explicitly to a versioned handler function. Handler name, version, and digest are persisted into the Task/Run record before the first dispatch, and every recovery resolves by the recorded binding.
+- **Versioned handler** — a business handler registered with a caller-declared digest pin. Redefining a handler under the same `(name, version)` pair is refused, so a later rebind can never silently reinterpret a record that pinned the earlier definition.
+- **Workflow child** — a deterministic step of a `workflow`-mode platform task, submitted as a real child task. The parent parks in a durable wait whose contract binds that child, and progress is re-derived from persisted facts after a restart.
+- **Agent child run** — a child run delegated to another agent by the Agent Controller, with its own durable controller chain (accepted decisions, action ledger, reliable waits).
+- **Checkpoint** — a discardable **materialized cache** of execution state rebuilt by folding the event log. Not the source of truth — the event log is (Log-as-Truth, [ADR-030](../design/adr/030-event-sourced-execution-state.md)). See [ADR-003](../design/adr/003-checkpoint-persistence.md) for the superseded checkpoint-first design.
+- **Log-as-Truth** — the state model where the execution event log is the single source of truth and every materialization (checkpoint, projection) is discardable and rebuildable. See [ADR-030](../design/adr/030-event-sourced-execution-state.md).
+- **RuntimePort** — the boundary interface (Ports and Adapters pattern) between the runtime kernel and external capability services (LLM providers, tool runners, knowledge bases, checkpoint and conversation storage, observability). The kernel depends on the abstract port; production code supplies the adapter. See [Extension Points](extension-points.md).
+- **Extension Point** — an abstract interface (ABC) in the runtime kernel that lets you customize execution behavior. Hecate defines many kernel extension interfaces plus multiple plugin SPI types at the platform layer. See [Extension Points Reference](extension-points.md).
+- **SPI (Service Provider Interface)** — the declared plugin contracts (Tool / Extension / Trigger / Model / Channel / Evaluator / Auth / Secret) with manifests, permissions, and hot-reload; distinct from kernel ABCs, which are code-level interfaces.
+- **Durable wait** — a persisted pause state (approval, input, timer) whose park signal, pending authority binding, and resume contract survive host restarts. `resume` wakes the task only with a persisted qualifying decision or input.
 - **Session** — one conversation lifecycle: `active` → `interrupted` → `active` → `completed` (or `failed`). An interrupted session holds no resources — it is a committed event-log tail waiting to be resumed.
 
 ### Execution modes
 
 - **`chat` mode** — the simplest agent mode: assemble context, run a single LLM call, return the response. Tools and knowledge bases are available; there is no multi-step planning.
-- **`three_layer` mode** — a preset Guard → Plan → Execute pipeline with a condition node that loops back to planning when the task is incomplete. Adds structure and safety checks without a custom graph.
-- **`workflow` mode** — the most powerful mode: the agent is bound to a custom graph and executed by the Pregel runtime. Supports any topology — pipelines, fan-out, handoff, broadcast, negotiation, debate.
+- **`three_layer` mode** — a preset Guard → Plan → Execute pipeline that loops back to planning when the task is incomplete. Adds structure and safety checks without custom orchestration.
+- **`workflow` mode** — deterministic orchestration: the task input declares an explicit step sequence, and each step runs as a real child task with a verified callback. Supports `chat` steps and explicit `controller` steps with budget and deadline bounds.
 
 ---
 
@@ -92,9 +87,8 @@ Hecate's four-level memory architecture, inspired by cognitive-science models. E
 - **Agent Card** — the `/.well-known/agent.json` discovery document that exposes an agent's capabilities to A2A clients.
 - **Streamable HTTP** — the MCP transport Hecate uses (upgraded from the older SSE transport per [ADR-012](../design/adr/012-mcp-streamable-http.md)).
 - **RAG (Retrieval-Augmented Generation)** — retrieving relevant document chunks at query time and injecting them into the LLM context, rather than fitting all knowledge into the prompt. Powers L4 Knowledge Memory.
-- **HITL (Human-in-the-Loop)** — pausing agent execution for human input at a superstep boundary via `interrupt()`, then resuming with a `Command`. See [Human-in-the-Loop tutorial](../tutorials/06-human-in-the-loop.md).
-- **LiteLLM** — the unified LLM-provider interface library that powers Hecate's model-agnostic routing across 100+ providers (OpenAI, Anthropic, DeepSeek, Qwen, GLM, Ollama, and more).
-- **NL2X (Natural Language to X)** — the Agent Studio feature that generates a workflow graph or agent configuration from a natural-language description.
+- **HITL (Human-in-the-Loop)** — pausing task execution for human input via a durable approval wait, then resuming with a persisted qualifying decision. See [Decide human approval waits](../how-to/decide-task-approvals.md).
+- **LiteLLM** — the unified LLM-provider interface library that powers Hecate's model-agnostic routing across many providers (OpenAI, Anthropic, DeepSeek, Qwen, GLM, Ollama, and more).
 
 ---
 
@@ -102,7 +96,7 @@ Hecate's four-level memory architecture, inspired by cognitive-science models. E
 
 - **Organization** — the top-level tenant boundary. Owns Users and Workspaces. In SaaS, one per customer; in self-hosted deployments, often the company itself. See [Multi-Tenancy](../concepts/multi-tenancy.md).
 - **Workspace** — the unit of isolation. All business content (Agents, Workflows, Knowledge Bases, Tools, Skills, Prompts) belongs to a Workspace. Users in Workspace A cannot see or invoke Workspace B's resources through the normal API.
-- **`workspace_id`** — the foreign key on 35 tenant-scoped data models that enforces data-level isolation at the database layer.
+- **`workspace_id`** — the foreign key on tenant-scoped data models that enforces data-level isolation at the database layer.
 - **Roles** — Organization-level capabilities: `admin` (manage workspaces and users), `editor` (create and modify resources), `viewer` (read-only).
 - **RBAC (Role-Based Access Control)** — the authorization model governing what users can do across Workspaces.
 - **SCIM (System for Cross-domain Identity Management)** — the v2 standard Hecate supports for automated user and group provisioning from an IdP. See [Configure SSO and SCIM](../how-to/configure-sso-scim.md).
@@ -112,15 +106,12 @@ Hecate's four-level memory architecture, inspired by cognitive-science models. E
 
 ## Agent Studio
 
-- **Agent Studio** — Hecate's visual development environment: a React Flow canvas, an agent configurator, multi-agent orchestration tools, NL2X workflow generation, and testing tools. See [Agent Studio Design](../design/agent-studio-design.md).
-- **Canvas** — the visual graph editor. The canvas emits the same JSON graph DSL the Python SDK produces; both feed the same compiler. See [ADR-010](../design/adr/010-react-flow-canvas.md).
+- **Agent Studio** — Hecate's management dashboard (`web/`): agents, tasks, runs, approvals, and platform administration over the management APIs. See [Architecture Overview](../concepts/overview.md).
 
 ---
 
 ## Knowledge Representation
 
-- **Ontology** — a structured representation of domain knowledge (entities, relations, actions). See [ADR-014 Ontology Action System](../design/adr/014-ontology-action-system.md).
-- **OAG (Ontology-Augmented Generation)** — augmenting LLM generation with ontology-grounded structure. See [ADR-015](../design/adr/015-ontology-augmented-generation.md).
 - **GraphRAG / DRIFT** — planned enhancements to the RAG pipeline that combine graph-based retrieval with drift-style multi-hop reasoning. See [RAG Pipeline Design](../design/rag-pipeline-design.md).
 
 ---
@@ -158,14 +149,11 @@ Hecate's four-level memory architecture, inspired by cognitive-science models. E
 | **ABC** | Abstract Base Class |
 | **API** | Application Programming Interface |
 | **BGE-M3** | BAAI General Embedding v3 (dense + sparse multilingual embedding model used in the RAG pipeline) |
-| **BSP** | Bulk Synchronous Parallel (see Execution Engine) |
 | **HITL** | Human-in-the-Loop (see Protocols and Integration) |
 | **IdP** | Identity Provider |
-| **JSON DSL** | JavaScript Object Notation Domain-Specific Language — the graph definition format (see [Graph DSL](graph-dsl.md)) |
 | **JWT** | JSON Web Token |
 | **LDAP** | Lightweight Directory Access Protocol |
 | **MCP** | Model Context Protocol (see Protocols and Integration) |
-| **OAG** | Ontology-Augmented Generation (see Knowledge Representation) |
 | **OCSF** | Open Cybersecurity Schema Framework |
 | **OIDC** | OpenID Connect |
 | **PITR** | Point-in-Time Recovery (PostgreSQL backup restore) |
@@ -176,6 +164,6 @@ Hecate's four-level memory architecture, inspired by cognitive-science models. E
 | **SAML** | Security Assertion Markup Language |
 | **SCIM** | System for Cross-domain Identity Management (see Multi-Tenancy) |
 | **SIEM** | Security Information and Event Management (see Security) |
-| **SPI** | Service Provider Interface (see Execution Engine) |
+| **SPI** | Service Provider Interface (see Execution model) |
 | **SSO** | Single Sign-On (see Multi-Tenancy) |
 | **Swagger UI** | Interactive API documentation UI, served at `/docs` |

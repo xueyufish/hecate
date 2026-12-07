@@ -254,7 +254,7 @@ The response includes the new agent's `id` (a UUID). Copy it for the next step.
 
 ### Step 7 — Chat with your agent
 
-Send a message to the agent you just created by `POST`-ing to `/v1/agents/{id}/chat/completions`. The agent_id in the URL path is authoritative; Hecate loads its persona, tools, and knowledge bases, and runs the conversation through the Pregel runtime:
+Send a message to the agent you just created by `POST`-ing to `/v1/agents/{id}/chat/completions`. The agent_id in the URL path is authoritative; Hecate loads its persona, tools, and knowledge bases, and runs the conversation through the governed model and tool loop:
 
 ```bash
 curl -X POST http://localhost:8000/v1/agents/<AGENT_ID>/chat/completions \
@@ -318,6 +318,6 @@ Activate the virtual environment first: `source .venv/bin/activate`. The console
 - **[Build your first agent](../tutorials/01-first-agent.md)** — go deeper: tool binding, sessions, CLI workflows, and agent management.
 - **[Create a knowledge base](../tutorials/02-knowledge-base.md)** — upload documents and let your agent answer from them via RAG.
 - **[Connect MCP tools](../tutorials/03-mcp-integration.md)** — wire up external tool servers (or expose Hecate itself as an MCP server).
-- **[Build a multi-agent workflow](../tutorials/04-multi-agent.md)** — orchestrate several agents with handoff, pipeline, or broadcast patterns.
-- **[Architecture overview](../concepts/overview.md)** — understand the five-layer architecture and the Pregel runtime before customising anything.
+- **[Observe parent-child task relationships](../how-to/observe-parent-child-tasks.md)** — how delegated child runs are recorded, observed, and settled.
+- **[Architecture overview](../concepts/overview.md)** — understand the modular monolith and the runtime kernel before customising anything.
 - **[Configuration reference](../reference/env-vars.md)** — every environment variable, with defaults and notes.

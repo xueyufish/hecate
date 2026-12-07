@@ -135,7 +135,7 @@ curl -X POST http://localhost:8000/v1/agents/<agent-id>/chat/completions \
   -H "Authorization: Bearer dev-key-change-me" \
   -H "Content-Type: application/json" \
   -d '{
-    "messages": [{"role": "user", "content": "Explain Pregel in three sentences."],
+    "messages": [{"role": "user", "content": "Explain event sourcing in three sentences."],
     "stream": true
   }'
 ```
@@ -144,85 +144,13 @@ The response is Server-Sent Events (SSE) — each `data:` line is a JSON chunk w
 
 ---
 
-## Recipe 5 — Two-agent handoff workflow
+## Recipe 5 — Delegate to a specialist agent (agent child run)
 
-A generalist agent that hands off to a specialist when the question is about billing.
+A controller-driven parent agent that delegates bounded sub-work to a specialist agent as a real child run, with its own durable controller chain.
 
-### Step 1 — Create both agents
+The parent task's controller declares the delegation in its input (`controller.agent_children`): each named child binds a target agent, an optional tool scoping, a context mode (`inherited` or `isolated`), an optional model override, and limits (`max_turns`, `timeout_seconds`). The child runs as a REAL platform task — its accepted decisions, action results, and waits are recorded separately from the parent's, and the parent observes progress and consumes the child's outcome through the recorded delegation facts.
 
-```bash
-# Generalist
-curl -X POST http://localhost:8000/api/agents \
-  -H "Authorization: Bearer dev-key-change-me" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "name": "triage-agent",
-    "execution_mode": "workflow",
-    "model_config": {"model": "gpt-4o-mini"},
-    "system_prompt": "Route billing questions to the specialist. Answer everything else yourself."
-  }'
-
-# Specialist
-curl -X POST http://localhost:8000/api/agents \
-  -H "Authorization: Bearer dev-key-change-me" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "name": "billing-specialist",
-    "execution_mode": "chat",
-    "model_config": {"model": "gpt-4o"},
-    "system_prompt": "You are a billing expert. Answer invoice, payment, and subscription questions.",
-    "knowledge_bases": ["<billing-kb-id>"]
-  }'
-```
-
-### Step 2 — Use the handoff template
-
-The engine ships a handoff template in `engine/templates.py`. Or define a minimal workflow graph that routes based on the user's question:
-
-```json
-{
-  "version": "1.0",
-  "name": "billing-handoff",
-  "state": {
-    "messages": {"type": "topic", "reduce": "append", "default": []}
-  },
-  "nodes": {
-    "triage": {
-      "type": "conversation",
-      "config": {
-        "model": "gpt-4o-mini",
-        "system_prompt": "If the user asks about billing, invoices, or payments, set handoff=true.",
-        "channels": {"readable": ["messages"], "writable": ["messages"]}
-      }
-    },
-    "check_handoff": {
-      "type": "condition",
-      "config": {
-        "routing_mode": "expression",
-        "expression": "messages[-1].handoff == true"
-      }
-    },
-    "billing_specialist": {
-      "type": "agent",
-      "config": {
-        "agent_id": "<billing-specialist-id>",
-        "channels": {"readable": ["messages"], "writable": ["messages"]}
-      }
-    }
-  },
-  "edges": [
-    {"source": "__start__", "target": "triage"},
-    {"source": "triage", "target": "check_handoff"},
-    {"source": "check_handoff", "target": "billing_specialist", "condition": true},
-    {"source": "check_handoff", "target": "__end__", "condition": false}
-  ],
-  "entry": "triage"
-}
-```
-
-See [Workflows](../concepts/workflows.md) and the [multi-agent tutorial](../tutorials/04-multi-agent.md) for all six collaboration patterns.
-
----
+For the recorded-facts walkthrough (reading both task sides, navigating parent ↔ child, and what callback consumption does and does not imply), see [Observe parent-child task relationships](observe-parent-child-tasks.md). For the controller-side context and recovery bindings the parent carries, see [Configure frozen Controller context](configure-controller-harness.md).
 
 ## Recipe 6 — Workspace tool deny rule
 
@@ -337,6 +265,6 @@ Or bind a local model to an agent:
 
 - [Tutorials](../tutorials/) — end-to-end guided examples for each subsystem
 - [How-to Guides](./) — task-oriented recipes for configuration and operations
-- [Graph DSL Reference](../reference/graph-dsl.md) — the full JSON spec for workflow graphs
+- [Agents and Execution Modes](../concepts/agents.md) — the execution modes and when each fits
 - [REST API](../reference/rest-api.md) — route map of all four API surfaces
 - [Environment Variables](../reference/env-vars.md) — every config variable

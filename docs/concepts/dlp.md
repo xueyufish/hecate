@@ -55,7 +55,7 @@ Each policy targets an entity type (e.g. `EMAIL`, `AWS_KEY`), a direction (input
 |--------|---------|
 | `ALLOW` | No change; content passes through |
 | `MASK` | Replace detections with tokens (e.g. `[EMAIL_1]`) |
-| `BLOCK` | Stop the content entirely (the superstep aborts, or the stream stops) |
+| `BLOCK` | Stop the content entirely (the turn stops, or the stream stops) |
 | `AUDIT` | Detect and log, but do **not** alter or block — for safe graduated rollouts |
 
 When multiple policies match, the **strictest** action wins. `AUDIT` is the key to the recommended rollout: start a rule in `AUDIT` to measure false-positive rate, promote to `MASK`, then `BLOCK`.

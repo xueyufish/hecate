@@ -242,8 +242,7 @@ class WorkContextEdge:
 ## Related Documents
 
 - [Knowledge & Memory Design](../knowledge-memory-design.md) — Detailed design for KM1-KM6 with personas, API endpoints, and data models
-- [ADR-017: Knowledge Graph Architecture](017-knowledge-graph-architecture.md) — GraphStore ABC and community detection foundation
-- [ADR-015: Ontology-Augmented Generation](015-ontology-augmented-generation.md) — OAG closed-loop reasoning
+- ADR-015 (retired) — OAG closed-loop reasoning did not ship; the ontology layer was removed with the M1 docs cleanup
 - [ADR-006: Four-Level Memory](006-four-level-memory.md) — L1-L4 memory architecture
 - [ADR-022: Model Hub Enhancement](022-model-hub-enhancement.md) — Parallel enhancement pattern
 - [ADR-023: Tool Platform Enhancement](023-tool-platform-enhancement.md) — Parallel enhancement pattern

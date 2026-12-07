@@ -207,4 +207,4 @@ Integrates with Budget Management (10.7) via shared `BudgetPolicy` model — mod
 
 - **Design document**: See `docs/design/model-hub-design.md` for detailed L2 architecture, component descriptions, data models, and API endpoints
 - **Ops Center ADR**: See [ADR-021](021-ops-center-architecture.md) for the composition architecture pattern shared between Ops Center and Model Hub
-- **Feature catalog**: Features 6.44 (Model Catalog), 6.45 (Model Lifecycle Manager), 6.46 (Model Governance), and enhancements G4-G8 documented in `docs/features/feature-catalog.md`
+- **Feature catalog**: the model catalog, lifecycle, and governance features are recorded in the [platform evolution plan](../../refactor/enterprise-agent-platform-evolution-plan.md)

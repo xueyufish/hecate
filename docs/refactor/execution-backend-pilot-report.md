@@ -2,7 +2,7 @@
 
 > 性质:step3 最后一项的窄范围验证证据;不构成任何后端、供应商或部署组合的接入认证。契约(`execution-backend-contract` / `sandbox-provider-contract`)保持 0.x 草案,冻结条件由 step8 决定。
 
-> 以下 A/B 数字保留 #200 原始证据。2026-10-01 复核发现原始实现仍有缺口，已按 [Step3 复核报告](step3-review-report.md) 修正；最终复核为 A 侧 41 passed，Python 契约及分层 243 passed / 12 既有样本 skip。不能以旧报告的“通过”替代复核结论。
+> 以下 A/B 数字保留 #200 原始证据。2026-10-01 复核发现原始实现仍有缺口，已按 Step3 复核报告修正（该历史复核快照未随当前文档集保留）；最终复核为 A 侧 41 passed，Python 契约及分层 243 passed / 12 既有样本 skip。不能以旧报告的“通过”替代复核结论。
 
 ## 验证拓扑
 

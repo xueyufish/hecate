@@ -11,10 +11,10 @@ For canonical entity definitions, see [Core Concepts](../design/concepts.md). Fo
 ### Which execution mode should I choose — `chat`, `three_layer`, or `workflow`?
 
 - **`chat`** — single LLM call per message, with tools and knowledge available. Best for direct Q&A and single-task automation. This is the default and what the [first tutorial](../tutorials/01-first-agent.md) uses.
-- **`three_layer`** — a preset Guard → Plan → Execute pipeline with built-in safety checks and planning. Use it when a single call isn't enough but you don't need a custom graph.
-- **`workflow`** — a custom graph executed by the Pregel runtime. Use it for multi-agent coordination, conditional branching, and any custom topology. See the [multi-agent tutorial](../tutorials/04-multi-agent.md).
+- **`three_layer`** — a preset Guard → Plan → Execute pipeline with built-in safety checks and planning. Use it when a single call isn't enough but you don't need full custom orchestration.
+- **`workflow`** — a deterministic step sequence whose steps run as real child tasks. Use it for auditable, restart-safe multi-step orchestration. See [Agents and Execution Modes](../concepts/agents.md).
 
-All three share the same engine, checkpoint system, and guardrails. Moving up the chain is an increase in structure, not a platform change. See [Agents and Execution Modes](../concepts/agents.md).
+All three share the same governed model access, tool execution machinery, and guardrails. Moving up the chain is an increase in structure, not a platform change. See [Agents and Execution Modes](../concepts/agents.md).
 
 ### Do I need all four Docker services (PostgreSQL, Qdrant, MinIO, Temporal)?
 
@@ -24,33 +24,25 @@ All three share the same engine, checkpoint system, and guardrails. Moving up th
 
 Yes. Hecate routes all LLM traffic through [LiteLLM](https://github.com/BerriAI/litellm), so any provider works — including local models via Ollama. No API key is needed for Ollama; Hecate detects the `ollama/` model prefix and routes to `localhost:11434`. See the provider table in [Quickstart](../getting-started/quickstart.md#using-other-llm-providers).
 
-### Do I need the visual canvas, or can I use code only?
+### Do I need the dashboard, or can I use code only?
 
-Either. The visual canvas (Agent Studio) and the Python SDK both emit the **same JSON graph DSL**, and both feed the same compiler. Neither is a wrapper around the other. You can build everything from code and never open the canvas. See [ADR-010](../design/adr/010-react-flow-canvas.md).
+Either. Everything an agent needs — persona, model, tools, knowledge, execution mode — is configurable through the management API and the Python-side configuration, and the dashboard (`web/`) is an administration surface over the same APIs. You can build and operate everything from code and never open the dashboard.
 
 ---
 
-## Execution engine
+## Execution model
 
-### What is a superstep?
+### How does execution state survive a restart?
 
-One iteration of the Pregel execution loop: ready nodes read their input channels, the worker pool dispatches them, the runtime awaits all results, applies writes, appends a `STEP_END` commit event to the event log, and evaluates conditional edges to decide what runs next. Execution ends when no more nodes are ready. See [The Execution Engine](../concepts/engine.md#supersteps-the-execution-loop).
+Execution state is **event-sourced** (Log-as-Truth, [ADR-030](../design/adr/030-event-sourced-execution-state.md)): each turn appends events to the event log, and a **checkpoint** is a discardable materialized cache of that log. Recovery replays the log, not the cache — so a restarted host re-derives the pause point from persisted facts. Durable tasks additionally persist accepted decisions and recorded action results, so an interrupted controller run resumes from recorded facts instead of re-executing committed effects. See [ADR-037](../design/adr/037-agent-native-execution-model.md).
 
-### What is the difference between a checkpoint and a session?
+### What happens when a task parks for an approval or input?
 
-A **session** is one conversation lifecycle (`active` → `interrupted` → `active` → `completed`/`failed`). Execution state is **event-sourced** (Log-as-Truth, [ADR-030](../design/adr/030-event-sourced-execution-state.md)): every superstep appends channel-write events and a `STEP_END` commit to the event log, and a **checkpoint** is a discardable materialized cache of that log (channel state + `log_version` cursor). One session has one event log and many cache materializations. See [The Execution Engine](../concepts/engine.md#event-log-and-checkpoints-durable-resumable-state).
-
-### What happens when a session is interrupted?
-
-When a node calls `interrupt()`, the runtime commits the event log up to the interrupt point and stops. The session enters the `interrupted` state and **holds no resources** — it is a committed log tail waiting to be resumed. When you resume with a `Command`, the runtime derives the pause point from the log (cache + tail replay), injects your input, and continues from exactly where it stopped. See the [Human-in-the-Loop tutorial](../tutorials/06-human-in-the-loop.md).
-
-### Can nodes run in parallel?
-
-Yes. The `fan-out` node type dispatches multiple branches to run concurrently within a single superstep, and the `merge` node collects their results. The worker pool dispatches all ready nodes each superstep. See [Graph DSL Reference](graph-dsl.md) and [The Execution Engine](../concepts/engine.md).
+The task enters a durable wait: the park signal, the pending authority binding, and the resume contract are persisted before the host stops working on it. A `resume` command wakes the task only with a persisted qualifying decision (for approvals) or the expected input, and the parked attempt continues on the same run/session. See the [approval wait how-to](../how-to/decide-task-approvals.md).
 
 ### How do I add a human approval step?
 
-Use `interrupt()` at the point where you want to pause, and resume with a `Command` carrying the approver's decision. For tool-level approval, a `PreToolHook` can call `interrupt()` automatically for `HIGH` or `CRITICAL` risk tools. See [Guardrails and Hooks](../concepts/guardrails.md#risk-levels-and-approval-scopes).
+For platform tasks, a policy-required approval parks the task in a durable approval wait — the human decision arrives through the approval API/UI and is bound to the task's authority record before dispatch continues. For tool-level policy, `REQUIRE_APPROVAL` decisions consult the wired `ApprovalCallback` and fail closed when none is configured. See [Guardrails and Hooks](../concepts/guardrails.md#risk-levels-and-approval-scopes).
 
 ---
 
@@ -78,7 +70,7 @@ No. The Context Engineering pipeline runs automatically for every agent — you 
 
 ### Can a guardrail hook be bypassed?
 
-No — not through normal execution. The four hooks (`PreLLMHook`, `PostLLMHook`, `PreToolHook`, `PostToolHook`) live inside the engine's execution loop, not in an LLM-client wrapper or HTTP proxy. Every LLM invocation and every tool execution — regardless of which node triggered it or whether it came from a sub-agent — passes through the same four hooks. There is no alternate code path. See [Guardrails and Hooks](../concepts/guardrails.md#why-engine-level-not-wrapper-level).
+No — not through normal execution. The guardrail hooks (`PreLLMHook`, `PostLLMHook`, `PreToolHook`, `PostToolHook`) live inside the execution loop, not in an LLM-client wrapper or HTTP proxy. Every LLM invocation and every tool execution — regardless of which execution path triggered it or whether it came from a child run — passes through the same hooks. There is no alternate code path. See [Guardrails and Hooks](../concepts/guardrails.md#platform-execution-paths).
 
 ### How does PII masking work, and is it reversible in the response?
 
@@ -101,7 +93,7 @@ Every hook execution produces a `SecurityEvent` that flows through a SIEM pipeli
 
 ### How is data isolated between workspaces?
 
-At the database layer. Every tenant-scoped data model (35 of them) carries a `workspace_id` foreign key, and the API enforces that a user in Workspace A cannot query or invoke Workspace B's resources. This is data-level isolation, not just UI-level hiding. See [Multi-Tenancy](../concepts/multi-tenancy.md).
+At the database layer. Every tenant-scoped data model carries a `workspace_id` foreign key, and the API enforces that a user in Workspace A cannot query or invoke Workspace B's resources. This is data-level isolation, not just UI-level hiding. See [Multi-Tenancy](../concepts/multi-tenancy.md).
 
 ### Can a user belong to multiple workspaces?
 
@@ -140,23 +132,23 @@ Run multiple Hecate replicas behind a load balancer and move session state to Re
 
 ### How do I roll back a bad deployment?
 
-There are four rollback paths depending on what went wrong: code revert, database downgrade (Alembic), feature-flag toggle, or blue-green switch. See the [Rollback Runbook](../operations/rollback.md) for the decision tree and exact commands, and [Version and roll back an agent](../how-to/version-and-rollback-agent.md) for agent-level versioning.
+There are several rollback paths depending on what went wrong: code revert, database downgrade (Alembic), feature-flag toggle, or blue-green switch. See the [Rollback Runbook](../operations/rollback.md) for the decision tree and exact commands, and [Version and roll back an agent](../how-to/version-and-rollback-agent.md) for agent-level versioning.
 
 ---
 
 ## Extensibility
 
-### How do I add a custom node type?
+### How do I add a custom execution behavior?
 
-Implement the `Worker` extension point — a stateless class that receives a read-only channel snapshot and returns the values to write. Register it with a worker pool. The engine dispatches it like any built-in node. See [Extension Points](extension-points.md#2-worker).
+Implement the corresponding kernel ABC and wire your adapter in `src/hecate/core/composition/` — for example a `RetryStrategy` for call retries, an `EvictionPolicy` for context eviction, or a guardrail hook stage for custom checks. The kernel dispatches through the abstract interface, so your adapter is used everywhere the capability is used. See [Extension Points](extension-points.md).
 
-### How do I swap the scheduler or checkpoint store?
+### How do I swap state storage?
 
-Implement the corresponding ABC — `SchedulerStrategy` (`select_next`, `set_weights`) or `CheckpointStore` (`save`, `load`, `list_checkpoints`) — and wire your implementation into the runtime instead of the default (`FIFOScheduler` / `InMemoryCheckpointStore`). Production deployments typically provide a PostgreSQL-backed `CheckpointStore`. See [Extension Points](extension-points.md).
+Implement the corresponding store interface — `EventStore` for the execution event log or `SessionStateStore` for session state — and wire your implementation into the composition root instead of the in-memory default. Production deployments typically provide Redis- or PostgreSQL-backed stores. See [Extension Points](extension-points.md).
 
 ### What is the difference between an extension point and an SPI?
 
-Both are abstract interfaces, but an **extension point** is a full ABC you must implement to customize behavior (many of them: `Worker`, `WorkerPool`, `CheckpointStore`, etc.), while the **multiple SPI methods** on `EnginePort` (`context_assemble`, `evidence_query`, `agent_execute`, `tool_execute_sandbox`, `workflow_execute`, `llm_invoke_structured`) ship with default implementations and are *optional* overrides for service-layer adapters. See [Extension Points](extension-points.md).
+Both are abstract interfaces, but an **extension point** is a full ABC you implement to replace or extend behavior (`RuntimePort`, `EventStore`, guardrail hooks, etc.), while the **plugin SPI types** (Tool / Extension / Trigger / Model / Channel / Evaluator / Auth / Secret) are declared plugin contracts with manifests, permissions, and hot-reload — no engine code changes required. See [Extension Points](extension-points.md) and [Plugin concepts](../concepts/plugins.md).
 
 ---
 
@@ -164,7 +156,7 @@ Both are abstract interfaces, but an **extension point** is a full ABC you must 
 
 ### Is the chat API really OpenAI-compatible? Can I drop in existing clients?
 
-Yes. The `/v1/chat/completions` endpoint returns the OpenAI Chat Completions response shape, and authorization uses a bearer API key. Existing OpenAI-compatible clients (SDKs, curl scripts, UIs) work as drop-in replacements — point them at `http://your-hecate-host:8000/v1` with a Hecate API key. See [Quickstart](../getting-started/quickstart.md#step-6--send-your-first-chat-request) Step 6.
+Yes. The `/v1/chat/completions` endpoint returns the OpenAI Chat Completions response shape, and authorization uses a bearer API key. Existing OpenAI-compatible clients (SDKs, curl scripts, UIs) work as drop-in replacements — point them at `http://your-hecate-host:8000/v1` with a Hecate API key. See [Quickstart](../getting-started/quickstart.md#step-4--send-your-first-chat-request) Step 6.
 
 ### Which LLM providers are supported?
 

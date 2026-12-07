@@ -6,7 +6,7 @@ Hecate ships a complete observability stack:
 
 | Signal | Where it goes | What you get |
 |--------|---------------|--------------|
-| **Distributed tracing** | OpenTelemetry SDK → stdout + Postgres | Every HTTP request, LLM call, tool execution, Pregel superstep |
+| **Distributed tracing** | OpenTelemetry SDK → stdout + Postgres | HTTP requests, model calls, and tool execution |
 | **Metrics** | In-process collector → `/metrics` in Prometheus text format | Request count, error rate, latency, token usage, cost |
 | **Structured logs** | Python `logging` → stdout (JSON via `StructuredLogger`) | Machine-parseable logs for ELK/Loki |
 | **Health probes** | `/health/live`, `/health/ready`, `/health/startup` | Kubernetes-style probes for liveness/readiness/startup |
@@ -212,7 +212,7 @@ By default only `StructuredLogger` instances emit JSON. To convert the entire lo
 import logging
 import sys
 # The dedicated StructuredLogger shim was retired in PR3a; trace context now
-# rides on OTel span attributes via packages/hecate-ops/src/hecate_ops/span_adapter.py
+# rides on OTel span attributes via src/hecate/ops/span_adapter.py
 
 root = logging.getLogger()
 handler = logging.StreamHandler(sys.stdout)
@@ -349,7 +349,7 @@ The traces you see in Tempo/Jaeger and the rows in the Execution Replay tab are 
 |---|---|
 | Replay timeline segments (`trace_id`) | `Event.trace_id` (correlated via OTel span context when configured, or generated per-invoke otherwise) |
 | Replay `trace_enrichment` block (status, usage, `total_latency_ms`, `ttft_ms`, span name) | `TraceModel.metadata_["otel.trace_id"]` → span tree JOIN |
-| LLM/tool spans with `ttft_ms`, token counts, `gen_ai.request.model`, `gen_ai.tool.name` | OTel semantic-conventions attributes on `llm:` / `tool:` spans (see [Engine Design §Execution Replay](../design/engine-design.md#recovery-flow-cache--tail-replay)) |
+| LLM/tool spans with `ttft_ms`, token counts, `gen_ai.request.model`, `gen_ai.tool.name` | OTel semantic-conventions attributes on `llm:` / `tool:` spans (see the run event timeline in the task observation UI) |
 
 **Two practical implications:**
 
@@ -365,7 +365,7 @@ Tempo trace → copy trace_id → open /ops-center/conversations/<session_id>?tr
 
 (linking from Tempo to the replay page is a thin client feature; the data model is already in place).
 
-For the full feature walkthrough, see [Debug an agent run with execution replay](replay-debug-guide.md).
+For the run-event stream walkthrough, see [Observe a run's events live](observe-run-events-live.md).
 
 ---
 

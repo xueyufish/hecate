@@ -13,7 +13,7 @@ records valid artifacts and approval continuation. Some latency thresholds still
 and cost remains unverified; observations are not a statistical quality certificate.
 Real TCP recovery now verifies the prior receipt in the recovery model's first input,
 with persisted PostgreSQL facts and no duplicate tool execution. The
-[review](../../../openspec/changes/archive/2026-10-16-step5e-real-model-baseline/review.md) records its scoped
+step5e-real-model-baseline change review records its scoped
 ownership and legacy boundaries. This ADR does not authorize a default route switch or
 production certification.
 
@@ -89,5 +89,5 @@ approval and recovery boundaries. That implementation is outside this change's d
   authority. See the [reviewed observation](../../../tests/scenarios/baselines/durable_approval_restart_20261016T170954390Z.json).
   Broader model-quality coverage, Runner selection, business value and managed deployment
   certification remain open. The
-  [review](../../../openspec/changes/archive/2026-10-12-builtin-autonomous-execution/review.md)
+  builtin-autonomous-execution change review
   records validation and limitations. step5e remains a partial technical delivery until its gates pass.

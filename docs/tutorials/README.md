@@ -16,17 +16,16 @@ If you are new, start with the [Quickstart](../getting-started/quickstart.md) fi
 
 ### Intermediate — comfortable with Python async + Hecate CLI (~2 hours)
 
-4. **[Multi-Agent Orchestration](04-multi-agent.md)** *(30 min)* — build workflows with six collaboration patterns (Sequential, Parallel, Handoff, Broadcast, Negotiation, Debate); the seventh (`dynamic`, coordinator node) is covered in [ADR-032](../design/adr/032-dynamic-orchestration.md).
-5. **[Guardrails and Hooks](05-guardrails-hooks.md)** *(20 min)* — enable built-in PII masking and injection defense, configure shell hooks, write custom Python guardrails.
-6. **[Human-in-the-Loop](06-human-in-the-loop.md)** *(15 min)* — add approval checkpoints using `interrupt()` and `Command`, resume sessions from durable pause points.
+4. **[Guardrails and Hooks](05-guardrails-hooks.md)** *(20 min)* — enable built-in PII masking and injection defense, configure shell hooks, write custom Python guardrails.
 
 ### Advanced — engine internals awareness helpful (~3 hours)
 
-7. **[Context Engineering](07-context-engineering.md)** *(25 min)* — observe the per-call context pipeline, configure token budgets, enable Context Offloading for long-running agents.
-8. **[Evaluate an Agent](08-agent-evaluation.md)** *(20 min)* — build an evaluation dataset, run built-in evaluators, read scores, detect regressions when you change an agent.
-9. **[A2A Protocol](09-a2a-protocol.md)** *(25 min)* — connect Hecate to other A2A-compliant agents for cross-framework orchestration; expose Hecate as an A2A server.
-10. **[OpenAI SDK Compatibility](10-openai-compatibility.md)** *(20 min)* — use Hecate as a drop-in replacement for OpenAI with the official SDK, litellm, langchain-openai, instructor, and vllm clients.
-11. **[Visual Canvas](11-visual-canvas.md)** *(15 min)* — design workflows visually in `web/` and run them as Hecate agents without writing code.
+5. **[Context Engineering](07-context-engineering.md)** *(25 min)* — observe the per-call context pipeline, configure token budgets, enable Context Offloading for long-running agents.
+6. **[Evaluate an Agent](08-agent-evaluation.md)** *(20 min)* — build an evaluation dataset, run built-in evaluators, read scores, detect regressions when you change an agent.
+7. **[A2A Protocol](09-a2a-protocol.md)** *(25 min)* — connect Hecate to other A2A-compliant agents for cross-framework orchestration; expose Hecate as an A2A server.
+8. **[OpenAI SDK Compatibility](10-openai-compatibility.md)** *(20 min)* — use Hecate as a drop-in replacement for OpenAI with the official SDK, litellm, langchain-openai, instructor, and vllm clients.
+
+> Deterministic multi-step orchestration and human approval loops are covered as task-oriented how-to guides: [Handle human input waits](../how-to/handle-task-input-waits.md), [Decide human approval waits](../how-to/decide-task-approvals.md), and [Observe parent-child task relationships](../how-to/observe-parent-child-tasks.md).
 
 ---
 
@@ -36,7 +35,7 @@ If you are new, start with the [Quickstart](../getting-started/quickstart.md) fi
 |---|---|
 | 🟢 Foundational | Anyone can follow. No Hecate internals needed. |
 | 🟡 Intermediate | Comfortable with Python async + the `hecate` CLI. |
-| 🔴 Advanced | Useful to understand the Pregel runtime and engine SPI before starting. |
+| 🔴 Advanced | Useful to understand the runtime kernel and its extension points before starting. |
 
 ## Tutorial index
 
@@ -45,14 +44,11 @@ If you are new, start with the [Quickstart](../getting-started/quickstart.md) fi
 | 01 | [Build Your First Agent](01-first-agent.md) | 🟢 | 15 min | agent, cli, rest, sessions |
 | 02 | [Knowledge Base and RAG](02-knowledge-base.md) | 🟢 | 25 min | rag, vector store, embeddings |
 | 03 | [MCP Tool Integration](03-mcp-integration.md) | 🟢 | 20 min | mcp, tools, plugins |
-| 04 | [Multi-Agent Orchestration](04-multi-agent.md) | 🟡 | 30 min | workflow, dsl, graph |
-| 05 | [Guardrails and Hooks](05-guardrails-hooks.md) | 🟡 | 20 min | security, hooks, pii |
-| 06 | [Human-in-the-Loop](06-human-in-the-loop.md) | 🟡 | 15 min | hitl, interrupt, checkpoint |
-| 07 | [Context Engineering](07-context-engineering.md) | 🔴 | 25 min | context, tokens, offloading |
-| 08 | [Evaluate an Agent](08-agent-evaluation.md) | 🔴 | 20 min | evaluation, datasets, metrics |
-| 09 | [A2A Protocol](09-a2a-protocol.md) | 🔴 | 25 min | a2a, interop, signing |
-| 10 | [OpenAI SDK Compatibility](10-openai-compatibility.md) | 🟡 | 20 min | openai, sdk, streaming |
-| 11 | [Visual Canvas](11-visual-canvas.md) | 🟡 | 15 min | web, canvas, react-flow |
+| 01 | [Guardrails and Hooks](05-guardrails-hooks.md) | 🟡 | 20 min | security, hooks, pii |
+| 02 | [Context Engineering](07-context-engineering.md) | 🔴 | 25 min | context, tokens, offloading |
+| 03 | [Evaluate an Agent](08-agent-evaluation.md) | 🔴 | 20 min | evaluation, datasets, metrics |
+| 04 | [A2A Protocol](09-a2a-protocol.md) | 🔴 | 25 min | a2a, interop, signing |
+| 05 | [OpenAI SDK Compatibility](10-openai-compatibility.md) | 🟡 | 20 min | openai, sdk, streaming |
 
 ---
 

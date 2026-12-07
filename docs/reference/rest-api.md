@@ -29,7 +29,7 @@ A drop-in replacement for the OpenAI Chat Completions and Models APIs. Point any
 | `/v1/agents/{agent_id}/chat/completions` | POST | Invoke a Hecate agent by ID. Body is OpenAI Chat Completions shape (the `model` field is accepted but ignored — the URL `agent_id` is authoritative). Streams and non-streams both supported. |
 | `/v1/models` | GET | List available models (provider models + registered agents) |
 
-See [Quickstart Step 6–8](../getting-started/quickstart.md#step-6--send-your-first-chat-request) for worked examples.
+See [Quickstart Step 6–8](../getting-started/quickstart.md#step-4--send-your-first-chat-request) for worked examples.
 
 ---
 

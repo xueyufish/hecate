@@ -35,18 +35,18 @@ Hecate uses a **two-tier** extension architecture. The boundary is **load-time v
 ┌──────────────────────────────────────────────────────────────────────┐
 │                       Engine Layer (load-time)                       │
 │                                                                      │
-│   26 Engine Extension Interfaces                                  │
-│   - Abstract base classes in src/hecate/runtime/                     │
+│   Engine Extension Interfaces                                     │
+│   - Abstract base classes in packages/hecate-runtime/                │
 │   - Default InMemory implementations                                 │
-│   - Hot-swappable via dependency injection (engine startup)         │
-│   - Custom code runs IN the engine process                          │
+│   - Hot-swappable via dependency injection (host startup)           │
+│   - Custom code runs IN the host process                            │
 │   - Affects execution correctness                                   │
 │                                                                      │
-│   Examples: SchedulerStrategy, EvictionPolicy, CheckpointStore      │
+│   Examples: EventStore, EvictionPolicy, RetryStrategy               │
 │                                                                      │
 └──────────────────────┬───────────────────────────────────────────────┘
                        │
-                       │  EnginePort (the only bridge)
+                       │  RuntimePort (the boundary)
                        │
 ┌──────────────────────┴───────────────────────────────────────────────┐
 │                    Platform Layer (runtime)                          │
@@ -77,127 +77,76 @@ Hecate uses a **two-tier** extension architecture. The boundary is **load-time v
 
 ---
 
-## The 26 Engine Extension Interfaces
+## The Engine Extension Interfaces
 
 All engine extension interfaces follow the **Ports and Adapters pattern** (a.k.a. Hexagonal Architecture):
 
 ```
-src/hecate/runtime/
-├── ports.py            ← EnginePort (the master boundary)
-├── worker.py           ← Worker / WorkerPool
-├── checkpoint.py       ← CheckpointStore
+packages/hecate-runtime/src/hecate_runtime/
+├── ports.py            ← RuntimePort (the master boundary)
 ├── eventstore.py       ← EventStore
 ├── context.py          ← ContextEngine
-├── scheduler.py        ← SchedulerStrategy
 ├── eviction.py         ← EvictionPolicy
-├── optimization.py     ← OptimizationPass
 ├── guardrail.py        ← GuardrailHooks (×4: PreLLM, PostLLM, PreTool, PostTool)
-├── middleware.py       ← MiddlewareChain (E3: ordered waterfall chain, 7 phases)
+├── middleware.py       ← MiddlewareChain (E3: ordered waterfall chain)
 ├── middleware_adapters.py ← HookStageAdapter (legacy hooks → chain stages)
 ├── middleware_factory.py  ← chain builders from legacy single-hook wiring
 ├── monotonic_denials.py   ← MonotonicDenialTracker (per-session denial set)
 ├── shell_analysis.py      ← ShellAnalyzer (content-aware command decomposition)
-├── loginvariants_t2.py / _t3.py ← APPROVAL.TURN_CLOSURE / MONOTONIC.DENIAL invariants
 ├── retry.py            ← RetryStrategy
-├── channel.py          ← ChannelBehavior
 ├── decision_sink.py    ← DecisionSink
-├── eventbus.py         ← EventBus
-├── metrics_store.py    ← MetricsStore
-├── policy_pipeline.py  ← PolicyLayer
 ├── session_hooks.py    ← Session Hooks (×4: start, end, prompt-submit, pre-compact)
 ├── session_state.py    ← SessionStateStore
 ├── task_allocator.py   ← TaskAllocator
-├── tool_access.py      ← ApprovalCallback (+ shell-aware dangerous-pattern matching)
-└── temporal/conflict.py ← ConflictResolver
+└── tool_access.py      ← ApprovalCallback (+ shell-aware dangerous-pattern matching)
 ```
 
 Each module exposes an `ABC` (abstract base class) and ships with at least one default implementation. Every Core extension point **must** have a working default — Hecate's zero-config startup depends on this.
 
-### 1. `EnginePort` (master boundary)
+### 1. `RuntimePort` (master boundary)
 
-The most important Core extension point. **All** engine-to-service communication goes through `EnginePort`. The engine never imports a service module directly.
+The most important Core extension point. **All** kernel-to-service communication goes through `RuntimePort`. The kernel never imports a service module directly.
 
 ```python
-# src/hecate/runtime/ports.py
-class EnginePort(ABC):
+# packages/hecate-runtime/src/hecate_runtime/ports.py
+class RuntimePort(ABC):
     @abstractmethod
     def llm_invoke(self, messages: list[dict], config: dict) -> AsyncGenerator[str, None]: ...
-    
+
     @abstractmethod
-    async def tool_execute(self, tool_name: str, args: dict) -> dict: ...
-    
+    async def tool_execute(self, name: str, args: dict, context: dict | None = None) -> Any: ...
+
     @abstractmethod
-    async def knowledge_query(self, kb_id: UUID, query: str, top_k: int) -> list[Chunk]: ...
-    
+    async def knowledge_query(self, query: str, kb_ids: list[UUID]) -> list[dict]: ...
+
     @abstractmethod
-    async def checkpoint_save(self, session_id: UUID, state: dict) -> None: ...
-    
+    async def checkpoint_save(self, state: dict) -> UUID: ...
+
     @abstractmethod
-    async def checkpoint_load(self, session_id: UUID) -> dict | None: ...
+    async def checkpoint_load(self, checkpoint_id: UUID) -> dict: ...
 ```
 
-**Default**: `InMemoryEnginePort` (testing only). **Production**: concrete adapter in `src/hecate/ops/` that delegates to real services.
+**Default**: `StubRuntimePort` (testing only). **Production**: the platform adapter in `src/hecate/core/composition/runtime_port_adapter.py` delegates to real services; standalone hosts supply their own adapter.
 
-### 2. `Worker` / `WorkerPool`
-
-Dispatches node execution. The default uses an asyncio-based pool.
-
-```python
-# src/hecate/runtime/worker.py
-class Worker(ABC):
-    @abstractmethod
-    async def execute_node(self, node: Node, state: State) -> NodeResult: ...
-
-class WorkerPool(ABC):
-    @abstractmethod
-    async def dispatch(self, nodes: list[Node], state: State) -> list[NodeResult]: ...
-```
-
-**Default**: `DirectWorkerPool` (run sequentially in the same process). **Alternatives**: `ThreadPoolWorkerPool`, `ProcessPoolWorkerPool`, `RayWorkerPool` (P3).
-
-### 3. `CheckpointStore`
-
-Materializes execution-state caches for fast resume (the event log is the source of truth — [ADR-030](adr/030-event-sourced-execution-state.md)). Default: in-memory dict (lost on restart).
-
-**Default**: `InMemoryCheckpointStore`. **Production**: `SessionStateMaterializer` (`services/orchestration/`) — implements this ABC and writes through `SessionStateStore` (Redis / PostgreSQL / Tiered). `PostgresCheckpointStore` was hard-removed in 13.4a-7 (along with the `checkpoints` table).
-
-### 4. `EventStore`
+### 2. `EventStore`
 
 Append-only log of all engine events — the **execution-state source of truth** (replayable, value-carrying; checkpoints are materialized caches of its fold).
 
 **Default**: `InMemoryEventStore`. **Production**: `PostgresEventStore` (write-once table with hash chain for tamper evidence).
 
-### 5. `ContextEngine`
+### 3. `ContextEngine`
 
 Per-call context pipeline: assembler → evidence tracker → phase detector → token budget → provider shaping → message prioritization → tool filtering → offloader.
 
 **Default**: `InMemoryContextEngine`. **Alternatives**: custom context strategies for domain-specific token budgets.
 
-### 6. `SchedulerStrategy`
-
-Decides which ready nodes to execute next in each superstep.
-
-**Default**: `FIFOScheduler`. **Alternatives**: `PriorityScheduler`, `DeadlineAwareScheduler`, `CostOptimizedScheduler`.
-
-### 7. `EvictionPolicy`
+### 4. `EvictionPolicy`
 
 Decides which messages / artifacts to evict from working memory when token budget is exceeded.
 
 **Default**: `LRUEviction`. **Alternatives**: `TimeBasedEviction`, `ImportanceBasedEviction`, `NoEviction`.
 
-### 8. `OptimizationPass`
-
-Runs before execution to optimize the graph: dead-node elimination, parallel-branch detection, common-subexpression elimination.
-
-**Default**: `DeadNodeElimination`, `ParallelBranchDetection`. **Custom**: add domain-specific optimizations.
-
-### 9. `ConflictResolver`
-
-Resolves concurrent writes to the same channel when multiple nodes write in parallel.
-
-**Default**: `NoOpConflictResolver` (last-write-wins). **Alternatives**: `CRDTConflictResolver`, `VersionedConflictResolver`.
-
-### 10. `Guardrail Hooks (×4)` + Middleware Chain (E3)
+### 5. `Guardrail Hooks (×4)` + Middleware Chain (E3)
 
 Four interception points for security and policy — each position hosts an **ordered middleware chain** (`middleware.py`) since guardrail-upgrade-trio; the legacy ABCs adapt as single stages via `middleware_adapters.py`:
 
@@ -208,15 +157,45 @@ Four interception points for security and policy — each position hosts an **or
 | `PreToolHook` → `TOOL_PRE_EXECUTE` | Before tool execution | `NoOpPreToolHook` |
 | `PostToolHook` → `TOOL_RESULT` | After tool result | `NoOpPostToolHook` |
 
-Chain semantics (ordering, BLOCK short-circuit with stage identity, SANITIZE pass-through, monotonic tightening) live in the kernel — stages are pluggable, the chain mechanism is not (ADR-029/030). Production wiring goes through `services/security/guardrail_assembly.py` (assembly-time per-agent scope filtering + fail-closed approval callback + shell-aware tool gating).
+Chain semantics (ordering, BLOCK short-circuit with stage identity, SANITIZE pass-through, monotonic tightening) live in the kernel — stages are pluggable, the chain mechanism is not (ADR-029/030). Production wiring goes through the kernel facade `packages/hecate-runtime/src/hecate_runtime/security/guardrail_assembly.py` with the platform bridge `src/hecate/core/composition/guardrail_platform.py` (assembly-time per-agent scope filtering + fail-closed approval callback + shell-aware tool gating).
 
 **Production hooks**: `PIIAnonymizerHook`, `LLMGuardHook`, `InjectionDetectionHook`. See [Security Architecture](security-architecture.md).
 
-### 11. `RetryStrategy`
+### 6. `RetryStrategy`
 
 Retry policies for failed tool calls, LLM calls, and external requests.
 
 **Default**: `NoRetryStrategy`. **Alternatives**: `ExponentialBackoffRetry`, `LinearRetry`, `ConditionalRetry` (retry only on specific exceptions).
+
+### 7. `DecisionSink`
+
+Receives security/audit decision records emitted during tool policy evaluation.
+
+**Default**: `NullDecisionSink`.
+
+### 8. `SessionStateStore`
+
+Durable per-session state (summary, memory) behind one interface.
+
+**Default**: `InMemorySessionStateStore`. **Production**: Redis / PostgreSQL / Tiered stores in `src/hecate/studio/session_state/`.
+
+### 9. `TaskAllocator`
+
+Allocates tasks to agents.
+
+**Default**: `RoundRobinTaskAllocator`. **Alternatives**: `SemanticTaskAllocator`.
+
+### 10. `ApprovalCallback`
+
+Human-in-the-loop tool approval contract (fail-closed when unconfigured).
+
+**Default**: fail-closed no-answerer callback in the kernel guardrail assembly.
+
+### 11. `Session Hooks`
+
+Session lifecycle interception: start, end, prompt-submit, pre-compact.
+
+**Default**: `NoOp*Hook` for each position.
 
 ---
 
@@ -596,10 +575,8 @@ I want to customize Hecate. What do I do?
 | Extension point | Why not yet |
 |---|---|
 | **Custom LLM token cost calculator** | Cost tracking is internal to Model Hub |
-| **Custom Pregel optimization passes** | Runtime is stable; no user demand for custom optimizations |
 | **Custom channel protocols (IRC, Matrix, XMPP)** | Demand unclear |
-| **Custom checkpoint serializers** | Would break resume across versions |
-| **Custom event store sinks (Kafka, Pulsar)** | On the  for v1.1 |
+| **Custom event store sinks (Kafka, Pulsar)** | Deferred past v1 |
 
 If you have a use case for any of these, file an issue — we may be missing the right escape hatch.
 
@@ -609,17 +586,17 @@ If you have a use case for any of these, file an issue — we may be missing the
 
 For specific implementation details:
 
-- `src/hecate/runtime/ports.py` — EnginePort ABC
-- `src/hecate/runtime/worker.py` — Worker + WorkerPool ABCs
-- `src/hecate/runtime/checkpoint.py` — CheckpointStore ABC
-- `src/hecate/runtime/eventstore.py` — EventStore ABC
-- `src/hecate/runtime/context.py` — ContextEngine ABC
-- `src/hecate/runtime/scheduler.py` — SchedulerStrategy ABC
-- `src/hecate/runtime/eviction.py` — EvictionPolicy ABC
-- `src/hecate/runtime/optimization.py` — OptimizationPass ABC
-- `src/hecate/runtime/guardrail.py` — Pre/Post LLM/Tool Hook ABCs
-- `src/hecate/runtime/retry.py` — RetryStrategy ABC
-- `src/hecate/runtime/temporal/conflict.py` — ConflictResolver ABC
+- `packages/hecate-runtime/src/hecate_runtime/ports.py` — RuntimePort ABC
+- `packages/hecate-runtime/src/hecate_runtime/eventstore.py` — EventStore ABC
+- `packages/hecate-runtime/src/hecate_runtime/context.py` — ContextEngine ABC
+- `packages/hecate-runtime/src/hecate_runtime/eviction.py` — EvictionPolicy ABC
+- `packages/hecate-runtime/src/hecate_runtime/guardrail.py` — Pre/Post LLM/Tool Hook ABCs
+- `packages/hecate-runtime/src/hecate_runtime/retry.py` — RetryStrategy ABC
+- `packages/hecate-runtime/src/hecate_runtime/decision_sink.py` — DecisionSink ABC
+- `packages/hecate-runtime/src/hecate_runtime/session_hooks.py` — Session hook ABCs
+- `packages/hecate-runtime/src/hecate_runtime/session_state.py` — SessionStateStore ABC
+- `packages/hecate-runtime/src/hecate_runtime/task_allocator.py` — TaskAllocator ABC
+- `packages/hecate-runtime/src/hecate_runtime/tool_access.py` — ApprovalCallback ABC
 - `src/hecate/core/plugin/__init__.py` — Public SPI exports
 - `src/hecate/core/plugin/manifest.py` — PluginManifest dataclass
 - `src/hecate/core/plugin/registry.py` — PluginRegistry
@@ -643,7 +620,6 @@ For specific implementation details:
 - [ADR-016: Platform SPI Architecture](adr/016-platform-spi-architecture.md) — the "why" behind this design
 - [Reference: Extension Points](../reference/extension-points.md) — the API reference
 - [How-to: Develop custom extensions](../how-to/develop-extensions.md) — practical recipe
-- [Engine Design](engine-design.md) — the engine layer these extensions plug into
 - [Security Architecture](security-architecture.md) — Guardrail Hooks in context
 - [Tool Platform Design](tool-platform-design.md) — how SPI plugins relate to MCP/A2A
 - Extension SPI Architecture — current design

@@ -45,7 +45,7 @@ A SaaS company gets ~500 support tickets/day. The support team wants:
 
 - [Knowledge Base / RAG](../tutorials/02-knowledge-base.md) — vector search over docs
 - [Guardrails and Hooks](../tutorials/05-guardrails-hooks.md) — PII anonymization
-- [Human-in-the-Loop](../tutorials/06-human-in-the-Loop.md) — confidence-based escalation
+- [Decide human approval waits](../how-to/decide-task-approvals.md) — confidence-based escalation
 - [MCP Tool Integration](../tutorials/03-mcp-integration.md) — Zendesk/Slack ticket creation
 
 ---

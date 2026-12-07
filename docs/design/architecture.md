@@ -8,38 +8,9 @@ This document describes the system's architecture, design principles, and compon
 
 Hecate enables enterprises to build, orchestrate, and run AI Agent applications on their own infrastructure. The existing implementation groups product modules in a layered dependency hierarchy, with Security and Ecosystem as cross-cutting concerns that span all modules.
 
-![Hecate L1 Architecture](images/hecate_architecture_l1.png)
+The built-in execution runtime serves direct chat and platform tasks. Direct chat uses a governed model and tool loop. Platform tasks can opt into the recoverable Agent Controller, bind to a versioned process handler, or run deterministically through an explicit sequence of child tasks. Durable execution stores accepted decisions, results, waits, and child callbacks so the host can recover from recorded facts. See [ADR-037](adr/037-agent-native-execution-model.md) and the [execution mechanism matrix](execution-mechanism-matrix.md).
 
-> **Legend**: ✅ Green = Implemented | 📋 Yellow dashed = Planned
->
-> Security Shield (left sidebar) and Ecosystem (right sidebar) are cross-cutting concerns that span all platform modules. Each module in the L1 diagram has a corresponding L2 breakdown — see [Module Architecture](#module-architecture) below.
-
-The built-in execution engine is a reference capability — a self-built Pregel runtime with zero external framework dependencies. It receives compiled Graphs, executes them following the Bulk Synchronous Parallel (BSP) model, manages state through a Channel system, persists execution as an **event-sourced log** with checkpoints as materialized caches, supports **Execution Replay** for time-travel debugging, and dispatches node execution to a Worker Pool. Per [ADR-037](adr/037-agent-native-execution-model.md), the target built-in Runtime adds an autonomous Agent Controller for open tasks (not yet delivered) and a Harness semantic layer over the same shared durable execution mechanism and trusted-action pipeline; the Pregel engine remains the Workflow/graph executor. The built-in Runtime is the reference implementation; external runtime integration is out of the current plan (draft contracts and the non-Python pilot are retained as history), and the trust boundaries described in [Control Plane, Execution Access, and Trust Boundaries](#control-plane-execution-access-and-trust-boundaries) below still govern any future revival.
-
-**Engine Extension Interfaces** — engine-level extensibility:
-
-| Extension Point | Purpose |
-|-----|---------|
-| `RuntimePort` | Runtime-to-service boundary (LLM, tools, knowledge, checkpoint) |
-| `Worker` / `WorkerPool` | Node execution dispatch |
-| `CheckpointStore` | Materialized cache of execution state (log-replay fold); discardable |
-| `EventStore` | Append-only execution event log — the source of truth, with replay |
-| `ContextEngine` | Message selection, compression, token estimation |
-| `SchedulerStrategy` | Node scheduling (FIFO default, pluggable) |
-| `EvictionPolicy` | Channel memory management |
-| `OptimizationPass` | Graph optimization (dead node elimination, parallel detection) |
-| `ConflictResolver` | Concurrent channel update resolution (Temporal) |
-| `Guardrail Hooks (×4)` | Pre/Post LLM/Tool interception |
-| `RetryStrategy` | Retry policies with configurable backoff and predicates |
-| `ChannelBehavior` | Channel value semantics (last-value / topic / accumulator) |
-| `DecisionSink` | Security/audit decision recording |
-| `EventBus` | Publish/subscribe collaboration events |
-| `MetricsStore` | Telemetry recording (counters, gauges, histograms) |
-| `PolicyLayer` | Policy decision stages composed in `ToolPolicyPipeline` |
-| `Session Hooks (×4)` | Session lifecycle interception (start/end/prompt-submit/pre-compact) |
-| `SessionStateStore` | Durable session state (summary, memory) |
-| `TaskAllocator` | Task-to-agent assignment (dynamic orchestration) |
-| `ApprovalCallback` | Human-in-the-loop tool approval |
+The runtime kernel reaches platform services through RuntimePort. The [extension points reference](../reference/extension-points.md) lists the kernel interfaces and their implementations.
 
 **Plugin SPI Types** — pluggable extension interfaces implemented as Python base classes (the `Base` suffix follows the `AgentScope` convention; the `abc.ABC` mechanism enforces the contract):
 
@@ -60,7 +31,7 @@ All SPI extension points depend on `Plugin SPI Core` (PluginRegistry + PluginMan
 
 ## Module Architecture
 
-Each module below corresponds to a block in the [L1 architecture diagram](images/hecate_architecture_l1.png). Detailed L2 architecture diagrams, component breakdowns, and API definitions are in the respective design documents linked below.
+The sections below describe the product modules and their responsibilities.
 
 ### Access Channel
 
@@ -78,21 +49,15 @@ Current entries reach execution through different application services; their ac
 
 ### Agent Studio
 
-Visual development environment for building and configuring agents. Features a React Flow-based drag-and-drop canvas, agent configurator, prompt management with analytics, workflow builder with multi-agent collaboration patterns, reusable templates, and developer tools (CLI). All multi-agent patterns are expressed as Graph topologies, not hardcoded paths — any pattern can be visualized and edited in the canvas.
+The management dashboard (`web/`) for building and configuring agents: agent configurator, prompt management with analytics, task/run observation with approvals and commands, and reusable templates. Agent configuration is API-first — the dashboard is an administration surface over the same management APIs the CLI and SDKs use.
 
-Human-in-the-Loop is handled via `interrupt()` (pause execution, return control to user) and `Command` (resume with user input, or redirect execution flow). NL2Agent and code generation are planned.
+> See the [Architecture Overview](../concepts/overview.md) for the dashboard's role in the platform.
 
-> See [Agent Studio Design](agent-studio-design.md) for a deep dive.
+### Execution
 
-### Agent Engine
+The built-in execution mechanisms: the direct chat loop, the opt-in recoverable Agent Controller (persisting accepted decisions and action results across restarts), versioned-handler fixed processes, and deterministic workflows whose steps run as real child tasks with verified callbacks. Execution state is **event-sourced** — the append-only event log is the source of truth and checkpoints are materialized caches (Log-as-Truth, [ADR-030](adr/030-event-sourced-execution-state.md)). Durable waits (approval, input, timer) park tasks and wake them from persisted facts.
 
-The built-in reference backend — a self-built Pregel runtime with zero external framework dependencies. Compiles Graph DSL definitions into `CompiledGraph` objects, manages state through a Channel system, persists execution as an **event-sourced log** with checkpoints demoted to materialized caches, and dispatches node execution to a pluggable Worker Pool.
-
-**Execution Replay** — A first-class debugging primitive built on top of Log-as-Truth. The append-only event log lets any past session be reconstructed for inspection: trace-partitioned timelines, DAG step-through, and fold-to-version time-travel state inspection (`GET /sessions/{id}/replay` and `GET /sessions/{id}/replay/state`).
-
-The engine runs compiled Graphs following the Pregel/BSP model: read Channel values → dispatch ready nodes to Worker Pool → await results → write new Channel values → append events to the log with `STEP_END` commit → evaluate conditional edges → repeat until no nodes remain. Workers receive read-only Channel snapshots and return results — they never directly modify Channels.
-
-> See [Engine Design](engine-design.md) for a deep dive.
+> See [ADR-037](adr/037-agent-native-execution-model.md) for the accepted execution model and the [Execution Mechanism Matrix](execution-mechanism-matrix.md) for the maintained behavior comparison.
 
 ### Ops Center
 
@@ -140,7 +105,7 @@ Integration and extensibility layer. Native MCP support (Client + Server with St
 
 ## Control Plane, Execution Access, and Trust Boundaries
 
-These accepted target boundaries are implemented incrementally. The existing module sections describe reference capabilities; they do not certify a complete control plane or independently installable execution host. See ADR-034/035/037 and the [step2 review](../refactor/step2-review-report.md) for decisions and remaining gaps.
+These accepted target boundaries are implemented incrementally. The existing module sections describe reference capabilities; they do not certify a complete control plane or independently installable execution host. See ADR-034/035/037 for decisions and remaining gaps.
 
 Hecate's management and governance layers remain a **modular monolith**: capability domains are progressively assigned sub-packages inside the same process and codebase, and no present requirement justifies splitting the control plane into microservices. Process-isolated components (gateways, non-Python clients) join as separate processes, containers, or remote services through versioned contracts — not by being absorbed into the monolith. External runtime integration is out of the current plan (ADR-037); the boundary mechanics remain recorded for a future proposal.
 
@@ -188,11 +153,11 @@ Hecate integrates model providers via LiteLLM, adopts MCP  and A2A as first-clas
 
 ### Composable Over Monolithic
 
-MCP and A2A provide protocol access alongside HTTP/JSON and backend-specific adapters. Execution, Memory/Knowledge, evaluation, observability and gateway capabilities use independent public contracts and support windows. Current same-process extension seams do not establish independent deployment: real replacement, clean installation and single-capability upgrades are validated by the owning steps. The three-layer Agent (Guard→Plan→Sub-Agent) is a preset template, not a constraint — users can customize any orchestration topology.
+MCP and A2A provide protocol access alongside HTTP/JSON and backend-specific adapters. Execution, Memory/Knowledge, evaluation, observability and gateway capabilities use independent public contracts and support windows. Current same-process extension seams do not establish independent deployment: real replacement, clean installation and single-capability upgrades are validated by the owning steps. The three-layer Agent (Guard → Plan → Execute) is a preset for structured chat.
 
 ### Observable Over Black Box
 
-Every request is traced from gateway through execution to response, with a complete Trace→Span→Generation hierarchy. The execution event log enables "time-travel" debugging — every `STEP_END` commit point is inspectable. Cost and token usage are tracked per user, agent, and session.
+HTTP traces, model and tool spans, and run events provide different views of execution. For durable tasks, inspect recorded run events and parent-child relationships through the management API. See [Observe parent-child tasks](../how-to/observe-parent-child-tasks.md).
 
 ### Security Built-in, Not Bolted-on
 
@@ -200,18 +165,11 @@ Risk levels (LOW/MEDIUM/HIGH/CRITICAL) and approval scopes (once/session/project
 
 ### Progressive Complexity
 
-Users don't need to understand all concepts upfront. Complexity increases naturally:
-
-- **Level 0**: Conversation mode — chat directly (like ChatGPT)
-- **Level 1**: Three-layer Agent template — one-click Guard→Plan→Sub-Agent
-- **Level 2**: Visual canvas — drag-and-drop workflow orchestration
-- **Level 3**: Code SDK — full programming control
-
-Each level is backward compatible.
+Start with direct chat. Use a versioned workflow for an explicit sequence of steps, or enable the Agent Controller for an open task that needs durable decisions and action results.
 
 ### Developer Experience First
 
-Canvas and SDK are two interfaces to the same system, not separate products. Agent configurations and workflow modifications take effect in real-time. Builtin callers progressively share one execution assembly; external runtimes are out of the current plan (ADR-037), and the execution contract remains the recorded seam for any future revival.
+Use the dashboard to administer agents and observe runs. Use the HTTP APIs or Python interfaces to integrate execution into another application.
 
 ---
 
@@ -237,53 +195,9 @@ integration dependencies.
 
 ### Request Lifecycle
 
-The diagram describes the builtin Pregel chat path conceptually. Current entry points have different request schemas; the neutral execution contract converges entry handling, and per ADR-037 the convergence target is the shared execution application service routing by definition to the Agent Controller (open tasks, not yet delivered) or the Workflow Executor — not universal Pregel compilation. External runtime integration is out of the current plan.
+The access layer authenticates and validates each request. A direct chat request assembles conversation context, invokes the model through governance, and streams or returns the response. Tool calls pass through the policy and guardrail pipeline.
 
-```
-User sends message
-    │
-    ▼
-┌─ Access Channel ─────────────────────────────────────────┐
-│  1. Authenticate (API Key / JWT)                         │
-│  2. Rate limit check                                     │
-│  3. Parse chat request                                    │
-└──────────────────────────┬───────────────────────────────┘
-                           │
-    ▼
-┌─ Agent Studio → Agent Engine ────────────────────────────┐
-│  4. Load Agent definition (persona, model, tools)        │
-│  5. Resolve workflow (conversation template / custom)    │
-│  6. Compile Graph DSL → CompiledGraph                    │
-└──────────────────────────┬───────────────────────────────┘
-                           │
-    ▼
-┌─ Agent Engine (Pregel Runtime) ──────────────────────────┐
-│  7. Restore state from event log (if resuming):           │
-│     load materialized cache + replay log tail            │
-│  8. Pregel superstep loop:                               │
-│     a. Read Channel values for ready nodes               │
-│     b. Dispatch to Worker Pool                           │
-│     c. Workers call Capability Services via RuntimePort: │
-│        - LLM invoke (with guardrail hooks)               │
-│        - Tool execute (with permission check)            │
-│        - Knowledge query (RAG retrieval)                 │
-│     d. Collect results, write to Channels                │
-│     e. Append channel-write events + STEP_END to log     │
-│        (single transaction; materialize cache at turn    │
-│        end / interrupt / every N supersteps)             │
-│     f. Evaluate conditional edges → determine next nodes │
-│     g. Stream intermediate results to client             │
-│  9. Loop until no ready nodes remain                     │
-└──────────────────────────┬───────────────────────────────┘
-                           │
-    ▼
-┌─ Access Channel ─────────────────────────────────────────┐
-│  10. Assemble final response                             │
-│  11. Return to client (streamed or complete)             │
-└──────────────────────────────────────────────────────────┘
-```
-
-At any point during step 8, a node may call `interrupt()` to pause execution and wait for human input. The event log commits up to the interrupt point (a commit point), so the session can be resumed from exactly that point by log replay.
+A platform task reaches the dispatcher through the task API. The dispatcher selects the execution path from the task definition. A fixed process resolves its recorded handler binding. A deterministic workflow submits its next child step and waits for a verified callback. The Agent Controller drives model and action turns and persists accepted decisions and recorded outcomes. When a durable run waits for approval, input, or a timer, the host resumes from the matching recorded fact. See [Agents and Execution Modes](../concepts/agents.md) for the available entry points.
 
 ---
 
@@ -306,8 +220,7 @@ Tenant isolation is enforced via `workspace_id` foreign keys on all tenant-scope
 Ordered to match the [Module Architecture](#module-architecture) walkthrough above.
 
 - [Access Channel Design](access-channel-design.md) — API surfaces, authentication, gateway control plane, multi-channel adaptation, zero-trust identity
-- [Agent Studio Design](agent-studio-design.md) — Visual canvas, agent configurator, workflow builder, multi-agent collaboration patterns, human-in-the-loop
-- [Engine Design](engine-design.md) — Pregel runtime, compiler pipeline, channel system, event-sourced execution state + checkpoint caches, Execution Replay
+- [Execution Mechanism Matrix](execution-mechanism-matrix.md) — maintained behavior comparison of the direct chat loop, deterministic Workflow, and standalone Runner
 - [Ops Center Design](ops-center-design.md) — Unified ops console, observability, evaluation engine, budget governance, audit logging
 - [Model Hub Design](model-hub-design.md) — LLM integration via LiteLLM (multiple providers), intelligent routing, circuit breaker, A/B testing, gray release
 - [Tool Platform Design](tool-platform-design.md) — MCP Client + Server, plugin ecosystem, sandboxed execution, browser automation, tool security policies
@@ -321,7 +234,6 @@ Ordered to match the [Module Architecture](#module-architecture) walkthrough abo
 Sub-domain deep-dives beyond the module-level documents.
 
 - [RAG Pipeline Design](rag-pipeline-design.md) — Document ingestion, chunking, BGE-M3 embedding, hybrid search, RRF fusion, citation system
-- [Graph DSL Schema](../../src/hecate/runtime/graph-dsl.schema.json) — JSON Schema for graph definition (10 node types, 4 channel types)
 
 ### Cross-Cutting References
 
@@ -334,4 +246,3 @@ Sub-domain deep-dives beyond the module-level documents.
 ### Project Process
 
 - [OpenSpec Specs](../../openspec/specs/) — Feature-level specifications with requirements and scenarios
-- [OpenSpec Archive](../../openspec/changes/archive/) — Completed change proposals with design docs and task tracking

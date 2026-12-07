@@ -125,14 +125,14 @@ The RAG pipeline is accessed by the execution engine via one method on `EnginePo
 async def knowledge_query(self, query: str, kb_ids: list[UUID]) -> list[dict]
 ```
 
-When an LLM node in a graph has associated knowledge bases, the engine:
+When an agent call has associated knowledge bases, the service layer:
 
 1. Reads the agent's `knowledge_bases` configuration.
 2. Calls `HybridSearcher.search()` with the user's query.
 3. Prepends retrieved chunks to the LLM context as system messages.
 4. Passes citations through to the response as annotations.
 
-Knowledge retrieval is **transparent to the Graph DSL** — there is no `knowledge-retrieval` node required. The `knowledge-retrieval` *node type* exists for explicit retrieval steps in workflows, but bind a knowledge base to a `conversation` node and retrieval happens automatically.
+Knowledge retrieval is **transparent to the execution path** — retrieval happens automatically whenever a knowledge base is bound to the agent.
 
 ---
 
@@ -154,8 +154,7 @@ Knowledge retrieval is **transparent to the Graph DSL** — there is no `knowled
 
 - [Memory System](memory.md) — RAG is L4 Knowledge Memory in the four-level architecture
 - [Multi-Tenancy](multi-tenancy.md) — the `workspace_id` isolation that governs knowledge base access
-- [Extension Points](../reference/extension-points.md) — the `EnginePort.knowledge_query` method signature
+- [Extension Points](../reference/extension-points.md) — the `RuntimePort.knowledge_query` method signature
 - [RAG Pipeline Design](../design/rag-pipeline-design.md) — full L3 breakdown, GraphRAG/DRIFT/lazy-indexing (future)
-- [Knowledge & Memory Design](../design/knowledge-memory-design.md) — knowledge graph, ontology system, four-level memory target state
-- [ADR-017: Knowledge Graph Architecture](../design/adr/017-knowledge-graph-architecture.md) — the `GraphStore` ABC for the planned KG layer
+- [Knowledge & Memory Design](../design/knowledge-memory-design.md) — knowledge retrieval and the multi-level memory architecture
 - [Knowledge Base and RAG tutorial](../tutorials/02-knowledge-base.md) — hands-on end-to-end

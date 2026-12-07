@@ -467,7 +467,6 @@ Dataset Management → Training Config → Job Submission → Progress Monitor �
 
 - [ADR-022: Model Hub Enhancement Architecture](adr/022-model-hub-enhancement.md) — Architecture decisions for G1-G8
 - [Architecture Overview](architecture.md) — System-level architecture
-- [Engine Design](engine-design.md) — Pregel runtime and execution engine
 - [Security Architecture](security-architecture.md) — Guardrails, PII masking, sandbox execution, audit trail for model governance integration
 - [Ops Center Design](ops-center-design.md) — Shared composition pattern; Model Monitoring (G4) and Cost Management (G8) integrate with Ops Center dashboards
 - [LLM Service Source](https://github.com/xueyufish/hecate/tree/main/packages/hecate-llm/src/hecate_llm/) — Current LLM service implementation

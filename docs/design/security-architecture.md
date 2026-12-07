@@ -8,7 +8,7 @@
 
 Security in Hecate is not a single module — it is a cross-cutting concern that spans the entire platform. The architecture follows a **defense-in-depth** principle with four interception layers:
 
-1. **Engine-level guardrail hooks** — Intercept every LLM call and tool execution at the Pregel runtime boundary
+1. **Runtime-level guardrail hooks** — Intercept every LLM call and tool execution inside the execution loop via ordered middleware chains
 2. **Content scanning** — LLM Guard scans inputs and outputs for prompt injection, secrets, and toxicity
 3. **PII anonymization** — Reversible masking ensures sensitive data never reaches external LLM providers
 4. **Audit trail** — Every security-relevant event is logged for compliance and incident response
@@ -19,9 +19,9 @@ Security in Hecate is not a single module — it is a cross-cutting concern that
 
 ## Guardrail Hooks System
 
-### Hook Types (`engine/guardrail.py`) and the Middleware Chain (`engine/middleware.py`)
+### Hook Types (`guardrail.py`) and the Middleware Chain (`middleware.py`)
 
-The engine defines four abstract hook interfaces that provide interception at the boundaries of LLM and tool execution. Since [guardrail-upgrade-trio](../../openspec/changes/archive/2026-08-21-guardrail-upgrade-trio/) (1.3.5i E3), each hook position hosts an **ordered middleware chain** — the four ABCs below adapt as single stages (`engine/middleware_adapters.py`), so existing implementations work unchanged while multiple interceptors compose at the same position:
+The runtime kernel defines four abstract hook interfaces that provide interception at the boundaries of LLM and tool execution (`packages/hecate-runtime/src/hecate_runtime/guardrail.py`, chain in `middleware.py`). Since the guardrail-upgrade-trio change (1.3.5i E3), each hook position hosts an **ordered middleware chain** — the four ABCs below adapt as single stages (`middleware_adapters.py`), so existing implementations work unchanged while multiple interceptors compose at the same position:
 
 | Hook (legacy ABC → chain phase) | Fires Before/After | Interface | Purpose |
 |------|-------------------|-----------|---------|
@@ -42,46 +42,26 @@ Each stage returns a decision with one of three actions:
 | `BLOCK` | Short-circuit the chain, return safety message with stage identity | Prompt injection detected, tool permission denied |
 | `SANITIZE` | Proceed with modified data from `modified_data` | PII anonymized, output filtered |
 
-### Invocation Points in the Pregel Loop
+### Invocation Points in the Execution Loop
 
-Hooks are invoked by the `LLMWorker` and `ToolWorker` during node execution:
+The model request chain can reject a call before dispatch. The response chain
+can reject the output before the runtime accepts it. For example, the
+[Agent Controller harness](../../packages/hecate-runtime/src/hecate_runtime/harness_turn.py)
+raises `ModelCallRejectedError` for a blocked request or response and uses the
+governed content after sanitization.
 
-```
-LLMWorker.execute():
-  ├── PreLLMHook.on_pre_llm_call(messages, model, tools)
-  │     ├── ALLOW  → proceed with original messages
-  │     ├── BLOCK  → return WorkerResult(safety_message)
-  │     └── SANITIZE → replace messages from modified_data
-  │
-  ├── [LLM API Call]
-  │
-  └── PostLLMHook.on_post_llm_call(response, messages)
-        ├── ALLOW  → proceed with original response
-        ├── BLOCK  → return WorkerResult(safety_message)
-        └── SANITIZE → replace response from modified_data
-
-ToolWorker._execute_single_tool():
-  ├── PreToolHook.on_pre_tool_call(name, arguments, context)
-  │     ├── ALLOW  → proceed with tool execution
-  │     └── BLOCK  → return error result
-  │
-  ├── [Tool Execution]
-  │
-  └── PostToolHook.on_post_tool_call(name, result, context)
-        ├── ALLOW  → proceed with original result
-        ├── BLOCK  → return sanitized result
-        └── SANITIZE → replace result from modified_data
-```
-
-Streaming responses follow the same hook pattern in `execute_stream()`, with `StreamDeanonymizer` handling token-by-token PII restoration (see [PII Anonymization](#pii-anonymization) below).
+The [tool executor](../../packages/hecate-runtime/src/hecate_runtime/tool_call_executor.py)
+evaluates the pre-tool chain before invoking the tool. After invocation, a
+blocked result is withheld and replaced with a policy message. A sanitize
+decision can supply a transformed result.
 
 ### Hook Registration
 
-Hooks are registered via `services/security/guardrail_assembly.py::assemble_guardrails`, which reads the agent's `guardrail_config` (sections `input_security`, `output_security`, `data_security`), loads workspace policy rule rows, and produces a `GuardrailBundle` (hooks + chains + `ToolAccessPolicy` + approval callback). Assembly-time scope filtering means stages disabled for an agent never enter the chain. When security is disabled for an agent, NoOp hooks are used — they always return `ALLOW`. Both the Pregel path and the path-A direct tool loop (`api/v1/chat.py`) consume the same bundle.
+Hooks are assembled by the kernel facade `packages/hecate-runtime/src/hecate_runtime/security/guardrail_assembly.py::assemble_guardrails`, which consumes already-loaded `ToolRule` rows and produces a `GuardrailBundle` (hooks + chains + `ToolAccessPolicy` + approval callback). The platform bridge `src/hecate/core/composition/guardrail_platform.py` loads the agent's `guardrail_config` (sections `input_security`, `output_security`, `data_security`) and the workspace policy rule rows for the chat path, and derives the org context; assembly-time scope filtering means stages disabled for an agent never enter the chain. When security is disabled for an agent, NoOp hooks are used — they always return `ALLOW`. The direct chat loop and the platform task dispatcher consume the same bundle.
 
-**Fail-closed approval (1.3.4)**: when policy returns `REQUIRE_APPROVAL` and no answerer is configured, the call is denied — and the `FailingClosedApprovalCallback` still emits the full `APPROVAL_ASKED` / `APPROVAL_DECIDED` audit pair (turn-enclosed) to the event log. ONCE-scope grants are consumed on first use; a denied `tool_call_id` stays denied for the session (`MONOTONIC.DENIAL`).
+**Fail-closed approval (1.3.4)**: when policy returns `REQUIRE_APPROVAL` and no answerer is configured, the call is denied — and the fail-closed callback still emits the full `APPROVAL_ASKED` / `APPROVAL_DECIDED` record pair (turn-enclosed) to the runtime event store. ONCE-scope grants are consumed on first use; a denied `tool_call_id` stays denied for the session (`MONOTONIC.DENIAL` tracker).
 
-**Content-aware gating (9.4)**: shell-class tools run through `engine/shell_analysis.py` decomposition (pipes / command chains / `$()` substitution / `eval` wrappers / flag-order normalization) before dangerous-pattern matching. The AUDIT-mode DENY→ALLOW resurrection path is removed — audit observes, never resurrects.
+**Content-aware gating (9.4)**: shell-class tools run through the kernel `shell_analysis.py` decomposition (pipes / command chains / `$()` substitution / `eval` wrappers / flag-order normalization) before dangerous-pattern matching. The AUDIT-mode DENY→ALLOW resurrection path is removed — audit observes, never resurrects.
 
 ---
 
@@ -367,12 +347,12 @@ The **Fine-Grained Permission Control** extends the existing RBAC system with gr
 
 ### Security Policy Mapping
 
-Fine-grained permissions are mapped to the ontology orchestration engine:
+Fine-grained permissions extend the existing workspace policy evaluation:
 
 ```
 Security Policy
     ↓
-Ontology Object → Permission Check → Allow/Deny
+Protected Resource → Permission Check → Allow/Deny
     ↓
 Action Execution → Audit Trail
 ```
@@ -381,7 +361,7 @@ This enables:
 - **Data-level isolation**: Users see only data they're authorized to access
 - **Attribute-level masking**: Sensitive fields are hidden or masked
 - **Action-level control**: Users can only perform authorized operations
-- **Policy inheritance**: Workspace policies cascade to objects and attributes
+- **Policy inheritance**: Workspace policies cascade to contained resources
 
 ### Integration with Existing Security
 
@@ -389,7 +369,6 @@ The fine-grained permission system integrates with:
 - **RBAC** (existing): Role-based workspace access
 - **Guardrail Hooks** (existing): AI-level input/output filtering
 - **Audit Trail** (existing): Permission check logging
-- **Ontology Action System** (planned): Action-level permission control
 
 ---
 
@@ -452,7 +431,7 @@ Hecate's Guardrail Hooks are **stateless per-invocation** — each hook fires in
 
 ### Stateful Runtime Security Layer
 
-Plugs on top of existing per-call Guardrail Hooks, maintaining session state across supersteps within PregelRuntime:
+Plugs on top of existing per-call Guardrail Hooks, maintaining session state across turns within the governed execution loop:
 
 | Detector | ASI Coverage | Method | Action |
 |----------|-------------|--------|--------|
@@ -512,10 +491,10 @@ LLM01:2025 Prompt Injection Scenario #5 (CVE-2024-5184 email-assistant code inje
 
 OWASP LLM07:2025. Detects when LLM output reproduces system prompt content. Hash-based + semantic similarity comparison against system prompt fingerprints. Blocks responses reproducing > 20% of confidential instructions, embedded secrets, or security rules.
 
-**Implementation status**: Delivered as `services/security/output/prompt_leakage/` (change `output-side-typed-findings`).
+**Implementation status**: Delivered as the `hecate_governance.output_security.prompt_leakage/` module (change `output-side-typed-findings`).
 
 - **Algorithm**: Winnowing n-gram fingerprint with `n=5`, `window=4`, `blake2b` 64-bit hashing (zero new dependencies). Same algorithm family as MOSS / JPlag code-plagiarism detectors.
-- **Baseline extraction**: System prompt is taken from `messages[0]["content"]` when `messages[0]["role"] == "system"` (verified across both execution paths — `agent_execution_port.py:110` and Pregel `LLMWorker`). Cache key is `(session_id, superstep, len(system_prompt), hash(system_prompt))`; one fingerprint per turn.
+- **Baseline extraction**: System prompt is taken from `messages[0]["content"]` when `messages[0]["role"] == "system"` (verified across the governed chat paths, including the agent execution port `agent_execution_port.py`). One fingerprint is built per turn and cached on the hook instance.
 - **Threshold**: Default `0.20` overlap ratio (>20% baseline fingerprint hashes appear in response). Configurable per workspace in `[0.05, 0.80]`.
 - **Action**: Default `block` (matches ADR-026). `sanitize` redacts matched windows + 5-token context with `<REDACTED>` markers.
 - **Severity tiers**: `persona` (LOW, default when no rule fires) → `roles` (HIGH) → `rules` (HIGH) → `secrets` (CRITICAL). Heuristic regex classifiers on the matched substring + 10-token context window.
@@ -728,8 +707,6 @@ SecurityFinding ──┘    (normalize + filter)    ├── Webhook (Splunk H
 | [ADR-026: Security Shield Enhancement](adr/026-security-shield-enhancement.md) | Architecture decisions for SS1-SS6 |
 | [Architecture](architecture.md) | System overview, module architecture |
 | [RAG Pipeline Design](rag-pipeline-design.md) | Document ingestion and retrieval pipeline |
-| [Engine Design](engine-design.md) | Guardrail hooks, Pregel runtime, worker pool |
 | [ADR-008: Security via Hooks](adr/008-security-via-hooks.md) | Decision record for hook-based security architecture |
 | [ADR-018: Zero Trust Identity Architecture](adr/018-zero-trust-identity-architecture.md) | Zero Trust principles and agent identity |
-| [ADR-014: Ontology Action System](adr/014-ontology-action-system.md) | Decision record for action system with security controls |
 | [ADR-018: Zero Trust Identity](adr/018-zero-trust-identity-architecture.md) | Decision record for Two-Tier Identity, Per-Token-Type Auth, and Platform-Level Governance |

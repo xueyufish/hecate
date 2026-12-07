@@ -45,7 +45,7 @@ A 50-engineer team merges ~200 PRs/week. Each PR waits 4-12 hours for human revi
 **Features combined**:
 
 - [MCP Tool Integration](../tutorials/03-mcp-integration.md) — GitHub MCP server for PR/filesystem access
-- [Multi-Agent Orchestration](../tutorials/04-multi-agent.md) — 3 parallel reviewers + 1 aggregator
+- [Observe parent-child task relationships](../how-to/observe-parent-child-tasks.md) — delegated reviewer runs recorded as child tasks
 - [Evaluate an Agent](../tutorials/08-agent-evaluation.md) — regression-test the prompts to prevent quality drift
 
 ---
@@ -155,7 +155,7 @@ Save each `id` as `SECURITY_ID`, `STYLE_ID`, `CORRECTNESS_ID`.
 
 ### Step 3 — Create the workflow
 
-Build the workflow either in the [Visual Canvas](../tutorials/11-visual-canvas.md) or via JSON:
+Declare the workflow as an explicit step sequence in the task input; every step runs as a real child task with a verified callback (see [Agents and Execution Modes](../concepts/agents.md)):
 
 ```bash
 cat > code-review-workflow.json <<'EOF'
@@ -225,7 +225,7 @@ curl -X POST http://localhost:8000/api/workflows/import \
   -d @code-review-workflow.json
 ```
 
-For the full DSL reference, see [Graph DSL](../reference/graph-dsl.md).
+For how parent-child runs are recorded and observed, see [Observe parent-child task relationships](../how-to/observe-parent-child-tasks.md).
 
 ### Step 4 — Wire up the GitHub webhook
 
@@ -321,5 +321,4 @@ For evaluation patterns, see [Evaluate an Agent](../tutorials/08-agent-evaluatio
 
 - **[Customer Support Bot](01-customer-support-bot.md)** — similar pattern for tickets
 - **[Research Team](03-research-team.md)** — multi-agent collaboration for research
-- **[Multi-Agent Orchestration deep dive](../tutorials/04-multi-agent.md)**
 - **[Evaluate an Agent](../tutorials/08-agent-evaluation.md)** — how to prevent prompt regressions

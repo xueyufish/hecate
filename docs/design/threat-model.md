@@ -59,14 +59,14 @@ Hecate's threat model combines **STRIDE** (Microsoft's classic six-category fram
 | **D** Denial of Service | Rate Limiter + Quota Enforcement + Circuit Breaker + Async Task Queue | **ASI05 Resource Exhaustion** | Mitigated P3 |
 | **E** Elevation of Privilege | RBAC + Two-Tier Identity (11.17, P4) + Per-Token-Type Auth Pipeline (11.16, P4) + ApprovalCallback (1.3.4) | **ASI06 Privilege Escalation** | Partial P3; 11.16/11.17 deferred P4 |
 
-**OWASP ASI-only threats** (no direct STRIDE equivalent) tracked under [ADR-026](../adr/026-security-shield-enhancement.md):
+**OWASP ASI-only threats** (no direct STRIDE equivalent) tracked under [ADR-026](adr/026-security-shield-enhancement.md):
 
 - **ASI07 Goal Drift Detection** — SS1 Agent Runtime Protection (P4)
 - **ASI08 Rogue Agent Containment** — SS2 Automated Red Teaming (P4)
 - **ASI09 Multi-Agent Trust Compromise** — SS6 Multi-Agent Trust (P5 per catalog; partially shipped via Signed Cards P3)
 - **ASI10 Supply Chain / Tool Poisoning** — T0 Trust Gate (5.5 enh, shipped recently) + Content Scanning (5.13a, shipped recently) — **Mitigated P3**
 
-See the L1 architecture diagram (`docs/design/hardware/hecate_architecture_l1.drawio` Security Shield swimlane) for the implementation view.
+See the [Security architecture](security-architecture.md) for the implementation view.
 
 ---
 
@@ -83,14 +83,14 @@ Hecate's threat model combines **STRIDE** (Microsoft's classic six-category fram
 | **D** Denial of Service | Rate Limiter + Quota Enforcement + Circuit Breaker + Async Task Queue | **ASI05 Resource Exhaustion** | Mitigated P3 |
 | **E** Elevation of Privilege | RBAC + Two-Tier Identity (11.17, P4) + Per-Token-Type Auth Pipeline (11.16, P4) + ApprovalCallback (1.3.4) | **ASI06 Privilege Escalation** | Partial P3; 11.16/11.17 deferred P4 |
 
-**OWASP ASI-only threats** (no direct STRIDE equivalent) tracked under [ADR-026](../adr/026-security-shield-enhancement.md):
+**OWASP ASI-only threats** (no direct STRIDE equivalent) tracked under [ADR-026](adr/026-security-shield-enhancement.md):
 
 - **ASI07 Goal Drift Detection** — SS1 Agent Runtime Protection (P4)
 - **ASI08 Rogue Agent Containment** — SS2 Automated Red Teaming (P4)
 - **ASI09 Multi-Agent Trust Compromise** — SS6 Multi-Agent Trust (P5 per catalog; partially shipped via Signed Cards P3)
 - **ASI10 Supply Chain / Tool Poisoning** — T0 Trust Gate (5.5 enh, shipped recently) + Content Scanning (5.13a, shipped recently) — **Mitigated P3**
 
-See the L1 architecture diagram (`docs/design/hardware/hecate_architecture_l1.drawio` Security Shield swimlane) for the implementation view.
+See the [Security architecture](security-architecture.md) for the implementation view.
 
 ### S — Spoofing
 
@@ -158,7 +158,7 @@ See the L1 architecture diagram (`docs/design/hardware/hecate_architecture_l1.dr
 |---|---|---|---|
 | **API rate exhaustion** | Attacker floods with requests | Per-workspace rate limits (default 60 req/min); `RATE_LIMIT_REQUESTS_PER_MINUTE` | None |
 | **LLM cost exhaustion** | Agent loops burn through API budget | `Budget Governance` ([ADR-025](adr/025-enterprise-foundation-enhancement.md)); workspace daily cost cap | None |
-| **Agent self-loop DoS** | Misconfigured agent loops infinitely | `max_iterations` in Pregel runtime; circuit breakers | None |
+| **Agent self-loop DoS** | Misconfigured agent loops infinitely | `max_iterations` controller limits; circuit breakers | None |
 | **Event log / checkpoint fill-up** | Attacker or bug fills disk with event log or caches | Session TTL cleanup (completed 30d / interrupted 7d, cascade delete); retention policy; log truncation/archival is a tracked follow-up ([ADR-030](adr/030-event-sourced-execution-state.md)) | Process gap |
 | **Knowledge base DoS** | Attacker uploads millions of tiny documents | Upload rate limit per workspace | Partial |
 | **Audit log fill-up** | Audit grows unbounded | Archive to cold storage after 30 days | None |
@@ -282,7 +282,7 @@ We follow a **90-day coordinated disclosure** policy. See `SECURITY.md` (when pu
 
 - `src/hecate/auth/` — auth providers (JWT, OIDC, SAML, LDAP, API key)
 - `src/hecate/ops/audit/` — audit pipeline
-- `packages/hecate-ops/src/hecate_ops/` — traces, metrics, logs
+- `src/hecate/ops/` — traces, metrics, logs
 - `src/hecate/runtime/guardrail.py` — Pre/Post LLM/Tool hooks (adapt as chain stages)
 - `src/hecate/runtime/middleware.py` — ordered waterfall chain kernel (E3; BLOCK short-circuit, SANITIZE pass-through, monotonic tightening)
 - `src/hecate/tools/tool/shell_analysis.py` — content-aware shell command decomposition for tool gating

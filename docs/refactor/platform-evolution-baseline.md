@@ -2,7 +2,7 @@
 
 > 性质:代码事实快照,固定方案文档启动实施时的可核验基线;不承担实时状态源,不跟随后续提交更新。后续 change 各自对照本文件声明增量。
 > 事实标记:【已证实】= 本文件核验方法可直接复核;【未核验】= 证据不足,禁止当作事实引用。
-> 输入关联:治理方案见 [enterprise-agent-platform-evolution-plan.md](enterprise-agent-platform-evolution-plan.md)(下称"方案");功能状态面板见 `docs/features/feature-inventory.yaml`(机器可读,与本文件职责不同)。
+> 输入关联:治理方案见 [enterprise-agent-platform-evolution-plan.md](enterprise-agent-platform-evolution-plan.md)(下称"方案");功能状态以现行导航([enterprise-agent-platform-evolution-plan.md](enterprise-agent-platform-evolution-plan.md))为准,与本文件职责不同。
 
 ## 1. 基线声明
 

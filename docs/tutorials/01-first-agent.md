@@ -49,7 +49,7 @@ An agent is a configuration record that tells Hecate *how* to behave when it rec
 |------|-------------|
 | **`chat`** | A single LLM with tools. The default — start here. |
 | **`three_layer`** | Guard → Planner → Sub-Agent pipeline for complex tasks. |
-| **`workflow`** | A custom directed graph (see [Multi-Agent Orchestration](04-multi-agent.md)). |
+| **`workflow`** | Deterministic child-step orchestration (see [Agents and Execution Modes](../concepts/agents.md)). |
 
 This tutorial uses `chat` mode throughout. The other modes build on the same agent model.
 
@@ -274,9 +274,9 @@ curl -X POST http://localhost:8000/v1/agents/a1b2c3d4-e5f6-7890-abcd-ef123456789
   }'
 ```
 
-The agent now has access to the `web_search` tool. When the LLM decides it needs external information, it emits a tool call; Hecate's Pregel runtime executes the tool, feeds the result back to the LLM, and returns the final answer. You see the synthesized response — the tool-calling loop happens inside the engine.
+The agent now has access to the `web_search` tool. When the LLM decides it needs external information, it emits a tool call; Hecate's governed tool execution runs the tool, feeds the result back to the LLM, and returns the final answer. You see the synthesized response — the tool-calling loop happens inside the runtime.
 
-> **Tool calling loop** — The Pregel runtime handles the LLM ↔ tool iteration automatically: the LLM proposes a tool call → the engine executes it → the result goes back to the LLM → the LLM produces the final answer. This loop continues until the LLM stops requesting tools or `max_iterations` is reached.
+> **Tool calling loop** — The governed execution loop handles the LLM ↔ tool iteration automatically: the LLM proposes a tool call → the runtime executes it → the result goes back to the LLM → the LLM produces the final answer. This loop continues until the LLM stops requesting tools or `max_iterations` is reached.
 
 ---
 
@@ -459,7 +459,7 @@ Deletion is soft — the record stays in the database but is hidden from list vi
 └──────────────────────────┼───────────────────────────────┘
                            ▼
 ┌──────────────────────────────────────────────────────────┐
-│  Pregel Runtime (Superstep Loop)                         │
+│  Governed execution loop                                 │
 │                                                          │
 │   ┌─────────┐     ┌──────────┐     ┌──────────────┐     │
 │   │  LLM    │────▶│  Tool?   │─yes─▶│ Execute Tool │     │
@@ -467,8 +467,8 @@ Deletion is soft — the record stays in the database but is hidden from list vi
 │   │         │◀────│  done    │◀────│  read_file…) │     │
 │   └─────────┘     └──────────┘     └──────────────┘     │
 │                                                          │
-│   Each iteration = one superstep                         │
-│   Event log commits after each step                      │
+│   Each iteration = one model/tool turn                   │
+│   Run events commit as the step completes                │
 └──────────────────────────────┬───────────────────────────┘
                                ▼
 ┌──────────────────────────────────────────────────────────┐
@@ -509,7 +509,7 @@ You now know how to:
 
 - **Create agents** with persona, model, and mode configuration
 - **Chat with agents** via the OpenAI-compatible API and the CLI
-- **Bind tools** and let the Pregel runtime handle the tool-calling loop
+- **Bind tools** and let the governed execution loop handle the tool-calling loop
 - **Use sessions** for multi-turn conversations with memory
 - **Manage agents** — list, update, export, import, and delete
 
@@ -517,6 +517,6 @@ You now know how to:
 
 - **[Knowledge Base and RAG](02-knowledge-base.md)** — Upload documents and let your agent answer from your own data.
 - **[MCP Tool Integration](03-mcp-integration.md)** — Connect external MCP servers or expose Hecate as an MCP server.
-- **[Multi-Agent Orchestration](04-multi-agent.md)** — Build workflows with handoff, pipeline, and broadcast patterns.
-- **[Architecture Overview](../concepts/overview.md)** — Understand the five-layer architecture and the Pregel runtime.
+- **[Observe parent-child task relationships](../how-to/observe-parent-child-tasks.md)** — How delegated child runs are recorded and observed.
+- **[Architecture Overview](../concepts/overview.md)** — Understand the modular monolith and the runtime kernel.
 - **[CLI Reference](../reference/cli.md)** — All `hecate` commands and flags.

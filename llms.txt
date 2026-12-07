@@ -1,6 +1,6 @@
 # Hecate
 
-> Enterprise-grade, multi-tenant, model-agnostic, MCP-first Agent platform with a self-developed Pregel execution engine. Built with Python 3.12+, FastAPI, and SQLAlchemy 2.0 async. Self-hosted; speaks MCP and A2A natively; integrates 100+ LLMs via LiteLLM; exposes an OpenAI-compatible API.
+> Enterprise-grade, multi-tenant, model-agnostic, MCP-first Agent platform with recoverable agent execution (an opt-in durable Agent Controller) and deterministic workflow runs. Built with Python 3.12+, FastAPI, and SQLAlchemy 2.0 async. Self-hosted; speaks MCP and A2A natively; integrates 100+ LLMs via LiteLLM; exposes an OpenAI-compatible API.
 
 Hecate is an open-source project (MIT license) currently in **alpha (0.1.x)**. APIs may change before 1.0. Documentation follows the Diátaxis framework: **tutorials** (learn), **how-to guides** (work), **reference** (look up), and **concepts** (understand) — plus an Architecture Center with deep dives and ADRs, operations runbooks, and migration guides.
 
@@ -10,20 +10,17 @@ Key numbers (as of 2026-08):
 - **139** OpenSpec specs
 - **11** Core + **4** SPI extension points
 - **34** data models with `workspace_id` for multi-tenant isolation
-- **6** multi-agent collaboration patterns (Hierarchical, Handoff, Pipeline, Broadcast, Negotiation, Debate)
 
 ## Getting started
 
 - [Quickstart](docs/getting-started/quickstart.md): install, start infra, run migrations, send your first chat request in ~5 minutes
 - [Getting Started README](docs/getting-started/README.md): choose-your-path table, system requirements, role-based next steps
 
-## Concepts (explanation — 23 articles)
+## Concepts (explanation)
 
 ### Architecture & engine
 - [Overview](docs/concepts/overview.md): five-layer architecture, ten modules, key concepts cheat sheet
 - [Agents and Execution Modes](docs/concepts/agents.md): the `chat` / `three_layer` / `workflow` modes
-- [Workflows](docs/concepts/workflows.md): graph DSL — channels, nodes, edges, nine node types, six collaboration templates
-- [The Execution Engine](docs/concepts/engine.md): Pregel/BSP runtime — graphs, channels, supersteps, checkpoints
 - [Sessions](docs/concepts/sessions.md): runtime unit holding conversation state, resume, time-travel debugging
 - [Context Engineering](docs/concepts/context-engineering.md): per-call context pipeline, token budgets, offloading
 - [Memory System](docs/concepts/memory.md): four-level memory architecture (L1–L4)
@@ -49,19 +46,16 @@ Key numbers (as of 2026-08):
 ### Quality
 - [Agent Evaluation](docs/concepts/evaluation.md): datasets, evaluators, runs, and scores
 
-## Tutorials (learn — 11 hands-on guides)
+## Tutorials (learn)
 
 - [Build Your First Agent](docs/tutorials/01-first-agent.md): 15 min, code-first walkthrough with REST + CLI
 - [Knowledge Base and RAG](docs/tutorials/02-knowledge-base.md): 25 min, ingestion to retrieval
 - [MCP Tool Integration](docs/tutorials/03-mcp-integration.md): 20 min, connect external MCP servers
-- [Multi-Agent Orchestration](docs/tutorials/04-multi-agent.md): 30 min, six collaboration patterns
 - [Guardrails and Hooks](docs/tutorials/05-guardrails-hooks.md): 20 min, PII masking + injection defense
-- [Human-in-the-Loop](docs/tutorials/06-human-in-the-loop.md): 15 min, `interrupt()` and `Command`
 - [Context Engineering](docs/tutorials/07-context-engineering.md): 25 min, observe the pipeline
 - [Evaluate an Agent](docs/tutorials/08-agent-evaluation.md): 20 min, build dataset, run evaluators
 - [A2A Protocol](docs/tutorials/09-a2a-protocol.md): 25 min, cross-framework agent communication
 - [OpenAI SDK Compatibility](docs/tutorials/10-openai-compatibility.md): 20 min, drop-in OpenAI replacement
-- [Visual Canvas](docs/tutorials/11-visual-canvas.md): 15 min, drag-and-drop workflow design
 
 ## Use cases (end-to-end business scenarios)
 
@@ -92,14 +86,13 @@ Key numbers (as of 2026-08):
 - [Version and roll back an agent or workflow](docs/how-to/version-and-rollback-agent.md)
 - [Cookbook](docs/how-to/cookbook.md): copy-paste recipes
 
-## Reference (look up — 14 documents)
+## Reference (look up)
 
 ### API & data
 - [Quick Reference](docs/reference/quick-reference.md): one-page cheat sheet
 - [Data Models](docs/reference/data-models.md): all 67 ORM tables + BaseModel pattern
 - [Deployment Architectures](docs/reference/deployment-architectures.md): topology patterns + sizing
 - [REST API](docs/reference/rest-api.md): route map of the four API surfaces
-- [Graph DSL](docs/reference/graph-dsl.md): JSON Schema for workflow graphs
 - [Plugin Manifest Schema](docs/reference/plugin-manifest.md): full PluginManifest field reference
 
 ### Runtime & config
@@ -113,7 +106,7 @@ Key numbers (as of 2026-08):
 - [FAQ](docs/reference/faq.md): common questions by topic
 - [AGENTS.md convention](docs/reference/agents-md.md): coding-agent instructions file
 
-## Architecture Center (deep dives — 15 documents)
+## Architecture Center (deep dives)
 
 ### Strategic & planning
 - [Positioning & Competitive Landscape](docs/design/positioning.md): vs Dify, LangGraph, Agentforce, Bedrock AgentCore, n8n + 9 others
@@ -123,8 +116,6 @@ Key numbers (as of 2026-08):
 ### Subsystem designs
 - [Hecate Architecture](docs/design/architecture.md): top-level v0.2
 - [Core Concepts](docs/design/concepts.md): entity model + data design
-- [Engine Design](docs/design/engine-design.md): Pregel runtime + compiler + channels
-- [Agent Studio Design](docs/design/agent-studio-design.md)
 - [Access Channel Design](docs/design/access-channel-design.md)
 - [Knowledge & Memory Design](docs/design/knowledge-memory-design.md)
 - [RAG Pipeline Design](docs/design/rag-pipeline-design.md)
@@ -139,13 +130,12 @@ Key numbers (as of 2026-08):
 - [Extension SPI & Plugin Architecture](docs/design/extension-architecture.md): 11 core + 4 SPI + 6 plugin types
 - [Observability Architecture](docs/design/observability-architecture.md): four signals
 - [Multi-Tenancy Architecture](docs/design/multi-tenancy-architecture.md): 3-tier tenancy + RBAC
-- [Visual Canvas Architecture](docs/design/visual-canvas-architecture.md): React Flow + JSON DSL sync
 - [Reference Architectures](docs/design/reference-architectures.md): topology selection + failure modes
 - [Backup & Recovery Architecture](docs/design/backup-recovery-architecture.md): scopes, RPO/RTO, PITR
 - [Threat Model](docs/design/threat-model.md): STRIDE analysis + 6 critical gaps
 
 ### ADR index
-- [ADR Index by Topic](docs/design/adr/INDEX.md): topic-grouped view of all 28 ADRs
+- [ADR Index by Topic](docs/design/adr/INDEX.md): topic-grouped view of all ADRs
 
 ## Migrations (version-specific)
 
@@ -185,16 +175,12 @@ Key numbers (as of 2026-08):
 
 ## Architecture diagrams (visual)
 
-- [L1 Architecture](docs/design/images/hecate_l1_architecture.png): high-level system map
-- [Engine L2](docs/design/images/engine-l2.png): engine internals
 - [Ops Center L2](docs/design/images/ops-center-l2.png): observability components
 - [Security L2](docs/design/images/security-l2.png), [Security L3](docs/design/images/security-l3.png)
 - [Tool Platform L2](docs/design/images/tool-platform-l2.png)
 - [RAG Pipeline L3](docs/design/images/rag-pipeline-l3.png)
-- [Agent Studio L2](docs/design/images/agent-studio-l2.png)
 - [Access Channel L2](docs/design/images/access-channel-l2.png)
 - [Model Hub L2](docs/design/images/model-hub-l2.png)
-- [Knowledge & Memory L2](docs/design/images/knowledge-memory-l2.png)
 - [Enterprise Foundation L2](docs/design/images/enterprise-foundation-l2.png)
 - [Ecosystem L2](docs/design/images/ecosystem-l2.png)
 
@@ -202,7 +188,7 @@ Key numbers (as of 2026-08):
 
 ```
 src/hecate/
-├── engine/         # Pregel runtime, 11 core + 4 SPI extension points
+├── execution/      # Task dispatch, controller entry, waits, parent-child runs
 ├── services/       # LLM, KB, memory, tools, backup, audit, etc.
 ├── api/            # FastAPI routes (OpenAI-compat, management, MCP, A2A)
 ├── models/         # SQLAlchemy ORM + Pydantic schemas
@@ -213,7 +199,6 @@ src/hecate/
 ├── skill_registry/ # Unified skill abstraction (tool/skill/KB/workflow/agent)
 ├── budget/         # Token cost tracking + governance
 ├── observability/  # 4 signals: trace, metric, log, audit
-├── web/            # Visual canvas (Next.js + React Flow) [separate project]
 └── core/           # config, database, DI, rate limiting
 ```
 

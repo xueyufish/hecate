@@ -1,6 +1,6 @@
 # Release Notes
 
-Human-readable highlights of Hecate's release history. This complements the machine-readable data in [GitHub Releases](https://github.com/xueyufish/hecate/releases) and the per-change audit trail in `openspec/changes/archive/`.
+Human-readable highlights of Hecate's release history. This complements the machine-readable data in [GitHub Releases](https://github.com/xueyufish/hecate/releases).
 
 > Hecate is currently in **alpha** (0.1.x). APIs may change between minor versions.
 
@@ -29,7 +29,7 @@ Hecate alpha delivers the following core capabilities:
 
 - **Pregel/BSP execution engine** with event-sourced execution state (Log-as-Truth event log + materialized checkpoint caches; [ADR-030](../design/adr/030-event-sourced-execution-state.md))
 - **11 core + multiple SPI extension points** (EnginePort, Worker, CheckpointStore, ContextEngine, Scheduler, Eviction, Optimizer, ConflictResolver, Retry, Guardrail ×4, Evaluator, Channel, Auth, Notifier)
-- **Multi-agent orchestration** with multiple collaboration patterns — 6 static (Hierarchical, Handoff, Pipeline, Broadcast, Negotiation, Debate) + Dynamic Orchestration via the `coordinator` node ([ADR-032](../design/adr/032-dynamic-orchestration.md))
+- **Multi-agent orchestration** with multiple collaboration patterns — 6 static (Hierarchical, Handoff, Pipeline, Broadcast, Negotiation, Debate) + Dynamic Orchestration via the `coordinator` node (retired since; see ADR-037)
 - **MCP server + client** (bidirectional, Streamable HTTP)
 - **A2A Protocol server + client** (Linux Foundation standard)
 - **OpenAI-compatible API** at `/v1/chat/completions` (drop-in replacement)
@@ -44,7 +44,7 @@ Hecate alpha delivers the following core capabilities:
 
 ### Recent highlights (last 30 days)
 
-- Dynamic Orchestration shipped — 7th multi-agent pattern (`coordinator` node: goal + roster → runtime TaskDAG; Magentic double-loop; [ADR-032](../design/adr/032-dynamic-orchestration.md))
+- Dynamic Orchestration shipped — 7th multi-agent pattern (`coordinator` node: goal + roster → runtime TaskDAG; Magentic double-loop; since retired, see ADR-037)
 - Execution Replay & Debug Dashboard Phase 1 shipped (timeline replay + time-travel)
 - Event-Sourced Execution State shipped (Log-as-Truth; [ADR-030](../design/adr/030-event-sourced-execution-state.md))
 - Outbound DLP engine shipped (Content Security)

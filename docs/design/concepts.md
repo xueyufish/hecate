@@ -1,6 +1,6 @@
 # Hecate Core Concepts
 
-> Entity definitions, relationships, and data model for the Hecate platform. For a system overview, see [Architecture](architecture.md). For execution engine details, see [Engine Design](engine-design.md).
+> Entity definitions, relationships, and data model for the Hecate platform. For a system overview, see [Architecture](architecture.md). For the execution state model, see [ADR-030](adr/030-event-sourced-execution-state.md).
 
 ---
 
@@ -38,7 +38,7 @@ An Agent is Hecate's core execution unit — an autonomous entity with persona, 
 
 - **Conversation mode** — Direct chat, similar to ChatGPT. No workflow; the agent responds to messages directly.
 - **Three-layer mode** — Guard → Plan → Sub-Agent preset template. The guard performs security checks and risk assessment, the planner decomposes tasks and selects skills, and the sub-agent executes.
-- **Workflow mode** — Custom directed graph defined via the visual canvas or JSON DSL.
+- **Workflow mode** — Deterministic child-step orchestration declared in the task input.
 
 Key attributes:
 
@@ -59,27 +59,16 @@ The `model_config` field maps to a database column named `model_config` (not `mo
 
 ## Workflow
 
-A Workflow is an executable directed graph that defines an Agent's execution flow. Workflows are versioned — each modification creates a new version, and previous versions remain accessible for rollback.
+A Workflow is a versioned, deterministic orchestration definition for an Agent's structured runs. Each modification creates a new version, and previous versions remain accessible for rollback.
 
-A Workflow consists of **Nodes** and **Edges**:
+A workflow run executes an explicitly declared sequence of steps. Each step is submitted as a real child task; the parent parks in a durable wait until the child's verified callback arrives, and progress is re-derived from persisted facts after a restart. Step modes:
 
-- **Nodes** are typed execution units (`conversation`, `tool-call`, `condition`, `agent`, `knowledge-retrieval`, `variable-set`, `fan-out`, `merge`, `suggestion`, `coordinator`)
-- **Edges** connect nodes and may carry conditional expressions for branching
+| Step mode | Behavior |
+|------|-------------|
+| `chat` (default) | Single-turn child execution on the step's agent |
+| `controller` | Full durable Agent Controller child on the same agent, with tool feedback driving further turns, optional `budget_units`, `deadline`, and `max_turns` |
 
-Nodes have a position attribute for canvas rendering. Edges have source and target handles for typed connections.
-
-### Node Types
-
-| Type | Description | Channel Interaction |
-|------|-------------|---------------------|
-| `llm` | LLM inference node | Reads messages/tools → writes response |
-| `code` | Code execution node (sandboxed) | Reads input → writes output |
-| `condition` | Conditional branch node | Reads state → routes to branch |
-| `tool` | Tool invocation node | Reads tool_name/args → writes result |
-| `agent` | Sub-Agent node (references another Agent) | Maps parent state → child state → returns result |
-| `subgraph` | Subgraph node (nested Workflow) | Maps outer state → inner state → returns result |
-| `input` | Workflow input node | Receives external input |
-| `output` | Workflow output node | Outputs final result |
+Delegation stays an Agent-child-only feature: a workflow step cannot mint further children.
 
 ---
 
@@ -164,7 +153,7 @@ A **Message** is an individual entry in a conversation (system/user/assistant/to
 
 Per [ADR-030](adr/030-event-sourced-execution-state.md) the **event log is the single source of truth** for execution state. Every persistence object below either holds truth or is a discardable projection.
 
-**Tier 1 — Skeleton (always-on for engine-path sessions)**: `Event` (truth), `SessionState` (cache). These two are guaranteed for any session whose execution path goes through `PregelRuntime`.
+**Tier 1 — Skeleton (always-on for engine-path sessions)**: `Event` (truth), `SessionState` (cache). These two are guaranteed for sessions on the governed chat path.
 
 **Tier 2 — Conditional (feature-gated)**:
 
@@ -172,7 +161,7 @@ Per [ADR-030](adr/030-event-sourced-execution-state.md) the **event log is the s
 |---|---|
 | `Session` row | Management API / IM channel creates it; chat API path B does not |
 | `Conversation` + `Message` | IM channel path only (chat API stays stateless, client passes full history each turn) |
-| `Evidence` | `ToolWorker` execution |
+| `Evidence` | governed tool execution |
 | `Trace` (span) | OTel bridge enabled |
 | `ToolDecision` | Tool goes through the policy gating pipeline |
 | `ApprovalRecord` | HITL on dangerous operations |
@@ -193,7 +182,7 @@ For one session's actual persistence footprint, depending on which path it takes
 | Session row | — | — | — | ✅ | management/IM |
 | Conversation + Message | — | — | — | ✅ | IM path |
 | Trace span | — | 🔶 | 🔶 | 🔶 | OTel enabled |
-| Evidence | — | — | ✅ | ✅ | ToolWorker used |
+| Evidence | — | — | ✅ | ✅ | governed tool execution used |
 | ToolDecision | — | 🔶 | 🔶 | 🔶 | policy layers |
 | ApprovalRecord | — | — | 🔶 | 🔶 | HITL triggered |
 | PIIMapping / SecurityFinding | — | — | 🔶 | 🔶 | mode / DLP |
@@ -201,79 +190,6 @@ For one session's actual persistence footprint, depending on which path it takes
 🔶 = conditional on configuration.
 
 The minimum guaranteed footprint for an engine-path session is **2 objects** (Event + SessionState). Everything else is explicit feature-gated addition. Before 1.3.19 path C stored 0 objects and path A stored 1–2 (zero events) — the new design's "底座恒定，增量显式" invariant.
-
----
-
-## Knowledge Graph (P5 deferred)
-
-The **Knowledge Graph** provides structured, entity-centric knowledge representation that complements the vector-based RAG pipeline. While RAG retrieves text chunks by semantic similarity, the Knowledge Graph captures typed entities and their relationships, enabling multi-hop reasoning and structured retrieval.
-
-### Graph Entities
-
-| Entity | Description | Key Fields |
-|--------|-------------|------------|
-| **GraphEntity** | A typed node in the knowledge graph | `id`, `kb_id`, `type`, `name`, `properties` (JSONB), `embedding` (vector) |
-| **GraphRelation** | A typed edge connecting two entities | `id`, `kb_id`, `source_id`, `target_id`, `type`, `properties` (JSONB), `weight` |
-| **Community** | A cluster of related entities detected by graph algorithms | `id`, `kb_id`, `entity_ids` (list), `summary` (text), `algorithm` (Louvain/Leiden) |
-
-### GraphStore ABC
-
-The `GraphStore` abstract base class defines the contract for graph database backends:
-
-- **Neo4jGraphStore** — Production backend with Cypher query language, full-text search, and graph algorithms (PageRank, Louvain community detection)
-- **InMemoryGraphStore** — Default backend for development and testing using adjacency lists
-
-### Extraction Pipeline
-
-Documents are processed through an LLM-powered extraction pipeline:
-
-```
-Document → Chunk → LLM Entity Extraction → LLM Relation Extraction
-                                                      │
-                                          Entity Resolution (dedup)
-                                                      │
-                                          GraphStore.add_entities()
-                                          GraphStore.add_relations()
-```
-
-### GraphRAG
-
-Community detection (Louvain/Leiden) clusters related entities into communities, enabling **GraphRAG** — retrieval at the community level for broader context. This provides better answers for "big picture" questions than chunk-level retrieval alone.
-
-See [ADR-017: Knowledge Graph Architecture](adr/017-knowledge-graph-architecture.md).
-
----
-
-
-
-The **Ontology Action System** extends the knowledge graph with executable operations. An Action defines a set of changes to objects, properties, and relationships that an agent (or human) can invoke.
-
-Action types:
-
-- **Simple Actions** — Update a single property value
-- **Compound Actions** — Modify multiple objects in one transaction
-- **External Actions** — Write back to source systems (ERP, CRM, etc.)
-- **LLM-Backed Actions** — Use LLM to determine action parameters
-
-Execution modes:
-
-- **Manual** — Agent proposes action, human approves before execution
-- **Automatic** — Agent executes action directly (for low-risk operations)
-- **Conditional** — Action executes only if conditions are met
-
-See [ADR-014: Ontology Action System](adr/014-ontology-action-system.md).
-
----
-
-## Ontology-Augmented Generation (Planned)
-
-**OAG (Ontology-Augmented Generation)** evolves the RAG pipeline by combining retrieval, logic, and actions into a complete reasoning loop:
-
-1. **Retrieval** (existing RAG) — find relevant knowledge
-2. **Logic** (ontology functions) — apply business rules and reasoning
-3. **Actions** (ontology actions) — execute decisions and write back
-
-OAG grounds LLM reasoning in a structured knowledge model with executable actions, enabling agents to not just retrieve information but also act on it. See [ADR-015: Ontology-Augmented Generation](adr/015-ontology-augmented-generation.md).
 
 ---
 
@@ -289,20 +205,6 @@ Decision lineage captures:
 - **Which** data version was used (knowledge graph snapshot)
 - **Why** the decision was made (reasoning trace)
 - **Outcome** of the action (success, failure, rollback)
-
----
-
-## Agentic RL Framework (Planned)
-
-The **Agentic RL Framework** implements a data flywheel for agent self-optimization:
-
-1. **Trace Collection** — Production traces from EventStore
-2. **Labeling** — Auto-labeling (LLM-as-Judge) + human annotation
-3. **Training Data** — Evaluation datasets and RL training sets
-4. **Optimization** — Evaluate candidate changes to agent behavior, with optional model fine-tuning
-5. **Validation** — A/B testing against baseline + canary release
-
-The legacy 6.19 prompt optimization loop was retired in M1-T1. See [ADR-013: Agentic RL Framework](adr/013-agentic-rl-framework.md).
 
 ---
 
@@ -437,7 +339,7 @@ Several models use field aliases to avoid collisions with SQLAlchemy and Pydanti
 | Document | Description |
 |----------|-------------|
 | [Architecture](architecture.md) | System overview, design principles, module architecture |
-| [Engine Design](engine-design.md) | Pregel runtime, compiler, channels, checkpoints, streaming |
+| [ADR-030: Event-Sourced Execution State](adr/030-event-sourced-execution-state.md) | Execution state model (Log-as-Truth) |
 | [RAG Pipeline Design](rag-pipeline-design.md) | Document ingestion, embedding, hybrid search pipeline |
 | [Security Architecture](security-architecture.md) | Guardrail hooks, PII anonymization, auth, audit trail |
 | [Knowledge & Memory Design](knowledge-memory-design.md) | Memory P5 target state, Knowledge Graph integration |

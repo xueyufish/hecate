@@ -1,7 +1,7 @@
 # Observability Architecture
 
 > **P3 close-out note (2026-08-22)**: The Ops Center console shipped its first wave on 2026-08-22. Specifically:
-> - **8.9 Unified Dashboard** ✅ Shipped P3 (per [feature-catalog.md](../../features/feature-catalog.md) § Ops Center)
+> - **8.9 Unified Dashboard** ✅ Shipped in the historical P3 scope (Ops Center)
 > - **8.9a Health Monitoring** ✅ Shipped P3
 > - **8.9b Conversation Analytics** ✅ Shipped P3
 > - **8.9c Tool Execution Analytics** ✅ Shipped P3 (this P3 close-out item was not in some prior roadmap drafts; confirm against catalog line 477)
@@ -56,16 +56,16 @@ Hecate's architecture separates these by **purpose** and **storage backend** so 
 
 ## Trace architecture
 
-Hecate's tracing pipeline lives in `packages/hecate-ops/src/hecate_ops/`:
+Hecate's tracing and metrics pipeline lives in `src/hecate/ops/`:
 
 ```
-packages/hecate-ops/src/hecate_ops/
+src/hecate/ops/
 ├── otel_setup.py          # configure_tracing() — OTel SDK setup, OTLP exporter
 ├── span_processor.py      # OTel SpanProcessor that bridges OTel → Hecate TraceModel
 ├── span_adapter.py        # create_otel_span / end_otel_span + span registry
-├── metrics.py             # Prometheus collector + dataclasses
-├── metrics_storage.py     # metrics persistence
-├── monitoring.py          # MonitoringService + MetricsStore
+├── metrics.py             # Prometheus-compatible collector + dataclasses
+├── metrics_storage.py     # MetricsStore contract + in-memory store
+├── monitoring.py          # MonitoringService
 └── timescale_metrics_store.py  # TimescaleDB store
 ```
 
@@ -76,17 +76,17 @@ reach, e.g. LangFuse, Jaeger, an OTel Collector).
 
 ### The bridge: OTel ↔ Hecate
 
-Hecate is **OTel-native**: every span emitted in the engine goes through the OTel SDK, then a custom `SpanProcessor` (`packages/hecate-ops/src/hecate_ops/span_processor.py`) bridges OTel spans into Hecate's internal `TraceModel`. This gives you:
+Hecate is **OTel-native**: every span emitted in the engine goes through the OTel SDK, then a custom `SpanProcessor` (`src/hecate/ops/span_processor.py`) bridges OTel spans into Hecate's internal `TraceModel`. This gives you:
 
 - **Local query**: Hecate can answer "show me all spans for session X" without an external backend
 - **External export**: Simultaneously forward spans to LangFuse, OTel Collector, Jaeger, etc.
-- **Span type inference**: Hecate classifies span names (e.g., `hecate.runtime.pregel.superstep` → type=`superstep`) for better filtering in UIs
+- **Span type inference**: Hecate classifies span names by known prefixes (`tool:` → `tool`, `llm:` / `llm_stream:` → `generation`, `session:` → `trace`) for better filtering in UIs
 
 ### Span pipeline lifecycle
 
 The retired `OpsTraceManager` queue/dispatch layer is replaced by the OTel
 SDK's own `TracerProvider` + `BatchSpanProcessor` (wired in
-`packages/hecate-ops/src/hecate_ops/otel_setup.py::configure_tracing`):
+`src/hecate/ops/otel_setup.py::configure_tracing`):
 
 1. Engine and API code create spans via the OTel API (`create_otel_span` /
    `end_otel_span` in `span_adapter.py` wrap a registry keyed by span id)
@@ -158,89 +158,39 @@ via in-process provider plugins.
 
 ### Span hierarchy in Hecate
 
-Each chat completion produces a span tree:
-
-```
-Trace (root)
-├── Span: hecate.api.chat_completions        (HTTP entry)
-│   ├── Span: hecate.auth.authenticate        (AuthN/AuthZ)
-│   ├── Span: hecate.runtime.pregel.invoke    (Engine entry)
-│   │   ├── Span: hecate.runtime.superstep.1   (Pregel superstep 1)
-│   │   │   ├── Span: hecate.runtime.llm_invoke
-│   │   │   ├── Span: hecate.runtime.tool_use
-│   │   │   └── Span: hecate.guardrail.pre_llm
-│   │   ├── Span: hecate.runtime.superstep.2   (Pregel superstep 2)
-│   │   └── Span: hecate.runtime.checkpoint.save
-│   └── Span: hecate.api.serialize_response
-```
-
-This hierarchy lets you answer:
-- "What's the slowest part of an agent run?" → look at child span durations
-- "Did the guardrail block this request?" → check for `guardrail.block` events
-- "Which LLM call used the most tokens?" → look at `llm_invoke.token_count` attribute
+Span relationships depend on the instrumented request path. The trace processor
+uses span context and recorded attributes to associate child spans with the
+trace. For example, the runtime tool executor opens a span named `tool:<name>`
+around tool execution. The bridge maps known name prefixes to display types.
 
 ---
 
 ## Metric architecture
 
-Hecate's metrics implementation is in `packages/hecate-ops/src/hecate_ops/`:
+Hecate's metrics implementation is in `src/hecate/ops/`:
 
-- `metrics.py` — Prometheus-compatible collector
-- `monitoring.py` — MonitoringService with snapshots
+- `metrics.py` — Prometheus-compatible collector (request and token metrics)
+- `metrics_storage.py` — the `MetricsStore` contract and the in-memory store
+- `monitoring.py` — MonitoringService
 - `timescale_metrics_store.py` — TimescaleDB-backed production store
 
-### Metric types
+### Recorded signals
 
-Hecate emits the four standard Prometheus metric types:
+The collector tracks:
 
-| Type | Example | Use |
-|---|---|---|
-| **Counter** | `hecate_llm_tokens_total{provider, model}` | Cumulative counts (always increases) |
-| **Gauge** | `hecate_active_sessions` | Point-in-time values (goes up and down) |
-| **Histogram** | `hecate_request_duration_seconds{endpoint}` | Distribution (compute p50, p95, p99) |
-| **Summary** | `hecate_guardrail_block_rate` | Pre-aggregated stats |
+- **Request metrics** — endpoint, method, status code, and latency per request
+- **Token metrics** — input/output tokens, estimated cost, model, and agent/session identifiers per LLM call
 
-### Built-in metrics
-
-Hecate emits ~30 standard metrics out of the box:
-
-```
-# Request metrics
-hecate_requests_total{endpoint, method, status_code}
-hecate_request_duration_seconds{endpoint, method}
-
-# LLM metrics
-hecate_llm_requests_total{provider, model, status}
-hecate_llm_tokens_total{provider, model, direction}  # direction=input|output
-hecate_llm_cost_dollars_total{provider, model}
-hecate_llm_duration_seconds{provider, model}
-
-# Agent metrics
-hecate_agent_invocations_total{agent_id, status}
-hecate_agent_session_duration_seconds{agent_id}
-hecate_agent_tool_calls_total{agent_id, tool_name}
-
-# Engine metrics
-hecate_engine_supersteps_total{agent_id}
-hecate_engine_checkpoint_size_bytes{agent_id}
-hecate_engine_active_sessions
-
-# Infrastructure metrics
-hecate_db_connections_active
-hecate_db_query_duration_seconds{operation}
-hecate_redis_connections_active
-
-# Custom metric
-hecate_guardrail_blocks_total{guardrail_type, agent_id}
-```
-
-The exact list is in `packages/hecate-ops/src/hecate_ops/metrics.py`.
+The `/metrics` route exports the collector's own counters and gauges as
+Prometheus text, including request counts and token totals when those records
+are present. Span-derived metrics go through `MetricsStore` for monitoring
+queries. The Prometheus exporter reads the collector's in-memory series.
 
 ### MetricsStore ABC
 
 ```python
-# Implied from monitoring.py create_metrics_store()
-def create_metrics_store(...) -> MetricsStore: ...
+# Implied from src/hecate/ops/metrics_storage.py
+class MetricsStore(ABC): ...
 ```
 
 Two implementations:
@@ -276,8 +226,8 @@ Hecate uses Python's `logging` module with JSON formatting:
 
 | Level | When | Examples |
 |---|---|---|
-| `DEBUG` | Engine internals | `superstep state transition`, `channel write` |
-| `INFO` | Lifecycle events | `agent session started`, `plugin enabled`, `checkpoint saved` |
+| `DEBUG` | Runtime internals | `context assembly decision`, `tool policy evaluation` |
+| `INFO` | Lifecycle events | `agent session started`, `plugin enabled`, `task submitted` |
 | `WARNING` | Recoverable issues | `LLM rate limit retry`, `tool timeout, retrying` |
 | `ERROR` | Failures (request fails) | `LLM call failed after 3 retries`, `tool execution failed` |
 | `CRITICAL` | System-level failure | `database connection lost`, `engine startup failed` |
@@ -473,12 +423,13 @@ Default settings are conservative; tune for your scale.
 
 ## Implementation references
 
-- `packages/hecate-ops/src/hecate_ops/span_processor.py` — OTel SpanProcessor bridge
-- `packages/hecate-ops/src/hecate_ops/span_adapter.py` — create/end span + registry
-- `packages/hecate-ops/src/hecate_ops/otel_setup.py` — OTel setup
-- `packages/hecate-ops/src/hecate_ops/metrics.py` — Prometheus collector + dataclasses
-- `packages/hecate-ops/src/hecate_ops/monitoring.py` — MonitoringService + MetricsStore
-- `packages/hecate-ops/src/hecate_ops/timescale_metrics_store.py` — TimescaleDB store
+- `src/hecate/ops/span_processor.py` — OTel SpanProcessor bridge
+- `src/hecate/ops/span_adapter.py` — create/end span + registry
+- `src/hecate/ops/otel_setup.py` — OTel setup
+- `src/hecate/ops/metrics.py` — Prometheus-compatible collector + dataclasses
+- `src/hecate/ops/metrics_storage.py` — MetricsStore contract + in-memory store
+- `src/hecate/ops/monitoring.py` — MonitoringService
+- `src/hecate/ops/timescale_metrics_store.py` — TimescaleDB store
 - `src/hecate/ops/ops_center/agent_health.py` — health classification
 - `src/hecate/ops/ops_center/conversation_analytics.py` — analytics
 - `src/hecate/ops/ops_center/conversation_quality_scorer.py` — quality scorer

@@ -458,7 +458,7 @@ TRACING_ENABLED=true
 OTEL_EXPORTER_OTLP_ENDPOINT=http://tempo:4317
 ```
 
-Traces include each Pregel superstep, LLM call, and tool execution.
+Traces can include model calls and tool execution.
 
 ### Metrics
 

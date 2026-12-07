@@ -60,7 +60,7 @@ Three actions are available:
 |--------|--------|
 | `allow` | The tool runs without prompting |
 | `deny` | The tool call is blocked; the agent sees an error |
-| `ask` | The tool pauses for human approval via `interrupt()` (see [Human-in-the-Loop tutorial](../tutorials/06-human-in-the-loop.md)) |
+| `ask` | The tool pauses for human approval via the wired `ApprovalCallback` (see [Decide human approval waits](../how-to/decide-task-approvals.md)) |
 
 The `tool-pattern` is a glob matched against tool names. `priority` resolves conflicts — higher-priority rules win when multiple match.
 
@@ -260,6 +260,6 @@ The CLI commands above map to these REST endpoints:
 ## Further reading
 
 - [Guardrails and Hooks](../concepts/guardrails.md) — how `PreToolHook` calls into the policy engine
-- [Human-in-the-Loop tutorial](../tutorials/06-human-in-the-loop.md) — what happens when a tool is matched by an `ask` rule
+- [Decide human approval waits](../how-to/decide-task-approvals.md) — what happens when a tool is matched by an `ask` rule
 - [Tool Risk Levels](../concepts/agents.md) — the `risk_level` attribute on every tool
 - [ADR-008: Security via Hooks](../design/adr/008-security-via-hooks.md) — the architectural rationale

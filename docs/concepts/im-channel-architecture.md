@@ -47,8 +47,8 @@ and the mandatory Bound Identity model.
                │
                ▼
   ┌────────────────────────────────────────────┐
-  │  WorkflowExecutionService.execute()          │
-  │  (existing PregelRuntime path)               │
+  │  Chat execution entry          │
+  │  (governed model and tool loop)               │
   └────────────┬───────────────────────────────┘
                │
                ▼
@@ -132,7 +132,7 @@ identifier, IM user identifier, message timestamps) lives in
 `CanonicalMessage.metadata` to keep the IR minimal.
 
 `hecate/channel/capabilities.py` declares `ChannelCapabilities` so that
-downstream code (LLMWorker, response rendering) can adapt to the channel.
+downstream code (the execution loop, response rendering) can adapt to the channel.
 For example, `SlackChannel.capabilities.markdown = False` because Slack
 uses `mrkdwn`, not standard Markdown.
 
@@ -142,7 +142,7 @@ uses `mrkdwn`, not standard Markdown.
 that decouples webhook ACK (must return within ~3 seconds) from Agent
 execution (can take many seconds). Webhook handlers `enqueue` and return
 200 OK immediately; background workers consume the queue, invoke
-`WorkflowExecutionService.execute`, and route the result back through the
+the governed chat entry, and route the result back through the
 adapter.
 
 ### IMBindingService — mandatory Bound Identity

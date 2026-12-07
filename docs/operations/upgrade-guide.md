@@ -206,8 +206,8 @@ uv pip install -e ".[rag]"
 ### Scenario: Renamed environment variable
 
 ```bash
-# Old: PERSISTENT_TOPIC_ENABLED (removed in v2)
-# New: persistence is now per-channel in the graph DSL
+# Old: OLD_EXAMPLE_ENABLED (removed in v2)
+# New: EXAMPLE_ENABLED_V2 replaces it
 # Fix: remove the old env var from .env; no migration needed
 ```
 

@@ -112,6 +112,6 @@ profile and is not a first-delivery prerequisite.
 ## References
 
 - [Evolution plan](../../../docs/refactor/enterprise-agent-platform-evolution-plan.md) — §1 responsibility table, §5 step2 migration list
-- [ADR-001](001-graph-first-orchestration.md), [ADR-007](007-multi-agent-as-graph-templates.md), [ADR-032](032-dynamic-orchestration.md), [ADR-036](036-autonomous-execution-convergence.md), [ADR-034](034-platform-governance-semantics.md), [ADR-035](035-standalone-execution-package-direction.md)
+- ADR-001, ADR-007, ADR-032 (retired with the M1-T4 docs cleanup), [ADR-036](036-autonomous-execution-convergence.md), [ADR-034](034-platform-governance-semantics.md), [ADR-035](035-standalone-execution-package-direction.md)
 - [Execution mechanism matrix](../execution-mechanism-matrix.md) — current measured behavior
-- Deltas: `openspec/changes/archive/2026-10-17-step2-agent-native-baseline-alignment/specs/{unified-chat-execution,dynamic-orchestration}/spec.md`
+- Deltas: the step2-agent-native-baseline-alignment change recorded `unified-chat-execution` and `dynamic-orchestration` spec deltas (archive removed with the M1-T4 docs cleanup).
