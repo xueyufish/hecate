@@ -39,6 +39,32 @@
         "max_cost_units": { "type": "number", "exclusiveMinimum": 0 }
       }
     },
+    "authorization_snapshot": {
+      "type": "object",
+      "description": "Task-level static authorization snapshot frozen by the platform server from its authoritative context (never client-reported). Receivers must tolerate its absence (legacy requests); replay and resume must verify an admitted snapshot is intact - missing or invalid authorization is fail-closed.",
+      "required": ["max_grantable_scope", "source_scopes", "egress_policy"],
+      "additionalProperties": false,
+      "properties": {
+        "max_grantable_scope": {
+          "type": "array",
+          "description": "Upper bound of authorization scopes any action of this task may exercise; exceeding actions are hard-denied before dispatch.",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "source_scopes": {
+          "type": "array",
+          "description": "Data scopes the task's inputs are derived from; inherited by derived artifacts and memories, and revocation removes visibility.",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "egress_policy": {
+          "type": "object",
+          "description": "Outbound-destination policy. Known keys: allowed_destinations and hard_deny_destinations; internal values are frozen with the snapshot.",
+          "properties": {
+            "allowed_destinations": { "type": "array", "items": { "type": "string" } },
+            "hard_deny_destinations": { "type": "array", "items": { "type": "string" } }
+          }
+        }
+      }
+    },
     "backend_config_ns": {
       "type": "object",
       "description": "Vendor/backend namespace. Schema validation inside the namespace is the owning adapter's responsibility."

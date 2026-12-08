@@ -28,6 +28,8 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from hecate_runtime.credential_guard import redact_plaintext_credentials
+
 
 class SessionSummary(BaseModel):
     """Summary information about a persisted session.
@@ -213,7 +215,16 @@ class InMemorySessionStateStore(SessionStateStore):
         self._storage: dict[uuid.UUID, dict[uuid.UUID, dict[uuid.UUID, tuple[str, datetime]]]] = {}
 
     async def save(self, org_id: uuid.UUID, user_id: uuid.UUID, session_id: uuid.UUID, state: SessionState) -> None:
-        json_str = state.model_dump_json()
+        # M1-T5a: zero-plaintext-credential write guard over every persisted
+        # state dict; secret-shaped plaintext becomes a secret_ref reference.
+        clean = SessionState(
+            channel_state=redact_plaintext_credentials(state.channel_state)[0],
+            agent_state=redact_plaintext_credentials(state.agent_state)[0],
+            event_position=state.event_position,
+            metadata=redact_plaintext_credentials(state.metadata)[0],
+            intent=redact_plaintext_credentials(state.intent)[0],
+        )
+        json_str = clean.model_dump_json()
         updated_at = datetime.now(UTC)
         self._storage.setdefault(org_id, {}).setdefault(user_id, {})[session_id] = (json_str, updated_at)
 
@@ -357,8 +368,10 @@ class InMemoryCheckpointStore(CheckpointStore):
             "session_id": session_id,
             "superstep": superstep,
             "node_id": node_id,
-            "channel_state": channel_state,
-            "metadata": metadata or {},
+            # M1-T5a: zero-plaintext-credential write guard on the persisted
+            # channel snapshot and metadata.
+            "channel_state": redact_plaintext_credentials(channel_state)[0],
+            "metadata": redact_plaintext_credentials(metadata or {})[0],
         }
         if session_id not in self._store:
             self._store[session_id] = []

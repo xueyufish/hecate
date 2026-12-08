@@ -42,6 +42,7 @@ from hecate_durable.contracts.events import (
     validate_governance_event,
 )
 from hecate_durable.contracts.references import BackendRef, RefKind
+from hecate_durable.credential_guard import redact_plaintext_credentials
 from hecate_durable.storage.models import EventRow, RunSequenceRow, SubmissionRow, TaskStateRow
 
 CONTRACT_VERSION = "0.1"
@@ -158,7 +159,10 @@ class SqlEventLog:
             source=self._source,
             source_sequence=sequence,
             event_type=event_type,
-            payload=payload,
+            # M1-T5a: the durable event log persists zero plaintext
+            # credentials — the payload is reference-ized at the write
+            # boundary before the envelope is built.
+            payload=redact_plaintext_credentials(payload)[0],
             occurred_at=now,
             actor_id=self._actor_id,
             correlation_id=correlation_id,

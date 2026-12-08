@@ -62,6 +62,7 @@ from hecate_durable.contracts.durable import (
     validate_task_transition,
 )
 from hecate_durable.contracts.references import BackendRef, RefKind, require_kind
+from hecate_durable.credential_guard import redact_plaintext_credentials
 from hecate_durable.seams import ActionLedger, ControlCommandRecorder, DurableTaskStore
 from hecate_durable.storage.eventlog import EventPage, SqlEventLog
 from hecate_durable.storage.lease import LeaseHandle, LeaseManager, task_dispatch_lease_key
@@ -379,6 +380,9 @@ class SqlDurableStore(DurableTaskStore, ControlCommandRecorder, ActionLedger):
         ):
             raise ValueError("dispatch fencing needs the lease, the parent ref and the step index together")
 
+        # M1-T5a: zero-plaintext-credential guard on the persisted replay
+        # input — secret-shaped plaintext is stored as secret_ref references.
+        input_payload = redact_plaintext_credentials(input_payload)[0]
         for attempt in range(3):
             try:
                 with self._session() as session, session.begin():
@@ -1937,6 +1941,10 @@ class SqlDurableStore(DurableTaskStore, ControlCommandRecorder, ActionLedger):
         self, session: Session, intent: ActionIntentRow, outcome: ActionOutcomeRecord, result_payload: Any
     ) -> None:
         now = self._clock()
+        # M1-T5a: the durable action outcome never stores plaintext
+        # credentials — the raw tool result is reference-ized at the write
+        # boundary (secret_ref references replace detected plaintext).
+        result_payload = redact_plaintext_credentials(result_payload)[0]
         existing = session.get(ActionOutcomeRow, outcome.action_key)
         if existing is None:
             session.add(

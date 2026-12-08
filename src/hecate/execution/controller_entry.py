@@ -240,6 +240,33 @@ class _EntryTurnSource(PortTurnResponderSource):
         return super().responder_for(messages, input_refs)
 
 
+class _EvidenceContextChainFactory:
+    """Authorize evidence before compaction and load citations after policy processing."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    def resolve(self, node_config: dict[str, Any] | None = None, model: str | None = None) -> Any:
+        return self._inner.resolve(node_config, model=model)
+
+    def chain_for_node(self, node_config: dict[str, Any] | None = None, model: str | None = None) -> Any:
+        from hecate_runtime.context_processors import (
+            ContextProcessorChain,
+            EvidenceAuthorizationProcessor,
+            EvidencePrefetchProcessor,
+        )
+
+        chain = self._inner.chain_for_node(node_config, model=model)
+        return ContextProcessorChain(
+            [EvidenceAuthorizationProcessor(), *chain.processors, EvidencePrefetchProcessor()],
+            failure_policy=chain.failure_policy,
+            session_state=chain.session_state,
+            compaction_summarizer=getattr(chain, "_compaction_summarizer", None),
+            model_window_provider=getattr(chain, "_model_window_provider", None),
+            compaction_listener=getattr(chain, "_compaction_listener", None),
+        )
+
+
 class ControllerEntryEngine:
     """Entry execution engine: Agent Controller behind the entry contract.
 
@@ -314,6 +341,7 @@ class ControllerEntryEngine:
         input_data: dict[str, Any] | None = None,
         run_ref: dict[str, str] | None = None,
         ownership: Any = None,
+        execution_context: dict[str, Any] | None = None,
     ) -> dict[str, Any] | AsyncIterator[dict[str, Any]]:
         """Execute one entry run on the Agent Controller.
 
@@ -323,6 +351,10 @@ class ControllerEntryEngine:
         committed turns. Absent ``run_ref`` mints a one-shot identity.
         ``resume_interrupted`` needs no extra machinery here: continuing
         the same run identity IS the resumption.
+
+        ``execution_context`` (M1-T5a) carries the dispatch-stamped live
+        retrieval grant and persisting evidence tracker into the engine
+        session's tool contexts.
 
         Accepted tool actions require ``ownership`` (a lease-backed
         ``DecisionOwnership``) together with the constructor's
@@ -351,11 +383,15 @@ class ControllerEntryEngine:
             run_ref=run_ref,
             ownership=ownership,
             session_uuid=session_uuid,
+            # M1-T5a: the dispatch-stamped execution context (live
+            # retrieval grant + persisting evidence capture) merges into
+            # the engine session's base context.
             execution_context={
                 "session_id": str(session_uuid),
                 **({"agent_id": str(agent_id)} if agent_id is not None else {}),
                 **({"workspace_id": str(workspace_id)} if workspace_id is not None else {}),
                 **({"user_id": str(user_id)} if user_id is not None else {}),
+                **(execution_context or {}),
             },
         )
         if stream:
@@ -690,13 +726,17 @@ class ControllerEntryEngine:
         )
         # Per-turn harness pipeline — the same semantic order the controller
         # dispatch applies: pre-call guard chains, the context chain's
-        # projection, provider shaping, and output governance.
+        # projection, provider shaping, and output governance. M1-T5a S07:
+        # the chain resolves through an adapter that appends the evidence
+        # prefetch processor, so approved cited evidence (filtered by the
+        # caller's live scopes) enters the actual model request.
         turn_pipeline = HarnessTurnPipeline(
-            context_chain=self._context_chain_factory or ContextChainFactory(),
+            context_chain=_EvidenceContextChainFactory(self._context_chain_factory or ContextChainFactory()),
             middleware_chains=self._middleware_chains,
             port=port,
             session_id=str(session_uuid if session_uuid is not None else identity.run_id),
             model=model,
+            execution_context=execution_context,
         )
         source = _EntryTurnSource(
             tee,

@@ -153,7 +153,7 @@ class MemoryToolBackend:
             if name == "memory_rethink":
                 return await self._block_rethink(workspace_id, agent_id, session_id, args, context)
             if name == "memory_search":
-                return await self._search(workspace_id, agent_id, session_id, args)
+                return await self._search(workspace_id, agent_id, session_id, args, context)
             if name == "memory_add":
                 return await self._add(workspace_id, agent_id, session_id, args, context)
             if name == "memory_update":
@@ -377,12 +377,25 @@ class MemoryToolBackend:
         agent_id: uuid.UUID,
         session_id: uuid.UUID | None,
         args: dict[str, Any],
+        context: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         query = str(args.get("query", "")).strip()
         if not query:
             return _err("invalid_arguments", "memory_search requires query")
         top_k = min(int(args.get("top_k", 5)), 20)
         tags = args.get("tags")
+        # M1-T5a: the caller's currently granted data scopes ride the tool
+        # execution context — either as a live resolver callable (the
+        # verified calling principal's scopes, re-resolved at every search
+        # so revocation reaches the next call) or as an already-resolved
+        # list. Both memory tiers filter before any content is returned.
+        scope_resolver = context.get("resolve_source_scopes") if context else None
+        if callable(scope_resolver):
+            resolved = await scope_resolver()
+            allowed_source_scopes = [str(scope) for scope in resolved] if isinstance(resolved, list) else None
+        else:
+            static_scopes = context.get("allowed_source_scopes") if context else None
+            allowed_source_scopes = [str(scope) for scope in static_scopes] if isinstance(static_scopes, list) else None
         # Tier routing — added in 4.21. ``tier_2`` is the default
         # (L3 + L4 fact memory) and preserves the pre-change behavior
         # byte-identical. Other tiers are routed via the provider's
@@ -418,6 +431,7 @@ class MemoryToolBackend:
                 agent_id=agent_id,
                 top_k=top_k,
                 tags=[str(t) for t in tags] if tags else None,
+                allowed_source_scopes=[str(s) for s in allowed_source_scopes] if allowed_source_scopes else None,
             )
             await record_access(
                 self.db,

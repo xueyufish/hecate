@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from hecate.models.memory import (
@@ -27,6 +27,42 @@ from hecate_memory.rag.vector_store import VectorStore
 logger = logging.getLogger(__name__)
 
 COLLECTION_NAME = "hecate_knowledge_memories"
+
+# M1-T5a: derived knowledge inherits its source data scopes through a
+# reserved tag prefix (no schema change): a knowledge item derived from
+# scopes {"finance:confidential"} carries the tag "source_scope:finance:confidential".
+SOURCE_SCOPE_TAG_PREFIX = "source_scope:"
+
+
+def tags_with_source_scopes(tags: list[str] | None, source_scopes: list[str] | None) -> list[str]:
+    """Encode source scopes into a tag list via the reserved prefix.
+
+    Existing ``source_scope:`` tags are replaced (not duplicated); ordinary
+    tags are preserved in order.
+    """
+    kept = [tag for tag in (tags or []) if not tag.startswith(SOURCE_SCOPE_TAG_PREFIX)]
+    encoded = [f"{SOURCE_SCOPE_TAG_PREFIX}{scope}" for scope in dict.fromkeys(source_scopes or [])]
+    return kept + encoded
+
+
+def source_scopes_of_tags(tags: list[str] | None) -> list[str]:
+    """Extract the source scopes a knowledge item derived from."""
+    return [
+        tag.removeprefix(SOURCE_SCOPE_TAG_PREFIX) for tag in (tags or []) if tag.startswith(SOURCE_SCOPE_TAG_PREFIX)
+    ]
+
+
+def visible_under_source_scopes(item_source_scopes: list[str], allowed_source_scopes: list[str] | None) -> bool:
+    """Fail-closed source-scope visibility rule (M1-T5a S07).
+
+    An item is visible to a caller iff every source scope it derived from
+    is still among the caller's currently allowed scopes (subset
+    semantics: revoking any grant hides the derived item). Unclassified
+    items follow the caller's existing namespace rules. Missing grants
+    allow only unclassified items.
+    """
+    granted = set(allowed_source_scopes or ())
+    return all(scope in granted for scope in item_source_scopes)
 
 
 def _namespace_visible(
@@ -102,6 +138,7 @@ class KnowledgeMemoryService:
         importance: float = 0.5,
         user_id: uuid.UUID | None = None,
         source: str = "agent_tool",
+        source_scopes: list[str] | None = None,
     ) -> KnowledgeMemoryReadSchema:
         """Store a new knowledge memory.
 
@@ -113,13 +150,22 @@ class KnowledgeMemoryService:
             importance: Importance score (0.0 to 1.0).
             user_id: Optional user reference for user-specific knowledge.
             source: How the knowledge was created.
+            source_scopes: Data scopes this item derives from (M1-T5a);
+                encoded as reserved ``source_scope:`` tags and enforced on
+                retrieval — a caller whose allowed scopes no longer include
+                every source scope never sees the item.
 
         Returns:
             The created (or updated) knowledge memory.
         """
+        merged_tags = tags_with_source_scopes(tags, source_scopes)
         existing = await self._check_duplicate(agent_id, workspace_id, content)
         if existing is not None:
+            existing_scopes = source_scopes_of_tags(list(existing.tags))
+            if not visible_under_source_scopes(existing_scopes, source_scopes):
+                raise PermissionError("duplicate knowledge requires all existing source scopes")
             existing.access_count += 1
+            existing.tags = tags_with_source_scopes(list(existing.tags), existing_scopes + (source_scopes or []))
             await self.db.flush()
             await self._upsert_to_qdrant(existing)
             await self.db.refresh(existing)
@@ -129,7 +175,7 @@ class KnowledgeMemoryService:
             workspace_id=workspace_id,
             agent_id=agent_id,
             content=content,
-            tags=tags or [],
+            tags=merged_tags,
             importance=importance,
             source=source,
             user_id=user_id,
@@ -155,6 +201,7 @@ class KnowledgeMemoryService:
         team_id: uuid.UUID | None = None,
         actor_id: uuid.UUID | None = None,
         include_shared: bool = True,
+        allowed_source_scopes: list[str] | None = None,
     ) -> list[KnowledgeSearchResult]:
         """Search knowledge memories using hybrid search.
 
@@ -175,6 +222,12 @@ class KnowledgeMemoryService:
                 ``actor_id IS NULL AND team_id IS NULL`` (workspace-shared)
                 are also returned. When ``False``, only the caller's
                 exact actor/team scope is queried.
+            allowed_source_scopes: M1-T5a permission filter applied BEFORE
+                any content is returned (入模前): an item derived from
+                source scopes is returned only while every source scope is
+                still among the caller's allowed scopes, so revocation
+                removes derived content from retrieval. A missing grant list
+                permits unclassified items only.
 
         Returns:
             List of scored knowledge search results.
@@ -228,6 +281,10 @@ class KnowledgeMemoryService:
             # every retrieval path (soft delete; restore rejoins them).
             if memory.archived_at is not None:
                 continue
+            # M1-T5a: source-scope visibility is enforced against the SQL
+            # row (authoritative tags) before the content is returned.
+            if not visible_under_source_scopes(source_scopes_of_tags(list(memory.tags)), allowed_source_scopes):
+                continue
 
             memory.access_count += 1
             filtered.append(
@@ -277,6 +334,8 @@ class KnowledgeMemoryService:
         tags: list[str] | None = None,
         limit: int = 20,
         offset: int = 0,
+        *,
+        allowed_source_scopes: list[str] | None = None,
     ) -> tuple[list[KnowledgeMemoryReadSchema], int]:
         """List knowledge memories with pagination.
 
@@ -286,6 +345,9 @@ class KnowledgeMemoryService:
             tags: Optional tag filter.
             limit: Maximum results per page.
             offset: Pagination offset.
+            allowed_source_scopes: M1-T5a permission filter applied before
+                results are returned; items whose source scopes are no
+                longer fully granted stay hidden (revocation visibility).
 
         Returns:
             Tuple of (results, total_count).
@@ -297,25 +359,37 @@ class KnowledgeMemoryService:
             KnowledgeMemoryModel.archived_at.is_(None),  # lifecycle archive filter
         ]
 
-        count_stmt = select(func.count()).select_from(KnowledgeMemoryModel).where(*conditions)
-        count_result = await self.db.execute(count_stmt)
-        total = count_result.scalar_one()
-
-        data_stmt = (
-            select(KnowledgeMemoryModel)
+        index = (
+            select(KnowledgeMemoryModel.id, KnowledgeMemoryModel.tags)
             .where(*conditions)
-            .order_by(KnowledgeMemoryModel.updated_at.desc())
-            .limit(limit)
-            .offset(offset)
+            .order_by(KnowledgeMemoryModel.updated_at.desc(), KnowledgeMemoryModel.id)
         )
-        result = await self.db.execute(data_stmt)
-        memories = result.scalars().all()
+        requested_tags = set(tags or ())
+        page_ids = []
+        total = 0
+        result = await self.db.stream(index)
+        try:
+            async for memory_id, item_tags in result:
+                if requested_tags and requested_tags.isdisjoint(item_tags):
+                    continue
+                if not visible_under_source_scopes(source_scopes_of_tags(list(item_tags)), allowed_source_scopes):
+                    continue
+                if offset <= total < offset + limit:
+                    page_ids.append(memory_id)
+                total += 1
+        finally:
+            await result.close()
+        if not page_ids:
+            return [], total
 
-        if tags:
-            memories = [m for m in memories if set(m.tags).intersection(tags)]
-            total = len(memories)
-
-        return [KnowledgeMemoryReadSchema.model_validate(m) for m in memories], total
+        page = select(KnowledgeMemoryModel).where(*conditions, KnowledgeMemoryModel.id.in_(page_ids))
+        rows = {row.id: row for row in (await self.db.scalars(page)).all()}
+        return [
+            KnowledgeMemoryReadSchema.model_validate(rows[memory_id])
+            for memory_id in page_ids
+            if memory_id in rows
+            and visible_under_source_scopes(source_scopes_of_tags(list(rows[memory_id].tags)), allowed_source_scopes)
+        ], total
 
     async def delete_knowledge(
         self,
@@ -456,15 +530,29 @@ class KnowledgeMemoryService:
         # real-embedding backfill can find them.
         memory.embedding_real = not embedding_service.is_mock
 
-        payload: dict[str, Any] = {
+        # M1-T5a: the retrieval-time filters (workspace/agent/user/team/
+        # actor/tags) ride the NESTED ``metadata`` block the searcher
+        # round-trips (``payload.get("metadata")``); the flat copies stay
+        # for store-level filtering (the Qdrant workspace filter reads the
+        # top-level key).
+        metadata_block: dict[str, Any] = {
             "workspace_id": str(memory.workspace_id),
             "agent_id": str(memory.agent_id),
             "tags": memory.tags,
             "importance": memory.importance,
-            "text": memory.content,
         }
+        if memory.team_id:
+            metadata_block["team_id"] = str(memory.team_id)
+        if memory.actor_id:
+            metadata_block["actor_id"] = str(memory.actor_id)
         if memory.user_id:
-            payload["user_id"] = str(memory.user_id)
+            metadata_block["user_id"] = str(memory.user_id)
+
+        payload: dict[str, Any] = {
+            "text": memory.content,
+            "metadata": metadata_block,
+            **metadata_block,
+        }
 
         sparse_vectors: list[dict[int, float]] | None = None
         if result.sparse:

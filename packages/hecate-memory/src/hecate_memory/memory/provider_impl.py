@@ -82,8 +82,10 @@ class BuiltinMemoryProvider:
 
     def __init__(self, vector_store: Any | None = None) -> None:
         self._explicit_vector_store = vector_store
-        self._resolved_vector_store: Any | None = None
-        self._vs_resolved = vector_store is not None
+        # An explicitly configured store is already resolved (M1-T5a fix:
+        # the previous lazy flag cached None and silently dropped every
+        # explicit configuration).
+        self._resolved_vector_store = vector_store
 
     # -- capability declaration ------------------------------------------------
 
@@ -148,18 +150,16 @@ class BuiltinMemoryProvider:
 
     def _vs(self) -> Any | None:
         """Lazily resolve the configured vector store (None on failure)."""
-        if not self._vs_resolved:
-            self._vs_resolved = True
-            if self._explicit_vector_store is not None:
-                self._resolved_vector_store = self._explicit_vector_store
-            else:
-                try:
-                    from hecate_memory.rag.factory import get_vector_store
+        if self._resolved_vector_store is None:
+            self._resolved_vector_store = self._explicit_vector_store
+        if self._resolved_vector_store is None:
+            try:
+                from hecate_memory.rag.factory import get_vector_store
 
-                    self._resolved_vector_store = get_vector_store()
-                except Exception as e:
-                    logger.warning("Vector store unavailable for memory provider: %s", e)
-                    self._resolved_vector_store = None
+                self._resolved_vector_store = get_vector_store()
+            except Exception as e:
+                logger.warning("Vector store unavailable for memory provider: %s", e)
+                self._resolved_vector_store = None
         return self._resolved_vector_store
 
     # -- tier-1: generic search -------------------------------------------------
@@ -192,6 +192,7 @@ class BuiltinMemoryProvider:
         user_id: uuid.UUID | None = None,
         top_k: int = 5,
         tags: list[str] | None = None,
+        allowed_source_scopes: list[str] | None = None,
     ) -> list[MemoryFactHit]:
         """Merge L3 (semantic cosine) and L4 (hybrid relevance) fact hits.
 
@@ -201,6 +202,11 @@ class BuiltinMemoryProvider:
         ranking rather than a mix of importance values and similarity
         scores. Candidates without a semantic signal (no real vector)
         rank after the scored ones in metadata order.
+
+        ``allowed_source_scopes`` (M1-T5a) is the caller's currently
+        granted data scopes, derived server-side; both layers filter
+        BEFORE any content is returned, so revocation hides derived
+        memories and knowledge items from the next retrieval.
         """
         merged: list[_MergedCandidate] = []
         unscored: list[_MergedCandidate] = []
@@ -212,12 +218,16 @@ class BuiltinMemoryProvider:
             l3_scope["user_id"] = str(user_id)
 
         async with self._session() as db:
+            from hecate_memory.memory.knowledge_memory import visible_under_source_scopes
             from hecate_memory.memory.user_memory import UserMemoryService
 
             l3_scored = await UserMemoryService(db).retrieve_memories_scored(
                 workspace_id, query, scope=l3_scope or None, top_k=top_k
             )
             for s in l3_scored:
+                item_scopes = [str(v) for v in (s.memory.scope or {}).get("source_scopes") or []]
+                if not visible_under_source_scopes(item_scopes, allowed_source_scopes):
+                    continue
                 candidate = _MergedCandidate(
                     source_layer="user_memory",
                     memory_id=s.memory.id,
@@ -246,6 +256,7 @@ class BuiltinMemoryProvider:
                     top_k=top_k,
                     tags=tags,
                     user_id=user_id,
+                    allowed_source_scopes=allowed_source_scopes,
                 )
                 for r in results:
                     merged.append(
@@ -423,6 +434,17 @@ class BuiltinMemoryProvider:
                 )
 
             content_changed = "content" in patch and patch["content"] != row.content
+            if layer_fields is _L4_PATCH_FIELDS and "tags" in patch:
+                # M1-T5a: a tags patch must never drop the reserved
+                # source_scope tags — provenance survives memory updates.
+                from hecate_memory.memory.knowledge_memory import (
+                    source_scopes_of_tags,
+                    tags_with_source_scopes,
+                )
+
+                previous_scopes = source_scopes_of_tags(list(row.tags))
+                row.tags = tags_with_source_scopes([str(t) for t in patch["tags"]], previous_scopes)
+                del patch["tags"]
             for key, value in patch.items():
                 setattr(row, key, value)
             row.revision += 1
@@ -486,6 +508,7 @@ class BuiltinMemoryProvider:
         user_id: uuid.UUID | None = None,
         max_entries: int = 5,
         max_tokens: int = 500,
+        allowed_source_scopes: list[str] | None = None,
     ) -> list[PrefetchEntry]:
         hits = await self.search_memories(
             query=query_text,
@@ -493,6 +516,7 @@ class BuiltinMemoryProvider:
             agent_id=agent_id,
             user_id=user_id,
             top_k=max_entries,
+            allowed_source_scopes=allowed_source_scopes,
         )
         entries: list[PrefetchEntry] = []
         budget = max_tokens

@@ -27,6 +27,7 @@ import logging
 import time
 import uuid
 from dataclasses import dataclass
+from inspect import isawaitable
 from typing import Any, Literal
 
 from hecate_runtime.accepted_decision import DecisionOwnership, DecisionValidationError, RunRef, canonical_json
@@ -293,7 +294,7 @@ class ToolCallExecutor:
             )
         )
 
-    def _capture_evidence(
+    async def _capture_evidence(
         self,
         *,
         execution_context: dict | None,
@@ -314,7 +315,7 @@ class ToolCallExecutor:
         if tracker is None:
             return
         existing = tracker.match_existing(name, arguments)
-        tracker.capture(
+        captured = tracker.capture(
             tool_name=name,
             arguments=arguments,
             raw_content=result if isinstance(result, (str, dict)) else str(result),
@@ -323,6 +324,8 @@ class ToolCallExecutor:
             superstep=execution_context.get("superstep", 0),
             reused=existing is not None,
         )
+        if isawaitable(captured):
+            await captured
 
     def _check_access(
         self,
@@ -973,7 +976,7 @@ class ToolCallExecutor:
                     reason="access_policy_deny",
                     source="tool_access_policy",
                 )
-                self._capture_evidence(
+                await self._capture_evidence(
                     execution_context=execution_context,
                     node_id=node_id,
                     name=name,
@@ -1012,7 +1015,7 @@ class ToolCallExecutor:
                 )
                 approval_ref = approval.approval_ref
                 if not approval.approved:
-                    self._capture_evidence(
+                    await self._capture_evidence(
                         execution_context=execution_context,
                         node_id=node_id,
                         name=name,
@@ -1248,7 +1251,7 @@ class ToolCallExecutor:
                 )
             if status == RECEIPT_UNKNOWN:
                 raise ExecutionStoppedError("needs_review", str(e), action_ref=execution_id) from e
-            self._capture_evidence(
+            await self._capture_evidence(
                 execution_context=execution_context,
                 node_id=node_id,
                 name=name,
@@ -1371,7 +1374,7 @@ class ToolCallExecutor:
                 else:
                     logger.warning("SANITIZE without modified_data for tool '%s'", name)
 
-        self._capture_evidence(
+        await self._capture_evidence(
             execution_context=execution_context,
             node_id=node_id,
             name=name,

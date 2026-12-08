@@ -1079,6 +1079,7 @@ class TerminationProcessor(ContextProcessor):
 # and the canonical policy hash vocabulary is unchanged.
 
 _PREFETCH_MARKER = "[memory_context]"
+_EVIDENCE_MARKER = "[evidence_context]"
 _ESCALATION_MARKER = "[memory_hint]"
 _REFLECTION_MARKER = "[reflection_summary]"
 _PREFETCH_QUERY_MAX_CHARS = 2000
@@ -1092,7 +1093,7 @@ _ESCALATION_LAST_HINT: OrderedDict[str, float] = OrderedDict()
 # avoid invalidating the KV-cache prefix on every rerank; consolidation
 # completion calls ``invalidate_prefetch_cache_for_unit`` to force the next
 # turn to repin.
-_PREFETCH_PINNED: OrderedDict[str, tuple[str, list[Any]]] = OrderedDict()
+_PREFETCH_PINNED: OrderedDict[str, tuple[str, list[Any], tuple[str, ...]]] = OrderedDict()
 _PREFETCH_PINNED_MAX = 1024
 _ESCALATION_LAST_HINT_MAX = 4096
 
@@ -1151,12 +1152,30 @@ class MemoryPrefetchProcessor(ContextProcessor):
             meta["reason"] = "no_query"
             return units, ProcessorResult(processor=self.name, metadata=meta)
 
-        # Pinning: replay cached entries if pinned for this session.
+        # Pinning: replay cached entries if pinned for this session AND the
+        # caller's source-scope grants are unchanged (M1-T5a: dynamic
+        # revocation must not serve stale pinned entries that the current
+        # grants no longer cover — a scope-set change re-queries).
         session_key = str(ctx.session_id) if ctx.session_id else None
+        scope_resolver = execution_context.get("resolve_source_scopes")
+        if callable(scope_resolver):
+            # Live resolution of the verified calling principal's scopes:
+            # same-agent principals are distinguished and a mid-run
+            # revocation reaches the next prefetch.
+            resolved_scopes = await scope_resolver()
+            allowed_source_scopes = (
+                [str(scope) for scope in resolved_scopes] if isinstance(resolved_scopes, list) else []
+            )
+        else:
+            static_scopes = execution_context.get("allowed_source_scopes")
+            allowed_source_scopes = [str(scope) for scope in static_scopes] if isinstance(static_scopes, list) else None
+        scopes_key = tuple(sorted(allowed_source_scopes)) if allowed_source_scopes is not None else ()
         pinned = _PREFETCH_PINNED.get(session_key) if session_key else None
-        if pinned is not None:
+        if pinned is not None and pinned[2] == scopes_key:
             meta["pin"] = "replay"
             return _render_pinned(units, ctx, pinned[1])
+        if pinned is not None:
+            _PREFETCH_PINNED.pop(session_key, None)
 
         from hecate_runtime.memory import (
             CAP_PREFETCH,
@@ -1177,9 +1196,32 @@ class MemoryPrefetchProcessor(ContextProcessor):
                     agent_id=uuid.UUID(str(raw_agent)),
                     max_entries=int(kernel_config().memory_prefetch_max_entries),
                     max_tokens=int(kernel_config().memory_prefetch_max_tokens),
+                    allowed_source_scopes=allowed_source_scopes,
                 ),
                 timeout=self._timeout_seconds,
             )
+        except TypeError as e:
+            # Providers predating the M1-T5a scope parameter keep the
+            # unscoped prefetch path (capability protocol drift).
+            if "allowed_source_scopes" not in str(e):
+                logger.warning("Memory prefetch failed on session %s: %s", ctx.session_id, e)
+                meta["reason"] = "provider_error"
+                return units, ProcessorResult(processor=self.name, metadata=meta)
+            try:
+                entries = await asyncio.wait_for(
+                    provider.prefetch(
+                        query_text=query_text,
+                        workspace_id=uuid.UUID(str(raw_ws)),
+                        agent_id=uuid.UUID(str(raw_agent)),
+                        max_entries=int(kernel_config().memory_prefetch_max_entries),
+                        max_tokens=int(kernel_config().memory_prefetch_max_tokens),
+                    ),
+                    timeout=self._timeout_seconds,
+                )
+            except Exception as inner:
+                logger.warning("Memory prefetch failed on session %s: %s", ctx.session_id, inner)
+                meta["reason"] = "provider_error"
+                return units, ProcessorResult(processor=self.name, metadata=meta)
         except Exception as e:
             logger.warning("Memory prefetch failed on session %s: %s", ctx.session_id, e)
             meta["reason"] = "provider_error"
@@ -1190,7 +1232,7 @@ class MemoryPrefetchProcessor(ContextProcessor):
             return units, ProcessorResult(processor=self.name, metadata=meta)
 
         if session_key:
-            _PREFETCH_PINNED[session_key] = (query_text, list(entries))
+            _PREFETCH_PINNED[session_key] = (query_text, list(entries), scopes_key)
             _PREFETCH_PINNED.move_to_end(session_key)
             while len(_PREFETCH_PINNED) > _PREFETCH_PINNED_MAX:
                 _PREFETCH_PINNED.popitem(last=False)
@@ -1238,6 +1280,91 @@ def _render_pinned(
         return units, ProcessorResult(processor="memory_prefetch", metadata={"injected": False, "pin": "replay_empty"})
     out, render_meta = _build_block(units, ctx, entries)
     return out, ProcessorResult(processor="memory_prefetch", metadata={"injected": True, **render_meta})
+
+
+class EvidenceAuthorizationProcessor(ContextProcessor):
+    """Withhold tool results whose source grants changed before context processing."""
+
+    name = "evidence_authorization"
+    run_mode = "always"
+
+    async def process(self, units: list[ContextUnit], ctx: ChainContext) -> tuple[list[ContextUnit], ProcessorResult]:
+        execution_context = ctx.execution_context or {}
+        scope_resolver = execution_context.get("resolve_source_scopes")
+        if not callable(scope_resolver):
+            return units, ProcessorResult(processor=self.name)
+
+        try:
+            resolved = await asyncio.wait_for(scope_resolver(), timeout=5.0)
+        except Exception:
+            logger.warning("Could not resolve evidence scopes for session %s", ctx.session_id, exc_info=True)
+            resolved = None
+        scopes = [scope for scope in resolved if isinstance(scope, str)] if isinstance(resolved, list) else []
+        ctx.state["evidence_source_scopes"] = scopes
+
+        tracker = execution_context.get("evidence_tracker")
+        if set(getattr(tracker, "source_scopes", ())).issubset(scopes):
+            return units, ProcessorResult(processor=self.name)
+
+        out = [
+            ContextUnit(
+                [
+                    {**msg, "content": "[Tool result withheld: source authorization changed]"}
+                    if msg.get("role") == "tool"
+                    else msg
+                    for msg in unit.messages
+                ]
+            )
+            if any(msg.get("role") == "tool" for msg in unit.messages)
+            else unit
+            for unit in units
+        ]
+        return out, ProcessorResult(processor=self.name)
+
+
+class EvidencePrefetchProcessor(ContextProcessor):
+    """Load live, authorized evidence before each model call."""
+
+    name = "evidence_prefetch"
+    run_mode = "always"
+
+    def __init__(self, timeout_seconds: float = 5.0) -> None:
+        self._timeout_seconds = timeout_seconds
+
+    async def process(self, units: list[ContextUnit], ctx: ChainContext) -> tuple[list[ContextUnit], ProcessorResult]:
+        meta: dict[str, Any] = {"injected": False}
+        raw_ws = (ctx.execution_context or {}).get("workspace_id")
+        scopes = ctx.state.get("evidence_source_scopes", [])
+        if not raw_ws or not scopes:
+            meta["reason"] = "no_grants"
+            return units, ProcessorResult(processor=self.name, metadata=meta)
+
+        from hecate_runtime.evidence_source import resolve_evidence_source
+
+        source = resolve_evidence_source()
+        if source is None:
+            meta["reason"] = "source_unavailable"
+            return units, ProcessorResult(processor=self.name, metadata=meta)
+
+        try:
+            entries = await asyncio.wait_for(
+                source(str(raw_ws), str(ctx.session_id) if ctx.session_id else "", scopes),
+                timeout=self._timeout_seconds,
+            )
+        except Exception as e:
+            logger.warning("Evidence prefetch failed on session %s: %s", ctx.session_id, e)
+            meta["reason"] = "source_error"
+            return units, ProcessorResult(processor=self.name, metadata=meta)
+
+        if not entries:
+            meta["reason"] = "empty"
+            return units, ProcessorResult(processor=self.name, metadata=meta)
+
+        lines = [f"- [{entry.get('tool_name', 'tool')}] {entry.get('content', '')}" for entry in entries]
+        block = {"role": "user", "content": _EVIDENCE_MARKER + "\n" + "\n".join(lines)}
+        out = [*units, ContextUnit([block])]
+        meta.update({"injected": True, "entries": len(lines), "tokens": ctx.tokens([block])})
+        return out, ProcessorResult(processor=self.name, metadata=meta)
 
 
 def invalidate_prefetch_cache_for_unit(unit_key: str) -> int:
@@ -1826,6 +1953,7 @@ def default_chain_processors() -> list[ContextProcessor]:
     ``REFLECTION_ENABLED=false``.
     """
     return [
+        EvidenceAuthorizationProcessor(),
         ToolResultTruncationProcessor(),
         KVCacheAwareProcessor(),
         RoundWindowProcessor(),
@@ -1833,6 +1961,7 @@ def default_chain_processors() -> list[ContextProcessor]:
         CompressionProcessor(),
         TerminationProcessor(),
         MemoryPrefetchProcessor(),
+        EvidencePrefetchProcessor(),
         RetrievalEscalationHintProcessor(),
         ReflectionInjectionProcessor(),
         EscalationOnFailureProcessor(),

@@ -61,6 +61,10 @@ from hecate.execution.backend import EventPage
 from hecate.execution.delivery_acceptance_view import read_acceptance_view
 from hecate.execution.durable import ControlCommandRecorder, DurableTaskStore
 from hecate.execution.governance_events import RUN_TERMINAL, PlatformEventService
+from hecate.execution.task_authorization import (
+    PrincipalTaskAuthorizationPolicy,
+    TaskAuthorizationPolicy,
+)
 from hecate.execution.task_dispatcher import PlatformTaskDispatcher, run_row_ref
 from hecate.execution.task_input import (
     TASK_LIVE_INPUT_SCHEMA_REF,
@@ -272,6 +276,7 @@ class TaskControlService:
         dispatcher: PlatformTaskDispatcher | None = None,
         worker: Any | None = None,
         relay: Any | None = None,
+        task_authorization_policy: TaskAuthorizationPolicy | None = None,
     ) -> None:
         self._db = db
         self._store = store
@@ -281,6 +286,10 @@ class TaskControlService:
         self._session_factory = session_factory
         self._worker = worker
         self._relay = relay
+        # M1-T5a: server-side source of task authorization snapshots. None
+        # falls back to the principal-metadata policy; submissions only
+        # freeze a snapshot when that server context declares one.
+        self._task_authorization_policy = task_authorization_policy or PrincipalTaskAuthorizationPolicy()
         if relay is None and hasattr(store, "session_factory"):
             from hecate_durable.worker import OutboxRelay
 
@@ -538,6 +547,14 @@ class TaskControlService:
         # The input payload rides the durable task row: a restart re-dispatches
         # from durable state, never from a lost in-process closure.
         chain = await self._identity_chain(workspace_id, agent_id, user_id, deployment)
+        # M1-T5a: freeze the task authorization snapshot from authoritative
+        # server context (principal metadata) before the submission is
+        # persisted. Request data can never influence it; when the context
+        # declares no task authorization, no snapshot is frozen and
+        # enforcement stays off (legacy behavior).
+        authorization_grant = await self._task_authorization_policy.derive(
+            self._db, workspace_id=workspace_id, agent_id=agent_id, user_id=user_id
+        )
         if "workflow" in input:
             # step6e: fail fast on a malformed declaration instead of
             # silently degrading the task into a plain agent run.
@@ -570,6 +587,19 @@ class TaskControlService:
             "model": input.get("model"),
             "stream": stream,
             "identity_chain": chain.to_dict(),
+            # M1-T5a: the server-frozen task authorization snapshot rides
+            # the durable submission so registration freezes it into the
+            # run snapshot and replays verify it stayed intact. The
+            # enforcement surface binding freezes with it — the dispatch
+            # enforces against the admitted binding, never the live one.
+            **(
+                {
+                    "authorization_snapshot": authorization_grant.snapshot.to_dict(),
+                    "authorization_surface": authorization_grant.surface.to_dict(),
+                }
+                if authorization_grant is not None
+                else {}
+            ),
             "platform_run_id": str(minted_run),
             "backend_run_ref": run_backend_ref.to_dict(),
             # step6e: the declarative workflow block rides the payload, and

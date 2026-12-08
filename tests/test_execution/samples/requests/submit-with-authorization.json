@@ -1,0 +1,18 @@
+{
+  "contract_version": "0.1",
+  "task_ref": {"kind": "task", "issuer_domain": "platform", "id": "t-124"},
+  "run_ref": {"kind": "run", "issuer_domain": "platform", "id": "r-458"},
+  "deployment_ref": {"kind": "deployment", "issuer_domain": "platform", "id": "dep-1"},
+  "authorization_ref": {"kind": "authorization", "issuer_domain": "platform", "id": "authz-9"},
+  "input": {"objective": "Summarize the approved material"},
+  "idempotency_key": "idem-003",
+  "trace_correlation": {"trace_id": "tr-779"},
+  "authorization_snapshot": {
+    "max_grantable_scope": ["docs:read", "calendar:write"],
+    "source_scopes": ["docs:read"],
+    "egress_policy": {
+      "allowed_destinations": ["vendor:openai"],
+      "hard_deny_destinations": ["external:public-web"]
+    }
+  }
+}

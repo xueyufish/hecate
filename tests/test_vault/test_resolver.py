@@ -49,6 +49,22 @@ class TestResolveSecret:
         assert result2 == "cached-value"
         assert mock_provider.get_secret.call_count == 1
 
+    async def test_expired_cached_value_stays_protected(self, monkeypatch) -> None:
+        from hecate_governance.secrets import redact_plaintext_secrets
+
+        from hecate.enterprise.vault import resolver
+
+        old_value = "vault-delayed-write-credential"
+        provider = AsyncMock()
+        provider.get_secret.side_effect = [old_value, "vault-new-credential"]
+        register_providers(provider)
+        monkeypatch.setattr(resolver.settings, "VAULT_CACHE_TTL", 0)
+
+        assert await resolve_secret("custom/rotating-secret") == old_value
+        assert await resolve_secret("custom/rotating-secret") != old_value
+        redacted, _ = redact_plaintext_secrets({"note": f"operation used {old_value}"})
+        assert old_value not in redacted["note"]
+
     async def test_no_provider_returns_none(self) -> None:
         register_providers()
         result = await resolve_secret("nonexistent/path/that/does/not/exist")

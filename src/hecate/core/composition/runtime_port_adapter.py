@@ -79,6 +79,7 @@ class _ProductionRuntimePort(RuntimePort):
         post_hook: Any = None,
         context_engine: Any = None,
         governance: Any = None,
+        identity: dict[str, Any] | None = None,
     ) -> None:
         self._db = db
         self._llm_service = llm_service
@@ -89,6 +90,10 @@ class _ProductionRuntimePort(RuntimePort):
         self._post_hook = post_hook
         self._context_engine = context_engine
         self._governance = governance
+        # M1-T5a: the verified entry identity rides the port so reads at
+        # this boundary (evidence_query) can filter by the caller's
+        # currently granted source scopes.
+        self._identity = identity
 
     async def llm_invoke(self, messages: list[dict], config: dict) -> AsyncGenerator[str, None]:
         """Invoke LLM via LLMService in streaming mode.
@@ -336,6 +341,10 @@ class _ProductionRuntimePort(RuntimePort):
             raise RuntimeError("ToolRegistry not configured in RuntimePort")
         if self._governance is None:
             raise RuntimeError("governance service not configured; refusing context-free tool execution")
+        if name == "memory_search" and self._identity is not None:
+            resolver = self._identity.get("resolve_source_scopes")
+            if callable(resolver):
+                context = {**(context or {}), "resolve_source_scopes": resolver}
         if isinstance(self._governance, PlatformGovernance):
             return await self._governance.execute_tool(self._tool_registry, name, args, context)
         decision = await self._governance.authorize_tool_call(name=name, arguments=args, context=context)
@@ -450,12 +459,33 @@ class _ProductionRuntimePort(RuntimePort):
         min_importance: float | None = None,
         limit: int = 100,
     ) -> list[dict]:
-        """Query persisted evidence records for a session (4.8)."""
+        """Query persisted evidence records for a session (4.8).
+
+        M1-T5a: evidence rows carry their source scopes in ``provenance``;
+        rows whose scopes the port identity's currently granted scopes do
+        not fully cover are withheld before any content is returned —
+        revocation hides the evidence at the next read.
+        """
         from sqlalchemy import select
 
         from hecate.models.evidence import EvidenceModel
 
-        stmt = select(EvidenceModel).where(EvidenceModel.session_id == session_id)
+        identity = self._identity if isinstance(self._identity, dict) else {}
+        allowed_source_scopes: set[str] | None
+        resolver = identity.get("resolve_source_scopes")
+        if callable(resolver):
+            # M1-T5a: resolve the VERIFIED calling principal's scopes live at
+            # every read — same-agent principals are distinguished and a
+            # mid-run revocation reaches the next query.
+            resolved = await resolver()
+            allowed_source_scopes = {str(scope) for scope in resolved} if isinstance(resolved, list) else None
+        else:
+            raw_scopes = identity.get("allowed_source_scopes")
+            allowed_source_scopes = {str(scope) for scope in raw_scopes} if isinstance(raw_scopes, list) else None
+
+        stmt = select(EvidenceModel).where(EvidenceModel.session_id == session_id, ~EvidenceModel.deleted)
+        if self._workspace_id is not None:
+            stmt = stmt.where(EvidenceModel.workspace_id == self._workspace_id)
         if min_importance is not None:
             stmt = stmt.where(EvidenceModel.importance >= min_importance)
         stmt = stmt.order_by(EvidenceModel.created_at.desc()).limit(limit)
@@ -475,7 +505,26 @@ class _ProductionRuntimePort(RuntimePort):
                 "created_at": row.created_at.isoformat() if row.created_at else None,
             }
             for row in rows
+            if self._evidence_visible(row, allowed_source_scopes)
         ]
+
+    @staticmethod
+    def _evidence_visible(row: Any, allowed_source_scopes: set[str] | None) -> bool:
+        """Fail-closed source-scope visibility for one evidence row.
+
+        Unclassified rows (no provenance scopes) stay visible; classified
+        rows require every source scope to be among the caller's granted
+        scopes. When the port carries no identity scopes at all, classified
+        rows are hidden — evidence that derives from restricted sources is
+        never returned to a caller without the grant.
+        """
+        provenance = row.provenance if isinstance(row.provenance, dict) else {}
+        item_scopes = {str(scope) for scope in provenance.get("source_scopes") or []}
+        if not item_scopes:
+            return True
+        if allowed_source_scopes is None:
+            return False
+        return item_scopes <= allowed_source_scopes
 
 
 def create_runtime_port(
@@ -526,4 +575,5 @@ def create_runtime_port(
         post_hook=post_hook,
         context_engine=context_engine,
         governance=governance,
+        identity=identity,
     )

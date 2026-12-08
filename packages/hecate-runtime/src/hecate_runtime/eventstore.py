@@ -21,6 +21,8 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
+from hecate_runtime.credential_guard import redact_plaintext_credentials
+
 
 class EventType(StrEnum):
     """Standard event categories for execution tracking."""
@@ -279,12 +281,18 @@ class InMemoryEventStore(EventStore):
     async def append(self, event: Event) -> uuid.UUID:
         """Append an event with an auto-assigned version number.
 
+        The payload passes through the zero-plaintext-credential guard
+        before persistence (M1-T5a): secret-shaped fields carrying
+        plaintext values are stored as ``secret_ref`` references, never as
+        cleartext.
+
         Args:
             event: The event to persist.
 
         Returns:
             The UUID of the persisted event.
         """
+        payload, _findings = redact_plaintext_credentials(event.payload)
         session_events = self._store.setdefault(event.session_id, [])
         next_version = len(session_events) + 1
         versioned = Event(
@@ -294,7 +302,7 @@ class InMemoryEventStore(EventStore):
             node_id=event.node_id,
             id=event.id,
             timestamp=event.timestamp,
-            payload=event.payload,
+            payload=payload,
             trace_id=event.trace_id,
             version=next_version,
         )
