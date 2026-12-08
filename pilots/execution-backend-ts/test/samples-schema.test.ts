@@ -92,7 +92,13 @@ describe("standard samples validate against published schemas", () => {
       for (const file of sampleNames(dir)) {
         const sample = loadJson(dir, file);
         const valid = validate(sample);
-        expect(valid, `${dir}/${file}: ${JSON.stringify(validate.errors)}`).toBe(true);
+        if (file.startsWith("negative-")) {
+          // Negative samples demonstrate FORBIDDEN shapes and must fail
+          // their schema (same convention as the Python contract suite).
+          expect(valid, `${dir}/${file} must fail its schema: ${JSON.stringify(validate.errors)}`).toBe(false);
+        } else {
+          expect(valid, `${dir}/${file}: ${JSON.stringify(validate.errors)}`).toBe(true);
+        }
       }
     });
   }
