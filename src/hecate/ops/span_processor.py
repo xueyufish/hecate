@@ -16,11 +16,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import uuid
 from datetime import UTC, datetime
 from typing import Any
 
+from hecate_governance.secrets import redact_plaintext_secrets
 from opentelemetry import context
 from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor
 
@@ -68,7 +70,9 @@ def _otel_hex_to_uuid(hex_str: str) -> uuid.UUID:
 def _build_metadata(span: ReadableSpan) -> dict[str, Any]:
     """Extract OTel attributes into a metadata dict.
 
-    Includes OTel trace/span IDs for cross-referencing.
+    Includes OTel trace/span IDs for cross-referencing. Attributes pass the
+    zero-plaintext-credential guard (M1-T5a): secret-shaped plaintext
+    values are persisted as ``secret_ref`` references, never cleartext.
 
     Args:
         span: The OTel ReadableSpan.
@@ -84,13 +88,15 @@ def _build_metadata(span: ReadableSpan) -> dict[str, Any]:
     if span.attributes:
         for key, value in span.attributes.items():
             metadata[key] = value
+    metadata, _findings = redact_plaintext_secrets(metadata)
     return metadata
 
 
 def _build_output_data(span: ReadableSpan) -> dict[str, Any] | None:
     """Extract output-related attributes from a completed span.
 
-    Attributes prefixed with ``output.`` are collected into output_data.
+    Attributes prefixed with ``output.`` are collected into output_data,
+    which passes the zero-plaintext-credential guard (M1-T5a).
 
     Args:
         span: The completed OTel ReadableSpan.
@@ -104,6 +110,9 @@ def _build_output_data(span: ReadableSpan) -> dict[str, Any] | None:
     for key, value in span.attributes.items():
         if key.startswith("output."):
             output[key.removeprefix("output.")] = value
+    if not output:
+        return None
+    output, _findings = redact_plaintext_secrets(output)
     return output or None
 
 
@@ -305,8 +314,10 @@ class HecateTraceSpanProcessor(SpanProcessor):
         self._ensure_consumer()
 
         ctx = span.get_span_context()
-        span_name = span.name
-        span_type = _infer_span_type(span_name)
+        span_type = _infer_span_type(span.name)
+        span_name = redact_plaintext_secrets(span.name)[0]
+        if not isinstance(span_name, str):
+            span_name = json.dumps(span_name)
         trace_id = format(ctx.trace_id, "032x")
 
         # Extract parent span_id from OTel context
@@ -320,7 +331,7 @@ class HecateTraceSpanProcessor(SpanProcessor):
             "trace_id": _otel_hex_to_uuid(trace_id),
             "parent_id": _otel_hex_to_uuid(parent_span_id) if parent_span_id else None,
             "type": span_type,
-            "name": span_name,
+            "name": span_name[:255],
             "metadata_": metadata,
             "level": "DEFAULT",
             "status": "started",
@@ -371,7 +382,7 @@ class HecateTraceSpanProcessor(SpanProcessor):
             try:
                 self._queue.put_nowait({"op": "metrics", "data": metric_entries})
             except asyncio.QueueFull:
-                logger.warning("Trace queue full, dropping metrics for '%s'", span.name)
+                logger.warning("Trace queue full, dropping metrics")
 
         record_id = getattr(span, "_hecate_record_id", None)
         if record_id is None:
@@ -389,7 +400,7 @@ class HecateTraceSpanProcessor(SpanProcessor):
         try:
             self._queue.put_nowait({"op": "update", "record_id": record_id, "data": update_data})
         except asyncio.QueueFull:
-            logger.warning("Trace queue full, dropping span update for '%s'", span.name)
+            logger.warning("Trace queue full, dropping span update")
 
     def shutdown(self) -> None:
         """Shutdown the processor. Flushes remaining spans."""

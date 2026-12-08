@@ -25,7 +25,7 @@ class StubPort(StubRuntimePort):
 
     async def tool_execute(self, name, args, context=None):
         self.calls.append((name, args, dict(context or {})))
-        return {"ok": True, "secret": "CLASSIFIED-PAYLOAD"}
+        return {"ok": True, "payload": "CLASSIFIED-PAYLOAD"}
 
 
 class ScriptedHook:
@@ -95,6 +95,6 @@ async def test_sql_ledger_replay_governs_pre_governance_payload(tmp_path, replay
     try:
         actions: list[dict[str, Any]] = durable.list_run_actions(run)
         assert len(actions) == 1
-        assert actions[0]["result_payload"] == {"ok": True, "secret": "CLASSIFIED-PAYLOAD"}
+        assert actions[0]["result_payload"] == {"ok": True, "payload": "CLASSIFIED-PAYLOAD"}
     finally:
         durable.dispose()

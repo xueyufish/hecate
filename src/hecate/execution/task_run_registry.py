@@ -38,8 +38,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from hecate.contracts.execution.identity import IdentityChain
 from hecate.contracts.execution.references import BackendRef, RefKind, require_kind
+from hecate.contracts.execution.request import TaskAuthorizationSnapshot
 from hecate.execution.delivery_acceptance_view import delivery_projection
 from hecate.execution.registry_support import is_workspace_admin, registry_audit, require_workspace
+from hecate.execution.task_authorization import TaskAuthorizationSurface
 from hecate.models.agent import AgentModel
 from hecate.models.agent_deployment import AgentDeploymentModel
 from hecate.models.agent_principal import AgentPrincipalModel, PrincipalLifecycle
@@ -197,6 +199,8 @@ class TaskRunRegistry:
         identity_chain: IdentityChain,
         backend_run_ref: BackendRef,
         run_id: uuid.UUID | None = None,
+        authorization_snapshot: TaskAuthorizationSnapshot | None = None,
+        authorization_surface: dict[str, Any] | None = None,
     ) -> RunModel:
         """Open one execution attempt: a new row with the next attempt number.
 
@@ -206,13 +210,22 @@ class TaskRunRegistry:
         called again on the same task - it lands on a new row by
         construction and never inherits the prior attempt's backend session.
         ``run_id`` presets the row identifier for pre-registered
-        associations (see :meth:`create_task`).
+        associations (see :meth:`create_task`). When
+        ``authorization_snapshot`` is provided (M1-T5a: derived
+        server-side by the caller from authoritative context, never from
+        request data), it is frozen into the run's execution snapshot
+        together with ``authorization_surface`` — the frozen enforcement
+        binding — and both are verified for integrity on replay and resume.
         """
         task = await self._locked_task(task_id, workspace_id)
         require_kind(backend_run_ref, RefKind.RUN)
         deployment = await self._require_workspace_deployment(deployment_id, workspace_id)
         await self._validate_run_identity(identity_chain, deployment, require_active=True)
         snapshot = await self._execution_snapshot(deployment)
+        if authorization_snapshot is not None:
+            snapshot["authorization_snapshot"] = authorization_snapshot.to_dict()
+            if authorization_surface is not None:
+                snapshot["authorization_surface"] = deepcopy(authorization_surface)
 
         current_max = (
             await self._session.execute(select(func.max(RunModel.attempt_no)).where(RunModel.task_id == task.id))
@@ -242,19 +255,51 @@ class TaskRunRegistry:
         return run
 
     async def validate_run_execution(self, run: RunModel) -> None:
-        """Revalidate current authority and the attempt's frozen deployment."""
+        """Revalidate current authority, the attempt's frozen deployment, and
+        the frozen task authorization snapshot."""
         deployment = await self._require_workspace_deployment(run.deployment_id, run.workspace_id)
         await self._validate_run_identity(IdentityChain.from_dict(run.identity_chain), deployment, require_active=True)
         # step6d: the dispatcher stamps the resolved-definition digest into
         # the run snapshot after admission; it is dispatcher bookkeeping, not
         # an admission change, so the equality check strips it. The
         # fixed-process handler pin (M1-T2) freezes the same way and is
-        # equally bookkeeping.
-        bookkeeping = {"definition_digest", "handler_binding"}
+        # equally bookkeeping. M1-T5a: the task authorization snapshot and
+        # its frozen enforcement surface are admission authority (frozen
+        # once from server context), not deployment configuration, so both
+        # are excluded from the deployment equality check and verified
+        # separately below.
+        bookkeeping = {"definition_digest", "handler_binding", "authorization_snapshot", "authorization_surface"}
         actual = {k: v for k, v in (run.execution_snapshot or {}).items() if k not in bookkeeping}
         expected = {k: v for k, v in (await self._execution_snapshot(deployment)).items() if k not in bookkeeping}
         if actual != expected:
             raise TaskRunValidationError("deployment or version changed since the attempt was admitted")
+        self._validate_authorization_snapshot_integrity(run)
+
+    @staticmethod
+    def _validate_authorization_snapshot_integrity(run: RunModel) -> None:
+        """Fail closed on an invalid admitted authorization basis (M1-T5a).
+
+        A run admitted with a task authorization snapshot must carry the
+        snapshot AND its frozen enforcement surface intact — replay and
+        resume verify both parse, and a mutated or corrupted basis refuses
+        the attempt instead of silently bypassing the frozen limits. The
+        frozen surface is what the dispatch enforces against, so a surface
+        without a snapshot (or vice versa) is equally fail-closed.
+        """
+        stored = (run.execution_snapshot or {}).get("authorization_snapshot")
+        surface = (run.execution_snapshot or {}).get("authorization_surface")
+        if stored is None and surface is None:
+            return
+        if stored is None or surface is None:
+            raise TaskRunValidationError("task authorization snapshot and surface must be admitted together")
+        try:
+            TaskAuthorizationSnapshot.from_dict(stored)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise TaskRunValidationError(f"task authorization snapshot is invalid: {exc}") from exc
+        try:
+            TaskAuthorizationSurface.from_dict(surface)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise TaskRunValidationError(f"task authorization surface is invalid: {exc}") from exc
 
     async def list_runs_for_task(self, task_id: uuid.UUID, workspace_id: uuid.UUID) -> list[RunModel]:
         """All attempts of one task, ordered by attempt number."""

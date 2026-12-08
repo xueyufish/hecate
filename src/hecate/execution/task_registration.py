@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from hecate.contracts.execution.identity import IdentityChain
 from hecate.contracts.execution.references import BackendRef
+from hecate.contracts.execution.request import TaskAuthorizationSnapshot
 from hecate.execution.task_run_registry import TaskNotFoundError, TaskRunRegistry, TaskRunValidationError
 from hecate.models.run import RunModel
 from hecate.models.task import TaskModel
@@ -74,6 +75,12 @@ async def ensure_submission_registration(
                 identity_chain=chain,
                 backend_run_ref=backend_run_ref,
                 run_id=run_id,
+                authorization_snapshot=(
+                    TaskAuthorizationSnapshot.from_dict(payload["authorization_snapshot"])
+                    if payload.get("authorization_snapshot") is not None
+                    else None
+                ),
+                authorization_surface=payload.get("authorization_surface"),
             )
         except IntegrityError as exc:
             # Same race as above, on the run row: converge on the winner.
@@ -90,5 +97,19 @@ async def ensure_submission_registration(
         or run.backend_ref != backend_run_ref.to_dict()
     ):
         raise TaskRunValidationError("registered run binding differs from the durable submission")
+    admitted_authorization = (run.execution_snapshot or {}).get("authorization_snapshot")
+    if admitted_authorization != payload.get("authorization_snapshot"):
+        # M1-T5a: the durable submission froze the task authorization
+        # snapshot server-side. Registration is idempotent materialization,
+        # so the registered run must carry the identical admitted snapshot —
+        # a diverging row is tampering with frozen authorization and is
+        # refused fail-closed instead of re-frozen or bypassed (covers both
+        # the replay path and the primary-key race convergence above).
+        raise TaskRunValidationError("registered run authorization snapshot differs from the durable submission")
+    admitted_surface = (run.execution_snapshot or {}).get("authorization_surface")
+    if admitted_surface != payload.get("authorization_surface"):
+        # The frozen enforcement surface binds the snapshot's limits to the
+        # admitted tool/destination bindings; it must be equally intact.
+        raise TaskRunValidationError("registered run authorization surface differs from the durable submission")
     await db.commit()
     return task, run

@@ -187,6 +187,8 @@ def start_consolidation() -> None:
         return
     from hecate_memory.memory.consolidation import start_consolidation_scheduler
 
+    from hecate.execution.task_authorization import principal_source_scope_provider
+
     engine = build_engine()
     if engine is None:
         return
@@ -195,6 +197,7 @@ def start_consolidation() -> None:
         schedule=settings.CONSOLIDATION_SCHEDULE,
         idle_check_interval=settings.CONSOLIDATION_IDLE_CHECK_INTERVAL_SECONDS,
         idle_quiet_seconds=settings.CONSOLIDATION_IDLE_QUIET_SECONDS,
+        source_scope_provider=principal_source_scope_provider(),
     )
     if scheduler is not None:
         logger.info("Memory consolidation scheduler started")

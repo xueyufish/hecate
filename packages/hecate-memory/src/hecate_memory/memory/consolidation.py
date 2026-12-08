@@ -320,6 +320,7 @@ class ConsolidationEngine:
         window_end: datetime,
         *,
         trigger: str,
+        source_scopes: list[str] | None = None,
     ) -> ConsolidationRunModel:
         """Consolidate one unit over one review window.
 
@@ -328,6 +329,12 @@ class ConsolidationEngine:
         records ``success`` — and the watermark with it — when everything
         applied). Unexpected exceptions propagate after recording a
         ``failed`` run; the caller rolls back and re-persists that row.
+
+        ``source_scopes`` (M1-T5a): the data scopes the reviewed window
+        derives from, as declared by the server-side caller (e.g. the
+        task's frozen authorization snapshot). Every derived memory this
+        unit writes inherits them, so revoking a grant hides the derived
+        content too.
         """
         start = _ensure_utc(window_start)
         end = _ensure_utc(window_end)
@@ -371,7 +378,7 @@ class ConsolidationEngine:
             llm_calls += 1
 
             # -- stage 4: apply ---------------------------------------------------
-            status = await self._apply(db, unit, plan_ops, existing, outcomes)
+            status = await self._apply(db, unit, plan_ops, existing, outcomes, source_scopes=source_scopes)
 
             return self._finish(run, outcomes, llm_calls, degraded, status)
         except Exception as exc:
@@ -551,6 +558,8 @@ class ConsolidationEngine:
         plan_ops: list[dict[str, Any]],
         existing: list[_ExistingMemory],
         outcomes: list[OperationOutcome],
+        *,
+        source_scopes: list[str] | None = None,
     ) -> str:
         """Validate and apply planned operations. Returns the run status."""
         applied_contents: set[str] = {_normalize_text(m.content) for m in existing}
@@ -583,13 +592,17 @@ class ConsolidationEngine:
                         )
                     )
                 elif op == "ADD":
-                    new_id = await self._apply_add(db, unit, raw, content, applied_contents, outcomes)
+                    new_id = await self._apply_add(
+                        db, unit, raw, content, applied_contents, outcomes, source_scopes=source_scopes
+                    )
                     if new_id is not None:
                         applied_contents.add(_normalize_text(content or ""))
                 elif op == "UPDATE":
-                    await self._apply_update(db, unit, raw, content, outcomes)
+                    await self._apply_update(db, unit, raw, content, outcomes, source_scopes=source_scopes)
                 elif op == "SUPERSEDE":
-                    new_id = await self._apply_supersede(db, unit, raw, content, applied_contents, outcomes)
+                    new_id = await self._apply_supersede(
+                        db, unit, raw, content, applied_contents, outcomes, source_scopes=source_scopes
+                    )
                     if new_id is not None:
                         applied_contents.add(_normalize_text(content or ""))
                 elif op == "UPDATE_BLOCK":
@@ -620,6 +633,8 @@ class ConsolidationEngine:
         content: str | None,
         applied_contents: set[str],
         outcomes: list[OperationOutcome],
+        *,
+        source_scopes: list[str] | None = None,
     ) -> uuid.UUID | None:
         if not content:
             outcomes.append(OperationOutcome("ADD", outcome="rejected", detail="empty_content"))
@@ -631,6 +646,9 @@ class ConsolidationEngine:
         target_type = raw.get("target_type", "user_memory")
         importance = float(raw.get("importance", 0.5) or 0.5)
         embedding = await self._embed_one(content)
+        # M1-T5a: derived memories inherit the review window's source
+        # scopes (server-declared), so revocation hides derived content.
+        inherited_scopes = sorted(set(source_scopes or ()))
 
         if target_type == "knowledge_memory":
             from hecate_memory.memory.knowledge_memory import KnowledgeMemoryService
@@ -642,12 +660,15 @@ class ConsolidationEngine:
                 importance=max(0.0, min(1.0, importance)),
                 user_id=unit.user_id,
                 source="consolidation",
+                source_scopes=inherited_scopes,
             )
             new_id = schema.id
         else:
             from hecate_memory.memory.user_memory import UserMemoryService
 
             scope = {"user_id": str(unit.user_id)} if unit.user_id else {}
+            if inherited_scopes:
+                scope["source_scopes"] = inherited_scopes
             schema = await UserMemoryService(db).store_memory(
                 unit.workspace_id,
                 MemoryCreateSchema(
@@ -676,6 +697,8 @@ class ConsolidationEngine:
         raw: dict[str, Any],
         content: str | None,
         outcomes: list[OperationOutcome],
+        *,
+        source_scopes: list[str] | None = None,
     ) -> None:
         row, layer = await self._load_target(db, unit, raw, outcomes, "UPDATE")
         if row is None:
@@ -695,10 +718,29 @@ class ConsolidationEngine:
             outcomes.append(OperationOutcome("UPDATE", layer, row.id, None, "rejected", "empty_patch"))
             return
 
+        # M1-T5a: provenance inheritance through updates — the updated
+        # content derives from the review window too, so its source scopes
+        # become the union of the row's existing scopes and the run's
+        # scopes; a tags patch can never strip the reserved tags.
+        if layer == "knowledge_memory":
+            from hecate_memory.memory.knowledge_memory import (
+                source_scopes_of_tags,
+                tags_with_source_scopes,
+            )
+
+            inherited_scopes = sorted(set(source_scopes_of_tags(list(row.tags))) | set(source_scopes or ()))
+            if "tags" in patch:
+                patch["tags"] = tags_with_source_scopes([str(t) for t in patch["tags"]], inherited_scopes)
+            row.tags = tags_with_source_scopes(list(row.tags), inherited_scopes)
+
         before = row.content
         for key, value in patch.items():
             setattr(row, key, value)
         row.revision += 1
+        if layer != "knowledge_memory" and source_scopes:
+            scope = row.scope or {}
+            prior_scopes = set(scope.get("source_scopes") or ())
+            row.scope = {**scope, "source_scopes": sorted(prior_scopes | set(source_scopes))}
         # Decay anchor: refreshed by consolidation writes only, never by
         # retrieval. Set just before flush so the UPDATE lands in the same
         # transaction as the patch.
@@ -724,6 +766,8 @@ class ConsolidationEngine:
         content: str | None,
         applied_contents: set[str],
         outcomes: list[OperationOutcome],
+        *,
+        source_scopes: list[str] | None = None,
     ) -> uuid.UUID | None:
         if not content:
             outcomes.append(OperationOutcome("SUPERSEDE", outcome="rejected", detail="empty_content"))
@@ -744,9 +788,20 @@ class ConsolidationEngine:
         # Revision guard passed against the pre-write snapshot — create the
         # successor first so the lineage pointer always lands on a real row,
         # then supersede the old row (its service function writes the audit).
+        # M1-T5a: the successor inherits the superseded row's source scopes
+        # plus the run's scopes — provenance survives lineage replacement.
         if layer == "knowledge_memory":
+            from hecate_memory.memory.knowledge_memory import source_scopes_of_tags
+
+            inherited_scopes = sorted(set(source_scopes_of_tags(list(row.tags))) | set(source_scopes or ()))
             new_id = await self._apply_add(
-                db, unit, {**raw, "target_type": "knowledge_memory"}, content, applied_contents, outcomes
+                db,
+                unit,
+                {**raw, "target_type": "knowledge_memory"},
+                content,
+                applied_contents,
+                outcomes,
+                source_scopes=inherited_scopes,
             )
             if new_id is None:
                 return None
@@ -760,8 +815,17 @@ class ConsolidationEngine:
                 expected_revision=int(expected) if expected is not None else None,
             )
         else:
+            inherited_scopes = sorted(
+                {str(v) for v in (row.scope or {}).get("source_scopes") or []} | set(source_scopes or ())
+            )
             new_id = await self._apply_add(
-                db, unit, {**raw, "target_type": "user_memory"}, content, applied_contents, outcomes
+                db,
+                unit,
+                {**raw, "target_type": "user_memory"},
+                content,
+                applied_contents,
+                outcomes,
+                source_scopes=inherited_scopes,
             )
             if new_id is None:
                 return None
@@ -1223,6 +1287,7 @@ class ConsolidationScheduler:
         idle_quiet_seconds: int = 1800,
         session_factory: Any | None = None,
         reflection_engine: Any | None = None,
+        source_scope_provider: Any | None = None,
     ) -> None:
         self.engine = engine
         self.schedule = schedule
@@ -1230,7 +1295,29 @@ class ConsolidationScheduler:
         self.idle_quiet_seconds = int(idle_quiet_seconds)
         self._session_factory = session_factory
         self.reflection_engine = reflection_engine
+        # M1-T5a: injectable server-side resolver for a unit's source
+        # scopes (the platform composition wires the governed principal
+        # metadata; the wheel stays registry-agnostic).
+        self.source_scope_provider = source_scope_provider
         self._task: asyncio.Task[None] | None = None
+
+    async def _resolve_unit_scopes(
+        self, db: AsyncSession, unit: ConsolidationUnit, window_start: Any, window_end: Any
+    ) -> list[str]:
+        """Resolve the unit's source scopes through the injected provider.
+
+        The provider receives the review window (M1-T5a: derivation
+        provenance is HISTORICAL — the scopes frozen on the runs that
+        actually produced the window's material, not the agent's current
+        grants, so post-revocation reprocessing cannot misclassify).
+        No provider (standalone wheel) yields an empty list.
+        """
+        if self.source_scope_provider is None:
+            return []
+        scopes = await self.source_scope_provider(db, unit, window_start, window_end)
+        if not isinstance(scopes, list) or not all(isinstance(scope, str) and scope for scope in scopes):
+            raise ValueError("consolidation source scope provider must return a list of scopes")
+        return sorted(set(scopes))
 
     def _factory(self) -> Any:
         if self._session_factory is not None:
@@ -1266,6 +1353,7 @@ class ConsolidationScheduler:
                 window.window_start,
                 window.window_end,
                 trigger=trigger,
+                source_scopes=await self._resolve_unit_scopes(db, window.unit, window.window_start, window.window_end),
             )
             await self._consume_flag(db, window.unit)
             await self._consume_flush_windows(db, window.unit)

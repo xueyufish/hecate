@@ -34,6 +34,7 @@ from collections.abc import AsyncGenerator, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from typing import Any
 
+from hecate_governance.secrets import redact_plaintext_secrets
 from hecate_runtime.eventstore import Event, EventStore, EventVersionConflictError
 from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -142,6 +143,9 @@ class PostgresEventStore(EventStore):
                 org_id, user_id = tenant
 
         payload_dict: dict[str, Any] = dict(event.payload) if event.payload else {}
+        # M1-T5a: the durable event log persists zero plaintext credentials —
+        # detected plaintext is stored as secret_ref references.
+        payload_dict, _findings = redact_plaintext_secrets(payload_dict)
 
         tracer = _get_tracer()
         cm = tracer.start_as_current_span("event_store.append") if tracer is not None else _null_span()
@@ -255,7 +259,8 @@ class PostgresEventStore(EventStore):
                     "event_type": str(event.event_type),
                     "node_id": event.node_id,
                     "trace_id": event.trace_id,
-                    "payload": dict(event.payload) if event.payload else {},
+                    # M1-T5a: zero-plaintext-credential guard on batch writes.
+                    "payload": redact_plaintext_secrets(dict(event.payload) if event.payload else {})[0],
                     "org_id": org_id,
                     "user_id": user_id,
                 }

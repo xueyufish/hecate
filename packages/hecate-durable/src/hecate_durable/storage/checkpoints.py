@@ -16,6 +16,7 @@ from datetime import UTC, datetime
 from sqlalchemy import JSON, Integer, String, select
 from sqlalchemy.orm import Mapped, mapped_column
 
+from hecate_durable.credential_guard import redact_plaintext_credentials
 from hecate_durable.storage.models import Base
 
 
@@ -58,6 +59,11 @@ class SqlCheckpointStore:
     ) -> uuid.UUID:
         del pending_writes  # legacy parameter; ignored (same as InMemory)
         checkpoint_id = uuid.uuid4()
+        # M1-T5a: zero-plaintext-credential guard ahead of the JSON-safety
+        # coercion — the persisted channel snapshot carries only secret_ref
+        # references for detected plaintext credentials.
+        channel_state, _ = redact_plaintext_credentials(channel_state)
+        metadata, _ = redact_plaintext_credentials(metadata or {})
         with self._session_factory() as session, session.begin():
             session.add(
                 CheckpointRow(
@@ -65,7 +71,7 @@ class SqlCheckpointStore:
                     superstep=int(superstep),
                     node_id=node_id,
                     channel_state=json.loads(json.dumps(channel_state, ensure_ascii=False, default=str)),
-                    metadata_json=json.loads(json.dumps(metadata or {}, ensure_ascii=False, default=str)),
+                    metadata_json=json.loads(json.dumps(metadata, ensure_ascii=False, default=str)),
                     checkpoint_id=str(checkpoint_id),
                     created_at=datetime.now(UTC).isoformat(),
                 )

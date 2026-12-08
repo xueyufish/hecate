@@ -13,6 +13,7 @@ import threading
 from collections.abc import Callable
 from datetime import UTC, datetime
 
+from hecate_durable.credential_guard import redact_plaintext_credentials
 from hecate_durable.seams import ActionLedger, ControlCommandRecorder, DurableTaskStore
 from hecate_durable.storage.lease import LeaseHandle, StaleFenceError
 
@@ -81,7 +82,8 @@ class InMemoryDurableTaskStore(DurableTaskStore):
                 revision = current.revision + 1
                 extra = {**current.extra, **(extra_update or {})}
                 if input_payload is not None:
-                    extra["input_payload"] = input_payload
+                    # M1-T5a: zero-plaintext-credential guard on stored input.
+                    extra["input_payload"] = redact_plaintext_credentials(input_payload)[0]
             else:
                 if target is not TaskLifecycleState.QUEUED:
                     raise ValueError(f"first recorded state must be queued, got {target.value}")
@@ -190,7 +192,8 @@ class InMemoryDurableTaskStore(DurableTaskStore):
                     revision=0,
                     recorded_at="1970-01-01T00:00:00Z",
                     writer_source="submit",
-                    extra={"input_payload": dict(input_payload)},
+                    # M1-T5a: zero-plaintext-credential guard on the stored input.
+                    extra={"input_payload": redact_plaintext_credentials(dict(input_payload))[0]},
                 )
             association = SubmissionAssociation(key=key, task_ref=task_ref, run_ref=run_ref)
             self._submissions[key.key] = association

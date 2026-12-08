@@ -43,6 +43,7 @@ from hecate.contracts.execution.durable import CommandState, ControlCommandKind,
 from hecate.contracts.execution.events import ActorKind, ActorRef
 from hecate.contracts.execution.identity import IdentityChain, WorkloadIdentity
 from hecate.contracts.execution.references import BackendRef, RefKind, deployment_ref, run_ref
+from hecate.contracts.execution.request import TaskAuthorizationSnapshot
 from hecate.execution.agent_child import (
     AGENT_CHILD_CONTRACT_KIND,
     DELEGATE_AGENT_TOOL_NAME,
@@ -53,6 +54,7 @@ from hecate.execution.agent_child import (
 )
 from hecate.execution.entry_events import RunEventMapper
 from hecate.execution.governance_events import PlatformEventService
+from hecate.execution.task_authorization import TaskAuthorizationPolicy
 from hecate.execution.task_input import human_input_contract, input_wait_timeout, plain_human_input_wait
 from hecate.execution.task_run_registry import EXECUTION_MECHANISM, TaskRunRegistry, TaskRunRegistryError
 from hecate.execution.timer_wait import (
@@ -485,9 +487,13 @@ class PlatformTaskDispatcher:
         self,
         store: Any,
         session_factory: async_sessionmaker[AsyncSession] | None = None,
+        task_authorization_policy: TaskAuthorizationPolicy | None = None,
     ) -> None:
         self._store = store
         self._session_factory = session_factory
+        # M1-T5a: server-side source of the task authorization surface used
+        # to enforce an admitted run's frozen snapshot at action dispatch.
+        self._task_authorization_policy = task_authorization_policy
 
     async def __call__(
         self,
@@ -515,7 +521,23 @@ class PlatformTaskDispatcher:
         if "identity_chain" in payload:
             from hecate.execution.task_registration import ensure_submission_registration
 
-            await ensure_submission_registration(db, task_ref, payload, sql_store=hasattr(self._store, "engine"))
+            try:
+                await ensure_submission_registration(db, task_ref, payload, sql_store=hasattr(self._store, "engine"))
+            except (TaskRunRegistryError, ValueError) as exc:
+                # M1-T5a: registration verifies the admitted authorization
+                # basis against the durable submission; a diverging basis is
+                # a tampered admission, not a transient dispatch error —
+                # converge conservatively instead of retrying forever.
+                await db.rollback()
+                await asyncio.to_thread(
+                    self._store.apply_task_state,
+                    task_ref,
+                    TaskLifecycleState.RECONCILIATION_REQUIRED,
+                    expected_revision=record.revision + 1,
+                    extra_update={"reconciliation_reason": f"registered submission diverges: {exc}"},
+                    **({"lease": lease} if lease is not None else {}),
+                )
+                return
         task = await registry.get_task(context.task_id, context.workspace_id)
         runs = await registry.list_runs_for_task(context.task_id, context.workspace_id)
         latest = runs[-1] if runs else None
@@ -674,6 +696,20 @@ class PlatformTaskDispatcher:
         if latest is not None:
             try:
                 await registry.validate_run_execution(latest)
+                stored = (latest.execution_snapshot or {}).get("authorization_snapshot")
+                stored_surface = (latest.execution_snapshot or {}).get("authorization_surface")
+                # M1-T5a: the admitted authorization basis is the (snapshot,
+                # surface) pair frozen with the durable submission — resume
+                # verifies the attempt still carries exactly that pair, so a
+                # persisted mutation (even a structurally valid one) closes
+                # the dispatch.
+                if "identity_chain" in payload and (
+                    stored != payload.get("authorization_snapshot")
+                    or stored_surface != payload.get("authorization_surface")
+                ):
+                    raise ValueError("attempt authorization basis differs from the admitted submission")
+                if stored is not None and await self._task_authorization_grant(db, context) is None:
+                    raise ValueError("task authorization policy no longer resolves for the admitted snapshot")
             except (TaskRunRegistryError, ValueError) as exc:
                 await db.commit()
                 await asyncio.to_thread(
@@ -877,7 +913,12 @@ class PlatformTaskDispatcher:
             from hecate_runtime.errors import ExecutionStoppedError
 
             if isinstance(exc, ExecutionStoppedError) and exc.reason_category == "needs_review":
-                raise
+                if context.workflow_parent is not None or not hasattr(self._store, "list_run_actions"):
+                    raise
+                actions = await asyncio.to_thread(self._store.list_run_actions, r_ref)
+                if not any(action.get("pending_reconciliation") or action.get("active_claim") for action in actions):
+                    raise
+                exc = ExecutionStoppedError("reconciliation_required", str(exc), exc.action_ref)
             if isinstance(exc, ExecutionStoppedError) and exc.reason_category.startswith("approval_"):
                 await self._finish(
                     db,
@@ -1388,6 +1429,7 @@ class PlatformTaskDispatcher:
             dlp_scanner=None,
         )
         await self._wire_approval_backend(db, context, bundle, resume_interrupted=resume_interrupted)
+        allowed_scopes = self._allowed_source_scopes(context)
         port = create_runtime_port(
             db,
             llm_service,
@@ -1398,6 +1440,8 @@ class PlatformTaskDispatcher:
                 "actor": str(context.user_id) if context.user_id else f"agent:{agent.id}",
                 "agent_principal": str(agent.id),
                 "task_scope": str(context.task_id),
+                # M1-T5a S07: live retrieval grant for evidence reads.
+                "resolve_source_scopes": allowed_scopes,
             },
         )
         # Fixed processes are durable callers of the tool seam: lease-backed
@@ -1424,7 +1468,7 @@ class PlatformTaskDispatcher:
             )
         executor = ToolCallExecutor(
             port=port,
-            access_policy=bundle.access_policy,
+            access_policy=await self._authorized_access_policy(db, context, snapshot, bundle.access_policy),
             approval_callback=bundle.approval_callback,
             event_store=event_store,
             tool_rules=bundle.rules,
@@ -1438,6 +1482,9 @@ class PlatformTaskDispatcher:
         # same attempt resolves prior receipts (exactly-once external
         # writes), while a fresh attempt executes under fresh identities.
         write_session = str(engine_session)
+        # M1-T5a S07: evidence captured on this attempt persists with the
+        # frozen source scopes (production cited-evidence write path).
+        evidence_tracker = self._evidence_tracker(context, snapshot, write_session)
 
         async def execute_tool(name: str, arguments: dict[str, Any], call_id: str) -> Any:
             if not isinstance(call_id, str) or not call_id.strip():
@@ -1450,6 +1497,10 @@ class PlatformTaskDispatcher:
                     "session_id": write_session,
                     "workspace_id": str(context.workspace_id),
                     "agent_id": str(context.agent_id),
+                    # M1-T5a S07: live retrieval grant for memory tools.
+                    "resolve_source_scopes": allowed_scopes,
+                    # M1-T5a S07: persisting evidence capture.
+                    "evidence_tracker": evidence_tracker,
                 },
                 run_ref=call_run_ref,
                 ownership=ownership,
@@ -1491,6 +1542,124 @@ class PlatformTaskDispatcher:
 
         factory = self._session_factory or async_session_factory
         return factory()
+
+    async def _task_authorization_grant(self, db: AsyncSession, context: _DispatchContext) -> Any:
+        """Resolve the server-side task authorization grant for one dispatch.
+
+        Returns ``None`` when the server context no longer declares a task
+        authorization for the agent (fail-closed signal for admitted
+        snapshots).
+        """
+        from hecate.execution.task_authorization import PrincipalTaskAuthorizationPolicy
+
+        policy = self._task_authorization_policy or PrincipalTaskAuthorizationPolicy()
+        return await policy.derive(
+            db, workspace_id=context.workspace_id, agent_id=context.agent_id, user_id=context.user_id
+        )
+
+    def _source_scope_resolver(self, context: _DispatchContext) -> Any:
+        """A live resolver of the verified calling principal's retrieval scopes (M1-T5a S07).
+
+        The returned zero-argument callable re-derives the grant from the
+        server-side policy on EVERY invocation, on its own session: two
+        calling principals on the same agent resolve their own scopes, and
+        a mid-run revocation reaches the next retrieval without a
+        re-dispatch. Returns ``None`` when the resolver itself fails —
+        retrieval then shows only unclassified material (fail-closed).
+        """
+        from hecate.execution.task_authorization import PrincipalTaskAuthorizationPolicy
+
+        policy = self._task_authorization_policy or PrincipalTaskAuthorizationPolicy()
+        workspace_id = context.workspace_id
+        agent_id = context.agent_id
+        user_id = context.user_id
+
+        async def resolve() -> list[str] | None:
+            try:
+                factory = self._session_factory
+                if factory is not None:
+                    session_cm = factory()
+                else:
+                    from hecate.core.database import async_session_factory
+
+                    session_cm = async_session_factory()
+                async with session_cm as session:
+                    grant = await policy.derive(session, workspace_id=workspace_id, agent_id=agent_id, user_id=user_id)
+            except Exception:  # noqa: BLE001 — a visibility stamp must never fail the read
+                logger.warning("Source-scope resolution failed for task dispatch", exc_info=True)
+                return None
+            return None if grant is None else list(grant.snapshot.source_scopes)
+
+        return resolve
+
+    def _allowed_source_scopes(self, context: _DispatchContext) -> Any:
+        """Alias kept for readability: the live per-principal scope resolver (M1-T5a S07)."""
+        return self._source_scope_resolver(context)
+
+    def _evidence_tracker(self, context: _DispatchContext, snapshot: dict[str, Any], engine_session: str) -> Any:
+        """Build the persisting evidence tracker for one dispatch (M1-T5a S07).
+
+        Runs admitted with a task authorization snapshot capture tool
+        outcomes into an ``EvidenceModel``-persisting tracker stamped with
+        the frozen ``source_scopes`` — trusted provenance at production
+        write time, readable through the per-principal evidence boundary.
+        Runs without a snapshot keep the legacy in-memory behavior (no
+        tracker is injected).
+        """
+        stored = (snapshot or {}).get("authorization_snapshot")
+        if stored is None:
+            return None
+        from hecate_runtime.evidence import EvidenceTracker
+
+        from hecate.contracts.execution.request import TaskAuthorizationSnapshot
+        from hecate.execution.evidence_capture import PersistingEvidenceTracker
+
+        factory = self._session_factory
+        if factory is None:
+            from hecate.core.database import async_session_factory
+
+            factory = async_session_factory
+        return PersistingEvidenceTracker(
+            EvidenceTracker(engine_session),
+            session_factory=factory,
+            session_id=engine_session,
+            workspace_id=context.workspace_id,
+            source_scopes=list(TaskAuthorizationSnapshot.from_dict(stored).source_scopes),
+        )
+
+    async def _authorized_access_policy(
+        self, db: AsyncSession, context: _DispatchContext, snapshot: dict[str, Any], inner: Any
+    ) -> Any:
+        """Wrap the workspace access policy with the run's frozen task
+        authorization limits (M1-T5a S01).
+
+        A run admitted with a task authorization snapshot hard-denies
+        actions exceeding ``max_grantable_scope`` or violating
+        ``egress_policy`` BEFORE any dispatch decision: the denial carries
+        a structured receipt and never creates an approval record, and
+        legal steps of the same task continue. The enforcement surface is
+        the surface FROZEN WITH THE SNAPSHOT at admission — the live
+        principal configuration can never reinterpret the frozen limits.
+        Runs without a snapshot are returned unchanged.
+        """
+        stored = (snapshot or {}).get("authorization_snapshot")
+        if stored is None:
+            return inner
+        from hecate.execution.task_authorization import (
+            TaskAuthorizationSurface,
+            TaskAuthorizedAccessPolicy,
+        )
+
+        stored_surface = (snapshot or {}).get("authorization_surface")
+        if stored_surface is None:
+            # The snapshot and its enforcement surface freeze together;
+            # admission validated them, so a missing surface here is drift.
+            raise ValueError("task authorization surface is missing for the admitted snapshot")
+        try:
+            surface = TaskAuthorizationSurface.from_dict(stored_surface)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"task authorization surface is invalid: {exc}") from exc
+        return TaskAuthorizedAccessPolicy(inner, TaskAuthorizationSnapshot.from_dict(stored), surface)
 
     @staticmethod
     def _context_of(task_ref: BackendRef, payload: dict[str, Any]) -> _DispatchContext:
@@ -1754,6 +1923,8 @@ class PlatformTaskDispatcher:
                 ),
                 audience="hecate:task-control",
             )
+        stored = (latest.execution_snapshot or {}).get("authorization_snapshot") if latest is not None else None
+        stored_surface = (latest.execution_snapshot or {}).get("authorization_surface") if latest is not None else None
         try:
             run = await TaskRunRegistry(db).create_run(
                 task_id=task.id,
@@ -1761,6 +1932,11 @@ class PlatformTaskDispatcher:
                 deployment_id=deployment_id,
                 identity_chain=chain,
                 backend_run_ref=run_ref(PLATFORM_ISSUER, str(engine_session)),
+                # M1-T5a: a fresh attempt continues under the SAME admitted
+                # authorization basis — the frozen snapshot and its surface
+                # binding are inherited verbatim, never re-derived.
+                authorization_snapshot=TaskAuthorizationSnapshot.from_dict(stored) if stored is not None else None,
+                authorization_surface=stored_surface,
             )
         except TaskRunRegistryError as exc:
             raise ValueError(f"task {task.id} attempt run could not be created: {exc}") from exc
@@ -1864,6 +2040,7 @@ class PlatformTaskDispatcher:
                     ]
         await self._wire_approval_backend(db, context, bundle, resume_interrupted=resume_interrupted)
 
+        allowed_scopes = self._allowed_source_scopes(context)
         port = create_runtime_port(
             db,
             llm_service,
@@ -1874,6 +2051,8 @@ class PlatformTaskDispatcher:
                 "actor": str(context.user_id) if context.user_id else f"agent:{agent.id}",
                 "agent_principal": str(agent.id),
                 "task_scope": str(context.task_id) if context.approval_wait else None,
+                # M1-T5a S07: live retrieval grant for evidence reads.
+                "resolve_source_scopes": allowed_scopes,
             },
         )
         action_hook = None
@@ -1892,7 +2071,9 @@ class PlatformTaskDispatcher:
             entry_name="task-control",
             db=db,
             event_store=event_store,
-            access_policy=bundle.access_policy if bundle else None,
+            access_policy=await self._authorized_access_policy(
+                db, context, snapshot, bundle.access_policy if bundle else None
+            ),
             approval_callback=bundle.approval_callback if bundle else None,
             tool_policy_rules=bundle.rules if bundle else None,
             middleware_chains=bundle.middleware_chains if bundle else None,
@@ -1934,8 +2115,20 @@ class PlatformTaskDispatcher:
         provided_visible: Any = context.provided
         if isinstance(provided_visible, dict):
             provided_visible = {k: v for k, v in provided_visible.items() if k != "approval_ref"}
+        # M1-T5a S07: the live per-principal retrieval grant and the
+        # persisting evidence capture ride the engine execution context —
+        # the cited-evidence production write path and the prefetch/tool
+        # read entries resolve authorization on every use.
+        entry_evidence_tracker = self._evidence_tracker(context, snapshot, str(engine_session))
         outcome = await entry.execute(
             resume_interrupted=resume_interrupted,
+            execution_context={
+                "session_id": str(engine_session),
+                "agent_id": str(agent.id),
+                "workspace_id": str(context.workspace_id),
+                "resolve_source_scopes": allowed_scopes,
+                "evidence_tracker": entry_evidence_tracker,
+            },
             # M1-T2: the task's run is the controller chain identity, so a
             # resume or approval wake replays this run's committed decisions
             # (and their ledger receipts) instead of restoring a checkpoint.
@@ -2313,6 +2506,8 @@ class PlatformTaskDispatcher:
         # built exactly as before (composition doubles patch this factory
         # signature).
         port_kwargs: dict[str, Any] = {"governance": governance_for_port} if governance_for_port is not None else {}
+        controller_allowed_scopes = self._allowed_source_scopes(context)
+        controller_evidence_tracker = self._evidence_tracker(context, snapshot, str(engine_session))
         port = create_runtime_port(
             db,
             llm_service,
@@ -2323,6 +2518,8 @@ class PlatformTaskDispatcher:
                 "actor": str(context.user_id) if context.user_id else f"agent:{agent.id}",
                 "agent_principal": str(agent.id),
                 "task_scope": str(context.task_id) if context.approval_wait else None,
+                # M1-T5a S07: live retrieval grant for evidence reads.
+                "resolve_source_scopes": controller_allowed_scopes,
             },
             **port_kwargs,
         )
@@ -2438,7 +2635,9 @@ class PlatformTaskDispatcher:
             provenance_watch=provenance_watch,
             port=port,
             event_store=event_store,
-            access_policy=bundle.access_policy if bundle else None,
+            access_policy=await self._authorized_access_policy(
+                db, context, snapshot, bundle.access_policy if bundle else None
+            ),
             approval_callback=bundle.approval_callback if bundle else None,
             tool_rules=bundle.rules if bundle else None,
             middleware_chains=bundle.middleware_chains if bundle else None,
@@ -2561,6 +2760,10 @@ class PlatformTaskDispatcher:
                 "agent_id": str(agent.id),
                 "workspace_id": str(context.workspace_id),
                 "on_behalf_of_user": str(context.user_id) if context.user_id else None,
+                # M1-T5a S07: live retrieval grant for the prefetch channel
+                # and the persisting evidence capture.
+                "resolve_source_scopes": controller_allowed_scopes,
+                "evidence_tracker": controller_evidence_tracker,
             },
             # Consumed input wakes ride as durable revisions at their causal
             # turn boundaries — never folded into the frozen base, and every

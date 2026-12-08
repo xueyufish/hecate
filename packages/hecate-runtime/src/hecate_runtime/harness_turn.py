@@ -84,6 +84,7 @@ class HarnessTurnPipeline:
         session_id: str = "",
         model: str = "",
         node_config: dict[str, Any] | None = None,
+        execution_context: dict[str, Any] | None = None,
     ) -> None:
         self._context_chain = context_chain
         self._chains = middleware_chains or {}
@@ -91,6 +92,11 @@ class HarnessTurnPipeline:
         self._session_id = session_id
         self._model = model
         self._node_config = json.loads(canonical_json(node_config or {}))
+        # M1-T5a: the run's execution context (live retrieval grant,
+        # persisting evidence capture, workspace scope) rides the pipeline
+        # so context processors resolve per-verified-principal state at
+        # projection time, not just session identity.
+        self._execution_context = dict(execution_context or {})
         self._binding_json = canonical_json(self._binding())
 
     def _binding(self) -> dict[str, Any]:
@@ -148,7 +154,10 @@ class HarnessTurnPipeline:
             chain = self._context_chain
             if not hasattr(chain, "apply"):
                 chain = chain.chain_for_node(self._node_config, model=self._model or None)
-            execution_context: dict[str, Any] = {"session_id": self._session_id}
+            execution_context: dict[str, Any] = {
+                **self._execution_context,
+                "session_id": self._session_id,
+            }
             budget = model_default_budget(self._model or None)
             if budget is not None:
                 execution_context["context_budget_model_default"] = budget

@@ -288,9 +288,103 @@ class EntryExecutionService:
                         verified = {str(value) for value in (await self._db.scalars(statement)).all()}
             except Exception:
                 logger.warning("Entry %s artifact ownership could not be verified", self._entry_name, exc_info=True)
-        return extract_declared_artifacts(
+        accepted, rejected = extract_declared_artifacts(
             declared, issuer_domain=correlation_result.task_ref.issuer_domain, verified_artifact_ids=verified
         )
+        # M1-T5a S07: derived artifacts inherit the task's frozen source
+        # scopes. The lineage is PERSISTED at production write time onto the
+        # backing evidence rows' provenance (every later reader sees it, not
+        # only the terminal envelope), and rides the accepted refs into the
+        # terminal envelope as well.
+        if not accepted:
+            return accepted, rejected
+        try:
+            artifact_scopes = await self._artifact_source_scopes(correlation_result, workspace_id)
+            if artifact_scopes:
+                await self._persist_artifact_provenance(accepted, workspace_id, artifact_scopes)
+        except Exception:
+            logger.warning("Entry %s artifact provenance could not be verified", self._entry_name, exc_info=True)
+            rejected.extend({"ref": ref, "reason": "artifact provenance could not be verified"} for ref in accepted)
+            return [], rejected
+        return accepted, rejected
+
+    async def _persist_artifact_provenance(
+        self, accepted: list[dict[str, Any]], workspace_id: uuid.UUID | None, artifact_scopes: list[str]
+    ) -> None:
+        """Write the frozen source scopes onto the backing evidence rows (M1-T5a S07)."""
+        from hecate.models.evidence import EvidenceModel
+
+        artifact_refs = {uuid.UUID(ref["id"]): ref for ref in accepted}
+        if workspace_id is None:
+            raise ValueError("artifact workspace is required")
+
+        def _stamp(row: EvidenceModel) -> None:
+            provenance = dict(row.provenance) if isinstance(row.provenance, dict) else {}
+            existing = provenance.get("source_scopes")
+            merged = sorted(
+                {str(scope) for scope in (existing if isinstance(existing, list) else [])} | set(artifact_scopes)
+            )
+            provenance["source_scopes"] = merged
+            row.provenance = provenance
+            artifact_refs[row.id]["source_scopes"] = merged
+
+        statement = (
+            select(EvidenceModel)
+            .where(
+                EvidenceModel.id.in_(artifact_refs), EvidenceModel.workspace_id == workspace_id, ~EvidenceModel.deleted
+            )
+            .order_by(EvidenceModel.id)
+            .with_for_update()
+        )
+
+        async def stamp_all(session: AsyncSession) -> None:
+            rows = (await session.scalars(statement)).all()
+            if {row.id for row in rows} != artifact_refs.keys():
+                raise ValueError("artifact owners changed before provenance write")
+            for row in rows:
+                _stamp(row)
+
+        if self._registry_session_factory is not None:
+            async with self._registry_session_factory() as session, session.begin():
+                await stamp_all(session)
+        elif self._db is not None:
+            async with self._db.begin_nested():
+                await stamp_all(self._db)
+        else:
+            raise ValueError("artifact provenance storage is unavailable")
+
+    async def _artifact_source_scopes(
+        self, correlation_result: CorrelationResult, workspace_id: uuid.UUID | None
+    ) -> list[str]:
+        """The task's frozen source scopes for derived artifacts (M1-T5a S07).
+
+        Artifacts the task declares derive from its inputs, so they inherit
+        the admitted authorization snapshot's ``source_scopes``; downstream
+        readers filter the artifact's backing material by them.
+        """
+        if correlation_result.run_ref is None:
+            return []
+        from hecate.models.run import RunModel
+
+        statement = select(RunModel.execution_snapshot).where(
+            RunModel.id == uuid.UUID(correlation_result.run_ref.id),
+            RunModel.workspace_id == workspace_id,
+            ~RunModel.deleted,
+        )
+        if self._registry_session_factory is not None:
+            async with self._registry_session_factory() as session:
+                snapshot = (await session.execute(statement)).scalar_one()
+        elif self._db is not None:
+            with self._db.no_autoflush:
+                snapshot = (await self._db.execute(statement)).scalar_one()
+        else:
+            raise ValueError("artifact source scope storage is unavailable")
+        stored = (snapshot or {}).get("authorization_snapshot")
+        if stored is None:
+            return []
+        from hecate.contracts.execution.request import TaskAuthorizationSnapshot
+
+        return list(TaskAuthorizationSnapshot.from_dict(stored).source_scopes)
 
     def _mapper(self, correlation_result: CorrelationResult) -> Any | None:
         if correlation_result.task_ref is None or correlation_result.run_ref is None:

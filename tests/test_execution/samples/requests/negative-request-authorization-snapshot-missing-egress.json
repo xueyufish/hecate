@@ -1,0 +1,14 @@
+{
+  "contract_version": "0.1",
+  "task_ref": {"kind": "task", "issuer_domain": "platform", "id": "t-125"},
+  "run_ref": {"kind": "run", "issuer_domain": "platform", "id": "r-459"},
+  "deployment_ref": {"kind": "deployment", "issuer_domain": "platform", "id": "dep-1"},
+  "authorization_ref": {"kind": "authorization", "issuer_domain": "platform", "id": "authz-9"},
+  "input": {"objective": "Must fail: authorization snapshot without egress_policy"},
+  "idempotency_key": "idem-004",
+  "trace_correlation": {"trace_id": "tr-780"},
+  "authorization_snapshot": {
+    "max_grantable_scope": ["docs:read"],
+    "source_scopes": ["docs:read"]
+  }
+}

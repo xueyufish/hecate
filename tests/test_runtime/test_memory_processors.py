@@ -187,7 +187,8 @@ class TestDefaultChain:
         # via the same short-circuit in both processors).
         assert names[-2:] == ["reflection_injection", "escalation_on_failure"]
         # The core lossiness ladder is untouched and ordered first.
-        assert names[:6] == [
+        assert names[0] == "evidence_authorization"
+        assert names[1:7] == [
             "tool_result_truncation",
             "kv_cache_aware",
             "round_window",

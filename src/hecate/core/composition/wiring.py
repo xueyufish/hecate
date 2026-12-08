@@ -570,6 +570,19 @@ async def compose_application(app: FastAPI) -> AsyncIterator[None]:
     # then scanners / pipelines, then scheduled tasks).
     await seed_builtin_tools()
     register_secret_providers()
+    # M1-T5a: register the server-held credential values into the
+    # persistence guards BEFORE any state store can persist a payload, so
+    # known credentials are reference-ized in serialized and free-text
+    # payloads from the first write on.
+    from hecate.core.composition.credential_registry import register_server_known_credentials
+
+    register_server_known_credentials()
+    # M1-T5a S07: wire the evidence source the runtime context chain reads
+    # for cited-evidence injection — rows filtered fail-closed by the
+    # caller's currently granted source scopes (live per read).
+    from hecate.core.composition.evidence_source import register_runtime_evidence_source
+
+    register_runtime_evidence_source()
     attach_state_stores(app)
     from hecate.core.composition.runtime_memory_bridge import install_runtime_kernel_services
 
