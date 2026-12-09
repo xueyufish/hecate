@@ -20,6 +20,8 @@ from typing import Any
 
 from jsonschema import Draft202012Validator
 
+from tests.scenarios.baseline import evidence_taxonomy as taxonomy
+
 BASELINE_DIR = Path(__file__).resolve().parent.parent / "baselines"
 RUBRIC_VERSION = "autonomous-execution-rubric-4"
 LATENCY_BUDGET_MS = 60_000.0
@@ -526,6 +528,9 @@ async def run_case(path: str, case: str, model_name: str, completion: Any = None
         "approval_events": approval_events,
         "collection_error": collection_error if reason == "collection_error" else None,
         "stopped_reason": reason,
+        # Stub business services and fixed scripts over synthetic fixtures:
+        # controlled simulation evidence, never a certified scenario pass.
+        "evidence_source": taxonomy.classify(model_call="fixed_script", sample_authorization="none"),
         "summary": summary,
         "latency_ms_total": elapsed,
         "side_effect_count": registry.side_effects,
@@ -548,6 +553,7 @@ async def run_real_model_task(completion: Any = None) -> dict[str, Any]:
             "status": "recorded",
             "gate": False,
             "business_value": "unverified",
+            "evidence_taxonomy": taxonomy.TAXONOMY_VERSION,
             "recorded_at": datetime.now(UTC).isoformat(),
             "rubric_version": RUBRIC_VERSION,
             "source": "synthetic" if completion is not None else "real_model",

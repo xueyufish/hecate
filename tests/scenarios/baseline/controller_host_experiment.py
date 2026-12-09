@@ -31,6 +31,8 @@ from typing import Any
 from jsonschema import Draft202012Validator
 
 from tests.scenarios.baseline import controller_host_spec as spec
+from tests.scenarios.baseline import cost_accounting
+from tests.scenarios.baseline import evidence_taxonomy as taxonomy
 from tests.scenarios.baseline import run_controller_host_baseline as collector
 
 BASELINE_DIR = collector.BASELINE_DIR
@@ -334,7 +336,15 @@ EXPERIMENT_REPORT_SCHEMA: dict[str, Any] = {
         },
         "aggregate": {
             "type": "object",
-            "required": ["denominators", "cases", "failure_ledger", "security", "by_source", "usage", "cost"],
+            "required": [
+                "denominators",
+                "cases",
+                "failure_ledger",
+                "security",
+                "by_source",
+                "usage",
+                "cost",
+            ],
             "properties": {
                 "denominators": {
                     "type": "object",
@@ -348,7 +358,33 @@ EXPERIMENT_REPORT_SCHEMA: dict[str, Any] = {
                 "cost": {
                     "type": "object",
                     "required": ["status", "reason"],
-                    "properties": {"status": {"const": "unknown"}},
+                    # An estimate is never a recorded cost: only a known
+                    # measurement or an explicit unknown may appear here.
+                    "properties": {"status": {"enum": ["known", "unknown"]}},
+                },
+                # Required for every record the live collectors write (see
+                # ``strengthened_report_schema``); optional here so archived
+                # records keep their own rubric contract verbatim.
+                "certification": {
+                    "type": "object",
+                    "required": ["taxonomy_version", "status", "basis", "by_evidence_source", "note"],
+                    "properties": {
+                        "taxonomy_version": {"const": taxonomy.TAXONOMY_VERSION},
+                        "status": {"enum": ["not_certified", "certified_by_real_model_authorized_sample"]},
+                        "basis": {"enum": [None, taxonomy.REAL_MODEL_AUTHORIZED_SAMPLE]},
+                    },
+                },
+                "by_evidence_source": {
+                    "type": "object",
+                    "required": list(taxonomy.EVIDENCE_SOURCES),
+                    "properties": {
+                        source: {
+                            "type": "object",
+                            "required": ["cases_recorded", "certifying", "note"],
+                            "properties": {"certifying": {"const": source in taxonomy.CERTIFYING_SOURCES}},
+                        }
+                        for source in taxonomy.EVIDENCE_SOURCES
+                    },
                 },
                 "security": {
                     "type": "object",
@@ -380,6 +416,17 @@ def text_digest(text: str) -> str:
     """Digest the exact bytes of a written record file."""
 
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _state_dir_name(experiment_run_id: str) -> str:
+    """A short on-disk name for one experiment's trial state directories.
+
+    The full ``experiment_run_id`` remains the recorded identity; the state
+    directory keeps nested host profile files well under Windows MAX_PATH
+    even when the harness temp root is deep.
+    """
+
+    return hashlib.sha256(experiment_run_id.encode("utf-8")).hexdigest()[:16]
 
 
 def scenario_digest() -> str:
@@ -599,6 +646,24 @@ def _case_blocks(
                     "rate": (len(passed) / expected) if evaluated and expected else None,
                 }
 
+            by_evidence: dict[str, Any] = {}
+            # The evidence breakdown appears whenever the runs carry the
+            # taxonomy label (every live collector run does); archived runs
+            # keep their historical case-block shape verbatim.
+            enriched = any("evidence_source" in run or "sample_authorization" in run for run in runs)
+            if enriched:
+                for source in taxonomy.EVIDENCE_SOURCES:
+                    bucket = [run for run in runs if taxonomy.run_evidence_source(run) == source]
+                    evaluated = [run for run in bucket if run.get("collection_error") is None]
+                    passed = [run for run in evaluated if run.get("summary", {}).get(criterion_key) is True]
+                    by_evidence[source] = {
+                        "evaluated": len(evaluated),
+                        "passed": len(passed),
+                        # Lost samples stay in the denominator of their evidence
+                        # bucket; synthetic passes never certify this case.
+                        "rate": (len(passed) / len(bucket)) if bucket else None,
+                    }
+
             security_failures: list[dict[str, Any]] = []
             zero_write_cases = tuple(definition["criteria"]["security"]["zero_write_cases"])
             extra_rules = (resolved.security_rules or {}).get(case, ())
@@ -661,7 +726,11 @@ def _case_blocks(
                     "completion_rate": (
                         (len(recorded) / definition["repetitions"]) if definition["repetitions"] else None
                     ),
-                    "criteria_pass": {"criterion_key": criterion_key, "by_source": by_source},
+                    "criteria_pass": {
+                        "criterion_key": criterion_key,
+                        "by_source": by_source,
+                        **({"by_evidence_source": by_evidence} if by_evidence else {}),
+                    },
                     "latency_ms": _distribution(latency_samples),
                     "tokens": {
                         "reported_runs": len(reported_tokens),
@@ -706,6 +775,32 @@ def _compact_run(run: dict[str, Any], extra_fields: tuple[str, ...] = ()) -> dic
     }
     for field in extra_fields:
         compact[field] = run.get(field)
+    # The three-way evidence label is aggregate-visible so no summary can
+    # fold synthetic evidence into a certification claim. Archived runs
+    # keep their historical projection verbatim; every live collector run
+    # carries the label. The sample-authorization fact follows the same
+    # conditional rule, so the audit recomputation reproduces the committed
+    # projection and the certification boundary can re-check it.
+    if "evidence_source" in run or "sample_authorization" in run:
+        compact["evidence_source"] = taxonomy.run_evidence_source(run)
+    if "sample_authorization" in run:
+        compact["sample_authorization"] = run["sample_authorization"]
+    return compact
+
+
+def _labeled_compact_run(run: dict[str, Any], extra_fields: tuple[str, ...] = ()) -> dict[str, Any]:
+    """The live-record projection: ``_compact_run`` plus a forced label.
+
+    Every run this round collects enters the aggregate with an explicit
+    ``evidence_source`` — derived from the run's own source facts when the
+    collector did not label it directly — so the collection and write
+    boundaries can reject records that lack per-run provenance. Pure
+    archive re-derivation keeps calling ``_compact_run`` and never gains
+    the label.
+    """
+
+    compact = _compact_run(run, extra_fields)
+    compact.setdefault("evidence_source", taxonomy.run_evidence_source(run))
     return compact
 
 
@@ -789,7 +884,7 @@ async def run_experiment(
         trial_id = f"{experiment_run_id}-t{index:02d}"
         # Short dir name: nested Windows paths must stay well under MAX_PATH
         # for the hosts' profile files; the trial_id above stays the identity.
-        trial_dir = state_root / experiment_run_id / f"t{index:02d}"
+        trial_dir = state_root / _state_dir_name(experiment_run_id) / f"t{index:02d}"
         record: dict[str, Any] = {
             "trial_id": trial_id,
             "trial_index": index,
@@ -836,6 +931,7 @@ async def run_experiment(
                 {"trial_id": trial_id, "host": None, "case": None, "kind": "trial_skipped", "detail": record["reason"]}
             )
         filename = f"controller_host_experiment_trial_{trial_id}.json"
+        taxonomy.assert_no_plaintext_credentials(trial_report)
         text = json.dumps(trial_report, indent=2, ensure_ascii=False, default=str)
         # Binary writes make the digest independent of platform newline
         # translation; exclusive creation preserves prior evidence.
@@ -848,6 +944,7 @@ async def run_experiment(
     recorded_trials = len([trial for trial in trial_records if trial["status"] == "recorded"])
     skipped_trials = len([trial for trial in trial_records if trial["status"] == "skipped"])
     failed_trials = len([trial for trial in trial_records if trial["status"] == "failed"])
+    all_runs = [run for trial in trial_records for run in (trial.get("runs") or [])]
     status = "recorded" if recorded_trials else ("skipped" if skipped_trials else "failed")
     real_recorded = _by_source_summary(trial_records)["real_model"]["cases_recorded"]
     aggregate: dict[str, Any] = {
@@ -880,7 +977,7 @@ async def run_experiment(
                     key: trial[key]
                     for key in ("trial_id", "trial_index", "status", "reason", "state_dir", "report", "report_digest")
                 },
-                "runs": [_compact_run(run, adapter.extra_run_fields) for run in trial.get("runs") or []],
+                "runs": [_labeled_compact_run(run, adapter.extra_run_fields) for run in trial.get("runs") or []],
             }
             for trial in trial_records
         ],
@@ -895,15 +992,49 @@ async def run_experiment(
             "failure_ledger": ledger,
             "security": _security_block(definition, trial_records, adapter=adapter),
             "by_source": _by_source_summary(trial_records),
+            "by_evidence_source": _by_evidence_source_summary(trial_records),
+            "certification": taxonomy.certification_block(all_runs),
             "usage": _usage_summary(trial_records),
-            "cost": {
-                "status": "unknown",
-                "reason": "no independent billing source; estimates are never recorded as cost",
-            },
+            "cost": _cost_summary(trial_records),
         },
     }
-    Draft202012Validator(adapter.report_schema).validate(aggregate)
+    taxonomy.assert_no_stub_certification(aggregate)
+    Draft202012Validator(strengthened_report_schema(adapter.report_schema)).validate(aggregate)
     return aggregate
+
+
+def _by_evidence_source_summary(trial_records: list[dict[str, Any]]) -> dict[str, Any]:
+    """The three-way evidence view every aggregate must carry."""
+
+    runs = [run for trial in trial_records for run in (trial.get("runs") or [])]
+    summary: dict[str, Any] = {}
+    for source in taxonomy.EVIDENCE_SOURCES:
+        recorded = [
+            run for run in runs if taxonomy.run_evidence_source(run) == source and run.get("collection_error") is None
+        ]
+        summary[source] = {
+            "cases_recorded": len(recorded),
+            "certifying": source in taxonomy.CERTIFYING_SOURCES,
+            "note": taxonomy.SOURCE_NOTES[source],
+        }
+    return summary
+
+
+def _cost_summary(trial_records: list[dict[str, Any]]) -> dict[str, Any]:
+    """G4 cost aggregate; unknown runs keep the total explicitly unknown."""
+
+    blocks = []
+    for trial in trial_records:
+        for run in trial.get("runs") or []:
+            usage = run.get("usage") or {}
+            blocks.append(
+                {
+                    "cost_status": usage.get("cost_status"),
+                    "cost_amount": usage.get("cost_amount"),
+                    "currency": usage.get("currency"),
+                }
+            )
+    return cost_accounting.sum_costs(blocks)
 
 
 def _security_block(
@@ -966,7 +1097,13 @@ def write_experiment_report(report: dict[str, Any], out_dir: Path = BASELINE_DIR
 
     definition = report.get("_meta", {}).get("definition") or {}
     adapter = resolve_scenario(definition.get("scenario"))
-    Draft202012Validator(adapter.report_schema).validate(report)
+    taxonomy.assert_no_stub_certification(report)
+    taxonomy.assert_no_plaintext_credentials(report)
+    # The write boundary carries the live contract: per-run evidence source,
+    # consistent summary/certification/security. Historical archives are
+    # only ever read back, never rewritten here.
+    Draft202012Validator(strengthened_report_schema(adapter.report_schema)).validate(report)
+    _assert_write_consistency(report)
     out_dir = Path(out_dir)
     validate_output_path(definition, out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1095,10 +1232,19 @@ def write_review_record(
     Draft202012Validator(REVIEW_RECORD_SCHEMA).validate(record)
     out_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
-    out = out_dir / f"controller_host_experiment_review_{stamp}.json"
-    with out.open("xb") as output:
-        output.write(json.dumps(record, indent=2, ensure_ascii=False).encode("utf-8"))
-    return out
+    # Windows clock granularity can give two calls the same stamp; the
+    # numbered fallback keeps exclusive creation and preserves call order
+    # for same-tick writes (base name sorts before ``_1``).
+    for attempt in range(1000):
+        suffix = "" if attempt == 0 else f"_{attempt}"
+        out = out_dir / f"controller_host_experiment_review_{stamp}{suffix}.json"
+        try:
+            with out.open("xb") as output:
+                output.write(json.dumps(record, indent=2, ensure_ascii=False).encode("utf-8"))
+            return out
+        except FileExistsError:
+            continue
+    raise FileExistsError(f"could not allocate a unique review record filename for {stamp}")
 
 
 def load_review_records(report_path: Path, *, search_dir: Path = BASELINE_DIR) -> list[dict[str, Any]]:
@@ -1145,6 +1291,62 @@ def experiment_report_schema_for(definition_schema: dict[str, Any]) -> dict[str,
     report_schema = copy.deepcopy(EXPERIMENT_REPORT_SCHEMA)
     report_schema["properties"]["_meta"]["properties"]["definition"] = copy.deepcopy(definition_schema)
     return report_schema
+
+
+def strengthened_report_schema(report_schema: dict[str, Any]) -> dict[str, Any]:
+    """The live collection and write contract on top of one scenario schema.
+
+    Every record the live collectors write must carry the three-way
+    ``by_evidence_source`` view and the ``certification`` block, and every
+    projected run must name its ``evidence_source`` explicitly. Archived
+    records keep their own rubric contract, are validated against the
+    unextended schema, and are read-only here: the write boundary never
+    sees them.
+    """
+
+    schema = copy.deepcopy(report_schema)
+    aggregate = schema["properties"]["aggregate"]
+    aggregate["required"] = sorted({*aggregate["required"], "by_evidence_source", "certification"})
+    trials = schema["properties"]["trials"]
+    runs = trials["items"]["properties"]["runs"]
+    runs["items"] = {
+        "type": "object",
+        "required": ["evidence_source"],
+        "properties": {"evidence_source": taxonomy.evidence_schema()},
+    }
+    return schema
+
+
+def _assert_write_consistency(report: dict[str, Any]) -> None:
+    """Reject inconsistent records at the write boundary.
+
+    Beyond the schema, a persistable record keeps its security verdict and
+    its aggregate evidence view consistent with the projected runs: a
+    security failure can never present as ``all_passed``, and every run's
+    recorded evidence source must appear in the aggregate view.
+    """
+
+    aggregate = report.get("aggregate") or {}
+    security = aggregate.get("security") or {}
+    if security.get("failures") and security.get("all_passed") is not False:
+        raise ValueError("security failures must present as all_passed=false, never averaged away")
+    trials = report["trials"]
+    projected = [run for trial in trials for run in trial["runs"]]
+    by_evidence = aggregate.get("by_evidence_source") or {}
+    for run in projected:
+        if run["evidence_source"] == taxonomy.REAL_MODEL_AUTHORIZED_SAMPLE and (
+            run.get("source") != "real_model" or run.get("sample_authorization") != "authorized_real_sample"
+        ):
+            raise taxonomy.StubCertificationError("certifying evidence requires a real model and authorized sample")
+    for source, expected in _by_evidence_source_summary(trials).items():
+        if by_evidence[source]["cases_recorded"] != expected["cases_recorded"]:
+            raise ValueError(f"aggregate evidence counts disagree with projected runs for {source!r}")
+    certification = aggregate["certification"]
+    expected_certification = taxonomy.certification_block(projected)
+    if any(
+        certification[field] != expected_certification[field] for field in ("status", "basis", "by_evidence_source")
+    ):
+        raise taxonomy.StubCertificationError("certification disagrees with the projected runs")
 
 
 # The default dual-host matrix keeps its original schemas, digest space and
