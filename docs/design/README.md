@@ -63,7 +63,7 @@ Each use case combines multiple subsystems below into a working end-to-end recip
 
 ## Platform Layer
 
-- **[Model Hub Design](model-hub-design.md)** — LLM integration, model catalog, lifecycle management, governance, monitoring, fine-tuning, and cost management.
+- **[Model Hub Design](model-hub-design.md)** — LLM integration, model catalog, lifecycle management, governance, monitoring, and cost management.
 - **[Ops Center Design](ops-center-design.md)** — observability infrastructure, agent health monitoring, conversation analytics, testing center, budget governance, and compliance.
 - **[Enterprise Foundation Design](enterprise-foundation-design.md)** — multi-tenancy, security, observability, compliance, deployment, data governance, and secret management.
 - **[Multi-Tenancy Architecture](multi-tenancy-architecture.md)** — Organization → Workspace → User three-tier model, RBAC matrix, SSO (OIDC/SAML/LDAP), SCIM provisioning, cross-workspace operations, and audit boundaries.
