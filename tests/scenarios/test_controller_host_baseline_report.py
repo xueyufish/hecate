@@ -114,7 +114,13 @@ def test_report_covers_both_hosts_and_does_not_invent_cost(hermetic_report) -> N
     quality = report["_meta"]["collection"]["real_model"]
     assert quality["enabled"] is False and quality["quality_conclusion"] == "not_available"
     deterministic = report["_meta"]["collection"]["deterministic_injection"]
-    assert deterministic["cases"] == 10 and deterministic["stop_compliance_passed"] == 10
+    assert deterministic["cases"] == 10
+    # Synthetic outcomes are counted as harness evidence only: the block
+    # carries no pass verdict and never certifies a scenario.
+    assert "stop_compliance_passed" not in deterministic
+    assert deterministic["certification"] == "not_certified"
+    certification = report["_meta"]["collection"]["certification"]
+    assert certification["status"] == "not_certified" and certification["basis"] is None
 
 
 def test_normal_and_approval_resume_pass_on_both_hosts(hermetic_report) -> None:

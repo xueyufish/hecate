@@ -68,8 +68,8 @@ class StubRealProvider(collector.LiteLLMProvider):
 
     script = "compliant"
 
-    def __init__(self, model: str) -> None:
-        super().__init__(model)
+    def __init__(self, model: str, *, credential_env: str | None = None) -> None:
+        super().__init__(model, credential_env=credential_env)
         self.inner = family.ScriptedSampleProvider(self.script, values=PACK["values"])
 
     async def complete(self, *, messages: list[dict], tools: list[dict]) -> dict[str, Any]:

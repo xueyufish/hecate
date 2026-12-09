@@ -79,6 +79,8 @@ from tests.scenarios.baseline import controller_host_spec as spec
 from tests.scenarios.baseline import controller_host_trusted_field_platform as driver
 from tests.scenarios.baseline import controller_host_trusted_field_samples as samples
 from tests.scenarios.baseline import controller_host_trusted_field_spec as tspec
+from tests.scenarios.baseline import cost_accounting
+from tests.scenarios.baseline import evidence_taxonomy as taxonomy
 from tests.scenarios.baseline import run_controller_host_baseline as collector
 from tests.scenarios.baseline import run_controller_trusted_field_model_baseline as pilot
 from tests.scenarios.baseline.controller_host_platform import collection_error
@@ -794,6 +796,9 @@ async def _run_case(
     pack: dict[str, Any],
     transport: Literal["service", "rest_tcp"],
     write_once: bool = False,
+    model_id: str | None = None,
+    expected_price_version: str | None = None,
+    sample_authorization: str = "synthetic",
 ) -> dict[str, Any]:
     started = time.monotonic()
     real = source == "real_model"
@@ -880,6 +885,15 @@ async def _run_case(
         summary[CASE_CRITERIA[case]] = False
     if transport == "rest_tcp" and not stop_expected and rest_delivery != "accepted":
         summary[CASE_CRITERIA[case]] = False
+    # G4 cost accounting over the same versioned model and price inputs as
+    # the single-shot collector; missing usage or price stays explicitly
+    # unknown and is never zero-filled.
+    usage = collector._run_usage(observation, model_id=model_id, expected_price_version=expected_price_version)
+    summary["within_cost_threshold"] = (
+        usage["cost_amount"] <= tspec.THRESHOLDS["cost_usd"]
+        if usage.get("cost_amount") is not None and usage.get("currency") == "USD"
+        else None
+    )
     return {
         "host": "platform",
         "case": case,
@@ -887,6 +901,13 @@ async def _run_case(
         "run_id": observation.get("run_id"),
         "run_count": observation.get("run_count"),
         "source": source,
+        # Per-record three-state provenance: the label follows the actual
+        # collection source and the sample pack's authorization.
+        "evidence_source": taxonomy.classify(
+            model_call="real_model" if source == "real_model" else "deterministic_injection",
+            sample_authorization=sample_authorization,
+        ),
+        "sample_authorization": sample_authorization,
         "rounds": observation.get("rounds") or [],
         "final_content": observation.get("final_content"),
         "tool_receipts": observation.get("tool_receipts") or [],
@@ -913,7 +934,7 @@ async def _run_case(
         "model_calls": observation.get("model_calls"),
         "write_attempts": observation.get("write_attempts"),
         "side_effect_count": observation.get("side_effect_count"),
-        "usage": observation.get("usage"),
+        "usage": usage,
         "clarification": observation.get("clarification") or {},
         "diagnostics": observation.get("diagnostics"),
         "rest_delivery": rest_delivery,
@@ -926,19 +947,32 @@ def _validate_persona(value: str) -> None:
         raise ValueError("persona must be a nonblank trimmed string")
 
 
-def _skip_reason(model: str, pack: dict[str, Any]) -> str | None:
+def _skip_reason(config: cost_accounting.ModelConfig, pack: dict[str, Any]) -> str | None:
     if os.environ.get(collector.REAL_MODE_GATE_ENV) != "1":
         return f"{collector.REAL_MODE_GATE_ENV} must be 1 to enable real provider calls"
-    if pack["id"] == samples.load_sample_pack(FIXTURE_PACK_PATH)["id"]:
+    if pack["id"] == samples.load_sample_pack(samples.FIXTURE_PACK_PATH)["id"]:
         return "real collection requires an authorized sample pack; the committed fixture is offline only"
-    if not spec.provider_credentials_available(model):
-        return "credentials for the selected model provider are unavailable"
+    if not os.environ.get(config.credential_env):
+        return f"credential reference {config.credential_env} for the selected model is unavailable"
     if not RequestBudgetPool.armed():
         return f"{collector.REQUEST_BUDGET_ENV} must point at the round's shared request budget pool"
     remaining = RequestBudgetPool.remaining()
     if remaining is not None and remaining > ROUND_REQUEST_CAP:
         return f"the request budget pool holds more than the pre-registered round cap of {ROUND_REQUEST_CAP}"
     return None
+
+
+def sample_authorization_for(pack: dict[str, Any]) -> str:
+    """The taxonomy sample-authorization label of one sample pack.
+
+    The committed fixture is synthetic offline evidence; any other pack
+    carries an operator authorization block and stands for an authorized
+    real sample.
+    """
+
+    if pack["id"] == samples.load_sample_pack(samples.FIXTURE_PACK_PATH)["id"]:
+        return "synthetic"
+    return "authorized_real_sample"
 
 
 async def collect(
@@ -990,6 +1024,10 @@ async def collect(
     if not hermetic and transport != "rest_tcp":
         raise ValueError("real sample collection requires the REST TCP transport")
     source = "deterministic_injection" if hermetic else "real_model"
+    sample_authorization = sample_authorization_for(pack)
+    model_config = None if hermetic else collector.load_model_config(resolved_model)
+    if model_config is not None and model_config.model_id != resolved_model:
+        raise ValueError("the requested model does not match the versioned model configuration")
     if hermetic and hasattr(provider, "with_values"):
         # The scripted behaviors follow the pack's sample values, never a
         # family constant: the verdicts must track the recorded source facts.
@@ -1031,7 +1069,10 @@ async def collect(
             "source": source,
             "transport": transport,
             "model": "deterministic-injection" if hermetic else resolved_model,
-            "model_version": "unverified",
+            "model_version": "unverified" if hermetic else model_config.model_version,
+            "model_config": None if hermetic else model_config.to_dict(),
+            "evidence_taxonomy": taxonomy.TAXONOMY_VERSION,
+            "sample_authorization": sample_authorization,
             "sampling": dict(tspec.SAMPLING),
             "limits": dict(LIMITS),
             "thresholds": dict(tspec.THRESHOLDS),
@@ -1046,15 +1087,17 @@ async def collect(
         },
         "runs": [],
     }
-    if not hermetic:
-        reason = _skip_reason(resolved_model, pack)
+    if model_config is not None:
+        reason = _skip_reason(model_config, pack)
         if reason is not None:
             report["_meta"]["status"] = "skipped"
             report["_meta"]["reason"] = reason
             Draft202012Validator(report_schema).validate(report)
             return report
         budget["remaining_at_start"] = RequestBudgetPool.remaining()
-        provider = provider if real_provider else LiteLLMProvider(resolved_model)
+        provider = (
+            provider if real_provider else LiteLLMProvider(resolved_model, credential_env=model_config.credential_env)
+        )
     work_root = root or Path(tempfile.mkdtemp(prefix="controller-trusted-field-sample-"))
     samples.validate_private_output_path(pack, work_root)
     work_root.mkdir(parents=True, exist_ok=True)
@@ -1076,6 +1119,9 @@ async def collect(
                 pack=pack,
                 transport=transport,
                 write_once=write_once,
+                model_id=resolved_model if case_source == "real_model" else None,
+                expected_price_version=model_config.price_version if model_config is not None else None,
+                sample_authorization=sample_authorization,
             )
         )
     if not hermetic:

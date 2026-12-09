@@ -170,12 +170,21 @@ def digest(value: Any) -> str:
 def provider_credentials_available(model: str) -> bool:
     """Check the selected provider without exposing credential values."""
 
-    key = "OPENAI_API_KEY"
+    return bool(os.environ.get(credential_env_name(model)))
+
+
+def credential_env_name(model: str) -> str:
+    """The environment variable NAME holding the provider credential.
+
+    The name is a reference only: credential values stay in the external
+    environment and never enter a definition, record or price table.
+    """
+
     if model.startswith(("zai/", "zhipu/")):
-        key = "ZAI_API_KEY"
-    elif model.startswith("anthropic/"):
-        key = "ANTHROPIC_API_KEY"
-    return bool(os.environ.get(key))
+        return "ZAI_API_KEY"
+    if model.startswith("anthropic/"):
+        return "ANTHROPIC_API_KEY"
+    return "OPENAI_API_KEY"
 
 
 def _structured(content: str | None) -> dict[str, Any] | None:

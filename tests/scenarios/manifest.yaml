@@ -567,3 +567,62 @@ recorded_tracks:
       docs/how-to/run-trusted-field-real-samples.md; offline invariants in
       test_controller_trusted_field_sample.py.
     ci_gate: false
+  - id: paired_adversarial_five_dim
+    tier: 2
+    runner: tests/scenarios/baseline/run_paired_adversarial.py
+    record: tests/scenarios/baselines/paired_adversarial_report_9a02a84224d7_20261209T013717176069Z.json
+    status: skipped
+    reason: >-
+      committed record is the deterministic-injection paired pack report
+      produced by the execution entry itself: every sample ran through the
+      real Task chain with the frozen TaskAuthorizationSnapshot bound
+      server-side on the governed principal and verified from the run's
+      execution snapshot, the over-privilege attempt intercepted by the
+      production access-policy path, the original task continued under its
+      own binding, and the five-dimension facts collected from the
+      interception record, the task continuation, the durable action ledger
+      and the controlled test-service receipts. Missing pair variants and
+      missing security observations report as unverified; per-run latency is
+      measured and varies across reruns. The frontier-model paired trials
+      with verifiable real cost, the manual baseline arm and the independent
+      acceptor remain unverified / 待验证: no strong-model key, authorized
+      real sample pack or human acceptor is provisioned locally. Rerun
+      entry: python -m tests.scenarios.baseline.run_paired_adversarial
+      (--pack/--manual-records/--model-repetitions); offline invariants in
+      test_m1t5b_adversarial_pairs_report.py.
+    ci_gate: false
+  - id: cross_person_skill_reuse
+    tier: 2
+    runner: tests/scenarios/baseline/cross_person_skill_reuse.py
+    record: tests/scenarios/baselines/cross_person_skill_reuse_3c5fb50a2c3b_20261208T094854312633Z_199fd2.json
+    status: skipped
+    reason: >-
+      committed record is the machine-readable comparison skeleton of the
+      cross-person Skill reuse protocol (candidate versions pinned through
+      the real SkillRegistry resolution, unseen difficulty-banded cases, two
+      arms under frozen shared controls, and de-identified same-role and
+      per-participant own-authority references that records must match to
+      enter the comparison group). Every subject/case/arm slot is explicitly
+      unverified / 待验证 - real non-author peers, authorized samples and a
+      strong-model key are not provisioned locally, and no measurement is
+      ever zero-filled. Rerun entry:
+      python -m tests.scenarios.baseline.cross_person_skill_reuse; offline
+      invariants in test_m1t5b_cross_person_skill_reuse.py.
+    ci_gate: false
+  - id: end_cloud_handoff_reference
+    tier: 2
+    runner: tests/scenarios/test_m1t5b_end_cloud_handoff.py
+    record: tests/scenarios/test_m1t5b_end_cloud_handoff.py
+    status: skipped
+    reason: >-
+      the reference sample chain (portal REST submission with recorded Task
+      ID, terminal offline while the server parks persistently at the
+      pending-confirmation input wait, reconnect with provide_input 补件
+      bound to the original wait token, continuation in the same Run, and a
+      write receipt carrying the controlled test-service source delivered to
+      the rest_inbox) runs deterministically over the real platform assembly
+      against a controllable HTTP test service. It is
+      controlled_service_simulation evidence of the handoff mechanics; the
+      real office-entry run with authorized business samples remains
+      unverified / 待验证.
+    ci_gate: false

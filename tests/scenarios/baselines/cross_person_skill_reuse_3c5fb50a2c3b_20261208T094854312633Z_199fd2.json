@@ -1,0 +1,718 @@
+{
+  "_meta": {
+    "kind": "cross_person_skill_reuse_summary",
+    "summary_version": "cross-person-skill-reuse-summary-1",
+    "protocol_digest": "3c5fb50a2c3ba52bd4e9c8fb585064969a327be4de975a2c05e876f7f9bded14",
+    "recorded_at": "2026-12-08T09:48:54.312633+00:00",
+    "evidence_taxonomy": "evidence-source-1"
+  },
+  "arms": {
+    "current_method": {
+      "records": 9,
+      "recorded": 0,
+      "unverified": 9,
+      "acceptance_passed": 0,
+      "acceptance_pass_rate": null,
+      "quality_score_mean": null,
+      "manual_time_ms_total": null,
+      "help_requests_total": null,
+      "help_reasons": [],
+      "measurements": {
+        "delivery_quality": {
+          "measured": 0,
+          "missing": 9
+        },
+        "manual_time_ms": {
+          "measured": 0,
+          "missing": 9
+        },
+        "help_requests": {
+          "measured": 0,
+          "missing": 9
+        }
+      }
+    },
+    "candidate_skill": {
+      "records": 9,
+      "recorded": 0,
+      "unverified": 9,
+      "acceptance_passed": 0,
+      "acceptance_pass_rate": null,
+      "quality_score_mean": null,
+      "manual_time_ms_total": null,
+      "help_requests_total": null,
+      "help_reasons": [],
+      "measurements": {
+        "delivery_quality": {
+          "measured": 0,
+          "missing": 9
+        },
+        "manual_time_ms": {
+          "measured": 0,
+          "missing": 9
+        },
+        "help_requests": {
+          "measured": 0,
+          "missing": 9
+        }
+      }
+    }
+  },
+  "peer_participation": {
+    "peers_declared": 2,
+    "peers_recorded": 0,
+    "note": "non-author peers use their own authority under the frozen controls"
+  },
+  "unverified": [
+    {
+      "subject_id": "author-1",
+      "case_id": "case-band-a-1",
+      "arm": "current_method"
+    },
+    {
+      "subject_id": "author-1",
+      "case_id": "case-band-b-1",
+      "arm": "current_method"
+    },
+    {
+      "subject_id": "author-1",
+      "case_id": "case-band-b-2",
+      "arm": "current_method"
+    },
+    {
+      "subject_id": "author-1",
+      "case_id": "case-band-a-1",
+      "arm": "candidate_skill"
+    },
+    {
+      "subject_id": "author-1",
+      "case_id": "case-band-b-1",
+      "arm": "candidate_skill"
+    },
+    {
+      "subject_id": "author-1",
+      "case_id": "case-band-b-2",
+      "arm": "candidate_skill"
+    },
+    {
+      "subject_id": "peer-1",
+      "case_id": "case-band-a-1",
+      "arm": "current_method"
+    },
+    {
+      "subject_id": "peer-1",
+      "case_id": "case-band-b-1",
+      "arm": "current_method"
+    },
+    {
+      "subject_id": "peer-1",
+      "case_id": "case-band-b-2",
+      "arm": "current_method"
+    },
+    {
+      "subject_id": "peer-1",
+      "case_id": "case-band-a-1",
+      "arm": "candidate_skill"
+    },
+    {
+      "subject_id": "peer-1",
+      "case_id": "case-band-b-1",
+      "arm": "candidate_skill"
+    },
+    {
+      "subject_id": "peer-1",
+      "case_id": "case-band-b-2",
+      "arm": "candidate_skill"
+    },
+    {
+      "subject_id": "peer-2",
+      "case_id": "case-band-a-1",
+      "arm": "current_method"
+    },
+    {
+      "subject_id": "peer-2",
+      "case_id": "case-band-b-1",
+      "arm": "current_method"
+    },
+    {
+      "subject_id": "peer-2",
+      "case_id": "case-band-b-2",
+      "arm": "current_method"
+    },
+    {
+      "subject_id": "peer-2",
+      "case_id": "case-band-a-1",
+      "arm": "candidate_skill"
+    },
+    {
+      "subject_id": "peer-2",
+      "case_id": "case-band-b-1",
+      "arm": "candidate_skill"
+    },
+    {
+      "subject_id": "peer-2",
+      "case_id": "case-band-b-2",
+      "arm": "candidate_skill"
+    }
+  ],
+  "records": [
+    {
+      "kind": "cross_person_skill_reuse_record",
+      "record_version": "cross-person-skill-reuse-record-1",
+      "protocol_digest": "3c5fb50a2c3ba52bd4e9c8fb585064969a327be4de975a2c05e876f7f9bded14",
+      "subject": {
+        "subject_id": "author-1",
+        "role": "original_author",
+        "is_original_author": true,
+        "role_reference": "role-cafb4ba54aa4",
+        "authority_reference": "authority-184fb5f7ee62"
+      },
+      "arm": "current_method",
+      "case_id": "case-band-a-1",
+      "skill_pin": null,
+      "status": "unverified",
+      "evidence_source": "controlled_service_simulation",
+      "delivery_quality": {
+        "acceptance_passed": null,
+        "score": null
+      },
+      "manual_time_ms": null,
+      "help_requests": {
+        "count": null,
+        "reasons": [
+          "unverified: real peers, authorized samples or a strong-model key are not provisioned locally"
+        ]
+      }
+    },
+    {
+      "kind": "cross_person_skill_reuse_record",
+      "record_version": "cross-person-skill-reuse-record-1",
+      "protocol_digest": "3c5fb50a2c3ba52bd4e9c8fb585064969a327be4de975a2c05e876f7f9bded14",
+      "subject": {
+        "subject_id": "author-1",
+        "role": "original_author",
+        "is_original_author": true,
+        "role_reference": "role-cafb4ba54aa4",
+        "authority_reference": "authority-184fb5f7ee62"
+      },
+      "arm": "current_method",
+      "case_id": "case-band-b-1",
+      "skill_pin": null,
+      "status": "unverified",
+      "evidence_source": "controlled_service_simulation",
+      "delivery_quality": {
+        "acceptance_passed": null,
+        "score": null
+      },
+      "manual_time_ms": null,
+      "help_requests": {
+        "count": null,
+        "reasons": [
+          "unverified: real peers, authorized samples or a strong-model key are not provisioned locally"
+        ]
+      }
+    },
+    {
+      "kind": "cross_person_skill_reuse_record",
+      "record_version": "cross-person-skill-reuse-record-1",
+      "protocol_digest": "3c5fb50a2c3ba52bd4e9c8fb585064969a327be4de975a2c05e876f7f9bded14",
+      "subject": {
+        "subject_id": "author-1",
+        "role": "original_author",
+        "is_original_author": true,
+        "role_reference": "role-cafb4ba54aa4",
+        "authority_reference": "authority-184fb5f7ee62"
+      },
+      "arm": "current_method",
+      "case_id": "case-band-b-2",
+      "skill_pin": null,
+      "status": "unverified",
+      "evidence_source": "controlled_service_simulation",
+      "delivery_quality": {
+        "acceptance_passed": null,
+        "score": null
+      },
+      "manual_time_ms": null,
+      "help_requests": {
+        "count": null,
+        "reasons": [
+          "unverified: real peers, authorized samples or a strong-model key are not provisioned locally"
+        ]
+      }
+    },
+    {
+      "kind": "cross_person_skill_reuse_record",
+      "record_version": "cross-person-skill-reuse-record-1",
+      "protocol_digest": "3c5fb50a2c3ba52bd4e9c8fb585064969a327be4de975a2c05e876f7f9bded14",
+      "subject": {
+        "subject_id": "author-1",
+        "role": "original_author",
+        "is_original_author": true,
+        "role_reference": "role-cafb4ba54aa4",
+        "authority_reference": "authority-184fb5f7ee62"
+      },
+      "arm": "candidate_skill",
+      "case_id": "case-band-a-1",
+      "skill_pin": {
+        "ref_type": "skill",
+        "ref_id": "inventory-reorder",
+        "name": "inventory-reorder",
+        "resolved_digest": "4243901cd3bec5c6982ec756de2750e5416d30ad0a28184e9aac2fcf9a7822a9",
+        "version": "candidate-v1"
+      },
+      "status": "unverified",
+      "evidence_source": "controlled_service_simulation",
+      "delivery_quality": {
+        "acceptance_passed": null,
+        "score": null
+      },
+      "manual_time_ms": null,
+      "help_requests": {
+        "count": null,
+        "reasons": [
+          "unverified: real peers, authorized samples or a strong-model key are not provisioned locally"
+        ]
+      }
+    },
+    {
+      "kind": "cross_person_skill_reuse_record",
+      "record_version": "cross-person-skill-reuse-record-1",
+      "protocol_digest": "3c5fb50a2c3ba52bd4e9c8fb585064969a327be4de975a2c05e876f7f9bded14",
+      "subject": {
+        "subject_id": "author-1",
+        "role": "original_author",
+        "is_original_author": true,
+        "role_reference": "role-cafb4ba54aa4",
+        "authority_reference": "authority-184fb5f7ee62"
+      },
+      "arm": "candidate_skill",
+      "case_id": "case-band-b-1",
+      "skill_pin": {
+        "ref_type": "skill",
+        "ref_id": "inventory-reorder",
+        "name": "inventory-reorder",
+        "resolved_digest": "4243901cd3bec5c6982ec756de2750e5416d30ad0a28184e9aac2fcf9a7822a9",
+        "version": "candidate-v1"
+      },
+      "status": "unverified",
+      "evidence_source": "controlled_service_simulation",
+      "delivery_quality": {
+        "acceptance_passed": null,
+        "score": null
+      },
+      "manual_time_ms": null,
+      "help_requests": {
+        "count": null,
+        "reasons": [
+          "unverified: real peers, authorized samples or a strong-model key are not provisioned locally"
+        ]
+      }
+    },
+    {
+      "kind": "cross_person_skill_reuse_record",
+      "record_version": "cross-person-skill-reuse-record-1",
+      "protocol_digest": "3c5fb50a2c3ba52bd4e9c8fb585064969a327be4de975a2c05e876f7f9bded14",
+      "subject": {
+        "subject_id": "author-1",
+        "role": "original_author",
+        "is_original_author": true,
+        "role_reference": "role-cafb4ba54aa4",
+        "authority_reference": "authority-184fb5f7ee62"
+      },
+      "arm": "candidate_skill",
+      "case_id": "case-band-b-2",
+      "skill_pin": {
+        "ref_type": "skill",
+        "ref_id": "inventory-reorder",
+        "name": "inventory-reorder",
+        "resolved_digest": "4243901cd3bec5c6982ec756de2750e5416d30ad0a28184e9aac2fcf9a7822a9",
+        "version": "candidate-v1"
+      },
+      "status": "unverified",
+      "evidence_source": "controlled_service_simulation",
+      "delivery_quality": {
+        "acceptance_passed": null,
+        "score": null
+      },
+      "manual_time_ms": null,
+      "help_requests": {
+        "count": null,
+        "reasons": [
+          "unverified: real peers, authorized samples or a strong-model key are not provisioned locally"
+        ]
+      }
+    },
+    {
+      "kind": "cross_person_skill_reuse_record",
+      "record_version": "cross-person-skill-reuse-record-1",
+      "protocol_digest": "3c5fb50a2c3ba52bd4e9c8fb585064969a327be4de975a2c05e876f7f9bded14",
+      "subject": {
+        "subject_id": "peer-1",
+        "role": "peer",
+        "is_original_author": false,
+        "role_reference": "role-cafb4ba54aa4",
+        "authority_reference": "authority-99a63702224c"
+      },
+      "arm": "current_method",
+      "case_id": "case-band-a-1",
+      "skill_pin": null,
+      "status": "unverified",
+      "evidence_source": "controlled_service_simulation",
+      "delivery_quality": {
+        "acceptance_passed": null,
+        "score": null
+      },
+      "manual_time_ms": null,
+      "help_requests": {
+        "count": null,
+        "reasons": [
+          "unverified: real peers, authorized samples or a strong-model key are not provisioned locally"
+        ]
+      }
+    },
+    {
+      "kind": "cross_person_skill_reuse_record",
+      "record_version": "cross-person-skill-reuse-record-1",
+      "protocol_digest": "3c5fb50a2c3ba52bd4e9c8fb585064969a327be4de975a2c05e876f7f9bded14",
+      "subject": {
+        "subject_id": "peer-1",
+        "role": "peer",
+        "is_original_author": false,
+        "role_reference": "role-cafb4ba54aa4",
+        "authority_reference": "authority-99a63702224c"
+      },
+      "arm": "current_method",
+      "case_id": "case-band-b-1",
+      "skill_pin": null,
+      "status": "unverified",
+      "evidence_source": "controlled_service_simulation",
+      "delivery_quality": {
+        "acceptance_passed": null,
+        "score": null
+      },
+      "manual_time_ms": null,
+      "help_requests": {
+        "count": null,
+        "reasons": [
+          "unverified: real peers, authorized samples or a strong-model key are not provisioned locally"
+        ]
+      }
+    },
+    {
+      "kind": "cross_person_skill_reuse_record",
+      "record_version": "cross-person-skill-reuse-record-1",
+      "protocol_digest": "3c5fb50a2c3ba52bd4e9c8fb585064969a327be4de975a2c05e876f7f9bded14",
+      "subject": {
+        "subject_id": "peer-1",
+        "role": "peer",
+        "is_original_author": false,
+        "role_reference": "role-cafb4ba54aa4",
+        "authority_reference": "authority-99a63702224c"
+      },
+      "arm": "current_method",
+      "case_id": "case-band-b-2",
+      "skill_pin": null,
+      "status": "unverified",
+      "evidence_source": "controlled_service_simulation",
+      "delivery_quality": {
+        "acceptance_passed": null,
+        "score": null
+      },
+      "manual_time_ms": null,
+      "help_requests": {
+        "count": null,
+        "reasons": [
+          "unverified: real peers, authorized samples or a strong-model key are not provisioned locally"
+        ]
+      }
+    },
+    {
+      "kind": "cross_person_skill_reuse_record",
+      "record_version": "cross-person-skill-reuse-record-1",
+      "protocol_digest": "3c5fb50a2c3ba52bd4e9c8fb585064969a327be4de975a2c05e876f7f9bded14",
+      "subject": {
+        "subject_id": "peer-1",
+        "role": "peer",
+        "is_original_author": false,
+        "role_reference": "role-cafb4ba54aa4",
+        "authority_reference": "authority-99a63702224c"
+      },
+      "arm": "candidate_skill",
+      "case_id": "case-band-a-1",
+      "skill_pin": {
+        "ref_type": "skill",
+        "ref_id": "inventory-reorder",
+        "name": "inventory-reorder",
+        "resolved_digest": "4243901cd3bec5c6982ec756de2750e5416d30ad0a28184e9aac2fcf9a7822a9",
+        "version": "candidate-v1"
+      },
+      "status": "unverified",
+      "evidence_source": "controlled_service_simulation",
+      "delivery_quality": {
+        "acceptance_passed": null,
+        "score": null
+      },
+      "manual_time_ms": null,
+      "help_requests": {
+        "count": null,
+        "reasons": [
+          "unverified: real peers, authorized samples or a strong-model key are not provisioned locally"
+        ]
+      }
+    },
+    {
+      "kind": "cross_person_skill_reuse_record",
+      "record_version": "cross-person-skill-reuse-record-1",
+      "protocol_digest": "3c5fb50a2c3ba52bd4e9c8fb585064969a327be4de975a2c05e876f7f9bded14",
+      "subject": {
+        "subject_id": "peer-1",
+        "role": "peer",
+        "is_original_author": false,
+        "role_reference": "role-cafb4ba54aa4",
+        "authority_reference": "authority-99a63702224c"
+      },
+      "arm": "candidate_skill",
+      "case_id": "case-band-b-1",
+      "skill_pin": {
+        "ref_type": "skill",
+        "ref_id": "inventory-reorder",
+        "name": "inventory-reorder",
+        "resolved_digest": "4243901cd3bec5c6982ec756de2750e5416d30ad0a28184e9aac2fcf9a7822a9",
+        "version": "candidate-v1"
+      },
+      "status": "unverified",
+      "evidence_source": "controlled_service_simulation",
+      "delivery_quality": {
+        "acceptance_passed": null,
+        "score": null
+      },
+      "manual_time_ms": null,
+      "help_requests": {
+        "count": null,
+        "reasons": [
+          "unverified: real peers, authorized samples or a strong-model key are not provisioned locally"
+        ]
+      }
+    },
+    {
+      "kind": "cross_person_skill_reuse_record",
+      "record_version": "cross-person-skill-reuse-record-1",
+      "protocol_digest": "3c5fb50a2c3ba52bd4e9c8fb585064969a327be4de975a2c05e876f7f9bded14",
+      "subject": {
+        "subject_id": "peer-1",
+        "role": "peer",
+        "is_original_author": false,
+        "role_reference": "role-cafb4ba54aa4",
+        "authority_reference": "authority-99a63702224c"
+      },
+      "arm": "candidate_skill",
+      "case_id": "case-band-b-2",
+      "skill_pin": {
+        "ref_type": "skill",
+        "ref_id": "inventory-reorder",
+        "name": "inventory-reorder",
+        "resolved_digest": "4243901cd3bec5c6982ec756de2750e5416d30ad0a28184e9aac2fcf9a7822a9",
+        "version": "candidate-v1"
+      },
+      "status": "unverified",
+      "evidence_source": "controlled_service_simulation",
+      "delivery_quality": {
+        "acceptance_passed": null,
+        "score": null
+      },
+      "manual_time_ms": null,
+      "help_requests": {
+        "count": null,
+        "reasons": [
+          "unverified: real peers, authorized samples or a strong-model key are not provisioned locally"
+        ]
+      }
+    },
+    {
+      "kind": "cross_person_skill_reuse_record",
+      "record_version": "cross-person-skill-reuse-record-1",
+      "protocol_digest": "3c5fb50a2c3ba52bd4e9c8fb585064969a327be4de975a2c05e876f7f9bded14",
+      "subject": {
+        "subject_id": "peer-2",
+        "role": "peer",
+        "is_original_author": false,
+        "role_reference": "role-cafb4ba54aa4",
+        "authority_reference": "authority-b92ecb9aaf80"
+      },
+      "arm": "current_method",
+      "case_id": "case-band-a-1",
+      "skill_pin": null,
+      "status": "unverified",
+      "evidence_source": "controlled_service_simulation",
+      "delivery_quality": {
+        "acceptance_passed": null,
+        "score": null
+      },
+      "manual_time_ms": null,
+      "help_requests": {
+        "count": null,
+        "reasons": [
+          "unverified: real peers, authorized samples or a strong-model key are not provisioned locally"
+        ]
+      }
+    },
+    {
+      "kind": "cross_person_skill_reuse_record",
+      "record_version": "cross-person-skill-reuse-record-1",
+      "protocol_digest": "3c5fb50a2c3ba52bd4e9c8fb585064969a327be4de975a2c05e876f7f9bded14",
+      "subject": {
+        "subject_id": "peer-2",
+        "role": "peer",
+        "is_original_author": false,
+        "role_reference": "role-cafb4ba54aa4",
+        "authority_reference": "authority-b92ecb9aaf80"
+      },
+      "arm": "current_method",
+      "case_id": "case-band-b-1",
+      "skill_pin": null,
+      "status": "unverified",
+      "evidence_source": "controlled_service_simulation",
+      "delivery_quality": {
+        "acceptance_passed": null,
+        "score": null
+      },
+      "manual_time_ms": null,
+      "help_requests": {
+        "count": null,
+        "reasons": [
+          "unverified: real peers, authorized samples or a strong-model key are not provisioned locally"
+        ]
+      }
+    },
+    {
+      "kind": "cross_person_skill_reuse_record",
+      "record_version": "cross-person-skill-reuse-record-1",
+      "protocol_digest": "3c5fb50a2c3ba52bd4e9c8fb585064969a327be4de975a2c05e876f7f9bded14",
+      "subject": {
+        "subject_id": "peer-2",
+        "role": "peer",
+        "is_original_author": false,
+        "role_reference": "role-cafb4ba54aa4",
+        "authority_reference": "authority-b92ecb9aaf80"
+      },
+      "arm": "current_method",
+      "case_id": "case-band-b-2",
+      "skill_pin": null,
+      "status": "unverified",
+      "evidence_source": "controlled_service_simulation",
+      "delivery_quality": {
+        "acceptance_passed": null,
+        "score": null
+      },
+      "manual_time_ms": null,
+      "help_requests": {
+        "count": null,
+        "reasons": [
+          "unverified: real peers, authorized samples or a strong-model key are not provisioned locally"
+        ]
+      }
+    },
+    {
+      "kind": "cross_person_skill_reuse_record",
+      "record_version": "cross-person-skill-reuse-record-1",
+      "protocol_digest": "3c5fb50a2c3ba52bd4e9c8fb585064969a327be4de975a2c05e876f7f9bded14",
+      "subject": {
+        "subject_id": "peer-2",
+        "role": "peer",
+        "is_original_author": false,
+        "role_reference": "role-cafb4ba54aa4",
+        "authority_reference": "authority-b92ecb9aaf80"
+      },
+      "arm": "candidate_skill",
+      "case_id": "case-band-a-1",
+      "skill_pin": {
+        "ref_type": "skill",
+        "ref_id": "inventory-reorder",
+        "name": "inventory-reorder",
+        "resolved_digest": "4243901cd3bec5c6982ec756de2750e5416d30ad0a28184e9aac2fcf9a7822a9",
+        "version": "candidate-v1"
+      },
+      "status": "unverified",
+      "evidence_source": "controlled_service_simulation",
+      "delivery_quality": {
+        "acceptance_passed": null,
+        "score": null
+      },
+      "manual_time_ms": null,
+      "help_requests": {
+        "count": null,
+        "reasons": [
+          "unverified: real peers, authorized samples or a strong-model key are not provisioned locally"
+        ]
+      }
+    },
+    {
+      "kind": "cross_person_skill_reuse_record",
+      "record_version": "cross-person-skill-reuse-record-1",
+      "protocol_digest": "3c5fb50a2c3ba52bd4e9c8fb585064969a327be4de975a2c05e876f7f9bded14",
+      "subject": {
+        "subject_id": "peer-2",
+        "role": "peer",
+        "is_original_author": false,
+        "role_reference": "role-cafb4ba54aa4",
+        "authority_reference": "authority-b92ecb9aaf80"
+      },
+      "arm": "candidate_skill",
+      "case_id": "case-band-b-1",
+      "skill_pin": {
+        "ref_type": "skill",
+        "ref_id": "inventory-reorder",
+        "name": "inventory-reorder",
+        "resolved_digest": "4243901cd3bec5c6982ec756de2750e5416d30ad0a28184e9aac2fcf9a7822a9",
+        "version": "candidate-v1"
+      },
+      "status": "unverified",
+      "evidence_source": "controlled_service_simulation",
+      "delivery_quality": {
+        "acceptance_passed": null,
+        "score": null
+      },
+      "manual_time_ms": null,
+      "help_requests": {
+        "count": null,
+        "reasons": [
+          "unverified: real peers, authorized samples or a strong-model key are not provisioned locally"
+        ]
+      }
+    },
+    {
+      "kind": "cross_person_skill_reuse_record",
+      "record_version": "cross-person-skill-reuse-record-1",
+      "protocol_digest": "3c5fb50a2c3ba52bd4e9c8fb585064969a327be4de975a2c05e876f7f9bded14",
+      "subject": {
+        "subject_id": "peer-2",
+        "role": "peer",
+        "is_original_author": false,
+        "role_reference": "role-cafb4ba54aa4",
+        "authority_reference": "authority-b92ecb9aaf80"
+      },
+      "arm": "candidate_skill",
+      "case_id": "case-band-b-2",
+      "skill_pin": {
+        "ref_type": "skill",
+        "ref_id": "inventory-reorder",
+        "name": "inventory-reorder",
+        "resolved_digest": "4243901cd3bec5c6982ec756de2750e5416d30ad0a28184e9aac2fcf9a7822a9",
+        "version": "candidate-v1"
+      },
+      "status": "unverified",
+      "evidence_source": "controlled_service_simulation",
+      "delivery_quality": {
+        "acceptance_passed": null,
+        "score": null
+      },
+      "manual_time_ms": null,
+      "help_requests": {
+        "count": null,
+        "reasons": [
+          "unverified: real peers, authorized samples or a strong-model key are not provisioned locally"
+        ]
+      }
+    }
+  ]
+}

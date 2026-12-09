@@ -39,21 +39,24 @@ COST_BASELINE_SCHEMA: dict[str, Any] = {
         "exists to record; this is a fact, not a zero-cost measurement"
     ),
     "gate": (
-        "a real-model cost baseline is blocked on G4 (reported/estimated/"
-        "reconciled usage accounting) — target step7/step10 of the plan"
+        "G4 monetary accounting is delivered in tests/scenarios/baseline/"
+        "cost_accounting.py (provider billing fields or a versioned price "
+        "table); a real-model cost baseline additionally needs reported "
+        "usage and a trusted price basis, and stays unknown without them"
     ),
-    # Fields a model-backed run must record, per the platform-scenario-pack
-    # spec. reported = provider-returned usage; estimated = locally derived
-    # and never presented as a final cost.
+    # Fields a model-backed run must record. Aligned with the G4 usage block
+    # (cost_accounting.resolve_cost): unknown price or usage is recorded as
+    # cost_status unknown with a null amount, never zero-filled.
     "fields_when_collected": [
-        "token_prompt",
-        "token_completion",
+        "prompt_tokens",
+        "completion_tokens",
         "token_total",
-        "token_cached",
         "usage_source",  # reported | estimated
-        "price_version",
-        "currency",
+        "cost_status",  # known | unknown
         "cost_amount",
+        "currency",
+        "price_version",
+        "cost_source",  # provider_bill | versioned_price_table | unavailable
         "latency_ms_total",
     ],
 }

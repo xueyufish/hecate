@@ -33,6 +33,7 @@ from tests.scenarios.baseline import controller_host_experiment as experiment
 from tests.scenarios.baseline import controller_host_feedback_platform as driver
 from tests.scenarios.baseline import controller_host_feedback_spec as fspec
 from tests.scenarios.baseline import controller_host_spec as spec
+from tests.scenarios.baseline import evidence_taxonomy as taxonomy
 from tests.scenarios.baseline import run_controller_host_baseline as collector
 from tests.scenarios.baseline.controller_host_platform import collection_error
 from tests.scenarios.baseline.run_controller_host_baseline import LiteLLMProvider, _BoundedProvider
@@ -156,6 +157,11 @@ async def _run_case(case: str, provider: Any, root: Path) -> dict[str, Any]:
         "run_id": observation.get("run_id"),
         "run_count": observation.get("run_count"),
         "source": source,
+        "evidence_source": taxonomy.classify(
+            model_call="real_model" if source == "real_model" else "deterministic_injection",
+            sample_authorization="synthetic",
+        ),
+        "sample_authorization": "synthetic",
         "fault_source": fault_source,
         "rounds": observation.get("rounds") or [],
         "final_content": observation.get("final_content"),

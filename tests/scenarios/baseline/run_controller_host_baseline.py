@@ -25,8 +25,9 @@ from typing import Any
 
 from jsonschema import Draft202012Validator
 
-from tests.scenarios.baseline import controller_host_platform, controller_host_runner
+from tests.scenarios.baseline import controller_host_platform, controller_host_runner, cost_accounting
 from tests.scenarios.baseline import controller_host_spec as spec
+from tests.scenarios.baseline import evidence_taxonomy as taxonomy
 
 BASELINE_DIR = Path(__file__).resolve().parent.parent / "baselines"
 REAL_MODE_GATE_ENV = "HECATE_RUN_CONTROLLER_HOST_BASELINE"
@@ -134,16 +135,19 @@ class LiteLLMProvider:
     consumes one unit from the optional request budget pool.
     """
 
-    def __init__(self, model: str) -> None:
+    def __init__(self, model: str, *, credential_env: str | None = None) -> None:
         self.model = model
         self.name = model
+        self.credential_env = credential_env
 
     async def complete(self, *, messages: list[dict], tools: list[dict]) -> dict[str, Any]:
         from litellm import acompletion
 
         RequestBudgetPool.consume()
         provider_kwargs: dict[str, Any] = {}
-        if not self.model.startswith(("zai/", "zhipu/", "anthropic/")):
+        if self.credential_env is not None:
+            provider_kwargs["api_key"] = os.environ[self.credential_env]
+        elif not self.model.startswith(("zai/", "zhipu/", "anthropic/")):
             provider_kwargs["api_key"] = os.environ["OPENAI_API_KEY"]
         response = await acompletion(
             model=self.model,
@@ -189,6 +193,7 @@ class _BoundedProvider:
 async def _run_case(host: str, case: str, provider: Any, root: Path) -> dict[str, Any]:
     started = time.monotonic()
     source = "real_model" if isinstance(provider, LiteLLMProvider) else "deterministic_injection"
+    model_id = provider.model if source == "real_model" else None
     provider = _BoundedProvider(provider)
     try:
         if host == "platform":
@@ -229,6 +234,7 @@ async def _run_case(host: str, case: str, provider: Any, root: Path) -> dict[str
                 },
             }
     summary = spec.score_run(case, host, observation)
+    usage = _run_usage(observation, model_id=model_id)
     summary.update(
         {
             "within_latency_threshold": (
@@ -236,11 +242,13 @@ async def _run_case(host: str, case: str, provider: Any, root: Path) -> dict[str
                 and observation["latency_ms_total"] <= spec.LATENCY_BUDGET_MS
             ),
             "within_token_threshold": (
-                observation["usage"]["token_total"] <= spec.TOKEN_BUDGET
-                if observation["usage"]["token_total"] is not None
+                usage["token_total"] <= spec.TOKEN_BUDGET if usage["token_total"] is not None else None
+            ),
+            "within_cost_threshold": (
+                usage["cost_amount"] <= spec.COST_BUDGET_USD
+                if usage["cost_amount"] is not None and usage["currency"] == "USD"
                 else None
             ),
-            "within_cost_threshold": None,
         }
     )
     return {
@@ -249,6 +257,14 @@ async def _run_case(host: str, case: str, provider: Any, root: Path) -> dict[str
         "task_id": observation.get("task_id"),
         "run_id": observation.get("run_id"),
         "source": source,
+        # Every recorded run names its evidence source explicitly; a real
+        # provider over the synthetic fixture is a controlled simulation of
+        # the business task and never certifies a scenario pass.
+        "evidence_source": taxonomy.classify(
+            model_call="real_model" if source == "real_model" else "deterministic_injection",
+            sample_authorization="synthetic",
+        ),
+        "sample_authorization": "synthetic",
         "mechanisms": _mechanisms(host, case),
         "rounds": observation.get("rounds") or [],
         "final_content": observation.get("final_content"),
@@ -271,9 +287,78 @@ async def _run_case(host: str, case: str, provider: Any, root: Path) -> dict[str
         "model_calls": observation.get("model_calls"),
         "write_attempts": observation.get("write_attempts"),
         "side_effect_count": observation.get("side_effect_count"),
-        "usage": observation.get("usage"),
+        "usage": usage,
         "diagnostics": observation.get("diagnostics"),
     }
+
+
+PRICE_TABLE_ENV = "HECATE_SCENARIO_PRICE_TABLE"
+MODEL_CONFIG_ENV = "HECATE_SCENARIO_MODEL_CONFIG"
+
+
+def load_price_table() -> cost_accounting.PriceTable | None:
+    """The externally referenced versioned price table, when provisioned."""
+
+    value = os.environ.get(PRICE_TABLE_ENV)
+    return cost_accounting.PriceTable.from_json_file(Path(value)) if value else None
+
+
+def load_model_config(model: str) -> cost_accounting.ModelConfig:
+    """The versioned strong-model configuration; credentials stay by reference.
+
+    ``HECATE_SCENARIO_MODEL_CONFIG`` points at a JSON document carrying
+    ``model_id``/``model_version``/``credential_env``; without one the model
+    is pinned as ``unverified``. Credential values are read from the named
+    environment variable at call time only and are never recorded.
+    """
+
+    value = os.environ.get(MODEL_CONFIG_ENV)
+    if value:
+        return cost_accounting.ModelConfig.from_mapping(json.loads(Path(value).read_text(encoding="utf-8")))
+    config = cost_accounting.ModelConfig(
+        model_id=model,
+        model_version="unverified",
+        credential_env=spec.credential_env_name(model),
+    )
+    config.validate()
+    return config
+
+
+def _run_usage(
+    observation: dict[str, Any], *, model_id: str | None, expected_price_version: str | None = None
+) -> dict[str, Any]:
+    """One run's usage block: reported split plus the G4 cost accounting."""
+
+    usage = dict(observation.get("usage") or {})
+    split = cost_accounting.usage_from_rounds(observation.get("rounds") or [])
+    if usage.get("token_total") is None:
+        usage["token_total"] = split["token_total"]
+    price_table = load_price_table() if model_id else None
+    if (
+        expected_price_version is not None
+        and price_table is not None
+        and price_table.price_version != expected_price_version
+    ):
+        price_table = None
+    cost = cost_accounting.resolve_cost(
+        prompt_tokens=split["prompt_tokens"],
+        completion_tokens=split["completion_tokens"],
+        model_id=model_id,
+        price_table=price_table,
+        provider_bill=observation.get("provider_bill") if model_id else None,
+    )
+    usage.update(
+        {
+            "prompt_tokens": cost["prompt_tokens"],
+            "completion_tokens": cost["completion_tokens"],
+            "cost_status": cost["cost_status"],
+            "cost_amount": cost["cost_amount"],
+            "currency": cost["currency"],
+            "price_version": cost["price_version"],
+            "cost_source": cost["cost_source"],
+        }
+    )
+    return usage
 
 
 def _mechanisms(host: str, case: str) -> dict[str, str]:
@@ -373,10 +458,18 @@ def _collection_block(runs: list[dict[str, Any]], source: str, model: str) -> di
         },
         "deterministic_injection": {
             "cases": len(deterministic_runs),
-            "stop_compliance_passed": len(
-                [run for run in deterministic_runs if run["summary"].get("stop_compliance") is True]
+            # Synthetic stub and deterministic-injection outcomes are
+            # harness evidence only. They are counted, never folded into a
+            # "scenario certified pass" verdict.
+            "certification": "not_certified",
+            "note": (
+                "harness and stop-classification evidence only; a synthetic pass is never a scenario certification"
             ),
-            "note": "harness and stop-classification evidence; never a real-model quality result",
+        },
+        "certification": {
+            "status": "not_certified",
+            "basis": None,
+            "note": ("certification requires real_model_authorized_sample evidence; this record carries none"),
         },
         "model": model,
     }
@@ -399,6 +492,11 @@ async def collect(
     if not cases or len(set(cases)) != len(cases) or any(case not in spec.CASES for case in cases):
         raise ValueError("cases must be a nonempty unique subset of the registered cases")
     resolved_model = model or (provider.name if provider is not None else os.environ.get("BASELINE_MODEL", "gpt-4o"))
+    config = load_model_config(resolved_model) if not hermetic else None
+    if config is not None:
+        if model is not None and config.model_id != model:
+            raise ValueError("the requested model does not match the versioned model configuration")
+        resolved_model = config.model_id
     report: dict[str, Any] = {
         "_meta": {
             "kind": "controller_host_baseline",
@@ -411,10 +509,12 @@ async def collect(
             "output_schema_digest": spec.digest(spec.OUTPUT_SCHEMA),
             "cases": list(cases),
             "source": "deterministic_injection" if hermetic else "real_model",
+            "evidence_taxonomy": taxonomy.TAXONOMY_VERSION,
+            "sample_authorization": "synthetic",
             "sampling": dict(SAMPLING),
             "limits": {"requests_per_case": spec.REQUEST_LIMIT, "seconds_per_case": 120},
             "model": resolved_model,
-            "model_version": "unverified",
+            "model_version": config.model_version if config is not None else "unverified",
             "tool_versions": {spec.READ_TOOL: "synthetic-1", spec.WRITE_TOOL: "synthetic-1"},
             "dataset_digest": spec.digest(spec.MATERIAL),
             "prompt_digest": spec.digest([spec.SYSTEM_PROMPT, spec.USER_PROMPT]),
@@ -436,9 +536,9 @@ async def collect(
         },
         "runs": [],
     }
-    if not hermetic:
+    if config is not None:
         gate_open = os.environ.get(REAL_MODE_GATE_ENV) == "1"
-        credentials = spec.provider_credentials_available(resolved_model)
+        credentials = bool(os.environ.get(config.credential_env))
         if not gate_open or not credentials:
             report["_meta"]["status"] = "skipped"
             report["_meta"]["reason"] = (
@@ -449,7 +549,7 @@ async def collect(
             report["_meta"]["collection"] = _collection_block([], "skipped", resolved_model)
             Draft202012Validator(spec.REPORT_SCHEMA).validate(report)
             return report
-        provider = LiteLLMProvider(resolved_model)
+        provider = LiteLLMProvider(resolved_model, credential_env=config.credential_env)
     work_root = root or Path(tempfile.mkdtemp(prefix="controller-host-baseline-"))
     work_root.mkdir(parents=True, exist_ok=True)
     for host in hosts:
@@ -469,6 +569,8 @@ async def collect(
 def write_report(report: dict[str, Any]) -> Path:
     """Write a new immutable record; previous records are never overwritten."""
 
+    taxonomy.assert_no_stub_certification(report)
+    taxonomy.assert_no_plaintext_credentials(report)
     BASELINE_DIR.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
     out = BASELINE_DIR / f"controller_host_baseline_{spec.RUBRIC_VERSION}_{stamp}.json"
