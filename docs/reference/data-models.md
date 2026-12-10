@@ -107,7 +107,6 @@ Vector embeddings themselves live in Qdrant (not PostgreSQL). These tables hold 
 | `model_cost_budgets` | Per-model budget policies (hard/soft caps) | `workspace_id` |
 | `model_deployments` | Self-hosted model deployment records | — |
 | `inference_endpoints` | Inference endpoint configurations | — |
-| `fine_tuning_jobs` | Fine-tuning job tracking | — |
 
 See [Model Hub](../concepts/model-hub.md).
 

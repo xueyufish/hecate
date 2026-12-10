@@ -1,6 +1,6 @@
 # Model Hub Design
 
-> Deep dive into Hecate's model management layer: LLM integration, model catalog, lifecycle management, governance, monitoring, deployment, fine-tuning, and cost management. For a system overview, see [Architecture](architecture.md). For the architecture decisions behind these enhancements, see [ADR-022](adr/022-model-hub-enhancement.md).
+> Deep dive into Hecate's model management layer: LLM integration, model catalog, lifecycle management, governance, monitoring, deployment, and cost management. For a system overview, see [Architecture](architecture.md). For the architecture decisions behind these enhancements, see [ADR-022](adr/022-model-hub-enhancement.md).
 
 ---
 
@@ -21,7 +21,7 @@ The Model Hub follows the same **composition architecture** as the Ops Center �
 1. **LLM Integration** — Runtime layer: 100+ providers via LiteLLM, intelligent routing (4 strategies), circuit breaker, A/B testing, gray release, provider management, tool calling
 2. **Provider & Cost Management** — Provider configuration and key management, cost tracking, model pricing, provider shaping, cost anomaly detection
 3. **Model Catalog & Lifecycle** — Browseable model catalog, versioned lifecycle manager, model governance with approval workflows
-4. **Model Operations & Monitoring** — Model health monitoring, managed deployment, multi-modal classification, fine-tuning pipeline
+4. **Model Operations & Monitoring** — Model health monitoring, managed deployment, multi-modal classification
 5. **Downstream** — LLM invocation flows to Agent Engine via EnginePort
 
 ---
@@ -285,7 +285,7 @@ Policy enforcement layer wrapping the Lifecycle Manager:
 
 ---
 
-## Model Operations & Monitoring (NEW — G4/G5/G6/G7)
+## Model Operations & Monitoring (NEW — G4/G5/G6)
 
 ### Model Monitoring Dashboard (G4)
 
@@ -362,40 +362,6 @@ class ModelClassification(str, Enum):
 
 Classification changes are metadata-only — the LLM Service invocation layer remains unchanged. Multi-modal support depends on provider API capabilities.
 
-### Fine-Tuning Pipeline (G7/6.6 Enhancement)
-
-End-to-end fine-tuning workflow:
-
-**FinetuningJobModel**:
-```python
-class FinetuningJobModel(Base):
-    """Tracking for a fine-tuning job."""
-    __tablename__ = "model_finetuning_jobs"
-    id: int
-    base_model_id: str         # Foundation model to tune
-    dataset_id: int            # FK → dataset model
-    hyperparameters: dict      # {learning_rate, epochs, batch_size, lora_r, ...}
-    provider: str              # openai, vertex_ai, hf, vllm, custom
-    status: str                # queued, running, completed, failed, cancelled
-    progress: float            # 0.0 - 1.0
-    metrics: dict              # {final_loss, eval_accuracy, ...}
-    output_model_id: str       # Resulting tuned model registry ID
-    created_at: datetime
-    completed_at: datetime
-    created_by: str
-```
-
-**Pipeline stages**:
-
-```
-Dataset Management → Training Config → Job Submission → Progress Monitor → Evaluation → Deployment
-       │                    │               │                  │               │            │
-       │                    │               │                  │               │            │
-  Upload/version/    Select base model,  Submit to          Real-time       Auto-eval    One-click
-  preview/pre-split  set hyperparams    provider API        loss/accuracy   on test set  promote to
-                                                             curves                       production
-```
-
 ---
 
 ## Data Freshness Strategy
@@ -408,7 +374,6 @@ Dataset Management → Training Config → Job Submission → Progress Monitor �
 | Model Health Metrics | 30s | OpenTelemetry traces → TimescaleDB continuous aggregates |
 | Lifecycle State | On transition (event-driven) | LifecycleLogModel |
 | Governance Status | On approval/review (event-driven) | GovernancePolicyModel |
-| Fine-Tuning Progress | 10s during training | FinetuningJobModel + provider webhook |
 
 ---
 
@@ -450,16 +415,6 @@ Dataset Management → Training Config → Job Submission → Progress Monitor �
 | GET | `/api/v1/model-deployment/{id}` | Get deployment status |
 | POST | `/api/v1/model-deployment/{id}/deploy` | Trigger deployment |
 | POST | `/api/v1/model-deployment/{id}/rollback` | Rollback deployment |
-
-### Fine-Tuning (G7)
-
-| Method | Path | Description |
-|--------|------|-------------|
-| POST | `/api/v1/finetuning/datasets` | Upload training dataset |
-| GET | `/api/v1/finetuning/datasets/{id}` | Preview dataset |
-| POST | `/api/v1/finetuning/jobs` | Create fine-tuning job |
-| GET | `/api/v1/finetuning/jobs/{id}` | Get job status + progress |
-| POST | `/api/v1/finetuning/jobs/{id}/cancel` | Cancel running job |
 
 ---
 

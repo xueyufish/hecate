@@ -109,7 +109,6 @@ src/hecate/models/dlp.py:                    workspace_id
 src/hecate/models/document.py:              workspace_id
 src/hecate/models/evaluation.py:            workspace_id
 src/hecate/models/evidence.py:              workspace_id
-src/hecate/models/fine_tuning_job.py:       workspace_id
 src/hecate/models/hook_config.py:           workspace_id
 src/hecate/models/inference_endpoint.py:    workspace_id
 src/hecate/models/knowledge.py:             workspace_id
