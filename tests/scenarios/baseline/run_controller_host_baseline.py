@@ -17,6 +17,7 @@ import asyncio
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import time
 from datetime import UTC, datetime
@@ -126,29 +127,59 @@ class RequestBudgetPool:
                 lock.unlink()
 
 
+def _provider_bill_from_response(response: Any) -> dict[str, Any] | None:
+    """The supplier's authoritative bill fields, when fully declared.
+
+    Only a finite, nonnegative amount AND an explicit currency count as a
+    provider bill; anything partial stays ``None`` so the cost resolves
+    through the versioned price table or degrades to explicit unknown —
+    a currency is never guessed and a bill is never fabricated.
+    """
+
+    hidden = getattr(response, "_hidden_params", None)
+    if not isinstance(hidden, dict):
+        return None
+    amount = hidden.get("response_cost")
+    currency = hidden.get("response_cost_currency")
+    if type(amount) not in (int, float) or not 0 <= amount <= sys.float_info.max:
+        return None
+    if not isinstance(currency, str) or not currency.strip():
+        return None
+    return {"cost_amount": float(amount), "currency": currency.strip(), "price_version": None}
+
+
 class LiteLLMProvider:
     """Real provider adapter: litellm acCompletion → the shared reply shape.
 
     The adapter converts the provider response only; it never selects or
     edits tool calls. Usage and the provider-reported model version are
     recorded verbatim; a missing version stays ``unverified``. Each call
-    consumes one unit from the optional request budget pool.
+    consumes one unit from the optional request budget pool. An optional
+    ``api_base_env`` names the environment variable holding the gateway
+    endpoint URL: the URL is read at call time, passed straight through
+    and never recorded, and a missing variable is an explicit error.
     """
 
-    def __init__(self, model: str, *, credential_env: str | None = None) -> None:
+    def __init__(self, model: str, *, credential_env: str | None = None, api_base_env: str | None = None) -> None:
         self.model = model
         self.name = model
         self.credential_env = credential_env
+        self.api_base_env = api_base_env
 
     async def complete(self, *, messages: list[dict], tools: list[dict]) -> dict[str, Any]:
         from litellm import acompletion
 
-        RequestBudgetPool.consume()
         provider_kwargs: dict[str, Any] = {}
         if self.credential_env is not None:
             provider_kwargs["api_key"] = os.environ[self.credential_env]
         elif not self.model.startswith(("zai/", "zhipu/", "anthropic/")):
             provider_kwargs["api_key"] = os.environ["OPENAI_API_KEY"]
+        if self.api_base_env is not None:
+            base = os.environ.get(self.api_base_env)
+            if not base:
+                raise RuntimeError(f"gateway endpoint reference {self.api_base_env} is not provisioned")
+            provider_kwargs["api_base"] = base
+        RequestBudgetPool.consume()
         response = await acompletion(
             model=self.model,
             messages=messages,
@@ -168,6 +199,7 @@ class LiteLLMProvider:
             "tool_calls": calls,
             "usage": usage_dict,
             "provider_model": getattr(response, "model", None) or "unverified",
+            "provider_bill": _provider_bill_from_response(response),
         }
 
 
@@ -549,7 +581,9 @@ async def collect(
             report["_meta"]["collection"] = _collection_block([], "skipped", resolved_model)
             Draft202012Validator(spec.REPORT_SCHEMA).validate(report)
             return report
-        provider = LiteLLMProvider(resolved_model, credential_env=config.credential_env)
+        provider = LiteLLMProvider(
+            resolved_model, credential_env=config.credential_env, api_base_env=config.api_base_env
+        )
     work_root = root or Path(tempfile.mkdtemp(prefix="controller-host-baseline-"))
     work_root.mkdir(parents=True, exist_ok=True)
     for host in hosts:

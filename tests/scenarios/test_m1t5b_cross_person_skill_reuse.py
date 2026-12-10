@@ -309,6 +309,15 @@ def test_pin_candidate_skill_requires_identity() -> None:
 # --- one-click rerun entry ---
 
 
+def test_demo_protocol_digest_matches_the_recorded_offline_baseline() -> None:
+    # The recorded cross-person baseline file name carries this digest
+    # prefix; extending rerun_entry with the records import must never
+    # drift the frozen demo protocol.
+    assert reuse.protocol_digest(reuse.DEMO_PROTOCOL) == (
+        "3c5fb50a2c3ba52bd4e9c8fb585064969a327be4de975a2c05e876f7f9bded14"
+    )
+
+
 def test_rerun_entry_writes_the_unverified_record_skeleton(tmp_path) -> None:
     out = reuse.rerun_entry(out_dir=tmp_path)
     assert out.exists()
@@ -324,3 +333,105 @@ def test_rerun_entry_writes_the_unverified_record_skeleton(tmp_path) -> None:
     assert len(summary["records"]) == expected
     assert all(record["status"] == reuse.UNVERIFIED for record in summary["records"])
     assert len(summary["unverified"]) == expected
+
+
+# --- collected records import (--records) ---
+
+
+def test_summarize_refuses_duplicate_subject_arm_case_slots() -> None:
+    protocol = _protocol()
+    record = _outcome(protocol)
+    with pytest.raises(reuse.ReuseProtocolError, match="duplicate outcome"):
+        reuse.summarize([record, record], protocol=protocol)
+
+
+def test_cli_records_import_aggregates_and_pads_missing_slots(tmp_path) -> None:
+    protocol = _protocol()
+    protocol_path = tmp_path / "protocol.json"
+    protocol_path.write_text(json.dumps(protocol), encoding="utf-8")
+    records = [
+        _outcome(
+            protocol,
+            subject="peer-1",
+            arm="current_method",
+            case="case-a1",
+            delivery_quality={"acceptance_passed": True, "score": 0.7},
+            manual_time_ms=90_000,
+            help_requests={"count": 1, "reasons": ["missing field mapping"]},
+        ),
+        _outcome(
+            protocol,
+            subject="peer-1",
+            arm="candidate_skill",
+            case="case-a1",
+            delivery_quality={"acceptance_passed": True, "score": 0.9},
+            manual_time_ms=30_000,
+            help_requests={"count": 0, "reasons": []},
+        ),
+    ]
+    records_path = tmp_path / "records.json"
+    records_path.write_text(json.dumps(records), encoding="utf-8")
+    out = reuse.main(["--protocol", str(protocol_path), "--records", str(records_path), "--out-dir", str(tmp_path)])
+    summary = json.loads(out.read_text(encoding="utf-8"))
+    current = summary["arms"]["current_method"]
+    candidate = summary["arms"]["candidate_skill"]
+    # The two collected measurements aggregate; nothing is zero-filled.
+    assert current["recorded"] == 1 and candidate["recorded"] == 1
+    assert current["acceptance_pass_rate"] == 1.0 and candidate["acceptance_pass_rate"] == 1.0
+    assert current["manual_time_ms_total"] == 90_000 and candidate["manual_time_ms_total"] == 30_000
+    # Every uncovered slot exists as an explicit unverified record.
+    subjects = len([protocol["roles"]["original_author"], *protocol["roles"]["peers"]])
+    expected = subjects * len(reuse.ARMS) * len(protocol["cases"])
+    assert len(summary["records"]) == expected
+    unverified = [r for r in summary["records"] if r["status"] == reuse.UNVERIFIED]
+    assert len(unverified) == expected - 2
+    assert summary["unverified"] == [
+        {"subject_id": r["subject"]["subject_id"], "case_id": r["case_id"], "arm": r["arm"]} for r in unverified
+    ]
+    # Peer participation reflects the one collected peer.
+    assert summary["peer_participation"]["peers_recorded"] == 1
+
+
+def test_cli_records_import_refuses_duplicates_and_drifted_records(tmp_path) -> None:
+    protocol = _protocol()
+    protocol_path = tmp_path / "protocol.json"
+    protocol_path.write_text(json.dumps(protocol), encoding="utf-8")
+    argv = ["--protocol", str(protocol_path), "--out-dir", str(tmp_path)]
+
+    def run_with(records: list) -> None:
+        path = tmp_path / "incoming.json"
+        path.write_text(json.dumps(records), encoding="utf-8")
+        reuse.main([*argv, "--records", str(path)])
+
+    # The same subject/case/arm can never be counted twice.
+    duplicate = [
+        _outcome(protocol, subject="peer-1", arm="current_method", case="case-a1"),
+        _outcome(protocol, subject="peer-1", arm="current_method", case="case-a1"),
+    ]
+    with pytest.raises(reuse.ReuseProtocolError, match="duplicate outcome"):
+        run_with(duplicate)
+    # A record from another protocol can never enter this comparison.
+    foreign = _outcome(_protocol(original_author=_subject("author-2")))
+    with pytest.raises(reuse.ReuseProtocolError, match="another protocol"):
+        run_with([foreign])
+    # Drifted frozen conditions are refused at import time.
+    deviant_role = copy.deepcopy(_outcome(protocol))
+    deviant_role["subject"]["role_reference"] = reuse.deidentified_ref("role", "another-cohort")
+    with pytest.raises(reuse.ReuseProtocolError, match="role reference deviates"):
+        run_with([deviant_role])
+    deviant_authority = copy.deepcopy(_outcome(protocol))
+    deviant_authority["subject"]["authority_reference"] = reuse.deidentified_ref("authority", "borrowed")
+    with pytest.raises(reuse.ReuseProtocolError, match="authority reference deviates"):
+        run_with([deviant_authority])
+    changed_pin = {**protocol["candidate_skills"][0], "resolved_digest": "f" * 64}
+    with pytest.raises(reuse.ReuseProtocolError, match="pinned skill version"):
+        run_with([_outcome(protocol, skill_pin=changed_pin)])
+
+
+def test_cli_records_import_refuses_non_array_files(tmp_path) -> None:
+    protocol_path = tmp_path / "protocol.json"
+    protocol_path.write_text(json.dumps(_protocol()), encoding="utf-8")
+    path = tmp_path / "wrapped.json"
+    path.write_text(json.dumps({"records": []}), encoding="utf-8")
+    with pytest.raises(reuse.ReuseProtocolError, match="JSON array"):
+        reuse.main(["--protocol", str(protocol_path), "--records", str(path), "--out-dir", str(tmp_path)])

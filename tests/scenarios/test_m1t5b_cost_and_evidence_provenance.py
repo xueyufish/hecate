@@ -252,6 +252,176 @@ def test_collector_model_config_is_env_referenced(tmp_path, monkeypatch) -> None
     assert fallback.credential_env == spec.credential_env_name("zai/glm-test") == "ZAI_API_KEY"
 
 
+# --- optional gateway endpoint reference (api_base_env) ---
+
+
+def test_model_config_api_base_env_accepts_env_names_and_rejects_values() -> None:
+    config = cost_accounting.ModelConfig.from_mapping(
+        {
+            "model_id": "zai/glm-test",
+            "model_version": "pilot-1",
+            "credential_env": "ZAI_API_KEY",
+            "api_base_env": "HECATE_MODEL_GATEWAY_URL",
+        }
+    )
+    assert config.api_base_env == "HECATE_MODEL_GATEWAY_URL"
+    config.validate()
+    assert config.to_dict()["api_base_env"] == "HECATE_MODEL_GATEWAY_URL"
+    # A URL literal is never a valid reference.
+    with pytest.raises(ValueError, match="api_base_env"):
+        cost_accounting.ModelConfig.from_mapping(
+            {
+                "model_id": "m",
+                "model_version": "v",
+                "credential_env": "OPENAI_API_KEY",
+                "api_base_env": "https://gateway.example.internal/v1",
+            }
+        )
+    # Neither is anything carrying credential material — and every such
+    # value also fails the bare-NAME pattern check.
+    with pytest.raises(ValueError, match="api_base_env"):
+        cost_accounting.ModelConfig.from_mapping(
+            {
+                "model_id": "m",
+                "model_version": "v",
+                "credential_env": "OPENAI_API_KEY",
+                "api_base_env": "Bearer abcdefghijklmnop",
+            }
+        )
+    with pytest.raises(ValueError, match="api_base_env"):
+        cost_accounting.ModelConfig.from_mapping(
+            {
+                "model_id": "m",
+                "model_version": "v",
+                "credential_env": "OPENAI_API_KEY",
+                "api_base_env": "api_key=sk-" + "a" * 24,
+            }
+        )
+
+
+def test_model_config_to_dict_keeps_its_default_key_set() -> None:
+    default = cost_accounting.ModelConfig(model_id="m", model_version="v", credential_env="KEY")
+    assert sorted(default.to_dict()) == ["credential_env", "model_id", "model_version", "price_version"]
+    assert "api_base_env" not in default.to_dict()
+    configured = cost_accounting.ModelConfig(
+        model_id="m", model_version="v", credential_env="KEY", api_base_env="GATEWAY_URL"
+    )
+    assert sorted(configured.to_dict()) == [
+        "api_base_env",
+        "credential_env",
+        "model_id",
+        "model_version",
+        "price_version",
+    ]
+
+
+class _FakeMessage:
+    def __init__(self, content: str) -> None:
+        self.content = content
+        self.tool_calls: list[Any] = []
+
+
+class _FakeChoice:
+    def __init__(self, message: _FakeMessage) -> None:
+        self.message = message
+
+
+class _FakeResponse:
+    def __init__(self, *, content: str = "ok", hidden_params: dict | None = None) -> None:
+        self.choices = [_FakeChoice(_FakeMessage(content))]
+        self.usage = None
+        self.model = "test-model-v1"
+        if hidden_params is not None:
+            self._hidden_params = hidden_params
+
+
+def _install_fake_acompletion(monkeypatch, capture: list[dict], response: _FakeResponse) -> None:
+    import litellm
+
+    async def fake_acompletion(**kwargs: Any) -> _FakeResponse:
+        capture.append(kwargs)
+        return response
+
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+
+
+async def test_litellm_provider_passes_the_gateway_base_from_env_reference(monkeypatch) -> None:
+    monkeypatch.setenv("M1T5_TEST_KEY", "offline-placeholder")
+    monkeypatch.setenv("M1T5_GATEWAY_URL", "https://gateway.example.internal/v1")
+    provider = collector.LiteLLMProvider("test-model", credential_env="M1T5_TEST_KEY", api_base_env="M1T5_GATEWAY_URL")
+    calls: list[dict] = []
+    _install_fake_acompletion(monkeypatch, calls, _FakeResponse())
+    reply = await provider.complete(messages=[{"role": "user", "content": "hi"}], tools=[])
+    assert calls[0]["api_base"] == "https://gateway.example.internal/v1"
+    assert reply["provider_bill"] is None
+    # Without the optional reference nothing is passed.
+    calls.clear()
+    plain = collector.LiteLLMProvider("test-model", credential_env="M1T5_TEST_KEY")
+    _install_fake_acompletion(monkeypatch, calls, _FakeResponse())
+    await plain.complete(messages=[], tools=[])
+    assert "api_base" not in calls[0]
+
+
+async def test_litellm_provider_refuses_a_missing_gateway_reference(monkeypatch, tmp_path) -> None:
+    pool = tmp_path / "pool.json"
+    pool.write_text('{"remaining": 1}', encoding="utf-8")
+    monkeypatch.setenv(collector.REQUEST_BUDGET_ENV, str(pool))
+    monkeypatch.delenv("M1T5_GATEWAY_URL", raising=False)
+    monkeypatch.setenv("M1T5_TEST_KEY", "offline-placeholder")
+    provider = collector.LiteLLMProvider("test-model", credential_env="M1T5_TEST_KEY", api_base_env="M1T5_GATEWAY_URL")
+    calls: list[dict] = []
+    _install_fake_acompletion(monkeypatch, calls, _FakeResponse())
+    with pytest.raises(RuntimeError, match="M1T5_GATEWAY_URL"):
+        await provider.complete(messages=[], tools=[])
+    # An unconfigured endpoint cannot spend a request.
+    assert calls == []
+    assert collector.RequestBudgetPool.remaining() == 1
+
+
+async def test_litellm_provider_consumes_the_request_budget_before_each_call(monkeypatch, tmp_path) -> None:
+    pool = tmp_path / "pool.json"
+    pool.write_text('{"remaining": 1}', encoding="utf-8")
+    monkeypatch.setenv(collector.REQUEST_BUDGET_ENV, str(pool))
+    monkeypatch.setenv("M1T5_TEST_KEY", "offline-placeholder")
+    provider = collector.LiteLLMProvider("test-model", credential_env="M1T5_TEST_KEY")
+    calls: list[dict] = []
+    _install_fake_acompletion(monkeypatch, calls, _FakeResponse())
+    await provider.complete(messages=[], tools=[])
+    assert collector.RequestBudgetPool.remaining() == 0
+    with pytest.raises(collector.RequestBudgetExhaustedError):
+        await provider.complete(messages=[], tools=[])
+    # The exhausted pool refuses before another provider call is issued.
+    assert len(calls) == 1
+
+
+async def test_provider_bill_needs_an_explicit_amount_and_currency(monkeypatch) -> None:
+    monkeypatch.setenv("M1T5_TEST_KEY", "offline-placeholder")
+    provider = collector.LiteLLMProvider("test-model", credential_env="M1T5_TEST_KEY")
+    calls: list[dict] = []
+    _install_fake_acompletion(
+        monkeypatch, calls, _FakeResponse(hidden_params={"response_cost": 0.031, "response_cost_currency": "USD"})
+    )
+    reply = await provider.complete(messages=[], tools=[])
+    assert reply["provider_bill"] == {"cost_amount": 0.031, "currency": "USD", "price_version": None}
+    # A bill without an explicit currency is never guessed into existence.
+    calls.clear()
+    _install_fake_acompletion(monkeypatch, calls, _FakeResponse(hidden_params={"response_cost": 0.031}))
+    assert (await provider.complete(messages=[], tools=[]))["provider_bill"] is None
+    _install_fake_acompletion(
+        monkeypatch, calls, _FakeResponse(hidden_params={"response_cost": 0.031, "currency": "USD"})
+    )
+    assert (await provider.complete(messages=[], tools=[]))["provider_bill"] is None
+    # Invalid amounts are not bills either.
+    calls.clear()
+    _install_fake_acompletion(
+        monkeypatch, calls, _FakeResponse(hidden_params={"response_cost": -1, "response_cost_currency": "USD"})
+    )
+    assert (await provider.complete(messages=[], tools=[]))["provider_bill"] is None
+    calls.clear()
+    _install_fake_acompletion(monkeypatch, calls, _FakeResponse())
+    assert (await provider.complete(messages=[], tools=[]))["provider_bill"] is None
+
+
 # --- three-way evidence taxonomy and certification honesty ---
 
 

@@ -446,8 +446,13 @@ def summarize(records: list[dict[str, Any]], *, protocol: dict[str, Any]) -> dic
 
     validate_protocol(protocol)
     digest = protocol_digest(protocol)
+    seen: set[tuple[str, str, str]] = set()
     for record in records:
         _validate_outcome(record, protocol, digest=digest)
+        key = (record["subject"]["subject_id"], record["arm"], record["case_id"])
+        if key in seen:
+            raise ReuseProtocolError(f"duplicate outcome for subject {key[0]!r}, arm {key[1]!r}, case {key[2]!r}")
+        seen.add(key)
     by_arm = {arm: [record for record in records if record["arm"] == arm] for arm in ARMS}
     peers = protocol["roles"]["peers"]
     peer_ids = {peer["subject_id"] for peer in peers}
@@ -480,6 +485,7 @@ def summarize(records: list[dict[str, Any]], *, protocol: dict[str, Any]) -> dic
 def write_json(value: dict[str, Any], path: Path) -> Path:
     """Write one immutable machine-readable record."""
 
+    taxonomy.assert_no_stub_certification(value)
     taxonomy.assert_no_plaintext_credentials(value)
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -488,32 +494,87 @@ def write_json(value: dict[str, Any], path: Path) -> Path:
     return path
 
 
-def rerun_entry(protocol_path: Path | None = None, out_dir: Path | None = None) -> Path:
+def import_records(records: list[dict[str, Any]], *, protocol: dict[str, Any]) -> list[dict[str, Any]]:
+    """Validate collected outcome records and pad every uncovered slot.
+
+    Each imported record must satisfy the frozen protocol (digest,
+    subject membership, de-identified references, the pinned candidate
+    skill). Duplicate ``(subject_id, arm, case_id)`` slots are refused —
+    the same subject, case and arm can never be counted twice into an
+    average. Slots the collection never covered are appended as explicit
+    ``unverified`` outcomes, never as zero-filled guesses.
+    """
+
+    validate_protocol(protocol)
+    digest = protocol_digest(protocol)
+    seen: set[tuple[str, str, str]] = set()
+    for record in records:
+        _validate_outcome(record, protocol, digest=digest)
+        key = (record["subject"]["subject_id"], record["arm"], record["case_id"])
+        if key in seen:
+            raise ReuseProtocolError(f"duplicate outcome for subject {key[0]!r}, arm {key[1]!r}, case {key[2]!r}")
+        seen.add(key)
+    padded = list(records)
+    subject_ids = [
+        protocol["roles"]["original_author"]["subject_id"],
+        *(peer["subject_id"] for peer in protocol["roles"]["peers"]),
+    ]
+    for subject_id in subject_ids:
+        for arm in ARMS:
+            for case in protocol["cases"]:
+                if (subject_id, arm, case["case_id"]) in seen:
+                    continue
+                padded.append(
+                    unverified_outcome(
+                        protocol=protocol,
+                        subject_id=subject_id,
+                        arm=arm,
+                        case_id=case["case_id"],
+                        reason="the imported collection carries no measurement for this slot",
+                    )
+                )
+    return padded
+
+
+def rerun_entry(
+    protocol_path: Path | None = None,
+    out_dir: Path | None = None,
+    records_path: Path | None = None,
+) -> Path:
     """One-click rerun entry: emit the record skeleton with unverified markers.
 
     Real subjects, authorized samples and model keys are operator-supplied;
     until they are, every measurement slot is explicitly ``unverified``.
+    With ``records_path`` the entry validates a collected outcome array
+    against the protocol, pads its uncovered slots as ``unverified`` and
+    aggregates the summary from the real measurements.
     """
 
     protocol = json.loads(Path(protocol_path).read_text(encoding="utf-8")) if protocol_path else DEMO_PROTOCOL
     validate_protocol(protocol)
     out_dir = Path(out_dir or Path("tests/scenarios/baselines"))
     digest = protocol_digest(protocol)
-    records = [
-        unverified_outcome(
-            protocol=protocol,
-            subject_id=subject_id,
-            arm=arm,
-            case_id=case["case_id"],
-            reason="real peers, authorized samples or a strong-model key are not provisioned locally",
-        )
-        for subject_id in [
-            protocol["roles"]["original_author"]["subject_id"],
-            *(peer["subject_id"] for peer in protocol["roles"]["peers"]),
+    if records_path is None:
+        records = [
+            unverified_outcome(
+                protocol=protocol,
+                subject_id=subject_id,
+                arm=arm,
+                case_id=case["case_id"],
+                reason="real peers, authorized samples or a strong-model key are not provisioned locally",
+            )
+            for subject_id in [
+                protocol["roles"]["original_author"]["subject_id"],
+                *(peer["subject_id"] for peer in protocol["roles"]["peers"]),
+            ]
+            for arm in ARMS
+            for case in protocol["cases"]
         ]
-        for arm in ARMS
-        for case in protocol["cases"]
-    ]
+    else:
+        imported = json.loads(Path(records_path).read_text(encoding="utf-8"))
+        if not isinstance(imported, list):
+            raise ReuseProtocolError("the records file must hold a JSON array of outcome records")
+        records = import_records(imported, protocol=protocol)
     summary = summarize(records, protocol=protocol)
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
     unique = uuid.uuid4().hex[:6]
@@ -566,15 +627,25 @@ DEMO_PROTOCOL = build_protocol(
 
 
 def main(argv: list[str] | None = None) -> Path:
-    """CLI: write the machine-readable unverified record skeleton."""
+    """CLI: write the machine-readable unverified record skeleton, or
+    aggregate a collected outcome file against the protocol."""
 
     import argparse
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--protocol", default=None, help="path to a protocol JSON document")
     parser.add_argument("--out-dir", default=None, help="directory for the summary record")
+    parser.add_argument(
+        "--records",
+        default=None,
+        help="path to a JSON array of collected outcome records to import",
+    )
     args = parser.parse_args(argv)
-    return rerun_entry(Path(args.protocol) if args.protocol else None, Path(args.out_dir) if args.out_dir else None)
+    return rerun_entry(
+        Path(args.protocol) if args.protocol else None,
+        Path(args.out_dir) if args.out_dir else None,
+        Path(args.records) if args.records else None,
+    )
 
 
 if __name__ == "__main__":
