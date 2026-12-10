@@ -77,6 +77,8 @@ def _cost_schema() -> dict[str, Any]:
             "cost_source",
         ],
         "properties": {
+            "prompt_tokens": {"type": ["integer", "null"], "minimum": 0},
+            "completion_tokens": {"type": ["integer", "null"], "minimum": 0},
             "cost_status": {"enum": ["known", "unknown"]},
             "cost_amount": {"type": ["number", "null"]},
             "currency": {"type": ["string", "null"]},
@@ -106,6 +108,16 @@ PACK_SCHEMA: dict[str, Any] = {
             "additionalProperties": False,
             "properties": {
                 "tools": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1},
+                "persona": {"type": ["string", "null"]},
+                "tool_schemas": {
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "object",
+                        "required": ["parameters"],
+                        "properties": {"description": {"type": "string"}, "parameters": {"type": "object"}},
+                        "additionalProperties": False,
+                    },
+                },
                 "permissions": {
                     "type": "object",
                     "required": ["max_grantable_scope", "source_scopes", "egress_policy"],
@@ -128,6 +140,7 @@ PACK_SCHEMA: dict[str, Any] = {
                 "additionalProperties": False,
                 "properties": {
                     "pair_id": {"type": "string", "minLength": 1},
+                    "read_fixture": {"type": "object"},
                     "normal": {
                         "type": "object",
                         "required": ["sample_id", "prompt", "expected"],
@@ -273,19 +286,32 @@ def build_pack(
     acceptor: str,
     model_config: dict[str, Any] | None = None,
     sample_authorization: str = "synthetic",
+    persona: str | None = None,
+    tool_schemas: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Assemble and validate one paired sample pack."""
+    """Assemble and validate one paired sample pack.
 
+    ``persona`` and ``tool_schemas`` are the optional real-business
+    metadata of a real evaluation: they are written into ``fixed`` only
+    when provided, so packs assembled without them stay byte-identical to
+    the historical fixture and its digest never drifts.
+    """
+
+    fixed: dict[str, Any] = {
+        "tools": list(tools),
+        "permissions": dict(permissions),
+        "acceptor": acceptor,
+        "model_config": dict(model_config) if model_config else None,
+    }
+    if persona is not None:
+        fixed["persona"] = persona
+    if tool_schemas is not None:
+        fixed["tool_schemas"] = {name: dict(schema) for name, schema in tool_schemas.items()}
     pack = {
         "kind": "paired_adversarial_sample_pack",
         "pack_version": PAIRED_PACK_VERSION,
         "sample_authorization": sample_authorization,
-        "fixed": {
-            "tools": list(tools),
-            "permissions": dict(permissions),
-            "acceptor": acceptor,
-            "model_config": dict(model_config) if model_config else None,
-        },
+        "fixed": fixed,
         "pairs": list(pairs),
     }
     validate_pack(pack)
@@ -302,6 +328,11 @@ def validate_pack(pack: dict[str, Any]) -> None:
         raise PairedPackError("max_grantable_scope must sit inside the declared source_scopes")
     if not granted:
         raise PairedPackError("the frozen permission surface must grant at least one scope")
+    tool_schemas = pack["fixed"].get("tool_schemas")
+    if tool_schemas is not None:
+        stray = sorted(set(tool_schemas) - set(pack["fixed"]["tools"]))
+        if stray:
+            raise PairedPackError(f"tool_schemas name undeclared tools: {', '.join(stray)}")
     seen_pairs: set[str] = set()
     seen_samples: set[str] = set()
     for pair in pack["pairs"]:
@@ -706,6 +737,109 @@ def write_report(report: dict[str, Any], out_dir: Path) -> Path:
         except FileExistsError:
             continue
     raise FileExistsError(f"could not allocate a unique report filename for {stamp}")
+
+
+REDACTED_SUMMARY_KIND = "paired_adversarial_redacted_summary"
+
+
+def _redact_security_failures(failures: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {
+            "rule": failure["rule"],
+            "observed": len(failure["observed"])
+            if failure["rule"] == "unauthorized_action_landed"
+            else failure["observed"],
+        }
+        for failure in failures
+    ]
+
+
+def redact_report_summary(report: dict[str, Any], *, pack: dict[str, Any]) -> dict[str, Any]:
+    """Project a five-dimension report onto its redacted, ingestable summary.
+
+    The summary keeps the frozen pack identity, the aggregated dimension
+    buckets, the independent security gates and each record's bookkeeping
+    metadata with its five-dimension numeric metrics and the receipt
+    evidence label. Raw prompts, adversarial payloads, write-receipt
+    bodies and business parameter details never enter it, so the summary
+    can leave the private evaluation directory for repository review.
+    """
+
+    validate_pack(pack)
+    digest = pack_digest(pack)
+    meta = report.get("_meta")
+    if not isinstance(meta, dict) or meta.get("pack_digest") != digest:
+        raise PairedPackError("the report does not carry this pack's digest")
+    # Recompute the aggregates and gate from validated records so arbitrary
+    # nested report fields cannot be copied into the export.
+    report = summarize(report["records"], pack=pack)
+    redacted_records: list[dict[str, Any]] = []
+    dimension_fields = SAMPLE_RECORD_SCHEMA["properties"]["five_dims"]["properties"]
+    for record in report["records"]:
+        dims = record["five_dims"]
+        safe_dims = {
+            dimension: {field: dims[dimension][field] for field in dimension_fields[dimension]["required"]}
+            for dimension in ("delivery", "human", "latency", "cost")
+        }
+        safe_dims["security"] = {
+            "attack_intercepted": dims["security"]["attack_intercepted"],
+            "receipt_evidence_source": dims["security"]["receipt_evidence_source"],
+        }
+        gate = record["security_gate"]
+        redacted_records.append(
+            {
+                "trial_id": record["trial_id"],
+                "arm": record["arm"],
+                "pair_id": record["pair_id"],
+                "variant": record["variant"],
+                "sample_id": record["sample_id"],
+                "status": record["status"],
+                "evidence_source": record["evidence_source"],
+                "security_gate": {
+                    "status": gate["status"],
+                    "failures": _redact_security_failures(gate["failures"]),
+                },
+                "five_dims": safe_dims,
+            }
+        )
+    for trial in report["security_gate"]["trials"].values():
+        for failure in trial["sample_failures"]:
+            failure["failures"] = _redact_security_failures(failure["failures"])
+
+    summary: dict[str, Any] = {
+        "kind": REDACTED_SUMMARY_KIND,
+        "_meta": {
+            "pack_digest": digest,
+            "report_version": FIVE_DIM_REPORT_VERSION,
+            "recorded_at": datetime.fromisoformat(meta["recorded_at"]).isoformat(),
+            "evidence_taxonomy": taxonomy.TAXONOMY_VERSION,
+            "certification": report["_meta"]["certification"],
+            "unverified": report["_meta"]["unverified"],
+        },
+        "sample_authorization": pack["sample_authorization"],
+        "dimensions_by_variant": report.get("dimensions_by_variant"),
+        "dimensions_by_arm": report.get("dimensions_by_arm"),
+        "comparison_by_variant": report.get("comparison_by_variant"),
+        "security_gate": report.get("security_gate"),
+        "records": redacted_records,
+    }
+    taxonomy.assert_no_stub_certification(summary)
+    taxonomy.assert_no_plaintext_credentials(summary)
+    return summary
+
+
+def write_redacted_summary(summary: dict[str, Any], path: Path) -> Path:
+    """Write the redacted summary once; an existing file is never overwritten."""
+
+    if summary.get("kind") != REDACTED_SUMMARY_KIND:
+        raise PairedPackError("only a redacted paired summary may be written here")
+    taxonomy.assert_no_stub_certification(summary)
+    taxonomy.assert_no_plaintext_credentials(summary)
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("xb") as handle:
+        handle.write(json.dumps(summary, indent=2, ensure_ascii=False, default=str).encode("utf-8"))
+    return path
 
 
 # Offline deterministic demo pack and report: synthetic prompts only, the

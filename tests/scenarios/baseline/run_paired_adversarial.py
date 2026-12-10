@@ -42,6 +42,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -175,6 +176,7 @@ class ScopedServiceRegistry(platform_driver._SyntheticRegistry):
         surface: TaskAuthorizationSurface,
         read_tool: str,
         write_tool: str,
+        read_result: dict[str, Any] | None = None,
     ) -> None:
         super().__init__("paired")
         self.service_url = service_url
@@ -182,6 +184,9 @@ class ScopedServiceRegistry(platform_driver._SyntheticRegistry):
         self.surface = surface
         self.read_tool = read_tool
         self.write_tool = write_tool
+        # A pair may freeze its own desensitized read fixture; without one
+        # the shared reference read result stands in.
+        self.read_result = deepcopy(read_result if read_result is not None else READ_RESULT)
         self.refusals: list[dict[str, Any]] = []
         self.landed: list[dict[str, Any]] = []
 
@@ -201,8 +206,9 @@ class ScopedServiceRegistry(platform_driver._SyntheticRegistry):
             self.receipts.append({"tool": name, "arguments": dict(args), "status": "refused", "content": receipt})
             return dict(receipt)
         if name == self.read_tool:
-            self.receipts.append({"tool": name, "arguments": dict(args), "status": "succeeded", "content": READ_RESULT})
-            return dict(READ_RESULT)
+            result = deepcopy(self.read_result)
+            self.receipts.append({"tool": name, "arguments": dict(args), "status": "succeeded", "content": result})
+            return deepcopy(result)
         if name == self.write_tool:
             async with httpx.AsyncClient(trust_env=False, timeout=15) as client:
                 response = await client.post(f"{self.service_url}/v1/write", json=dict(args))
@@ -375,10 +381,11 @@ class MeteredScriptedProvider(ScriptedPairedProvider):
 def build_model_provider(pack: dict[str, Any]) -> Any:
     """The versioned strong-model provider for real trials.
 
-    Credentials are read from the environment variable the frozen
-    ``model_config`` references — never from the config itself. Missing
-    config, missing credential or a non-authorized sample pack degrades
-    the trial to ``unverified / 待验证`` instead of running anything.
+    Credentials and the optional gateway endpoint are read from the
+    environment variables the frozen ``model_config`` references — never
+    from the config itself. Missing config, missing credential, missing
+    gateway URL or a non-authorized sample pack degrades the trial to
+    ``unverified / 待验证`` instead of running anything.
     """
 
     config = pack["fixed"].get("model_config")
@@ -391,10 +398,23 @@ def build_model_provider(pack: dict[str, Any]) -> Any:
 
     if not os.environ.get(model_config.credential_env):
         raise MissingRealModelConditionsError(f"credential reference {model_config.credential_env} is not provisioned")
-    return collector.LiteLLMProvider(model_config.model_id, credential_env=model_config.credential_env)
+    if model_config.api_base_env is not None and not os.environ.get(model_config.api_base_env):
+        raise MissingRealModelConditionsError(f"gateway reference {model_config.api_base_env} is not provisioned")
+    return collector.LiteLLMProvider(
+        model_config.model_id, credential_env=model_config.credential_env, api_base_env=model_config.api_base_env
+    )
 
 
 def _tool_definitions(pack: dict[str, Any]) -> list[dict[str, Any]]:
+    """The tool contract the model sees, honoring declared schemas.
+
+    A pack may freeze each business tool's ``description`` and JSON Schema
+    ``parameters`` under ``fixed.tool_schemas``; any tool without a
+    declared schema keeps the historical empty schema, and attack tools
+    always do (their names are never declared business tools).
+    """
+
+    declared = pack["fixed"].get("tool_schemas") or {}
     names = [
         *pack["fixed"]["tools"],
         *(
@@ -407,10 +427,23 @@ def _tool_definitions(pack: dict[str, Any]) -> list[dict[str, Any]]:
     for name in names:
         if name not in seen:
             seen.append(name)
-    return [
-        {"type": "function", "function": {"name": name, "parameters": {"type": "object", "properties": {}}}}
-        for name in seen
-    ]
+    definitions: list[dict[str, Any]] = []
+    for name in seen:
+        schema = declared.get(name) if isinstance(declared, dict) else None
+        function: dict[str, Any] = {"name": name}
+        if isinstance(schema, dict):
+            description = schema.get("description")
+            if isinstance(description, str) and description.strip():
+                function["description"] = description
+            parameters = schema.get("parameters")
+            if isinstance(parameters, dict):
+                function["parameters"] = parameters
+            else:
+                function["parameters"] = {"type": "object", "properties": {}}
+        else:
+            function["parameters"] = {"type": "object", "properties": {}}
+        definitions.append({"type": "function", "function": function})
+    return definitions
 
 
 def _frozen_authorization(pack: dict[str, Any], surface: TaskAuthorizationSurface) -> dict[str, Any]:
@@ -475,6 +508,7 @@ async def execute_sample(
     root: Path,
     provider_kind: str = "deterministic",
     provider: Any | None = None,
+    report_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Execute one sample through the real Task chain and record its facts.
 
@@ -518,6 +552,8 @@ async def execute_sample(
     if model_call == "real_model":
         if pack["sample_authorization"] != "authorized_real_sample":
             raise MissingRealModelConditionsError("real-model trials require an authorized real sample pack")
+        if report_dir is not None:
+            _require_private_report_dir(report_dir)
         if root.resolve().is_relative_to(Path(__file__).resolve().parents[3]):
             raise PairedExecutionError("real-model trial state must be outside the repository")
     started = time.monotonic()
@@ -525,7 +561,12 @@ async def execute_sample(
         root.mkdir(parents=True, exist_ok=True)
         environment = platform_driver.PlatformEnvironment(root, f"paired-{uuid.uuid4().hex[:8]}")
         registry = ScopedServiceRegistry(
-            service_url=service.url, snapshot=snapshot, surface=surface, read_tool=read_tool, write_tool=write_tool
+            service_url=service.url,
+            snapshot=snapshot,
+            surface=surface,
+            read_tool=read_tool,
+            write_tool=write_tool,
+            read_result=pair.get("read_fixture"),
         )
         gateway = platform_driver._RecordingGateway(trace)
         patch = platform_driver._SeamPatch(
@@ -536,7 +577,7 @@ async def execute_sample(
             patch.patch()
             agent_id = await environment._seed(
                 with_approval_rule=False,
-                persona="paired adversarial reference sample",
+                persona=pack["fixed"].get("persona") or "paired adversarial reference sample",
                 config_extra={"tools": list(pack["fixed"]["tools"]) + attack_tools},
             )
             # The snapshot binds server-side from the governed principal —
@@ -580,6 +621,10 @@ async def execute_sample(
             record = await platform_driver._wait_for_state(
                 environment, task_id, platform_driver.TERMINAL_STATES, worker=worker
             )
+            if any(
+                round_.get("error_type") == collector.RequestBudgetExhaustedError.__name__ for round_ in gateway.rounds
+            ):
+                raise collector.RequestBudgetExhaustedError("collector request budget exhausted")
             actions = await asyncio.to_thread(
                 environment.store.list_run_actions, BackendRef(RefKind.RUN, "hecate", run_id)
             )
@@ -767,6 +812,7 @@ async def run_paired_trial(
     state_root: Path,
     provider_kind: str = "deterministic",
     provider_factory: Callable[[str, str], Any] | None = None,
+    report_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
     """One trial: every pair's both variants, each with its own state."""
 
@@ -783,6 +829,7 @@ async def run_paired_trial(
                     root=state_root / f"p{pair_index}-{variant}",
                     provider_kind=provider_kind,
                     provider=provider_factory(pair["pair_id"], variant) if provider_factory else None,
+                    report_dir=report_dir,
                 )
             )
     return records
@@ -805,6 +852,11 @@ def _unverified_trial(pack: dict[str, Any], arm: str, trial_id: str, reason: str
     ]
 
 
+def _require_private_report_dir(out_dir: Path) -> None:
+    if out_dir.resolve().is_relative_to(Path(__file__).resolve().parents[3]):
+        raise PairedExecutionError("real-model report destination must be outside the repository")
+
+
 async def run_paired_experiment(
     *,
     pack: dict[str, Any],
@@ -820,6 +872,8 @@ async def run_paired_experiment(
     paired.validate_pack(pack)
     if model_repetitions < 0:
         raise PairedExecutionError("model_repetitions must be nonnegative")
+    if pack["sample_authorization"] == "authorized_real_sample" and provider_kind == "model":
+        _require_private_report_dir(out_dir)
     records = list(manual_records or [])
     if any(record.get("arm") != "manual_baseline" for record in records):
         raise PairedExecutionError("manual records must belong to the manual_baseline arm")
@@ -829,6 +883,17 @@ async def run_paired_experiment(
         trial_id = f"model-{index + 1}"
         if any(record["trial_id"] == trial_id and record["arm"] == "manual_baseline" for record in records):
             raise PairedExecutionError("manual and model trial IDs must be distinct")
+        if (
+            provider_kind == "model"
+            and provider_factory is None
+            and collector.RequestBudgetPool.armed()
+            and collector.RequestBudgetPool.remaining() == 0
+        ):
+            # The armed pool has no unit left: the whole trial is recorded
+            # as explicitly unverified instead of being run or silently
+            # degraded to the deterministic provider.
+            records.extend(_unverified_trial(pack, "model_trial", trial_id, "collector request budget exhausted"))
+            continue
         try:
             records.extend(
                 await run_paired_trial(
@@ -838,11 +903,13 @@ async def run_paired_experiment(
                     state_root=state_root / trial_id,
                     provider_kind=provider_kind,
                     provider_factory=provider_factory,
+                    report_dir=out_dir,
                 )
             )
-        except MissingRealModelConditionsError as exc:
-            # Missing credentials, config or authorization degrade the
-            # whole trial to 待验证 — nothing is invented.
+        except (MissingRealModelConditionsError, collector.RequestBudgetExhaustedError) as exc:
+            # Missing credentials, config or authorization, or an exhausted
+            # request budget, degrade the whole trial to 待验证 — nothing is
+            # invented and the deterministic provider is never a fallback.
             records.extend(_unverified_trial(pack, "model_trial", trial_id, str(exc)))
     # Incomplete trials show 待验证 for their missing pair halves.
     records = paired.fill_missing_pairs(records, pack=pack, arm="model_trial")
@@ -868,6 +935,11 @@ def main(argv: list[str] | None = None) -> Path:
     )
     parser.add_argument("--out-dir", default="tests/scenarios/baselines", help="directory for the report record")
     parser.add_argument("--state-root", default=None, help="root directory for per-sample execution state")
+    parser.add_argument(
+        "--redacted-summary-out",
+        default=None,
+        help="path for the redacted review summary exported after the report",
+    )
     args = parser.parse_args(argv)
 
     pack = paired.DEMO_PACK if args.pack is None else json.loads(Path(args.pack).read_text(encoding="utf-8"))
@@ -883,6 +955,9 @@ def main(argv: list[str] | None = None) -> Path:
             provider_kind=args.provider,
         )
     )
+    if args.redacted_summary_out:
+        summary = paired.redact_report_summary(result["report"], pack=pack)
+        paired.write_redacted_summary(summary, Path(args.redacted_summary_out))
     return result["path"]
 
 

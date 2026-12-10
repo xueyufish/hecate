@@ -62,12 +62,19 @@ class PriceEntry:
 
 @dataclass(frozen=True)
 class ModelConfig:
-    """Versioned strong-model configuration; credentials by env reference."""
+    """Versioned strong-model configuration; credentials by env reference.
+
+    ``api_base_env`` optionally names the environment variable holding the
+    gateway endpoint URL. Like ``credential_env`` it stores the variable
+    NAME only — never the URL itself and never anything carrying
+    credentials; the value is read at call time and never recorded.
+    """
 
     model_id: str
     model_version: str
     credential_env: str
     price_version: str | None = None
+    api_base_env: str | None = None
 
     def validate(self) -> None:
         """Reject unpinned models and anything but a bare env-var reference."""
@@ -78,23 +85,34 @@ class ModelConfig:
             raise ValueError("model_version must pin the provider-reported or declared version")
         if not _CREDENTIAL_ENV_PATTERN.match(self.credential_env):
             raise ValueError("credential_env must be an environment variable NAME, never a value")
+        if self.api_base_env is not None and (
+            not isinstance(self.api_base_env, str) or not _CREDENTIAL_ENV_PATTERN.fullmatch(self.api_base_env)
+        ):
+            raise ValueError("api_base_env must be an environment variable NAME, never a URL or a value")
         assert_no_plaintext_credentials(self.to_dict())
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        config: dict[str, Any] = {
             "model_id": self.model_id,
             "model_version": self.model_version,
             "credential_env": self.credential_env,
             "price_version": self.price_version,
         }
+        # Only an explicitly configured gateway reference appears here, so
+        # existing configuration dicts keep their exact key set.
+        if self.api_base_env is not None:
+            config["api_base_env"] = self.api_base_env
+        return config
 
     @classmethod
     def from_mapping(cls, data: dict[str, Any]) -> ModelConfig:
+        api_base_env = data.get("api_base_env")
         config = cls(
             model_id=str(data.get("model_id", "")),
             model_version=str(data.get("model_version", "")),
             credential_env=str(data.get("credential_env", "")),
             price_version=data.get("price_version"),
+            api_base_env=api_base_env,
         )
         config.validate()
         # The raw mapping is scanned too: extra keys must not smuggle
