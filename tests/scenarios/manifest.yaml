@@ -626,3 +626,41 @@ recorded_tracks:
       real office-entry run with authorized business samples remains
       unverified / 待验证.
     ci_gate: false
+  - id: end_cloud_handoff_real
+    tier: 2
+    runner: python -m tests.scenarios.baseline.end_cloud_handoff_record
+    record: tests/scenarios/baselines/end_cloud_handoff_record_20261211T070256365272Z_3c9187.json
+    status: recorded
+    reason: >-
+      recorded real office-entry round of the operator-authorized pilot task
+      (「交付 Hecate-dev 开工验证单」) over an isolated deployed instance with
+      the real model zai/glm-4.7-flash behind the gateway. The office entry
+      is a dedicated pilot web page served in the isolated environment: the
+      pilot user opened the page, logged in, submitted the controller task
+      with result_delivery "rest_inbox", and closed the terminal; the page
+      entry logs the submit timestamp and the backend events independently
+      place the park inside that offline window. On reconnect the same page
+      showed the durable waiting_input park (recorded wait token, wake kind
+      provide_input), a fresh database connection read the identical
+      unconsumed park, and the controlled receipt book counted zero writes
+      before the supplement. The user then supplied the confirmed sheet
+      through the page's provide_input path, was recorded as an input
+      revision, and the run resumed (one run, first attempt); exactly one
+      sourced write landed at the receipt book under the task's run_ref
+      (service_source heca-18-controlled-receipt-book, side effect count 1,
+      delivered content verified verbatim against the confirmed text), the
+      durable ledger shows one intercepted input_required action plus one
+      landed receipt, and the result inbox delivered result_ready under the
+      original Task/Run binding. The recorder derived the verdict
+      independently (passed) with real_model_authorized_sample evidence.
+      An earlier session-API-only probe round was superseded by this
+      page-driven round at review and withdrawn from the registry; its
+      facts remain in the private evidence log. Limitations: one pilot task
+      on an isolated test instance; the product web frontend still has no
+      task-submission page (the pilot entry is a dedicated page outside
+      product code); long-horizon real-network behavior and production
+      business-system writes remain unverified / 待验证. Independent
+      acceptance matched the redacted record against the page timeline,
+      durable events and action ledger, controlled receipt book, and
+      result inbox.
+    ci_gate: false
