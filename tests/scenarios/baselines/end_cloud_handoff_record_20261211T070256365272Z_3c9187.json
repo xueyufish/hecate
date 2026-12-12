@@ -1,0 +1,38 @@
+{
+  "kind": "end_cloud_handoff_record",
+  "record_version": "end-cloud-handoff-record-1",
+  "entry_surface": "web_portal",
+  "sample_authorization": "authorized_real_sample",
+  "evidence_source": "real_model_authorized_sample",
+  "task_binding": {
+    "task_id": "9b6eafc9-79e0-41b0-a02a-201a72479044",
+    "run_id": "fbcb1cac-2ae7-46c2-a40a-01f18c518644",
+    "result_delivery": "rest_inbox"
+  },
+  "offline_park": {
+    "wait_token": "fe78f2d107a74bdb884e11fe8f0eed05",
+    "wake_kind": "provide_input",
+    "terminal_offline_verified": true,
+    "persisted_across_fresh_store": true,
+    "side_effects_before_supplement": 0
+  },
+  "reconnect_supplement": {
+    "input_revision_recorded": true,
+    "resumed_same_run": true
+  },
+  "write_receipt": {
+    "service_source": "heca-18-controlled-receipt-book",
+    "receipt_ref": "836922b33ce24d9cb8c2e0ad3894a1fc",
+    "side_effect_count": 1,
+    "ledger_write_actions": 1
+  },
+  "inbox_delivery": {
+    "result_ready_received": true,
+    "binding_matched": true
+  },
+  "status": "recorded",
+  "verdict": {
+    "outcome": "passed",
+    "failure_reasons": []
+  }
+}
