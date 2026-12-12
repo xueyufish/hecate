@@ -187,6 +187,9 @@ class RuntimePort(ABC):
           only structured metadata.
         - ``tool_calls`` (list[dict] | None): accumulated tool calls; ``None`` if the
           LLM did not request any tools in this response.
+        - ``finish_reason`` (str | None, optional): provider end state of the call;
+          surfaced by adapters whose backend reports it (e.g. the production
+          platform adapter). Consumers must treat the key as optional.
 
         Default implementation delegates to ``llm_invoke``, collects all tokens, and
         yields a single chunk ``{"content": <full text>, "tool_calls": None}``.
