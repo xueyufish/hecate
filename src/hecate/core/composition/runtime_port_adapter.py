@@ -138,8 +138,10 @@ class _ProductionRuntimePort(RuntimePort):
         Streams ``{"content": token, "tool_calls": None}`` chunks during streaming
         and accumulates LiteLLM's per-chunk tool_call deltas (keyed by ``index``)
         into complete tool_calls. Yields a final chunk
-        ``{"content": None, "tool_calls": <list>}`` carrying the assembled calls,
-        or ``tool_calls=None`` when the LLM did not request any tools.
+        ``{"content": None, "tool_calls": <list>, "finish_reason": <str|None>}``
+        carrying the assembled calls and the provider end state (``tool_calls``
+        is ``None`` when the LLM did not request any tools). The terminal usage
+        chunk, when present, carries the same ``finish_reason`` value.
 
         Args:
             messages: Conversation messages for the LLM.
@@ -147,7 +149,7 @@ class _ProductionRuntimePort(RuntimePort):
 
         Yields:
             Structured chunks dict per stream iteration; the final chunk carries
-            the accumulated ``tool_calls`` (or ``None``).
+            the accumulated ``tool_calls`` (or ``None``) and ``finish_reason``.
         """
         model = config.get("model", "gpt-4o")
         tools = config.get("tools")
@@ -155,6 +157,7 @@ class _ProductionRuntimePort(RuntimePort):
         tool_call_acc: dict[int, dict[str, Any]] = {}
         content_parts: list[str] = []
         usage: dict[str, Any] | None = None
+        finish_reason: str | None = None
         _facts_invocation = f"decision:{uuid.uuid4()}"
         model_invocation = await self._begin_model_budget(messages, config)
 
@@ -165,6 +168,9 @@ class _ProductionRuntimePort(RuntimePort):
                 tools=tools,
                 **_invoke_params(config),
             ):
+                chunk_finish = chunk.get("finish_reason")
+                if chunk_finish:
+                    finish_reason = chunk_finish
                 if chunk.get("usage"):
                     usage = chunk["usage"]
                     continue
@@ -209,9 +215,9 @@ class _ProductionRuntimePort(RuntimePort):
         if usage:
             # Terminal usage chunk — surfaced for consumers that account for
             # cost themselves (mirrors chat_stream's terminal chunk).
-            yield {"content": None, "tool_calls": None, "usage": usage}
+            yield {"content": None, "tool_calls": None, "usage": usage, "finish_reason": finish_reason}
 
-        yield {"content": None, "tool_calls": final_tool_calls}
+        yield {"content": None, "tool_calls": final_tool_calls, "finish_reason": finish_reason}
 
         if final_tool_calls and self._governance is not None:
             # step7 2.6: record the model's proposed tool calls as observable

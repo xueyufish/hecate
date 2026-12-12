@@ -27,6 +27,7 @@ WORKSPACE_PACKAGES = (
     "hecate-channel-slack",
     "hecate-channel-feishu",
     "hecate-runner",
+    "hecate-deepagents",
 )
 DEVELOPMENT_TOOLS = ("pytest", "ruff", "mypy", "commitizen")
 CHECK_TARGETS = (

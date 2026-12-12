@@ -51,6 +51,7 @@ dependencies = [
     "hecate-durable",
     "hecate-llm",
     "hecate-sandbox",
+    "hecate-deepagents",
     "minio>=7.2",
 ]
 
@@ -85,6 +86,7 @@ hecate-governance = { workspace = true }
 hecate-durable = { workspace = true }
 hecate-llm = { workspace = true }
 hecate-sandbox = { workspace = true }
+hecate-deepagents = { workspace = true }
 
 [dependency-groups]
 lint = ["ruff>=0.8.0", "pyyaml>=6.0"]
@@ -198,6 +200,7 @@ known-third-party = ["alembic", "pytest", "sqlalchemy"]
 "packages/hecate-runtime/tests/**" = ["S101"]
 "packages/hecate-runner/tests/**" = ["S101", "S603", "S607", "S105", "S107", "S310"]
 "packages/hecate-runner/smoke/**" = ["S101"]
+"packages/hecate-deepagents/tests/**" = ["S101"]
 "scripts/**" = ["S101"]
 "scripts/dev.py" = ["S603"]
 "tests/test_services/test_browser/test_integration.py" = ["S310"]
@@ -228,7 +231,7 @@ update_changelog_on_bump = true
 
 [tool.mypy]
 python_version = "3.12"
-mypy_path = "src:packages/hecate-durable/src:packages/hecate-governance/src:packages/hecate-enterprise/src:packages/hecate-memory/src:packages/hecate-llm/src:packages/hecate-sandbox/src:packages/channels/hecate-channel-slack/src:packages/channels/hecate-channel-feishu/src"
+mypy_path = "src:packages/hecate-durable/src:packages/hecate-governance/src:packages/hecate-enterprise/src:packages/hecate-memory/src:packages/hecate-llm/src:packages/hecate-sandbox/src:packages/hecate-deepagents/src:packages/channels/hecate-channel-slack/src:packages/channels/hecate-channel-feishu/src"
 explicit_package_bases = true
 strict = true
 warn_return_any = true
