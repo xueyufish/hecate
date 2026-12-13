@@ -23,9 +23,121 @@ if TYPE_CHECKING:
     from hecate_deepagents import CompactionOptions, ExecutionLimits, ToolBridge
 
 
-def create_deepagents_backend(*, issuer_domain: str = "hecate-deepagents") -> DeepAgentsExecutionBackend:
-    """Create the Deep Agents execution backend (no shared assembly wired)."""
-    return DeepAgentsExecutionBackend(issuer_domain=issuer_domain)
+def create_deepagents_backend(
+    *,
+    issuer_domain: str = "hecate-deepagents",
+    durable_mode: bool = False,
+    run_record_store: Any | None = None,
+    workspace_id: str | None = None,
+) -> DeepAgentsExecutionBackend:
+    """Create the Deep Agents execution backend.
+
+    ``durable_mode=True`` requires a host-injected checkpoint store and
+    governed action gateway (see :func:`assemble_deepagents_config`).
+    ``run_record_store`` + ``workspace_id`` enable the cross-process resume
+    entry: re-submitting the same idempotency key from a fresh process
+    re-arms a paused run from its durable record — the recorded digests
+    arbitrate the resume (config freeze) and a foreign workspace is
+    refused.
+    """
+    return DeepAgentsExecutionBackend(
+        issuer_domain=issuer_domain,
+        durable_mode=durable_mode,
+        run_record_store=run_record_store,
+        workspace_id=workspace_id,
+    )
+
+
+class ObjectStorageOffloadStore:
+    """``OffloadStore`` seam over the platform ``ObjectStorage``.
+
+    References are opaque object keys inside the tenant/task/run-scoped
+    namespace; every read goes back through :meth:`ObjectStorage.download`,
+    so authorization stays a host decision per access and no storage
+    credentials ever reach the model.
+    """
+
+    def __init__(self, storage: Any, *, namespace_prefix: str = "hecate-offload") -> None:
+        self._storage = storage
+        self._namespace_prefix = namespace_prefix
+
+    async def put(self, namespace: str, payload: bytes, content_type: str) -> str:
+        import uuid as uuid_module
+
+        key = f"{namespace}/{uuid_module.uuid4().hex}.bin"
+        await self._storage.upload(key, payload, content_type)
+        return key
+
+    async def load(self, object_ref: str) -> bytes:
+        return await self._storage.download(object_ref)
+
+
+def build_offload_sink(
+    object_storage: Any,
+    *,
+    workspace_id: str,
+    task_id: str,
+    run_id: str,
+    source_scopes: tuple[str, ...] = (),
+    threshold_bytes: int = 16_000,
+    untrusted_data: bool = True,
+):
+    """Assemble the governed-tool offload sink over platform ObjectStorage.
+
+    Large succeeded tool results are externalized BEFORE entering the model
+    context (and any subsequent checkpoint): the model receives a controlled
+    reference with digest, size, ``source_scopes`` and the
+    ``untrusted_data`` marker. An upload failure raises — the governed
+    middleware degrades the content with an explicit marker while the
+    durable action receipt stays untouched.
+    """
+    from hecate_deepagents.offload import LargeResultOffloader, OffloadContext, offload_reference_view
+
+    offloader = LargeResultOffloader(
+        ObjectStorageOffloadStore(object_storage),
+        threshold_bytes=threshold_bytes,
+    )
+
+    async def sink(tool_name: str, arguments: dict[str, Any], content: str) -> str:
+        payload = content.encode("utf-8")
+        if not offloader.exceeds(payload):
+            return content
+        context = OffloadContext(
+            workspace_id=workspace_id,
+            task_id=task_id,
+            run_id=run_id,
+            tool_name=tool_name,
+            source_scopes=source_scopes,
+        )
+        result = await offloader.offload(
+            payload,
+            context,
+            "application/json",
+        )
+        return offload_reference_view(result)
+
+    return sink
+
+
+def build_offload_reader(
+    object_storage: Any,
+    *,
+    authorize: Any,
+):
+    """Managed read path for offloaded references (per-access authorization).
+
+    ``authorize(object_ref, context)`` is re-checked on EVERY read and
+    raises to refuse; the returned bytes are digest-verified by the
+    offloader before use.
+    """
+    from hecate_deepagents.offload import LargeResultOffloader
+
+    offloader = LargeResultOffloader(ObjectStorageOffloadStore(object_storage))
+
+    async def read(reference: dict[str, Any], context: Any) -> bytes:
+        return await offloader.read(reference, context, authorize)
+
+    return read
 
 
 def assemble_deepagents_config(
@@ -37,6 +149,11 @@ def assemble_deepagents_config(
     limits: ExecutionLimits | None = None,
     thread_files: bool = False,
     compaction: CompactionOptions | None = None,
+    checkpoint_store: Any | None = None,
+    gateway: Any | None = None,
+    agent_version: str = "unversioned",
+    lease: Any | None = None,
+    offload_sink: Any | None = None,
 ) -> dict[str, Any]:
     """Build the ``backend_config_ns['deepagents']`` payload for one submission.
 
@@ -52,6 +169,18 @@ def assemble_deepagents_config(
         limits: Optional adapter ``ExecutionLimits``.
         thread_files: Expose file tools scoped to the run's graph state.
         compaction: Optional adapter ``CompactionOptions``.
+        checkpoint_store: Durable harness checkpoint store (M2-T1b §6.2) —
+            a ``hecate_runtime.harness_checkpoint.HarnessCheckpointStore``;
+            when set, runs persist resumable reasoning checkpoints.
+        gateway: Governed action gateway (M2-T1b §6.3, e.g.
+            ``DurableGovernedActionGateway``); when set, tool proposals
+            commit through accepted decisions and the ledger.
+        agent_version: Host-declared agent release version frozen into the
+            run binding.
+        lease: The worker dispatch fence; checkpoint writes present it for
+            in-transaction validation and epoch flooring.
+        offload_sink: Host callable externalizing oversized governed tool
+            results before context/checkpoints (see :func:`build_offload_sink`).
 
     Returns:
         The config namespace dict consumed by ``DeepAgentsExecutionBackend``.
@@ -60,6 +189,11 @@ def assemble_deepagents_config(
     model = resolved_model.get("model")
     if not isinstance(model, str) or not model.strip():
         raise ValueError("model_config must include the host-authorized model identifier")
+    if checkpoint_store is not None and lease is None:
+        # Persistent deployments must fence checkpoint writes with the run's
+        # dispatch lease — an unfenced durable writer cannot arbitrate
+        # against a superseded worker.
+        raise ValueError("checkpoint_store requires the worker dispatch lease (lease=)")
 
     return {
         "managed_stream": port.llm_invoke_structured,
@@ -69,4 +203,9 @@ def assemble_deepagents_config(
         "limits": limits,
         "thread_files": thread_files,
         "compaction": compaction,
+        "checkpoint_store": checkpoint_store,
+        "gateway": gateway,
+        "agent_version": agent_version,
+        "lease": lease,
+        "offload_sink": offload_sink,
     }

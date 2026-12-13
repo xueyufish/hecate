@@ -11,6 +11,7 @@ import asyncio
 import logging
 from typing import Any
 
+from hecate_runtime.accepted_action_step import execution_id_for_action
 from hecate_runtime.accepted_decision import (
     AcceptedDecisionRecord,
     AcceptedDecisionStore,
@@ -35,6 +36,7 @@ from hecate_durable.contracts.durable import ActionIntent, ActionOutcome, Action
 from hecate_durable.contracts.references import BackendRef
 from hecate_durable.contracts.tools import ToolSideEffectClass
 from hecate_durable.storage import SqlDurableStore
+from hecate_durable.storage.models import TaskStateRow
 
 logger = logging.getLogger(__name__)
 
@@ -69,7 +71,8 @@ class SqlActionLedgerHook(ActionLedgerHook):
         from sqlalchemy import select
 
         from .contracts.references import RefKind
-        from .storage.models import ActionIntentRow, TaskStateRow
+        from .storage.lease import LeaseHandle, StaleFenceError, task_dispatch_lease_key
+        from .storage.models import ActionIntentRow
 
         if (
             self._run_ref.kind != RefKind.RUN
@@ -88,17 +91,26 @@ class SqlActionLedgerHook(ActionLedgerHook):
         ):
             raise StaleDecisionFenceError("accepted-action", ownership.fence_token if ownership else -1, -1)
         with self._store.session_factory() as session, session.begin():
-            SqlAcceptedDecisionStore(self._store)._assert_owner(session, run_ref, "accepted-action", ownership)
+            if ownership.lease_key != task_dispatch_lease_key(self._task_ref.issuer_domain, self._task_ref.id):
+                raise StaleDecisionFenceError("accepted-action", ownership.fence_token, -1)
+            try:
+                self._store.leases.assert_valid(
+                    session,
+                    LeaseHandle(ownership.lease_key, ownership.holder, ownership.fence_token, ""),
+                )
+            except StaleFenceError as exc:
+                raise StaleDecisionFenceError("accepted-action", exc.presented_token, exc.current_token) from exc
             task = session.execute(
-                select(TaskStateRow).where(
+                select(TaskStateRow)
+                .where(
                     TaskStateRow.task_issuer == self._task_ref.issuer_domain,
                     TaskStateRow.task_id == self._task_ref.id,
-                    TaskStateRow.run_issuer == run_ref.issuer_domain,
-                    TaskStateRow.run_id == run_ref.run_id,
                 )
+                .with_for_update()
             ).scalar_one_or_none()
             if task is None:
-                raise DecisionValidationError("action ledger Task does not own the requested Run")
+                raise DecisionValidationError("action ledger Task does not exist")
+            self._assert_run_linkage(task, run_ref, execution_id)
             row = session.get(ActionIntentRow, execution_id)
             if row is not None and (
                 row.task_issuer != self._task_ref.issuer_domain
@@ -107,6 +119,10 @@ class SqlActionLedgerHook(ActionLedgerHook):
                 or row.run_id != run_ref.run_id
             ):
                 raise DecisionValidationError("recorded action belongs to another Task or Run")
+
+    def _assert_run_linkage(self, task: TaskStateRow, run_ref: RunRef, execution_id: str) -> None:
+        if (task.run_issuer, task.run_id) != (run_ref.issuer_domain, run_ref.run_id):
+            raise DecisionValidationError("action ledger Task does not own the requested Run")
 
     @property
     def has_failed_outcomes(self) -> bool:
@@ -275,6 +291,53 @@ def _stringify(payload: Any) -> str:
     return json.dumps(payload, ensure_ascii=False, sort_keys=True)
 
 
+class SqlAdoptedActionLedgerHook(SqlActionLedgerHook):
+    """Dispatch original actions only through an explicitly linked successor."""
+
+    def __init__(
+        self,
+        store: SqlDurableStore,
+        *,
+        task_ref: BackendRef,
+        run_ref: BackendRef,
+        successor_run: RunRef,
+        workspace_id: str | None,
+        holder: str,
+        lease,
+    ) -> None:
+        super().__init__(store, task_ref=task_ref, run_ref=run_ref, holder=holder, lease=lease)
+        self._successor_run = successor_run
+        self._workspace_id = workspace_id
+
+    def _assert_run_linkage(self, task: TaskStateRow, run_ref: RunRef, execution_id: str) -> None:
+        linkage = (task.run_issuer, task.run_id)
+        if linkage not in (
+            (run_ref.issuer_domain, run_ref.run_id),
+            (self._successor_run.issuer_domain, self._successor_run.run_id),
+        ):
+            raise DecisionValidationError("action ledger Task is no longer linked to the adoption Run")
+        pending = (task.extra or {}).get("harness_pending_actions") or {}
+        entry = pending.get(execution_id)
+        if (
+            not isinstance(entry, dict)
+            or self._workspace_id is None
+            or entry.get("workspace_id") != self._workspace_id
+            or (task.workspace_id is not None and task.workspace_id != self._workspace_id)
+            or entry.get("task_ref") != {"issuer": task.task_issuer, "id": task.task_id}
+            or entry.get("run_ref") != run_ref.to_dict()
+            or entry.get("execution_id") != execution_id
+        ):
+            raise DecisionValidationError("accepted action has no matching durable adoption reference")
+        step_id = entry.get("decision_step_id")
+        action_key = entry.get("action_key")
+        if (
+            not isinstance(step_id, str)
+            or not isinstance(action_key, str)
+            or execution_id_for_action(run_ref, step_id, action_key) != execution_id
+        ):
+            raise DecisionValidationError("accepted action adoption reference has an invalid identity")
+
+
 class SqlAcceptedDecisionStore(AcceptedDecisionStore):
     """Immutable accepted decisions over the existing durable transaction/outbox."""
 
@@ -353,6 +416,31 @@ class SqlAcceptedDecisionStore(AcceptedDecisionStore):
                 )
             ).scalar_one_or_none()
             return None if row is None else self._row_to_record(row)
+
+    def list_run_sync(self, run_ref: RunRef) -> list[AcceptedDecisionRecord]:
+        """Newest-first accepted decisions of one run (recovery queries).
+
+        Corrupt rows fail loudly — a recovery basis that cannot be
+        interpreted is never silently skipped.
+        """
+        from sqlalchemy import select
+
+        from .storage.models import AcceptedDecisionRow
+
+        with self._store.session_factory() as session:
+            rows = (
+                session.execute(
+                    select(AcceptedDecisionRow)
+                    .where(
+                        AcceptedDecisionRow.issuer_domain == run_ref.issuer_domain,
+                        AcceptedDecisionRow.run_id == run_ref.run_id,
+                    )
+                    .order_by(AcceptedDecisionRow.accepted_at.desc(), AcceptedDecisionRow.decision_step_id.desc())
+                )
+                .scalars()
+                .all()
+            )
+            return [self._row_to_record(row) for row in rows]
 
     def _commit_sync(
         self, record: AcceptedDecisionRecord, ownership: DecisionOwnership | None

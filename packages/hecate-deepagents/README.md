@@ -172,18 +172,62 @@ compaction calls travel the same path so their tokens are captured too.
   external trace uploads are disabled within each run, including when the
   host has ambient LangSmith tracing enabled. The effective tool list is
   asserted in tests against the host allowlist.
-- Each run gets a fresh graph, managed model, and recorder — no shared
-  mutable state, no checkpointer, no cross-run or cross-tenant leakage.
-- Business actions keep their stable platform `execution_id` governance;
-  framework tool-call ids are reasoning-scope only.
+- Each run builds a fresh graph, managed model, and recorder. The default
+  execution mode uses no checkpointer.
 
 ## Supported today / deferred
 
-Supported: host-managed model integration through the execution contract
-(`DeepAgentsExecutionBackend`), streaming, multi-turn and same-turn
-multi-tool calls, cancellation, call limits, compaction via the managed
-path, run isolation, capability declaration.
+The adapter supports host-managed models through `DeepAgentsExecutionBackend`,
+streaming, multi-turn and same-turn multi-tool calls, cancellation, call limits,
+managed compaction, and thread-scoped files.
 
-Deferred to later work packages (M2-T1b+): durable checkpoints, accepted
-decision / action-ledger integration, approval interrupts, production entry
-migration, and process/network-level isolation.
+### Durable integration in development (M2-T1b)
+
+- `HarnessBinding` includes the adapter and SDK versions, thread reference,
+  agent version, configuration digest, and checkpoint format. The adapter
+  derives the digest from JSON configuration and authorized tool names.
+  Registration with the platform Run and tenant remains to be integrated.
+- Injecting a `HarnessCheckpointStore` enables the LangGraph checkpointer.
+  The SQL store persists checkpoints, their parents, and pending writes,
+  filters plaintext credentials from typed graph messages, metadata and JSON
+  pending-write values before serialization, stores a body integrity digest,
+  and refuses corrupted bodies on read. Resume
+  passes `None` as input and validates the stored binding and format.
+  Writes present the worker's dispatch lease (`lease=`): the store
+  validates the presented generation inside the save transaction, so a
+  superseded worker can neither mint a newer epoch nor overwrite newer
+  progress.
+- `GovernedActionGateway` commits proposals through Accepted Decision and
+  dispatches through the Action Ledger. It accepts host callbacks for
+  policy, approval, and wait recording; a pending approval requires both a
+  gate verdict path and a wait recorder before the adapter reports
+  `paused`. Unresolved actions persist durable original-action references
+  on the task record BEFORE the first possible side effect; a successor
+  gateway (`adopt_original_run=`) matches re-proposals by durable content,
+  re-validates task, tenant, original execution id, arguments and the
+  current lease, and then either reuses the recorded receipt read-only
+  (different durable successor run) or dispatches under the original
+  stable identity (same linkage) — the ledger's ownership checks stay
+  intact. The gateway checks current policy before reading a receipt across
+  Run linkages and uses the durable approval ledger for action-bound
+  judgments. Identical original actions still need a stable occurrence
+  selector for successor recovery.
+- `LargeResultOffloader` supports opaque references, an authorization
+  callback for reads, and content digest checks. `build_offload_sink`
+  assembles it over the platform `ObjectStorage`: governed succeeded
+  results pass through the sink before model context and checkpoints, and
+  an upload failure after the side effect degrades the content with an
+  explicit marker while the durable receipt stays untouched.
+- Cross-process recovery: durable mode with a run-record store re-arms a
+  paused run when the same idempotency key is re-submitted from a fresh
+  process — the recorded configuration digest refuses silent upgrades and
+  the workspace scope refuses cross-tenant adoption. The paused wait is
+  claimed transactionally with lease-based takeover: a claimant that dies
+  mid-resume is replaced by a newer lease generation. Approval judgments
+  persist in the local approval ledger. In the subprocess test, two input
+  revisions bind at the platform boundary and arrive in order. Fault
+  coverage is still needed for platform approval consumption and for a
+  worker exiting after binding a revision but before delivering it.
+
+See the [recovery evidence and remaining acceptance tests](../../docs/research/m2-t1b-deep-agents-recovery.md)
+for the scope of the SQLite, HTTP, and checkpointer tests.

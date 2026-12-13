@@ -95,6 +95,7 @@ def _is_indeterminate_error(exc: Exception) -> bool:
             ConnectionError,
             httpx.TimeoutException,
             httpx.ConnectError,
+            httpx.RemoteProtocolError,
         ),
     )
 

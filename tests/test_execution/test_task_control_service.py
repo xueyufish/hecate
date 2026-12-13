@@ -17,7 +17,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
-from sqlalchemy import event, select
+from sqlalchemy import event, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
@@ -695,6 +695,103 @@ async def test_pending_reconciliation_lists_tasks_and_actions(harness):
         assert entry["dispatch_attempts"] == 5
         other_view = await _service(harness, db).pending_reconciliation(OTHER_WS)
         assert other_view["tasks"] == []
+
+
+async def test_pending_reconciliation_keeps_predecessor_actions_visible(harness):
+    """M2-T1b §6.6: a successor run never hides the predecessor's pending writes.
+
+    The projection must cover EVERY attempt (attempt order, deduped by the
+    stable ledger identity), so an operator keeps seeing the original
+    unknown write after the platform opened a successor run.
+    """
+    from hecate_durable.contracts.durable import ActionIntent, ActionOutcome, ActionOutcomeRecord
+    from hecate_durable.contracts.references import BackendRef as DurableBackendRef
+    from hecate_durable.contracts.references import RefKind as DurableRefKind
+    from hecate_durable.contracts.tools import ToolSideEffectClass
+
+    from hecate.models.agent_deployment import AgentDeploymentModel
+    from hecate.models.run import RunModel
+
+    async with harness["session_factory"]() as db:
+        result = await _submit(harness, db)
+        task_uuid = uuid.UUID(result.task_ref.id)
+        t_ref = task_ref_of(task_uuid)
+        await asyncio.to_thread(
+            harness["store"].apply_task_state,
+            t_ref,
+            TaskLifecycleState.RECONCILIATION_REQUIRED,
+        )
+        deployment_id = (
+            await db.execute(select(AgentDeploymentModel.id).where(AgentDeploymentModel.workspace_id == WS))
+        ).scalar_one()
+        base_attempt = (
+            await db.execute(select(func.max(RunModel.attempt_no)).where(RunModel.task_id == task_uuid))
+        ).scalar_one() or 0
+        run_one = uuid.uuid4()
+        run_two = uuid.uuid4()
+        db.add(
+            RunModel(
+                id=run_one,
+                task_id=task_uuid,
+                deployment_id=deployment_id,
+                attempt_no=base_attempt + 1,
+                workspace_id=WS,
+                issuer_domain="hecate",
+                identity_chain={},
+                backend_ref={"kind": "run", "issuer_domain": "hecate", "id": str(run_one)},
+                origin="platform",
+            )
+        )
+        db.add(
+            RunModel(
+                id=run_two,
+                task_id=task_uuid,
+                deployment_id=deployment_id,
+                attempt_no=base_attempt + 2,
+                workspace_id=WS,
+                issuer_domain="hecate",
+                identity_chain={},
+                backend_ref={"kind": "run", "issuer_domain": "hecate", "id": str(run_two)},
+                origin="platform",
+            )
+        )
+        await db.commit()
+
+        # The predecessor run's write was claimed but its outcome is unknown.
+        predecessor_ref = DurableBackendRef(DurableRefKind.RUN, "hecate", str(run_one))
+        execution_id = "exec-predecessor-1"
+        await asyncio.to_thread(
+            harness["store"].record_intent_ex,
+            ActionIntent(
+                action_key=execution_id,
+                action_name="ship_order",
+                arguments_digest="a" * 64,
+                side_effect_class=ToolSideEffectClass.NON_IDEMPOTENT_WRITE,
+            ),
+            task_ref=t_ref,
+            run_ref=predecessor_ref,
+            session_id="sess-1",
+            execution_id=execution_id,
+            tool_call_id="tc-1",
+        )
+        await asyncio.to_thread(
+            harness["store"].record_outcome_ex,
+            ActionOutcomeRecord(
+                action_key=execution_id,
+                outcome=ActionOutcome.UNKNOWN,
+                result_digest=None,
+            ),
+        )
+
+        view = await _service(harness, db).pending_reconciliation(WS)
+        actions = view["actions"]
+        assert actions, "the predecessor's unknown write must surface"
+        first = actions[0]
+        assert first["run_id"] == str(run_one), "the action is attributed to its owning run"
+        assert first["execution_id"] == execution_id
+        assert first["pending_reconciliation"] is True
+        # Exactly ONE entry for the same stable action identity.
+        assert [item["execution_id"] for item in actions].count(execution_id) == 1
 
 
 async def test_durable_wait_and_wake(harness):

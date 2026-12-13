@@ -36,8 +36,11 @@ from tests.test_execution.conftest import SAMPLES_DIR, load_sample
 SAMPLE_REQUEST = SAMPLES_DIR / "requests" / "submit-minimal.json"
 
 
-def _scripted_stream(*, content: str = "订单已发货。", usage: dict | None = None):
+def _scripted_stream(*, content: str = "订单已发货。", usage: dict | None = None, tool_calls: list | None = None):
     async def stream(messages, config):
+        if tool_calls is not None:
+            yield {"content": None, "tool_calls": tool_calls, "finish_reason": "tool_calls"}
+            return
         yield {"content": content, "tool_calls": None}
         if usage is not None:
             yield {"content": None, "tool_calls": None, "usage": usage}
@@ -72,7 +75,7 @@ async def _wait_for_terminal(
     deadline = asyncio.get_running_loop().time() + timeout
     while asyncio.get_running_loop().time() < deadline:
         state = backend.get_run(run_ref).state
-        if state in {RunState.SUCCEEDED, RunState.FAILED, RunState.CANCELLED, RunState.UNKNOWN}:
+        if state in {RunState.SUCCEEDED, RunState.FAILED, RunState.CANCELLED, RunState.PAUSED, RunState.UNKNOWN}:
             return state
         await asyncio.sleep(0.01)
     raise AssertionError(f"run {run_ref.id} did not reach a terminal state within {timeout}s")
@@ -269,11 +272,126 @@ async def test_failed_model_call_reports_failed_state():
     assert "gateway exploded" in backend.get_run(receipt.run_ref).detail_ns["reason"]
 
 
+def test_durable_config_without_lease_is_refused():
+    """Persistent deployments must fence checkpoint writes with the lease."""
+    from hecate_runtime.ports import StubRuntimePort
+
+    from hecate.core.composition.deepagents import assemble_deepagents_config
+
+    with pytest.raises(ValueError) as excinfo:
+        assemble_deepagents_config(
+            StubRuntimePort(),
+            model_config={"model": "authorized/order-model"},
+            checkpoint_store=object(),
+            lease=None,
+        )
+    assert "lease" in str(excinfo.value)
+
+
 def test_foreign_reference_kind_is_rejected():
     backend = _make_backend()
     with pytest.raises(ExecutionBackendError) as excinfo:
         backend.get_run(BackendRef(kind=RefKind.TASK, issuer_domain="hecate-deepagents", id="x"))
     assert excinfo.value.error.code is BackendErrorCode.UNSUPPORTED
+
+
+# --- M2-T1b: persistable digest + durable mode ------------------------------------
+
+
+async def test_idempotent_digest_ignores_runtime_object_identity():
+    """The digest covers persistable facts — fresh callback instances replay."""
+    from dataclasses import replace as dc_replace
+
+    backend = _make_backend()
+    request = _make_request(key="idem-da-facts")
+    receipt = backend.submit(request)
+    await _wait_for_terminal(backend, receipt.run_ref)
+
+    # A "reassembly in another process": same authorized facts, new callbacks.
+    fresh = dc_replace(
+        request,
+        backend_config_ns={
+            "deepagents": {**request.backend_config_ns["deepagents"], "managed_stream": _scripted_stream()}
+        },
+    )
+    assert backend.submit(fresh) == receipt, "identical persistable facts must replay the original receipt"
+
+
+async def test_persistable_digest_detects_fact_changes():
+    from dataclasses import replace as dc_replace
+
+    backend = _make_backend()
+    request = _make_request(key="idem-da-drift")
+    backend.submit(request)
+    drifted_cfg = {
+        **request.backend_config_ns["deepagents"],
+        "system_prompt": "已变更的指令。",
+    }
+    drifted = dc_replace(request, backend_config_ns={"deepagents": drifted_cfg})
+    with pytest.raises(ExecutionBackendError) as error:
+        backend.submit(drifted)
+    assert error.value.error.code is BackendErrorCode.VERSION_CONFLICT
+
+
+def test_durable_mode_preserves_unsupported_backend_interactions():
+    capabilities = DeepAgentsExecutionBackend(durable_mode=True).describe_capabilities()
+    for capability in ("provide_input", "resolve_approval", "pause", "resume"):
+        assert capabilities.level_of(capability) is CapabilityLevel.UNSUPPORTED
+        assert capability not in capabilities.verification
+
+
+async def test_paused_run_maps_to_paused_state_with_wait_detail():
+    """B13: a governed pause is an observable paused state, not a failure."""
+    from hecate_deepagents.tools import ControlledActionResult
+
+    from hecate.execution.backend import RunState as RunStateEnum
+
+    class PausingGateway:
+        async def register_batch(self, proposals):
+            return "turn-1"
+
+        async def recover_pending_batch(self):
+            return {}
+
+        async def resolve(self, call_id):
+            from hecate_deepagents.tools import ActionExecutionRef
+
+            return ActionExecutionRef("turn-1", call_id, f"exec-{call_id}")
+
+        async def execute(self, ref):
+            return ControlledActionResult(
+                status="paused",
+                content="waiting for approval",
+                ref=ref,
+                wait={"wait_kind": "approval", "execution_id": ref.execution_id},
+            )
+
+    backend = _make_backend()
+    data = load_sample(SAMPLE_REQUEST)
+    data["idempotency_key"] = "idem-da-pause"
+    data["input"] = {"messages": [{"role": "user", "content": "发货 A-1"}]}
+    data["backend_config_ns"] = {
+        "deepagents": {
+            "managed_stream": _scripted_stream(
+                tool_calls=[
+                    {
+                        "id": "c1",
+                        "type": "function",
+                        "function": {"name": "noop", "arguments": "{}"},
+                    }
+                ]
+            ),
+            "system_prompt": "回答订单问题。",
+            "gateway": PausingGateway(),
+        }
+    }
+    from hecate.contracts.execution.request import ExecutionRequest
+
+    request = ExecutionRequest.from_dict(data)
+    receipt = backend.submit(request)
+    assert await _wait_for_terminal(backend, receipt.run_ref) is RunStateEnum.PAUSED
+    status = backend.get_run(receipt.run_ref)
+    assert status.detail_ns["wait"]["wait_kind"] == "approval"
 
 
 async def test_composition_entry_binds_the_runtime_port_stream():
