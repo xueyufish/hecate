@@ -24,12 +24,20 @@ from typing import Any
 from deepagents import GeneralPurposeSubagentProfile, HarnessProfile, create_deep_agent, register_harness_profile
 from deepagents.backends import StateBackend
 from deepagents.middleware.filesystem import FilesystemMiddleware, FsToolName
+from hecate_runtime.harness_checkpoint import HarnessCheckpointStore
 from langchain.agents.middleware import SummarizationMiddleware, ToolErrorMiddleware
 from langchain.agents.middleware.types import ToolCallRequest
 from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
+from langchain_core.runnables import RunnableConfig
 from langgraph.errors import GraphRecursionError
 from langsmith import tracing_context
 
+from hecate_deepagents.checkpoint import (
+    CheckpointBindingConflictError,
+    CheckpointCorruptError,
+    CheckpointStoreUnavailableError,
+    HecateCheckpointSaver,
+)
 from hecate_deepagents.events import (
     RunEventCollector,
     final_text_of,
@@ -40,13 +48,24 @@ from hecate_deepagents.events import (
 )
 from hecate_deepagents.messages import to_langchain_messages, to_usage_metadata
 from hecate_deepagents.model import HecateManagedChatModel, ManagedModelError, ManagedModelStream, open_managed_stream
-from hecate_deepagents.tools import ToolBridge
+from hecate_deepagents.recovery import HarnessBinding, canonical_config_digest, persistable_config_facts
+from hecate_deepagents.tools import (
+    ExecutionLeaseLostError,
+    GovernedToolMiddleware,
+    HarnessPauseRequested,
+    OutcomeUnknownBlockError,
+    ToolBridge,
+    ToolProposal,
+)
 
 SUCCEEDED = "succeeded"
 FAILED = "failed"
 CANCELLED = "cancelled"
+PAUSED = "paused"
+STOPPED = "stopped"
 
 _RUN_EVENTS_MODES = ["messages", "updates"]
+_INPUT_MESSAGE_ID = "hecate-input-revision:"
 _THREAD_FILE_TOOLS: tuple[FsToolName, ...] = ("ls", "read_file", "write_file", "edit_file", "glob", "grep")
 
 
@@ -89,6 +108,10 @@ class RunResult:
     tool_calls_executed: int = 0
     error: str | None = None
     events: tuple[dict[str, Any], ...] = ()
+    wait: dict[str, Any] | None = None
+    """Durable wait payload when ``status`` is ``paused`` (host persists it)."""
+    binding_digest: str | None = None
+    """Frozen run binding digest (durable mode) for resume validation."""
 
 
 @dataclass
@@ -283,6 +306,11 @@ class DeepAgentsAdapter:
         thread_files: bool = False,
         compaction: CompactionOptions | None = None,
         agent_name: str = "hecate-deep-agent",
+        checkpoint_store: HarnessCheckpointStore | None = None,
+        gateway: Any | None = None,
+        agent_version: str = "unversioned",
+        lease: Any | None = None,
+        offload_sink: Any | None = None,
     ) -> None:
         """Store host-injected capabilities; nothing heavy is built here.
 
@@ -296,6 +324,21 @@ class DeepAgentsAdapter:
             compaction: When set, summarize long conversations through the
                 same managed model path.
             agent_name: Harness graph name for diagnostics.
+            checkpoint_store: Durable harness checkpoint store (plan §6.2);
+                when set, runs persist resumable reasoning checkpoints under
+                a frozen binding digest.
+            gateway: Governed action gateway (plan §6.3); when set, tool
+                calls commit through accepted decisions and the ledger
+                before dispatch.
+            agent_version: Host-declared agent release version frozen into
+                the binding (plan §6.1).
+            lease: The worker dispatch fence (duck-typed LeaseFence); when
+                set, checkpoint writes present it for in-transaction
+                validation and epoch flooring.
+            offload_sink: Host callable ``(tool, arguments, content) ->
+                content`` applied to succeeded governed results before they
+                enter context/checkpoints (oversized results become
+                controlled references).
         """
         self._managed_stream = managed_stream
         self._model_config = deepcopy(model_config) if model_config is not None else {}
@@ -307,6 +350,12 @@ class DeepAgentsAdapter:
         self._thread_files = thread_files
         self._compaction = compaction
         self._agent_name = agent_name
+        self._checkpoint_store = checkpoint_store
+        self._gateway = gateway
+        self._agent_version = agent_version
+        self._lease = lease
+        self._offload_sink = offload_sink
+        self._last_governed_middleware: GovernedToolMiddleware | None = None
         _ensure_harness_profile()
 
     @property
@@ -317,8 +366,56 @@ class DeepAgentsAdapter:
             names.extend(_THREAD_FILE_TOOLS)
         return sorted(set(names))
 
-    def start(self, messages: list[dict[str, Any]], *, run_id: str | None = None) -> RunHandle:
-        """Begin one run on the caller's event loop."""
+    def binding_for(self, thread_ref: str) -> HarnessBinding:
+        """Freeze the run binding for one thread (plan §6.1)."""
+        compaction = (
+            {"trigger_messages": self._compaction.trigger_messages, "keep_messages": self._compaction.keep_messages}
+            if self._compaction is not None
+            else {}
+        )
+        facts = persistable_config_facts(
+            model_config=self._model_config,
+            tool_names=self.effective_tool_names,
+            system_prompt=self._system_prompt,
+            limits={
+                "max_model_calls": self._limits.max_model_calls,
+                "recursion_limit": self._limits.recursion_limit,
+                "timeout_seconds": self._limits.timeout_seconds,
+            },
+            thread_files=self._thread_files,
+            compaction=compaction,
+        )
+        return HarnessBinding(
+            thread_ref=thread_ref,
+            harness_sdk_version=_deepagents_version(),
+            agent_version=self._agent_version,
+            config_digest=canonical_config_digest(facts),
+            tool_names=tuple(self.effective_tool_names),
+            compaction=compaction,
+            model_ref=str(self._model_config.get("model", "")),
+            limits=facts["limits"],
+        )
+
+    def start(
+        self,
+        messages: list[dict[str, Any]] | None,
+        *,
+        run_id: str | None = None,
+        resume: bool = False,
+        input_revision_id: str | None = None,
+    ) -> RunHandle:
+        """Begin one run on the caller's event loop.
+
+        ``resume=True`` continues an existing durable reasoning session
+        (``run_id`` is the original thread ref) from its persisted
+        checkpoint with ``None`` input — the initial user message and
+        historical tool results are never re-submitted (plan §6.2 req 8).
+        Pass a host-issued ``input_revision_id`` for a new durable supplement.
+        """
+        if input_revision_id is not None and (not input_revision_id or not resume or not messages or not run_id):
+            raise ValueError("an input revision requires nonempty messages on a durable run")
+        if resume and self._checkpoint_store is None:
+            raise ValueError("resume requires a checkpoint_store (durable mode)")
         resolved_id = run_id or f"dar-{uuid.uuid4()}"
         collector = RunEventCollector()
         recorder = _RunModelRecorder(
@@ -326,12 +423,20 @@ class DeepAgentsAdapter:
         )
         handle = RunHandle(resolved_id, collector, recorder)
         loop = asyncio.get_running_loop()
-        handle._task = loop.create_task(self._execute(handle, deepcopy(messages)))
+        handle._task = loop.create_task(
+            self._execute(handle, deepcopy(messages), resume=resume, input_revision_id=input_revision_id)
+        )
         return handle
 
-    async def run(self, messages: list[dict[str, Any]], *, run_id: str | None = None) -> RunResult:
+    async def run(
+        self,
+        messages: list[dict[str, Any]] | None,
+        *,
+        run_id: str | None = None,
+        resume: bool = False,
+    ) -> RunResult:
         """Execute one run to its terminal state."""
-        handle = self.start(messages, run_id=run_id)
+        handle = self.start(messages, run_id=run_id, resume=resume)
         try:
             return await handle.wait()
         except asyncio.CancelledError:
@@ -340,10 +445,14 @@ class DeepAgentsAdapter:
             raise
 
     async def stream(
-        self, messages: list[dict[str, Any]], *, run_id: str | None = None
+        self,
+        messages: list[dict[str, Any]] | None,
+        *,
+        run_id: str | None = None,
+        resume: bool = False,
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Execute one run while yielding live events, ending with ``run_result``."""
-        handle = self.start(messages, run_id=run_id)
+        handle = self.start(messages, run_id=run_id, resume=resume)
         try:
             async with aclosing(handle.listen()) as events:
                 async for event in events:
@@ -354,34 +463,100 @@ class DeepAgentsAdapter:
 
     # --- execution -------------------------------------------------------------------
 
-    async def _execute(self, handle: RunHandle, messages: list[dict[str, Any]]) -> RunResult:
+    async def checkpoint_has_input_revision(self, run_id: str, revision_id: str) -> bool:
+        """Check whether this host input was committed to the thread's checkpoint chain."""
+        if self._checkpoint_store is None:
+            raise ValueError("input revision recovery requires a checkpoint_store")
+        binding = self.binding_for(run_id)
+        saver = HecateCheckpointSaver(self._checkpoint_store, binding_digest=binding.binding_digest)
+        prefix = f"{_INPUT_MESSAGE_ID}{revision_id}:"
+        config: RunnableConfig | None = {"configurable": {"thread_id": run_id}}
+        seen: set[str] = set()
+        while config is not None:
+            checkpoint = await saver.aget_tuple(config)
+            if checkpoint is None or checkpoint.checkpoint["id"] in seen:
+                raise CheckpointCorruptError("durable input recovery could not verify the checkpoint chain")
+            seen.add(checkpoint.checkpoint["id"])
+            # LangGraph persists message deltas as task writes. An input can
+            # also be durable in the start channel before the task applies it.
+            values = checkpoint.checkpoint["channel_values"]
+            messages = list(values.get("messages") or ())
+            start = values.get("__start__")
+            if isinstance(start, dict):
+                messages.extend(start.get("messages") or ())
+            for _, channel, value in checkpoint.pending_writes or ():
+                if channel == "messages":
+                    messages.extend(value if isinstance(value, (list, tuple)) else [value])
+            if any(str(getattr(message, "id", "")).startswith(prefix) for message in messages):
+                return True
+            config = checkpoint.parent_config
+        return False
+
+    async def _execute(
+        self,
+        handle: RunHandle,
+        messages: list[dict[str, Any]] | None,
+        *,
+        resume: bool = False,
+        input_revision_id: str | None = None,
+    ) -> RunResult:
         collector = handle._collector
         recorder = handle._recorder
         handle._started = True
         if recorder.cancel_flag.is_set():
             return self._finalize(handle, CANCELLED, collector, recorder, error="cancelled by host request")
+        binding = None
+        if self._checkpoint_store is not None:
+            binding = self.binding_for(handle.run_id)
         try:
-            conversation = to_langchain_messages(messages)
+            # Resume normally continues with ``None`` input; a non-empty
+            # message list on a resume is the durable input revision
+            # (补件) — appended after the checkpointed history.
+            conversation = to_langchain_messages(messages) if messages else (None if resume else [])
+            if input_revision_id is not None and conversation:
+                for index, message in enumerate(conversation):
+                    message.id = f"{_INPUT_MESSAGE_ID}{input_revision_id}:{index}"
             with tracing_context(enabled=False, parent=False):
-                agent = self._build_agent(recorder)
-                return await self._drive(handle, agent, conversation)
+                agent = self._build_agent(recorder, binding)
+                return await self._drive(handle, agent, conversation, binding=binding, resume=resume)
         except Exception as error:  # noqa: BLE001 - input and configuration failures are terminal outcomes
-            return self._finalize(handle, FAILED, collector, recorder, error=str(error))
+            return self._finalize(handle, FAILED, collector, recorder, error=str(error), binding=binding)
 
-    async def _drive(self, handle: RunHandle, agent: Any, conversation: list[Any]) -> RunResult:
+    async def _drive(
+        self,
+        handle: RunHandle,
+        agent: Any,
+        conversation: list[Any] | None,
+        *,
+        binding: HarnessBinding | None = None,
+        resume: bool = False,
+    ) -> RunResult:
         collector = handle._collector
         recorder = handle._recorder
         config = {
             "recursion_limit": self._limits.recursion_limit,
             "configurable": {"thread_id": handle.run_id},
         }
+        governed: GovernedToolMiddleware | None = None
+        if self._gateway is not None:
+            governed = self._governed_middleware()
+            if governed is None:
+                return self._finalize(
+                    handle, FAILED, collector, recorder, error="governed middleware missing", binding=binding
+                )
+            if resume:
+                await governed.recover_on_resume()
         proposal_seen: set[str] = set()
         last_model_message: AIMessage | None = None
         timeout = self._limits.timeout_seconds
         try:
             async with asyncio.timeout(timeout):
                 async with aclosing(
-                    agent.astream({"messages": conversation}, config, stream_mode=_RUN_EVENTS_MODES)
+                    agent.astream(
+                        {"messages": conversation} if conversation is not None else None,
+                        config,
+                        stream_mode=_RUN_EVENTS_MODES,
+                    )
                 ) as stream:
                     async for mode, payload in stream:
                         if mode == "messages":
@@ -410,29 +585,81 @@ class DeepAgentsAdapter:
                                         proposal_seen.update(call["id"] for call in event["calls"])
                                         if fresh:
                                             collector.emit({**event, "calls": fresh})
+                                    if governed is not None:
+                                        # Commit the whole proposal batch BEFORE
+                                        # the tools node runs — the first external
+                                        # side effect of this turn must happen
+                                        # after the decision is durable (§6.3).
+                                        proposals = [
+                                            ToolProposal(
+                                                call_id=str(call.get("id") or ""),
+                                                name=str(call.get("name") or ""),
+                                                arguments=dict(call.get("args") or {}),
+                                            )
+                                            for call in node_update.tool_calls
+                                        ]
+                                        await governed.register_proposals(proposals)
                                 last_model_message = node_update
                             elif isinstance(node_update, ToolMessage):
                                 event = tool_result_event(node_update)
                                 if event is not None:
                                     collector.emit(event)
         except CancelRequestedError:
-            return self._finalize(handle, CANCELLED, collector, recorder, error="cancelled by host request")
+            return self._finalize(
+                handle, CANCELLED, collector, recorder, error="cancelled by host request", binding=binding
+            )
         except asyncio.CancelledError:
-            return self._finalize(handle, CANCELLED, collector, recorder, error="cancelled by host request")
+            return self._finalize(
+                handle, CANCELLED, collector, recorder, error="cancelled by host request", binding=binding
+            )
+        except HarnessPauseRequested as pause:
+            return self._finalize(handle, PAUSED, collector, recorder, wait=dict(pause.wait), binding=binding)
+        except ExecutionLeaseLostError as lost:
+            return self._finalize(
+                handle, STOPPED, collector, recorder, error=f"stopped: {lost.detail}", binding=binding
+            )
+        except OutcomeUnknownBlockError as blocked:
+            return self._finalize(
+                handle, STOPPED, collector, recorder, error=f"stopped: {blocked.detail}", binding=binding
+            )
         except TimeoutError:
-            return self._finalize(handle, FAILED, collector, recorder, error="execution timed out")
+            return self._finalize(handle, FAILED, collector, recorder, error="execution timed out", binding=binding)
         except (ModelCallLimitError, ManagedModelError, GraphRecursionError) as error:
-            return self._finalize(handle, FAILED, collector, recorder, error=str(error))
+            return self._finalize(handle, FAILED, collector, recorder, error=str(error), binding=binding)
+        except (CheckpointCorruptError, CheckpointBindingConflictError) as error:
+            # A stored checkpoint this build cannot safely reuse: refuse the
+            # dangerous recovery instead of silently restarting (§6.2).
+            return self._finalize(
+                handle, STOPPED, collector, recorder, error=f"checkpoint unusable: {error}", binding=binding
+            )
+        except CheckpointStoreUnavailableError as error:
+            return self._finalize(
+                handle, STOPPED, collector, recorder, error=f"checkpoint store unavailable: {error}", binding=binding
+            )
         except Exception as error:  # noqa: BLE001 — any harness failure is a run fact
-            return self._finalize(handle, FAILED, collector, recorder, error=f"{type(error).__name__}: {error}")
+            return self._finalize(
+                handle, FAILED, collector, recorder, error=f"{type(error).__name__}: {error}", binding=binding
+            )
         if recorder.cancel_flag.is_set():
-            return self._finalize(handle, CANCELLED, collector, recorder, error="cancelled by host request")
+            return self._finalize(
+                handle, CANCELLED, collector, recorder, error="cancelled by host request", binding=binding
+            )
         final_text = final_text_of([last_model_message] if last_model_message is not None else [])
+        if final_text is None and resume:
+            # A resume that completes without new model activity ends on the
+            # checkpointed conversation — its own final answer is the result.
+            try:
+                state = await agent.aget_state(config)
+                final_text = final_text_of(list((state.values or {}).get("messages") or []))
+            except Exception:  # noqa: BLE001 — a state read failure stays a failure below
+                final_text = None
         if final_text is None:
-            return self._finalize(handle, FAILED, collector, recorder, error="model returned no final assistant reply")
-        return self._finalize(handle, SUCCEEDED, collector, recorder, final_text=final_text)
+            return self._finalize(
+                handle, FAILED, collector, recorder, error="model returned no final assistant reply", binding=binding
+            )
+        return self._finalize(handle, SUCCEEDED, collector, recorder, final_text=final_text, binding=binding)
 
-    def _build_agent(self, recorder: _RunModelRecorder) -> Any:
+    def _build_agent(self, recorder: _RunModelRecorder, binding: HarnessBinding | None = None) -> Any:
         """Assemble one isolated Deep Agents graph for a single run."""
         model = HecateManagedChatModel(
             model_id="hecate-managed",
@@ -445,8 +672,12 @@ class DeepAgentsAdapter:
         fs_tools = list(_THREAD_FILE_TOOLS) if self._thread_files else None
         middleware: list[Any] = [
             _IsolatedFilesystemMiddleware(fs_tools),
-            ToolErrorMiddleware(on_error=_tool_error_content),
+            ToolErrorMiddleware(on_error=self._tool_error_gate),
         ]
+        if self._gateway is not None:
+            governed = GovernedToolMiddleware(self._gateway, offload_sink=self._offload_sink)
+            self._last_governed_middleware = governed
+            middleware.append(governed)
         if self._compaction is not None:
             middleware.append(
                 SummarizationMiddleware(
@@ -455,13 +686,37 @@ class DeepAgentsAdapter:
                     keep=("messages", max(self._compaction.keep_messages, 2)),
                 )
             )
+        checkpointer = None
+        if self._checkpoint_store is not None:
+            if binding is None:  # pragma: no cover — _execute always freezes a binding in durable mode
+                raise ValueError("durable checkpoint mode requires a frozen run binding")
+            checkpointer = HecateCheckpointSaver(
+                self._checkpoint_store, binding_digest=binding.binding_digest, lease=self._lease
+            )
         return create_deep_agent(
             model,
             tools=tools,
             system_prompt=self._system_prompt,
             middleware=middleware,
+            checkpointer=checkpointer,
             name=self._agent_name,
         )
+
+    @staticmethod
+    def _tool_error_gate(exc: Exception, request: ToolCallRequest) -> str | None:
+        """Convert governed failures to tool errors; let control states pass.
+
+        Durable waits, lost leases and unknown outcomes must cross the
+        framework error boundary unconverted (plan §6.3 tool-error table) —
+        returning ``None`` propagates them to the adapter's handlers.
+        """
+        if isinstance(exc, (HarnessPauseRequested, ExecutionLeaseLostError, OutcomeUnknownBlockError)):
+            return None
+        return _tool_error_content(exc, request)
+
+    def _governed_middleware(self) -> GovernedToolMiddleware | None:
+        """The governed middleware instance assembled for the current run."""
+        return getattr(self, "_last_governed_middleware", None)
 
     # --- helpers ---------------------------------------------------------------------
 
@@ -491,6 +746,8 @@ class DeepAgentsAdapter:
         *,
         final_text: str | None = None,
         error: str | None = None,
+        wait: dict[str, Any] | None = None,
+        binding: HarnessBinding | None = None,
     ) -> RunResult:
         collector.emit(
             {
@@ -498,6 +755,7 @@ class DeepAgentsAdapter:
                 "status": status,
                 "final_text": final_text,
                 "error": error,
+                **({"wait": deepcopy(wait)} if wait is not None else {}),
             }
         )
         collector.close()
@@ -510,7 +768,19 @@ class DeepAgentsAdapter:
             tool_calls_executed=recorder.tool_calls_executed,
             error=error,
             events=tuple(collector.events),
+            wait=deepcopy(wait),
+            binding_digest=binding.binding_digest if binding is not None else None,
         )
+
+
+def _deepagents_version() -> str:
+    """The installed Deep Agents SDK version (frozen into run bindings)."""
+    from importlib.metadata import version
+
+    try:
+        return version("deepagents")
+    except Exception:  # pragma: no cover — a missing dist-info must not crash a run
+        return "unknown"
 
 
 def json_dumps(value: Any) -> str:

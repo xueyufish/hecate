@@ -376,3 +376,54 @@ class InputRevisionRow(Base):
     effective_turn: Mapped[int | None] = mapped_column(Integer)
     settled_reason: Mapped[str | None] = mapped_column(String(128))
     created_at: Mapped[str] = mapped_column(String(64))
+
+
+class HarnessCheckpointRow(Base):
+    """One harness-owned reasoning checkpoint row (M2-T1b).
+
+    Unlike the discardable ``durable_checkpoint`` cache, these rows are the
+    recovery authority for governed harness sessions: a missing row is a
+    confirmed loss handled by the recovery matrix, a corrupt body is a
+    permanent refusal, and writes arbitrate through the monotonic
+    ``write_epoch`` so an expired worker never overwrites newer progress.
+    Unique per (thread_id, checkpoint_ns, checkpoint_id); the body is the
+    harness adapter's opaque JSON payload.
+    """
+
+    __tablename__ = "durable_harness_checkpoint"
+
+    thread_id: Mapped[str] = mapped_column(String(256), primary_key=True)
+    checkpoint_ns: Mapped[str] = mapped_column(String(256), primary_key=True, default="")
+    checkpoint_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    parent_checkpoint_id: Mapped[str | None] = mapped_column(String(128))
+    write_epoch: Mapped[int] = mapped_column(Integer, default=0)
+    binding_digest: Mapped[str | None] = mapped_column(String(128))
+    body: Mapped[dict[str, Any]] = mapped_column(JSON)
+    body_sha256: Mapped[str | None] = mapped_column(String(128))
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    created_at: Mapped[str] = mapped_column(String(64))
+
+
+class HarnessRunRecordRow(Base):
+    """One governed harness run's cross-process recovery record (M2-T1b).
+
+    The backend's in-memory run records never survive a process boundary;
+    this row is the durable resume entry: idempotency-keyed, tenant-scoped,
+    and carrying the frozen binding/config digests plus the wait payload.
+    A fresh worker re-submitting the same key re-arms the paused run from
+    its persisted checkpoint after validating this record.
+    """
+
+    __tablename__ = "durable_harness_run_record"
+
+    run_id: Mapped[str] = mapped_column(String(256), primary_key=True)
+    idempotency_key: Mapped[str] = mapped_column(String(256), unique=True)
+    workspace_id: Mapped[str | None] = mapped_column(String(64))
+    state: Mapped[str] = mapped_column(String(32), default="running")
+    binding_digest: Mapped[str | None] = mapped_column(String(128))
+    config_digest: Mapped[str | None] = mapped_column(String(128))
+    request_snapshot: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    wait: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+    detail: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    created_at: Mapped[str] = mapped_column(String(64))
+    updated_at: Mapped[str] = mapped_column(String(64))

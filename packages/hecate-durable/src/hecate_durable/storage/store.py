@@ -72,6 +72,7 @@ from hecate_durable.storage.models import (
     Base,
     CommandRow,
     EventRow,
+    LocalApprovalRow,
     RunSequenceRow,
     SubmissionRow,
     TaskStateRow,
@@ -495,6 +496,7 @@ class SqlDurableStore(DurableTaskStore, ControlCommandRecorder, ActionLedger):
         extra_update: dict[str, Any],
         *,
         expected_revision: int | None = None,
+        lease: LeaseHandle | None = None,
     ) -> TaskStateRecord:
         """Merge ``extra_update`` into a task's extra without a lifecycle move.
 
@@ -506,6 +508,10 @@ class SqlDurableStore(DurableTaskStore, ControlCommandRecorder, ActionLedger):
         """
 
         with self._session() as session, session.begin():
+            if lease is not None:
+                if lease.lease_key != task_dispatch_lease_key(task_ref.issuer_domain, task_ref.id):
+                    raise ValueError("task metadata update requires the task's own dispatch lease")
+                self.leases.assert_valid(session, lease)
             row = session.execute(
                 select(TaskStateRow)
                 .where(
@@ -1164,6 +1170,119 @@ class SqlDurableStore(DurableTaskStore, ControlCommandRecorder, ActionLedger):
             )
         return revisions
 
+    def record_local_approval(
+        self,
+        approval_ref: str,
+        *,
+        tool_name: str,
+        arguments_digest: str,
+        judgment: str,
+        decided_by: str,
+        task_ref: str | None = None,
+        reason: str | None = None,
+    ) -> None:
+        """Persist one approval judgment in the local approval ledger.
+
+        Idempotent on ``approval_ref``: a replayed judgment for the same
+        action is a no-op, so the ledger — not a callback — is the
+        durable consumed-once authority a resumed worker reads.
+        """
+
+        from datetime import UTC, datetime
+
+        from sqlalchemy import select
+
+        with self._session() as session, session.begin():
+            row = session.execute(
+                select(LocalApprovalRow).where(LocalApprovalRow.approval_ref == approval_ref)
+            ).scalar_one_or_none()
+            if row is not None:
+                return
+            session.add(
+                LocalApprovalRow(
+                    approval_ref=approval_ref,
+                    principal_fingerprint="harness-gate",
+                    tool_name=tool_name,
+                    arguments_digest=arguments_digest,
+                    issued_at=datetime.now(UTC).isoformat(),
+                    judgment=judgment,
+                    decided_by=decided_by,
+                    task_ref=task_ref,
+                    reason=reason,
+                )
+            )
+
+    def consume_local_approval(
+        self,
+        approval_ref: str,
+        *,
+        task_ref: BackendRef,
+        tool_name: str,
+        arguments_digest: str,
+        consumed_by: str,
+        lease: LeaseHandle,
+    ) -> bool:
+        """Consume a matching, live approval while holding the task's dispatch lease."""
+        if lease.lease_key != task_dispatch_lease_key(task_ref.issuer_domain, task_ref.id):
+            return False
+        with self._session() as session, session.begin():
+            self.leases.assert_valid(session, lease)
+            row = session.execute(
+                select(LocalApprovalRow).where(LocalApprovalRow.approval_ref == approval_ref).with_for_update()
+            ).scalar_one_or_none()
+            if (
+                row is None
+                or row.task_ref != f"{task_ref.issuer_domain}:{task_ref.id}"
+                or row.tool_name != tool_name
+                or row.arguments_digest != arguments_digest
+                or row.judgment != "approved"
+                or row.revoked
+                or row.consumed_by_invocation_id not in (None, consumed_by)
+            ):
+                return False
+            if row.expires_at is not None:
+                try:
+                    expiry = datetime.fromisoformat(row.expires_at)
+                    if expiry.tzinfo is None or expiry <= datetime.now(UTC):
+                        return False
+                except (TypeError, ValueError):
+                    return False
+            if row.consumed_by_invocation_id == consumed_by:
+                return True
+            claimed = session.execute(
+                update(LocalApprovalRow)
+                .where(
+                    LocalApprovalRow.approval_ref == approval_ref,
+                    LocalApprovalRow.consumed_by_invocation_id.is_(None),
+                    LocalApprovalRow.revoked.is_(False),
+                )
+                .values(consumed_by_invocation_id=consumed_by)
+            )
+            return claimed.rowcount == 1
+
+    def read_local_approval(self, approval_ref: str) -> dict | None:
+        """Read one local approval judgment (None when not yet decided)."""
+
+        from sqlalchemy import select
+
+        with self._read_session() as session:
+            row = session.execute(
+                select(LocalApprovalRow).where(LocalApprovalRow.approval_ref == approval_ref)
+            ).scalar_one_or_none()
+            if row is None:
+                return None
+            return {
+                "approval_ref": row.approval_ref,
+                "tool_name": row.tool_name,
+                "arguments_digest": row.arguments_digest,
+                "judgment": row.judgment,
+                "decided_by": row.decided_by,
+                "task_ref": row.task_ref,
+                "expires_at": row.expires_at,
+                "revoked": row.revoked,
+                "consumed_by": row.consumed_by_invocation_id,
+            }
+
     def record_live_input_revision(
         self,
         task_ref: BackendRef,
@@ -1253,6 +1372,7 @@ class SqlDurableStore(DurableTaskStore, ControlCommandRecorder, ActionLedger):
         run_ref: BackendRef,
         *,
         lease: LeaseHandle,
+        include_bound: bool = False,
     ) -> list[dict[str, Any]]:
         """Bind received live supplements at the next not-yet-started boundary.
 
@@ -1263,7 +1383,8 @@ class SqlDurableStore(DurableTaskStore, ControlCommandRecorder, ActionLedger):
         bound revisions in durable order; ``[]`` when the task is no longer
         RUNNING (the caller's cancel path wins) or nothing is pending. A
         crash after binding replays deterministically: recovery folds the
-        revision at its recorded boundary exactly once.
+        revision at its recorded boundary exactly once. The harness can request
+        previously bound revisions to rebuild its delivery journal after a crash.
         """
 
         from .models import AcceptedDecisionRow, InputRevisionRow
@@ -1284,57 +1405,49 @@ class SqlDurableStore(DurableTaskStore, ControlCommandRecorder, ActionLedger):
                 return []
             if (row.run_issuer, row.run_id) != (run_ref.issuer_domain, run_ref.id):
                 raise ValueError("live input binding requires the task's current Run")
-            pending = (
-                session.execute(
-                    select(InputRevisionRow)
-                    .where(
-                        InputRevisionRow.task_issuer == task_ref.issuer_domain,
-                        InputRevisionRow.task_id == task_ref.id,
-                        InputRevisionRow.run_issuer == run_ref.issuer_domain,
-                        InputRevisionRow.run_id == run_ref.id,
-                        InputRevisionRow.source == LIVE_INPUT_REVISION_SOURCE,
-                        InputRevisionRow.effective_turn.is_(None),
-                        InputRevisionRow.settled_reason.is_(None),
+            query = select(InputRevisionRow).where(
+                InputRevisionRow.task_issuer == task_ref.issuer_domain,
+                InputRevisionRow.task_id == task_ref.id,
+                InputRevisionRow.run_issuer == run_ref.issuer_domain,
+                InputRevisionRow.run_id == run_ref.id,
+                InputRevisionRow.source == LIVE_INPUT_REVISION_SOURCE,
+                InputRevisionRow.settled_reason.is_(None),
+            )
+            if not include_bound:
+                query = query.where(InputRevisionRow.effective_turn.is_(None))
+            revisions = session.execute(query.order_by(InputRevisionRow.seq).with_for_update()).scalars().all()
+            pending = [item for item in revisions if item.effective_turn is None]
+            if pending:
+                boundary = (
+                    int(
+                        session.execute(
+                            select(func.count()).where(
+                                AcceptedDecisionRow.issuer_domain == run_ref.issuer_domain,
+                                AcceptedDecisionRow.run_id == run_ref.id,
+                            )
+                        ).scalar()
+                        or 0
                     )
-                    .order_by(InputRevisionRow.seq)
-                    .with_for_update()
+                    + 1
                 )
-                .scalars()
-                .all()
-            )
-            if not pending:
-                return []
-            boundary = (
-                int(
-                    session.execute(
-                        select(func.count()).where(
-                            AcceptedDecisionRow.issuer_domain == run_ref.issuer_domain,
-                            AcceptedDecisionRow.run_id == run_ref.id,
-                        )
-                    ).scalar()
-                    or 0
-                )
-                + 1
-            )
-            bound: list[dict[str, Any]] = []
-            for item in pending:
-                item.effective_turn = boundary
-                self.events.emit(
-                    session,
-                    task_ref=task_ref,
-                    run_ref=run_ref,
-                    event_type="input_revision_bound",
-                    payload={"revision_id": item.revision_id, "effective_turn": boundary, "seq": item.seq},
-                )
-                bound.append(
-                    {
-                        "revision_id": item.revision_id,
-                        "seq": item.seq,
-                        "effective_turn": boundary,
-                        "content": dict(item.content),
-                    }
-                )
-        return bound
+                for item in pending:
+                    item.effective_turn = boundary
+                    self.events.emit(
+                        session,
+                        task_ref=task_ref,
+                        run_ref=run_ref,
+                        event_type="input_revision_bound",
+                        payload={"revision_id": item.revision_id, "effective_turn": boundary, "seq": item.seq},
+                    )
+            return [
+                {
+                    "revision_id": item.revision_id,
+                    "seq": item.seq,
+                    "effective_turn": item.effective_turn,
+                    "content": dict(item.content),
+                }
+                for item in revisions
+            ]
 
     def list_input_revisions_with_delivery(self, task_ref: BackendRef) -> list[dict[str, Any]]:
         """Whitelisted delivery view of one task's live supplements.

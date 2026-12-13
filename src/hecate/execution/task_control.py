@@ -3344,6 +3344,12 @@ class TaskControlService:
 
         The stub ledger carries no rows and returns an empty list — a
         labeled absence, not a scan result.
+
+        M2-T1b: actions from EVERY attempt are projected, not just the
+        newest run — a successor run must never hide the original pending
+        writes of its predecessor (plan §4.5/§6.6). The same action
+        (stable ledger identity) is reported once, attributed to the run
+        that owns it.
         """
 
         if not tasks or self._backend != POSTGRES_BACKEND or not hasattr(self._store, "list_run_actions"):
@@ -3361,9 +3367,16 @@ class TaskControlService:
             runs = await self._registry.list_runs_for_task(task.id, workspace_id)
             if not runs:
                 continue
-            run_actions = await asyncio.to_thread(self._store.list_run_actions, run_row_ref(runs[-1]))
-            for action in run_actions:
-                actions.append({"task_id": str(task.id), **action})
+            seen_actions: set[str] = set()
+            for run in runs:  # attempt order; the newest run may inherit nothing
+                run_actions = await asyncio.to_thread(self._store.list_run_actions, run_row_ref(run))
+                for action in run_actions:
+                    key = str(action.get("action_key") or action.get("execution_id") or "")
+                    if key and key in seen_actions:
+                        continue
+                    if key:
+                        seen_actions.add(key)
+                    actions.append({"task_id": str(task.id), "run_id": str(run.id), **action})
         return actions
 
     # ------------------------------------------------------------------

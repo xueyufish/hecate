@@ -1,6 +1,6 @@
 """Fresh-database migration baseline gate (PostgreSQL).
 
-Runs the single-baseline Alembic migration (``001_initial_schema``) against a
+Runs the Alembic migration chain from ``001_initial_schema`` against a
 throwaway PostgreSQL database and asserts the migrated schema matches BOTH
 ORM metadatas — the platform ``Base`` and the durable core's package-owned
 ``Base`` — with no unexpected leftover tables, the retained key constraints
@@ -73,6 +73,8 @@ DURABLE_TABLES: frozenset[str] = frozenset(
         "durable_checkpoint",
         "durable_command",
         "durable_event_log",
+        "durable_harness_checkpoint",
+        "durable_harness_run_record",
         "durable_input_revision",
         "durable_lease",
         "durable_local_approvals",
@@ -183,7 +185,7 @@ def test_single_head_and_upgrade_twice_is_idempotent(monkeypatch: pytest.MonkeyP
     cfg = _make_config(monkeypatch)
     try:
         heads = ScriptDirectory.from_config(cfg).get_heads()
-        assert heads == ["001_initial_schema"], f"expected exactly one head, got {heads}"
+        assert heads == ["003_harness_run_record"], f"expected exactly one head, got {heads}"
 
         command.upgrade(cfg, "head")
         # The second run must be a clean no-op: bookkeeping is stable and no
