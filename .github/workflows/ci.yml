@@ -374,6 +374,22 @@ jobs:
           store.create_schema()
           print("hecate-durable standalone OK")
           PY
+      - name: Assert the Deep Agents adapter is importable standalone
+        working-directory: /tmp
+        run: |
+          "$RUNNER_TEMP/clean_venv/bin/python" -I - <<'PY'
+          from importlib.util import find_spec
+
+          assert find_spec("hecate") is None
+          assert find_spec("hecate_runner") is not None
+          assert find_spec("hecate_runtime") is not None
+          assert find_spec("hecate_durable") is not None
+          assert find_spec("hecate_governance") is not None
+          assert find_spec("hecate_deepagents") is not None
+          assert find_spec("deepagents") is not None
+
+          print("Standalone Runner dependencies verified")
+          PY
       - name: Run kernel smoke (from outside the repo)
         working-directory: /tmp
         run: |

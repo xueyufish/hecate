@@ -1125,6 +1125,12 @@ async def apply_managed_command(
             approval_ref=(command.get("detail_ns") or {}).get("approval_ref"),
             expires_at=expires_at,
             input_validator=engine.validate_run_input,
+            # The autonomous harnesses (controller loop and the Deep Agents
+            # adapter) bind wakes to the durable run: their input wakes
+            # record immutable revisions at the committed boundary instead
+            # of overwriting the latest snapshot, mirroring the local wake
+            # path.
+            controller_loop=bool(getattr(engine, "_controller_loop", False)),
         )
         current_run = await asyncio.to_thread(durable.store.run_for_task, local_task_ref)
         successor = current_run if current_run != local_run_ref else None

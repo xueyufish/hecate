@@ -125,6 +125,58 @@ local development option. Back up and upgrade the host schema while drained;
 Recovery trusts the persisted principal/domain snapshot only after checking
 current `identity.json`; it never substitutes client-provided identity fields.
 
+## Deep Agents harness (autonomous profile)
+
+The durable autonomous loop runs on the shared graph-free controller by
+default. A trusted profile selects the Deep Agents harness instead:
+
+```json
+{"controller_loop": true, "harness": "deepagents"}
+```
+
+An optional `deepagents` block tunes the assembly (all keys optional):
+
+```json
+{
+  "deepagents": {
+    "system_prompt": "You operate a constrained inventory workflow.",
+    "max_model_calls": 64,
+    "recursion_limit": 100,
+    "timeout_seconds": 900,
+    "thread_files": false,
+    "compaction": {"trigger_messages": 24, "keep_messages": 6},
+    "offload_threshold_bytes": 16000,
+    "offload_dir": "offload"
+  }
+}
+```
+
+- The model path is fully managed: reasoning AND context compaction stream
+  through the profile's declared backend with trust re-verification, budget
+  reservation/settlement and unknown-usage holds. The endpoint receives the
+  OpenAI-shaped conversation plus authorized tool schemas and answers with
+  `content`/`tool_calls`/`usage`/`finish_reason`.
+- Every tool proposal commits through the governed action gateway (accepted
+  decision + action ledger, fenced by the task dispatch lease) before the
+  first external side effect; approvals park as durable waits and resume
+  through the wake grant exactly like the controller path.
+- The reasoning thread binds to the durable run: same-run resumes reopen the
+  original thread from the SQL harness checkpoint store; a successor run
+  after a managed wake starts a fresh thread while adopting pending original
+  actions under their original stable identities.
+- A frozen binding (harness versions, tool set, model reference, limits,
+  compaction) is recorded per run; a resume whose recomputed binding differs
+  blocks with a diagnosable `harness_binding_conflict` state instead of
+  silently re-homing the run.
+- Large governed tool results stay in the runner's local data boundary
+  (`offload_dir`). The model receives a digest, source scopes and a bounded
+  preview. An explicit `deepagents` block exposes `read_offloaded_result`
+  for digest-verified previews from the same task. Profiles using local
+  governance must authorize that tool for the applicable data domains.
+
+See `docs/research/m2-t1d-deep-agents-runner-migration.md` for the migration
+record, verified recovery scenarios and remaining production gates.
+
 ## Managed profile (control_plane)
 
 With the durable profile present, an optional `control_plane` block joins the

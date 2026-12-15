@@ -204,6 +204,7 @@ class ToolProposal:
     call_id: str
     name: str
     arguments: dict[str, Any]
+    message_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -359,7 +360,7 @@ class GovernedToolMiddleware(AgentMiddleware):
         return dict(self._tracker.step_by_call)
 
     async def register_proposals(self, proposals: list[ToolProposal]) -> str:
-        """Commit one proposal batch and remember the call-id mapping."""
+        """Commit a model proposal and remember its call-id mapping."""
         step_id = await self._gateway.register_batch(proposals)
         self._tracker.current_step = step_id
         for proposal in proposals:

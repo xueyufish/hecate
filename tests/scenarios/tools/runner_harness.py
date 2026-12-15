@@ -45,13 +45,17 @@ def uv_available() -> bool:
     return shutil.which("uv") is not None
 
 
-def _build_wheels(dist_dir: Path) -> tuple[Path, Path, Path, Path]:
-    for package in (
-        "hecate-runtime",
-        "hecate-governance",
-        "hecate-durable",
-        "hecate-runner",
-    ):
+_WHEEL_PACKAGES = (
+    "hecate-runtime",
+    "hecate-governance",
+    "hecate-durable",
+    "hecate-deepagents",
+    "hecate-runner",
+)
+
+
+def _build_wheels(dist_dir: Path) -> None:
+    for package in _WHEEL_PACKAGES:
         result = subprocess.run(
             ["uv", "build", "--package", package, "--out-dir", str(dist_dir)],
             check=False,
@@ -62,14 +66,9 @@ def _build_wheels(dist_dir: Path) -> tuple[Path, Path, Path, Path]:
         if result.returncode:
             diagnostics = (result.stderr or result.stdout).decode("utf-8", errors="replace")
             raise RuntimeError(f"wheel build failed for {package}: {diagnostics}")
-    runtime_wheel = next(dist_dir.glob("hecate_runtime-*.whl"))
-    governance_wheel = next(dist_dir.glob("hecate_governance-*.whl"))
-    durable_wheel = next(dist_dir.glob("hecate_durable-*.whl"))
-    runner_wheel = next(dist_dir.glob("hecate_runner-*.whl"))
-    return runtime_wheel, governance_wheel, durable_wheel, runner_wheel
 
 
-def ensure_wheels(dist_dir: Path) -> tuple[Path, Path, Path, Path]:
+def ensure_wheels(dist_dir: Path) -> tuple[Path, Path, Path, Path, Path]:
     """Build the wheels into ``dist_dir`` once; reuse existing artifacts.
 
     Scenario modules share one build across their process tests (serial
@@ -77,13 +76,13 @@ def ensure_wheels(dist_dir: Path) -> tuple[Path, Path, Path, Path]:
     profile, and durable database.
     """
 
-    if not list(dist_dir.glob("hecate_runner-*.whl")):
+    patterns = [f"{package.replace('-', '_')}-*.whl" for package in _WHEEL_PACKAGES]
+    if any(next(dist_dir.glob(pattern), None) is None for pattern in patterns):
         _build_wheels(dist_dir)
-    runtime_wheel = next(dist_dir.glob("hecate_runtime-*.whl"))
-    governance_wheel = next(dist_dir.glob("hecate_governance-*.whl"))
-    durable_wheel = next(dist_dir.glob("hecate_durable-*.whl"))
-    runner_wheel = next(dist_dir.glob("hecate_runner-*.whl"))
-    return runtime_wheel, governance_wheel, durable_wheel, runner_wheel
+    runtime_wheel, governance_wheel, durable_wheel, deepagents_wheel, runner_wheel = (
+        next(dist_dir.glob(pattern)) for pattern in patterns
+    )
+    return runtime_wheel, governance_wheel, durable_wheel, deepagents_wheel, runner_wheel
 
 
 def _write_profile(
@@ -96,6 +95,9 @@ def _write_profile(
     tool_schemas: dict[str, dict] | None = None,
     control_plane: dict | None = None,
     managed_secret: bytes | None = None,
+    model: dict | None = None,
+    harness: str | None = None,
+    deepagents: dict | None = None,
 ) -> None:
     """Materialize a preview (or durable) profile with absolute local paths.
 
@@ -136,7 +138,7 @@ def _write_profile(
         "port": 0,
         "evidence_dir": "evidence",
         "business_api_base": f"http://127.0.0.1:{business_api_port}",
-        "model": {"backend": "stub"},
+        "model": model or {"backend": "stub"},
         "tool_allowlist": tools,
         "shutdown_token_ref": "env:RUNNER_SHUTDOWN_TOKEN",
         "governance": {
@@ -146,6 +148,11 @@ def _write_profile(
             "write_attestation": "scenario business API enforces final actor/domain authorization",
         },
     }
+    if harness is not None:
+        config["harness"] = harness
+        config["controller_loop"] = True
+    if deepagents is not None:
+        config["deepagents"] = deepagents
     if durable is not None:
         config["durable"] = durable
     if control_plane is not None:
@@ -173,12 +180,13 @@ def _write_profile(
 
 
 def _start_business_api(
-    commit_write: Callable[[dict, dict], dict] | None = None,
+    commit_write: Callable[[dict, dict], dict | None] | None = None,
 ) -> tuple[ThreadingHTTPServer, list[dict]]:
     """Stub of the business App's inventory API; owns its own rules.
 
     ``commit_write`` lets a scenario apply an authorized write and return its
     committed result before the HTTP response leaves the business thread.
+    A None result closes the connection without sending the receipt.
     """
 
     calls: list[dict] = []
@@ -223,6 +231,9 @@ def _start_business_api(
                     self._send(422, {"detail": "invalid write quantity"})
                     return
                 record = commit_write(arguments, record)
+                if record is None:
+                    self.close_connection = True
+                    return
             self._send(200, {"result": record, "outcome": "ok"})
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -299,8 +310,14 @@ control = config.get("control_plane") or {}
 actor = trusted.get("principal") or managed_principal_for(control["trust_root"])
 domains = tuple(trusted.get("domains") or control.get("data_domains") or ())
 tool = wait["contract_ref"]["tool"]
-raw = inputs.get("tool_arguments") or {}
-arguments = raw.get(tool) if isinstance(raw.get(tool), dict) else raw
+# The autonomous harness parks carry the COMMITTED action's real
+# arguments in the wait contract; sign exactly those so the binding
+# matches the governed dispatch (the fixed-plan parks fall back to the
+# submitted tool arguments).
+arguments = (wait["contract_ref"] or {}).get("arguments")
+if not isinstance(arguments, dict):
+    raw = inputs.get("tool_arguments") or {}
+    arguments = raw.get(tool) if isinstance(raw.get(tool), dict) else raw
 principal = ActionPrincipal.from_verified_claims({"sub": actor}, source=PrincipalSource.RUNNER_LOCAL, domains=domains)
 ledger = DurableLocalApprovalLedger(store.session_factory)
 async def sign():
@@ -356,7 +373,10 @@ def start_runner(
     managed_secret: bytes | None = None,
     durable_database_url: str | None = None,
     dist_dir: Path | None = None,
-    commit_write: Callable[[dict, dict], dict] | None = None,
+    commit_write: Callable[[dict, dict], dict | None] | None = None,
+    model: dict | None = None,
+    harness: str | None = None,
+    deepagents: dict | None = None,
 ) -> tuple[RunnerInstance, ThreadingHTTPServer, list[dict]]:
     """Build, install, profile, launch.
 
@@ -378,13 +398,14 @@ def start_runner(
     dist_target = Path(dist_dir) if dist_dir is not None else workdir / "dist"
     dist_target.mkdir(parents=True, exist_ok=True)
     venv_dir = workdir / "venv"
-    runtime_wheel, governance_wheel, durable_wheel, runner_wheel = ensure_wheels(dist_target)
+    runtime_wheel, governance_wheel, durable_wheel, deepagents_wheel, runner_wheel = ensure_wheels(dist_target)
 
     subprocess.run(["uv", "venv", str(venv_dir), "--seed"], check=True, capture_output=True, timeout=120)
     python_exe = venv_dir / "Scripts" / "python.exe" if os.name == "nt" else venv_dir / "bin" / "python"
-    # The runner wheel declares hecate-durable and hecate-governance; the
-    # local wheels satisfy them here the same way the clean-install CI job
-    # provides them (the packages are not published to PyPI).
+    # The runner wheel declares hecate-durable, hecate-governance and
+    # hecate-deepagents; the local wheels satisfy them here the same way the
+    # clean-install CI job provides them (the packages are not published to
+    # PyPI).
     subprocess.run(
         [
             "uv",
@@ -395,6 +416,7 @@ def start_runner(
             str(runtime_wheel),
             str(governance_wheel),
             str(durable_wheel),
+            str(deepagents_wheel),
             str(runner_wheel),
         ],
         check=True,
@@ -426,6 +448,9 @@ def start_runner(
         tool_schemas=tool_schemas,
         control_plane=control_plane,
         managed_secret=managed_secret,
+        model=model,
+        harness=harness,
+        deepagents=deepagents,
     )
 
     runner = start_runner_from(workdir, profile_dir, python_exe)

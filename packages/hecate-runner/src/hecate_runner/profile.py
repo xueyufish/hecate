@@ -27,6 +27,7 @@ import os
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from hecate_runtime.manifest import ArtifactManifest, ManifestError, sha256_hex, validate_manifest_dict
@@ -35,6 +36,7 @@ from jsonschema.exceptions import SchemaError
 
 from .artifact_signing import (
     CONTROLLER_BACKEND_TYPE,
+    DEEPAGENTS_BACKEND_TYPE,
     ArtifactAdmissionError,
     ArtifactTrustPolicy,
     VerifiedArtifact,
@@ -42,6 +44,9 @@ from .artifact_signing import (
     read_artifact_json,
     verify_artifact_admission,
 )
+
+if TYPE_CHECKING:
+    from .deepagents import DeepAgentsHostConfig
 
 PREVIEW_ROLE = "read_only"
 # Without the durable profile only read tools may execute; the durable
@@ -378,6 +383,14 @@ class RunnerConfig:
     # the durable accepted-decision chain, instead of the fixed preview graph.
     # Requires the durable profile; off by default.
     controller_loop: bool = False
+    # The autonomous harness implementation when ``controller_loop`` is on
+    # (runner.json ``harness``): the shared graph-free controller (default)
+    # or the Deep Agents SDK adapter (M2-T1d). Ordinary execution requests
+    # cannot select it — only the trusted profile does.
+    harness: str = "controller"
+    # Host-side Deep Agents assembly options; present only when runner.json
+    # declares the optional ``deepagents`` block.
+    deepagents: DeepAgentsHostConfig | None = None
 
 
 @dataclass(frozen=True)
@@ -553,6 +566,11 @@ def _load_config(profile_dir: Path) -> RunnerConfig:
     controller_loop = data.get("controller_loop", False)
     if not isinstance(controller_loop, bool):
         errors.append("controller_loop must be a boolean")
+    harness = data.get("harness", "controller")
+    if harness not in ("controller", "deepagents"):
+        errors.append("harness must be 'controller' or 'deepagents'")
+    elif harness == "deepagents" and not controller_loop:
+        errors.append("harness 'deepagents' requires controller_loop")
     if not isinstance(output_schemas, dict) or not all(isinstance(v, dict) for v in output_schemas.values()):
         errors.append("tool_output_schemas must be an object of JSON Schemas")
     if not isinstance(allowlist, list) or any(not isinstance(name, str) or not name for name in allowlist):
@@ -586,6 +604,15 @@ def _load_config(profile_dir: Path) -> RunnerConfig:
     if controller_loop and durable_config is None:
         raise ProfileError("controller_loop requires the durable profile (durable.database_url)")
 
+    deepagents_config = None
+    if harness == "deepagents":
+        from .deepagents import load_deepagents_config
+
+        try:
+            deepagents_config = load_deepagents_config(data, profile_dir)
+        except ValueError as exc:
+            raise ProfileError(f"invalid runner config: {exc}") from exc
+
     return RunnerConfig(
         durable=durable_config,
         control_plane=_load_control_plane(data, profile_dir),
@@ -599,6 +626,8 @@ def _load_config(profile_dir: Path) -> RunnerConfig:
         tool_allowlist=tuple(allowlist),
         tool_output_schemas=output_schemas,
         controller_loop=controller_loop,
+        harness=harness if isinstance(harness, str) else "controller",
+        deepagents=deepagents_config,
         shutdown_token_ref=shutdown_ref,
         max_request_bytes=max_request_bytes,
         max_concurrency=1,
@@ -732,12 +761,15 @@ class Profile:
     artifact_directory: Path = field(default_factory=Path)
 
     def execution_definition_digest(self, dispatch_binding: str | None = None) -> str:
-        """Fingerprint the fixed graph inputs and its business dispatch binding."""
+        """Fingerprint the execution entry, artifact and business dispatch binding."""
         from hecate_durable.contracts.durable import canonical_request_digest
 
+        graph_contract = "runner-linear-v1"
+        if self.config.controller_loop:
+            graph_contract = "runner-deepagents/1" if self.config.harness == "deepagents" else "agent-loop/1"
         return canonical_request_digest(
             {
-                "graph_contract": "agent-loop/1" if self.config.controller_loop else "runner-linear-v1",
+                "graph_contract": graph_contract,
                 "manifest": self.manifest.to_dict(),
                 "tool_allowlist": list(self.config.tool_allowlist),
                 "tool_schemas": self.tool_schemas,
@@ -773,6 +805,7 @@ class Profile:
             "backend_type": self.manifest.backend_type,
             "backend_compat_version": self.manifest.backend_compat_version,
             "model_source": self.config.model_backend,
+            "harness": self.config.harness if self.config.controller_loop else "fixed-plan",
             "read_tools": sorted(self.config.tool_allowlist),
         }
         if self.config.durable is not None:
@@ -839,15 +872,34 @@ def load_profile(
             raise ProfileError(f"artifact admission refused: {exc}") from exc
 
     config = _load_config(profile_dir)
-    if manifest.backend_type == CONTROLLER_BACKEND_TYPE and (config.durable is None or not config.controller_loop):
+    if manifest.backend_type == CONTROLLER_BACKEND_TYPE and (
+        config.durable is None or not config.controller_loop or config.harness != "controller"
+    ):
         # The controller identity promises decision-chain execution; refuse
         # to serve it on a binding that would fall back to the legacy
-        # preview entry. Round the graph-free preview entry lands, this
-        # requirement narrows to the entry selection itself.
+        # preview entry or reinterpret it under another harness. Round the
+        # graph-free preview entry lands, this requirement narrows to the
+        # entry selection itself.
         raise ProfileError(
             "the controller entry requires the durable profile with the controller loop "
-            "binding (config.durable + config.controller_loop)"
+            "binding (config.durable + config.controller_loop + harness='controller')"
         )
+    if manifest.backend_type == DEEPAGENTS_BACKEND_TYPE and (
+        config.durable is None or not config.controller_loop or config.harness != "deepagents"
+    ):
+        # The deep-agents identity promises Deep Agents execution: serving
+        # it under any other binding would break the frozen semantics the
+        # signature vouches for.
+        raise ProfileError(
+            "the deep-agents entry requires the durable profile with the Deep Agents harness "
+            "binding (config.durable + config.controller_loop + harness='deepagents')"
+        )
+    if (
+        artifact_admission is not None
+        and config.harness == "deepagents"
+        and manifest.backend_type != DEEPAGENTS_BACKEND_TYPE
+    ):
+        raise ProfileError("the Deep Agents harness requires a signed agent-deep-agents artifact")
     identities = _load_identities(profile_dir)
 
     allowed_permissions = _DURABLE_ALLOWED_PERMISSIONS if config.durable is not None else {"read"}

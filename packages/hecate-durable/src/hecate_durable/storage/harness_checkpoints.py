@@ -541,6 +541,21 @@ class SqlHarnessRunRecordStore:
         AFTER the original conversation history. The run linkage is the
         task row's own (single source of truth).
         """
+        supplements = self._input_supplements_sync(task_issuer, task_id, runner_recovery=False)
+        return supplements[-1] if supplements else None
+
+    def pending_input_supplements_sync(self, task_issuer: str, task_id: str) -> list[dict]:
+        """ALL pending live input revisions of the task's linked run, in order.
+
+        Ordered by the durable revision sequence (oldest first): a host
+        delivers them one at a time, each exactly once, the checkpoint
+        chain (or the delivery journal) marking what already entered
+        reasoning. The run linkage is the task row's own (single source
+        of truth) — a successor run reads its own pending supplements.
+        """
+        return self._input_supplements_sync(task_issuer, task_id, runner_recovery=True)
+
+    def _input_supplements_sync(self, task_issuer: str, task_id: str, *, runner_recovery: bool) -> list[dict]:
         from sqlalchemy import select
 
         from .models import InputRevisionRow, TaskStateRow
@@ -553,7 +568,7 @@ class SqlHarnessRunRecordStore:
                 )
             ).scalar_one_or_none()
             if task is None or task.run_issuer is None or task.run_id is None:
-                return None
+                return []
             rows = (
                 session.execute(
                     select(InputRevisionRow)
@@ -562,22 +577,29 @@ class SqlHarnessRunRecordStore:
                         InputRevisionRow.task_id == task_id,
                         InputRevisionRow.run_issuer == task.run_issuer,
                         InputRevisionRow.run_id == task.run_id,
-                        InputRevisionRow.effective_turn.is_(None),
                         InputRevisionRow.settled_reason.is_(None),
+                        # Both runner supplement families: the platform's
+                        # live supplements and the wake-recorded controller
+                        # revisions. The harness checkpoint chain (not the
+                        # bind boundary) decides what already entered
+                        # reasoning.
+                        InputRevisionRow.source.in_(("live_input", "provide_input"))
+                        if runner_recovery
+                        else InputRevisionRow.effective_turn.is_(None),
                     )
                     .order_by(InputRevisionRow.seq)
                 )
                 .scalars()
                 .all()
             )
-            if not rows:
-                return None
-            newest = rows[-1]
-            return {
-                "revision_id": newest.revision_id,
-                "source_ref": newest.source_ref,
-                "content": newest.content or {},
-            }
+            return [
+                {
+                    "revision_id": row.revision_id,
+                    "source_ref": row.source_ref,
+                    "content": row.content or {},
+                }
+                for row in rows
+            ]
 
     def bind_pending_supplements_sync(self, task_issuer: str, task_id: str, *, lease=None) -> list[dict]:
         """Bind the run's pending input revisions at the next boundary.

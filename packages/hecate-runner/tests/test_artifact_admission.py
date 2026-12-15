@@ -138,6 +138,30 @@ def test_signed_profile_passes_strict_admission(tmp_path, _shutdown_env) -> None
     assert profile.artifact_admission.key_id == KEY_ID
 
 
+@pytest.mark.parametrize("backend_type", ["pregel", "agent-deep-agents"])
+def test_signed_deepagents_requires_its_artifact(tmp_path, _shutdown_env, backend_type: str) -> None:
+    """A verified legacy artifact retains its declared execution identity."""
+    private_key, public_pem = _keypair()
+    profile_dir = write_profile(
+        tmp_path,
+        durable={"database_url": "sqlite:///runner.db", "workspace": "test"},
+        controller_loop=True,
+        harness="deepagents",
+        backend_type=backend_type,
+        backend_compat_version="1" if backend_type == "agent-deep-agents" else "0.1",
+    )
+    _declare_and_sign(profile_dir, private_key)
+    policy = load_trust_policy(_policy(tmp_path, public_pem))
+
+    if backend_type == "pregel":
+        with pytest.raises(ProfileError, match="requires a signed agent-deep-agents artifact"):
+            load_profile(profile_dir, artifact_trust=policy)
+    else:
+        profile = load_profile(profile_dir, artifact_trust=policy)
+        assert profile.artifact_admission is not None
+        assert profile.config.harness == "deepagents"
+
+
 def test_without_policy_keeps_digest_only_behavior(tmp_path, _shutdown_env) -> None:
     private_key, _public_pem = _keypair()
     profile_dir = _signed_profile(tmp_path, private_key)

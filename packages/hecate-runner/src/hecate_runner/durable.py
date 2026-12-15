@@ -28,6 +28,7 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any
 
 from hecate_durable.contracts.durable import (
@@ -332,6 +333,7 @@ class DurableRuntime:
         wake_kind: str,
         contract_ref: dict[str, Any],
         expires_at: str | None = None,
+        lease: LeaseHandle | None = None,
     ) -> str:
         """Park a running task into a persistent wait; returns the wake token.
 
@@ -339,6 +341,8 @@ class DurableRuntime:
         shape the platform dispatcher parks): wake kind, contract reference,
         one-time token, deadline, and the unconsumed flag. The task's run
         linkage stays on the waiting attempt until a wake rebinds a new one.
+        ``lease`` — the worker's dispatch fence, validated in the same
+        transaction so a superseded worker cannot park the task.
         """
 
         token = uuid.uuid4().hex
@@ -351,6 +355,7 @@ class DurableRuntime:
             task_ref,
             target,
             event_run_ref=run_ref,
+            lease=lease,
             extra_update={
                 "wait": {
                     "wake_kind": wake_kind,
@@ -679,7 +684,9 @@ class DurableRuntime:
         source_sequence: int,
         event_type: str,
         payload: dict[str, Any],
+        lease: LeaseHandle | None = None,
     ) -> EventEnvelope:
+        """Append execution evidence under the worker's fence when supplied."""
         envelope = build_envelope(
             task_ref=task_ref,
             run_ref=run_ref,
@@ -691,7 +698,8 @@ class DurableRuntime:
             actor_id="hecate-runner",
             event_id=f"execution-{run_ref.id}-{source_sequence}",
         )
-        self.execution_events.append(envelope)
+        validate_write = partial(self.store.leases.assert_valid, handle=lease) if lease is not None else None
+        self.execution_events.append(envelope, validate_write=validate_write)
         return envelope
 
     def read_execution_events(self, run_ref: BackendRef, *, cursor: int = 0, limit: int = 100) -> EventPage:

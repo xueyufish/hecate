@@ -83,6 +83,14 @@ logger = logging.getLogger(__name__)
 # pulling (one protected dispatch per lease): bounded wait for refresh.
 _LEASE_REFRESH_WAIT_SECONDS = 5.0
 _LEASE_REFRESH_POLL_SECONDS = 0.05
+# The Deep Agents dispatch lease TTL: renewed at every managed model call,
+# governed dispatch and evidence append, so a long reasoning run keeps a
+# live fence while a superseded worker loses it.
+_DISPATCH_LEASE_TTL_SECONDS = 120
+# The host-provided reasoning tool that re-hydrates an offloaded result
+# (M2-T1d §6.5): dispatched through the governed gateway, executed by the
+# engine's per-access authorized read with the CURRENT run's identity.
+OFFLOAD_READ_TOOL = "read_offloaded_result"
 
 # Capabilities the preview profile does not provide; surfaced verbatim on
 # /capabilities so absence is explicit, not a silent default.
@@ -284,6 +292,9 @@ class ExecutionEngine:
             for tool in profile.manifest.tools
             if tool.name in profile.config.tool_allowlist
         }
+        config = profile.config.deepagents
+        if profile.config.harness == "deepagents" and config is not None and config.offload_threshold_bytes > 0:
+            self._side_effects[OFFLOAD_READ_TOOL] = ToolSideEffectClass.READONLY
         # step6c: approval-declared tools park into a persistent wait instead
         # of dispatching; the wake command is the recorded decision.
         self._approval_tools = {
@@ -434,7 +445,7 @@ class ExecutionEngine:
             tool_name in self._approval_tools
             and not (accepted_context is not None and accepted_context.get("approval_ref"))
             and (invocation_id or action_key_for(action_run_id, tool_name)) not in state.local_approval_refs
-            and not await self._consume_wake_grant(state, tool_name, digest, arguments)
+            and not await self._consume_wake_grant(state, tool_name, digest, arguments, invocation_id=invocation_id)
         ):
             # A wait is not an action claim: no business dispatch has begun.
             state.wait_request = {
@@ -488,6 +499,45 @@ class ExecutionEngine:
             # action still replays from the ledger above, never re-executes)
             # and BEFORE the business call, so no new side effect is issued.
             outcome = trust_refusal
+        elif tool_name == OFFLOAD_READ_TOOL:
+            # Host-provided reasoning tool (M2-T1d §6.5): the per-access
+            # authorized offload read with the CURRENT run's verified
+            # identity. Failures classify honestly — a refused read is an
+            # authorization fact, a missing object or digest mismatch is
+            # an integrity fact — and nothing re-dispatches a business
+            # action.
+            from hecate_deepagents.offload import (
+                OffloadAccessDeniedError,
+                OffloadIntegrityError,
+                OffloadUnavailableError,
+            )
+
+            try:
+                payload = await self.read_offloaded_reference(state, dict(arguments))
+                # The model receives the reference's BOUNDED view (source
+                # scopes, untrusted marker, digest-verified preview): the
+                # full payload never re-enters the context, so an
+                # oversized re-hydration cannot loop through the offload
+                # sink again (§6.5 有限内容).
+                bounded_view = {
+                    "offloaded": True,
+                    "object_ref": str(arguments.get("object_ref") or ""),
+                    "content_digest": str(arguments.get("content_digest") or ""),
+                    "source_scopes": sorted(str(scope) for scope in (arguments.get("source_scopes") or ())),
+                    "untrusted_data": True,
+                    "preview": payload.decode("utf-8", errors="replace")[:400],
+                }
+                outcome = {
+                    "status": "ok",
+                    "result": json.dumps(bounded_view, ensure_ascii=False, sort_keys=True),
+                }
+            except OffloadAccessDeniedError as exc:
+                state.dispatch_denied = True
+                outcome = {"status": "authorization", "detail": str(exc)}
+            except OffloadIntegrityError as exc:
+                outcome = {"status": "output_invalid", "detail": str(exc)}
+            except OffloadUnavailableError as exc:
+                outcome = {"status": "store_unavailable", "detail": str(exc)}
         elif arguments.get("domain") not in state.domains:
             outcome = {"status": "authorization", "detail": "requested domain is outside the trusted identity scope"}
         else:
@@ -1379,9 +1429,65 @@ class ExecutionEngine:
     def get_state(self, run_id: str) -> RunState | None:
         return self._runs.get(run_id)
 
+    async def read_offloaded_reference(self, state: RunState, reference: dict) -> bytes:
+        """Authorized read of one offloaded tool result (M2-T1d §6.5).
+
+        The restart-safe entry for the model-context references the sink
+        produced: authorization is re-checked against the CURRENT verified
+        identity and data domains on every access (revocation and scope
+        changes refuse), the object must exist and match its recorded
+        digest. Failures raise instead of degrading — the producing
+        action's receipt stays untouched and nothing re-dispatches.
+        """
+        from hecate_deepagents.offload import OffloadAccessDeniedError, OffloadContext
+
+        from .deepagents import DeepAgentsHostConfig, build_offload_reader
+
+        if self._trust_revocation(state, "offload_read") is not None:
+            raise OffloadAccessDeniedError("artifact trust no longer permits offload reads")
+        config = self._profile.config.deepagents or DeepAgentsHostConfig()
+        reader = build_offload_reader(self._profile, config, engine=self, state=state)
+        context = OffloadContext(
+            workspace_id=self._durable.workspace if self._durable is not None else "",
+            task_id=state.task_ref.id if state.task_ref is not None else "",
+            run_id=state.run_ref.id if state.run_ref is not None else state.run_id,
+            tool_name=str(reference.get("tool") or ""),
+            source_scopes=tuple(reference.get("source_scopes") or ()),
+        )
+        return await reader(reference, context)
+
+    def _renew_dispatch_lease(self, state: RunState) -> None:
+        """Renew the run's dispatch lease; a lost fence stops execution.
+
+        Every managed model call, governed dispatch and evidence append
+        renews the same fence: a live worker keeps its ownership, and a
+        superseded worker loses the lease at the next boundary instead of
+        dispatching, checkpointing, parking or appending evidence.
+        """
+        handle = state.controller_lease
+        if handle is None or self._durable is None:
+            return
+        renewed = self._durable.store.leases.renew(
+            handle.lease_key,
+            handle.holder,
+            _DISPATCH_LEASE_TTL_SECONDS,
+            fencing_token=handle.fencing_token,
+        )
+        if renewed is None:
+            from hecate_deepagents.tools import ExecutionLeaseLostError
+
+            state.needs_reconciliation = True
+            state.error = f"dispatch lease lost: fencing token {handle.fencing_token} is stale or expired"
+            raise ExecutionLeaseLostError(state.error)
+        state.controller_lease = renewed
+
     def _append_event(self, state: RunState, event: dict) -> None:
         if self._durable is not None and state.task_ref is not None and state.run_ref is not None:
             try:
+                if state.controller_lease is not None:
+                    # The fence gates evidence too: a worker whose dispatch
+                    # lease is gone cannot extend the run's event stream.
+                    self._renew_dispatch_lease(state)
                 state.event_seq += 1
                 self._durable.emit_execution_event(
                     task_ref=state.task_ref,
@@ -1389,6 +1495,7 @@ class ExecutionEngine:
                     source_sequence=state.event_seq,
                     event_type="tool_result" if event.get("type") == "tool_result" else "engine_event",
                     payload={"event": event},
+                    lease=state.controller_lease,
                 )
             except Exception:
                 state.needs_reconciliation = True
@@ -1407,9 +1514,14 @@ class ExecutionEngine:
             # from their recorded outcomes, claimed ones stop).
             try:
                 if self._controller_loop and state.task_ref is not None:
-                    # Opt-in execution binding: the shared graph-free
-                    # controller over the durable accepted-decision chain.
-                    await self._run_controller(state, run_id, run_input)
+                    # Opt-in execution binding: the durable autonomous loop.
+                    # The trusted profile selects the harness: the shared
+                    # graph-free controller (default) or the Deep Agents
+                    # adapter (M2-T1d) — ordinary requests never choose.
+                    if self._profile.config.harness == "deepagents":
+                        await self._run_deepagents(state, run_id, run_input)
+                    else:
+                        await self._run_controller(state, run_id, run_input)
                     if state.wait_request is not None:
                         self._persist_wait(state, run_id)
                     return
@@ -1447,7 +1559,7 @@ class ExecutionEngine:
             logger.exception("Runner execution %s could not retain evidence", run_id)
             state.status = "unknown"
             state.result_ref = None
-            state.error = "local evidence write failed; outcome requires inspection"
+            state.error = state.error or "local evidence write failed; outcome requires inspection"
         finally:
             if (
                 self._durable is not None
@@ -1515,6 +1627,9 @@ class ExecutionEngine:
             wake_kind=wait_request["wake_kind"],
             contract_ref=wait_request["contract_ref"],
             expires_at=wait_request.get("expires_at"),
+            # The park carries the worker's dispatch fence: a superseded
+            # worker cannot park a task it no longer owns.
+            lease=state.controller_lease,
         )
         state.wait_token = token
         state.status = "waiting_input" if wait_request["wake_kind"] == "provide_input" else "waiting_approval"
@@ -2082,6 +2197,386 @@ class ExecutionEngine:
             ControllerInputRevision(row["revision_id"], dict(row["content"]), int(row["effective_turn"]))
             for row in rows
         )
+
+    async def _run_deepagents(self, state: RunState, run_id: str, run_input: dict) -> None:
+        """Drive the Deep Agents harness for one durable task dispatch.
+
+        The reasoning thread is the durable run's stable reference; a
+        same-run resume (crash recovery, wake on the kept linkage)
+        reopens the original thread from its persisted harness checkpoint
+        with ``None`` input, and a durable input supplement (补件) rides
+        the adapter's input-revision contract with dedupe against the
+        checkpoint chain. A successor run after a managed wake starts a
+        fresh thread while its governed gateway ADOPTS the original run's
+        pending actions under their original stable identities. Every
+        model call goes through the managed stream (trust re-check,
+        budget reserve/settle, unknown-usage hold); every tool proposal
+        commits through the governed gateway before the first external
+        side effect. Terminal mapping never upgrades ``stopped`` into a
+        retryable failure: lease loss, unknown outcomes and unusable
+        checkpoints all converge on ``unknown`` with their diagnostic
+        category.
+        """
+
+        import asyncio as _asyncio
+        import uuid as _uuid
+
+        from hecate_durable.storage.harness_checkpoints import (
+            attach_harness_checkpoint_store,
+            attach_harness_run_record_store,
+        )
+        from hecate_durable.storage.lease import task_dispatch_lease_key
+        from hecate_runtime.accepted_decision import RunRef
+
+        from .deepagents import assemble_adapter, run_messages, thread_ref_for
+
+        persisted_input = self._durable.store.get_task_input(state.task_ref) or {}
+        run_input = {key: value for key, value in persisted_input.items() if not key.startswith("_")}
+        durable_run = self._durable.store.run_for_task(state.task_ref)
+        controller_run = RunRef(
+            issuer_domain=durable_run.issuer_domain if durable_run else "hecate-runner",
+            run_id=durable_run.id if durable_run else run_id,
+        )
+        # Continue the run's durable event sequence across re-entries.
+        cursor, has_more = 0, True
+        while has_more:
+            page = self._durable.read_execution_events(durable_run, cursor=cursor, limit=100) if durable_run else None
+            if page is None:
+                break
+            cursor, has_more = page.next_cursor, page.has_more
+        state.event_seq = cursor
+        lease_key = task_dispatch_lease_key(state.task_ref.issuer_domain, state.task_ref.id)
+        holder = f"runner-deepagents:{_uuid.uuid4().hex}"
+        handle = self._durable.store.leases.acquire(lease_key, holder, _DISPATCH_LEASE_TTL_SECONDS)
+        if handle is None:
+            state.status = "failed"
+            state.error = "deepagents dispatch lease unavailable"
+            return
+        state.controller_lease = handle
+
+        run_records = attach_harness_run_record_store(self._durable.store)
+        checkpoint_store = attach_harness_checkpoint_store(self._durable.store)
+        association = self._durable.association_for_run(state.run_ref)
+        idempotency_key = association.key.key if association is not None else f"runner-deepagents:{run_id}"
+        task_record = self._durable.store.get_task_state(state.task_ref)
+        pending = dict((getattr(task_record, "extra", None) or {}).get("harness_pending_actions") or {})
+        # Successor adoption: pending original actions recorded under OTHER
+        # runs (consecutive managed wakes leave several) mean this run is a
+        # successor — the gateway recovers and dispatches each of them
+        # under its own original stable identity.
+        adopt_original_runs: list[RunRef] = []
+        for entry in pending.values():
+            origin = (entry or {}).get("run_ref") or {}
+            if not origin or (origin.get("issuer_domain"), origin.get("run_id")) == (
+                controller_run.issuer_domain,
+                controller_run.run_id,
+            ):
+                continue
+            original = RunRef(
+                issuer_domain=str(origin.get("issuer_domain") or ""),
+                run_id=str(origin.get("run_id") or ""),
+            )
+            if original not in adopt_original_runs:
+                adopt_original_runs.append(original)
+        thread_ref = thread_ref_for(controller_run.issuer_domain, controller_run.run_id)
+        adapter, gateway = assemble_adapter(
+            engine=self,
+            state=state,
+            lease=handle,
+            holder=holder,
+            thread_ref=thread_ref,
+            adopt_original_runs=tuple(adopt_original_runs),
+        )
+        binding = adapter.binding_for(thread_ref)
+        prior_record = await _asyncio.to_thread(run_records.load_by_run_id_sync, run_id)
+        if prior_record is not None and prior_record.get("binding_digest") not in (None, binding.binding_digest):
+            # A binding drift must never silently upgrade an existing
+            # reasoning session: block with a diagnosable state instead.
+            state.needs_reconciliation = True
+            state.status = "unknown"
+            state.error = (
+                "deepagents binding conflict: the recorded harness binding does not match this runner's assembly "
+                f"(recorded={prior_record.get('binding_digest')}, attempted={binding.binding_digest})"
+            )
+            state.result = {"status": "unknown", "error_category": "harness_binding_conflict", "error": state.error}
+            return
+        has_checkpoint = await _asyncio.to_thread(checkpoint_store.load_latest_sync, thread_ref, "") is not None
+        if prior_record is not None:
+            from hecate_deepagents.checkpoint import CheckpointCorruptError, CheckpointStoreUnavailableError
+            from hecate_deepagents.tools import OutcomeUnknownBlockError
+
+            try:
+                recovered, message_id = await gateway.recover_checkpoint_actions()
+                if recovered and (
+                    not has_checkpoint
+                    or not await adapter.checkpoint_has_tool_calls(thread_ref, set(recovered), message_id=message_id)
+                ):
+                    raise OutcomeUnknownBlockError("accepted tool calls are missing from the durable checkpoint")
+            except (CheckpointCorruptError, CheckpointStoreUnavailableError, OutcomeUnknownBlockError) as exc:
+                # A new model proposal cannot safely stand in for a committed
+                # action whose originating message did not reach its checkpoint.
+                state.status = "unknown"
+                state.needs_reconciliation = True
+                state.error = f"deepagents decision recovery could not be confirmed: {exc}"
+                state.result = {
+                    "status": "unknown",
+                    "error_category": "harness_decision_unverified",
+                    "error": state.error,
+                }
+                self._append_event(state, {"type": "harness_decision_unverified", "reason": state.error})
+                return
+        # Pending supplements of the CURRENT run linkage — a successor run
+        # reads its own (the wake recorded them against the new run).
+        # Delivery order is the durable revision sequence; each revision
+        # enters reasoning EXACTLY once, and the checkpoint chain is the
+        # delivery authority: a revision already inside the chain is never
+        # re-sent, whether the worker died after binding or after the
+        # checkpoint write.
+        supplements = await _asyncio.to_thread(
+            run_records.pending_input_supplements_sync,
+            state.task_ref.issuer_domain,
+            state.task_ref.id,
+        )
+        messages = [] if has_checkpoint else run_messages(run_input)
+        revision_ids: dict[int, str] = {}
+        for supplement in supplements:
+            revision_id = str(supplement.get("revision_id") or "")
+            if has_checkpoint and await adapter.checkpoint_has_input_revision(thread_ref, revision_id):
+                continue
+            revision_ids[len(messages)] = revision_id
+            messages.append(
+                {
+                    "role": "user",
+                    "content": json.dumps(supplement.get("content") or {}, ensure_ascii=False, sort_keys=True),
+                }
+            )
+        if prior_record is None:
+            await _asyncio.to_thread(
+                run_records.save_sync,
+                run_id=run_id,
+                idempotency_key=idempotency_key,
+                workspace_id=self._durable.workspace,
+                state="running",
+                binding_digest=binding.binding_digest,
+                config_digest=binding.config_digest,
+                request_snapshot={
+                    "task_ref": {"issuer_domain": state.task_ref.issuer_domain, "id": state.task_ref.id},
+                    "run_ref": {"issuer": controller_run.issuer_domain, "run_id": controller_run.run_id},
+                    "thread_ref": thread_ref,
+                },
+                lease=handle,
+            )
+        watcher: _asyncio.Task | None = None
+
+        async def _cancel_watcher() -> None:
+            while not state.cancel_requested and not _adapter_handle_done:
+                await _asyncio.sleep(0.05)
+            if state.cancel_requested and not _adapter_handle_done:
+                adapter_handle.cancel()
+
+        _adapter_handle_done = False
+        try:
+            adapter_handle = adapter.start(
+                messages or None,
+                run_id=thread_ref,
+                resume=has_checkpoint,
+                input_revision_ids=revision_ids or None,
+            )
+        except Exception as exc:
+            await _asyncio.to_thread(
+                run_records.save_sync,
+                run_id=run_id,
+                idempotency_key=idempotency_key,
+                workspace_id=self._durable.workspace,
+                state="failed",
+                binding_digest=binding.binding_digest,
+                config_digest=binding.config_digest,
+                request_snapshot={"task_ref": {"issuer_domain": state.task_ref.issuer_domain, "id": state.task_ref.id}},
+                detail={"reason": str(exc)},
+                lease=handle,
+            )
+            state.status = "unknown"
+            state.needs_reconciliation = True
+            state.error = f"deepagents harness could not start: {exc}"
+            return
+        watcher = _asyncio.get_running_loop().create_task(_cancel_watcher())
+        try:
+            result = await adapter_handle.wait()
+        finally:
+            _adapter_handle_done = True
+            if watcher is not None:
+                watcher.cancel()
+        _event_payload = {
+            "type": "run_result",
+            "status": result.status,
+            "model_calls": result.model_calls,
+            "usage": result.usage,
+            "binding_digest": result.binding_digest,
+            **({"error": result.error} if result.error else {}),
+            **({"wait_kind": (result.wait or {}).get("wait_kind")} if result.wait else {}),
+        }
+        self._append_event(state, _event_payload)
+        for adapter_event in result.events:
+            # The harness's own reasoning events (text deltas, tool
+            # proposals/results) flow into the durable evidence stream so
+            # the platform's upload cursor carries them like every other
+            # execution event.
+            self._append_event(state, {"type": "harness_event", "event": adapter_event})
+        final_status = state.status
+        if result.status == "succeeded" and (state.needs_reconciliation or await gateway.has_unsettled_originals()):
+            state.needs_reconciliation = True
+            final_status = "unknown"
+            state.error = state.error or "accepted actions remain unsettled"
+            state.result = {"status": "unknown", "error_category": "governed_stop", "error": state.error}
+        elif result.status == "succeeded":
+            from hecate_runtime.accepted_decision import (
+                DecisionConflictError,
+                DecisionStoreUnavailableError,
+                DecisionValidationError,
+                StaleDecisionFenceError,
+            )
+            from hecate_runtime.delivery_acceptance import evaluate_delivery, evaluation_declaration
+
+            text = result.final_text or ""
+            declaration = evaluation_declaration(run_input.get("acceptance"), run_input.get("output_schema"))
+            try:
+                decision = await gateway.commit_final_answer(text, declaration.sha256 if declaration else None)
+            except (
+                DecisionConflictError,
+                DecisionStoreUnavailableError,
+                DecisionValidationError,
+                StaleDecisionFenceError,
+            ):
+                logger.warning("Could not commit the Deep Agents final answer for %s", run_id, exc_info=True)
+                state.needs_reconciliation = True
+                state.status = "unknown"
+                state.error = "accepted final answer could not be confirmed"
+                return
+            record = evaluate_delivery(
+                text,
+                declaration,
+                final_decision={
+                    "decision_step_id": decision.decision_step_id,
+                    "content_digest": decision.content_digest,
+                },
+                evaluator={"host": "runner", "principal": state.principal},
+                task_ref={"issuer": state.task_ref.issuer_domain, "id": state.task_ref.id},
+                run_ref={"issuer": controller_run.issuer_domain, "id": controller_run.run_id},
+            )
+            state.result = {"content": text, "acceptance": record}
+            if record["status"] not in ("passed", "not_declared"):
+                problem = next(check["detail"] for check in record["checks"] if check["status"] != "passed")
+                state.result["error"] = problem
+                state.result["error_category"] = record["status"]
+                final_status = "failed"
+                state.error = problem
+            else:
+                final_status = "succeeded"
+                state.result_ref = f"runs/{run_id}/artifacts"
+                self.record_tool_result(
+                    state, "deepagents", {"status": "final_answer", "model_calls": result.model_calls}
+                )
+            state.result["status"] = final_status
+        elif result.status == "paused":
+            wait = result.wait or {}
+            if state.wait_request is None:
+                # A pause the gateway did not record (defensive): the
+                # adapter's wait payload carries the committed facts.
+                state.wait_request = {
+                    "wake_kind": "resume",
+                    "contract_ref": {
+                        "tool": str(wait.get("tool") or ""),
+                        "arguments_digest": wait.get("arguments_digest"),
+                        "arguments": dict(wait.get("arguments") or {}),
+                        "invocation_id": wait.get("execution_id"),
+                        "kind": "approval",
+                    },
+                }
+            # The status flips only when the shared park flow commits the
+            # durable wait (waiting_approval below) — never before the
+            # wait record exists.
+        elif result.status == "cancelled":
+            final_status = "cancelled"
+            state.error = result.error or "cancelled by host request"
+        elif result.status == "stopped":
+            # Non-retryable governed stops: an expired dispatch lease, an
+            # unknown outcome pending reconciliation, or a checkpoint this
+            # build refuses to reuse. Converge on unknown with the
+            # diagnostic category — never a fabricated business failure.
+            error = result.error or "deepagents harness stopped"
+            category = "checkpoint_unusable" if "checkpoint" in error else "governed_stop"
+            state.needs_reconciliation = True
+            final_status = "unknown"
+            state.error = error
+            state.result = {"status": "unknown", "error_category": category, "error": error}
+        else:
+            final_status = "failed"
+            state.error = result.error or "deepagents harness failed"
+        if final_status in ("succeeded", "failed", "cancelled"):
+            try:
+                leftover = await _asyncio.to_thread(
+                    run_records.pending_input_supplements_sync,
+                    state.task_ref.issuer_domain,
+                    state.task_ref.id,
+                )
+                undelivered = []
+                if leftover:
+                    checkpoint = await _asyncio.to_thread(checkpoint_store.load_latest_sync, thread_ref, "")
+                    for item in leftover:
+                        revision_id = str(item["revision_id"])
+                        delivered = checkpoint is not None and await adapter.checkpoint_has_input_revision(
+                            thread_ref, revision_id
+                        )
+                        if not delivered:
+                            undelivered.append(revision_id)
+                if undelivered:
+                    self._append_event(
+                        state,
+                        {
+                            "type": "input_revisions_undelivered",
+                            "revision_ids": undelivered,
+                            "detail": "run reached a terminal state before its queued input supplements were delivered",
+                        },
+                    )
+            except Exception:
+                logger.exception("Could not verify delivered input revisions for %s", run_id)
+                state.needs_reconciliation = True
+                final_status = "unknown"
+                state.error = "input supplement delivery could not be confirmed"
+                state.result_ref = None
+                state.result = {
+                    "status": "unknown",
+                    "error_category": "input_revision_unverified",
+                    "error": state.error,
+                }
+        record_state = "paused" if state.wait_request is not None else final_status
+        if record_state == "unknown":
+            record_state = "stopped"
+        try:
+            await _asyncio.to_thread(
+                run_records.save_sync,
+                run_id=run_id,
+                idempotency_key=idempotency_key,
+                workspace_id=self._durable.workspace,
+                state=record_state,
+                binding_digest=binding.binding_digest,
+                config_digest=binding.config_digest,
+                request_snapshot={
+                    "task_ref": {"issuer_domain": state.task_ref.issuer_domain, "id": state.task_ref.id},
+                    "run_ref": {"issuer": controller_run.issuer_domain, "run_id": controller_run.run_id},
+                    "thread_ref": thread_ref,
+                },
+                wait=state.wait_request,
+                detail={"usage": result.usage, "model_calls": result.model_calls},
+                lease=handle,
+            )
+        except Exception:  # noqa: BLE001 — the run record mirrors the run; a failure must not mask the outcome
+            logger.warning("Could not persist the deepagents run record for %s", run_id, exc_info=True)
+        # Supplements are deliberately NOT batch-bound here: the checkpoint
+        # chain is the delivery authority (prefixed revision ids), so an
+        # undelivered revision stays pending for its own in-order delivery
+        # instead of being marked delivered by a sibling's terminal state.
+        state.status = final_status
 
     async def _run_fixed_plan(self, state: RunState, run_id: str, run_input: dict) -> str:
         """Graph-free fixed tool plan — ``fixed-pipeline/1`` — for every entry.
