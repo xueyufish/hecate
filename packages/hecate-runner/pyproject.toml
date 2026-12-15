@@ -16,6 +16,7 @@ dependencies = [
     "hecate-runtime",
     "hecate-durable",
     "hecate-governance",
+    "hecate-deepagents",
     "jsonschema>=4.23,<5",
     "cryptography>=42.0.0",
 ]
@@ -32,3 +33,4 @@ packages = ["src/hecate_runner"]
 hecate-runtime = { workspace = true }
 hecate-durable = { workspace = true }
 hecate-governance = { workspace = true }
+hecate-deepagents = { workspace = true }

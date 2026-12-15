@@ -40,3 +40,15 @@ To choose another installed artifact, wait for active work to settle,
 stop the running process, and start it with the new artifact path and
 the same profile and durable database. Existing task history and action
 receipts stay in that database.
+
+## Deep Agents harness compatibility
+
+When the profile selects `harness: "deepagents"`, each run freezes the
+artifact's contract version and harness assembly into a durable binding.
+Upgrading the artifact keeps completed work and receipts; a run that was
+paused mid-reasoning resumes only when the new artifact reproduces the
+frozen binding exactly. When it does not, the run converges to
+`reconciliation_required` with a `harness_binding_conflict` category
+instead of silently re-homing — inspect `GET /runs/{run}` for the
+recorded and attempted digests, then decide the recovery explicitly.
+Fixed-plan and controller-loop profiles keep their existing semantics.

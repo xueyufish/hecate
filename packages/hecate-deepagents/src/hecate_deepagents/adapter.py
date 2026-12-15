@@ -403,6 +403,7 @@ class DeepAgentsAdapter:
         run_id: str | None = None,
         resume: bool = False,
         input_revision_id: str | None = None,
+        input_revision_ids: dict[int, str] | None = None,
     ) -> RunHandle:
         """Begin one run on the caller's event loop.
 
@@ -410,10 +411,25 @@ class DeepAgentsAdapter:
         (``run_id`` is the original thread ref) from its persisted
         checkpoint with ``None`` input — the initial user message and
         historical tool results are never re-submitted (plan §6.2 req 8).
-        Pass a host-issued ``input_revision_id`` for a new durable supplement.
+        Pass a host-issued ``input_revision_id`` for a durable supplement,
+        or ``input_revision_ids`` to associate selected zero-based message
+        positions with independent revisions. Both forms work on a fresh
+        or resumed durable thread, recording the IDs in its checkpoint.
         """
-        if input_revision_id is not None and (not input_revision_id or not resume or not messages or not run_id):
-            raise ValueError("an input revision requires nonempty messages on a durable run")
+        if input_revision_id is not None and input_revision_ids is not None:
+            raise ValueError("choose one input revision form")
+        if (input_revision_id is not None or input_revision_ids is not None) and (
+            not messages or not run_id or self._checkpoint_store is None
+        ):
+            raise ValueError("an input revision requires nonempty messages, a run id and a checkpoint store")
+        revision_ids = dict(input_revision_ids or {})
+        if input_revision_id is not None:
+            revision_ids = dict.fromkeys(range(len(messages or [])), input_revision_id)
+        if any(
+            type(index) is not int or index < 0 or index >= len(messages or []) or not revision
+            for index, revision in revision_ids.items()
+        ):
+            raise ValueError("input revisions require valid message positions and nonempty revision IDs")
         if resume and self._checkpoint_store is None:
             raise ValueError("resume requires a checkpoint_store (durable mode)")
         resolved_id = run_id or f"dar-{uuid.uuid4()}"
@@ -424,7 +440,7 @@ class DeepAgentsAdapter:
         handle = RunHandle(resolved_id, collector, recorder)
         loop = asyncio.get_running_loop()
         handle._task = loop.create_task(
-            self._execute(handle, deepcopy(messages), resume=resume, input_revision_id=input_revision_id)
+            self._execute(handle, deepcopy(messages), resume=resume, input_revision_ids=revision_ids)
         )
         return handle
 
@@ -465,17 +481,36 @@ class DeepAgentsAdapter:
 
     async def checkpoint_has_input_revision(self, run_id: str, revision_id: str) -> bool:
         """Check whether this host input was committed to the thread's checkpoint chain."""
+        prefix = f"{_INPUT_MESSAGE_ID}{revision_id}:"
+        async for message in self._checkpoint_messages(run_id):
+            if str(getattr(message, "id", "")).startswith(prefix):
+                return True
+        return False
+
+    async def checkpoint_has_tool_calls(
+        self, run_id: str, call_ids: set[str], *, message_id: str | None = None
+    ) -> bool:
+        """Verify that one durable model message contains the accepted tool calls."""
+        async for message in self._checkpoint_messages(run_id):
+            if (
+                isinstance(message, AIMessage)
+                and (message_id is None or message.id == message_id)
+                and call_ids.issubset(call.get("id") or "" for call in message.tool_calls)
+            ):
+                return True
+        return False
+
+    async def _checkpoint_messages(self, run_id: str) -> AsyncIterator[Any]:
         if self._checkpoint_store is None:
-            raise ValueError("input revision recovery requires a checkpoint_store")
+            raise ValueError("durable message recovery requires a checkpoint_store")
         binding = self.binding_for(run_id)
         saver = HecateCheckpointSaver(self._checkpoint_store, binding_digest=binding.binding_digest)
-        prefix = f"{_INPUT_MESSAGE_ID}{revision_id}:"
         config: RunnableConfig | None = {"configurable": {"thread_id": run_id}}
         seen: set[str] = set()
         while config is not None:
             checkpoint = await saver.aget_tuple(config)
             if checkpoint is None or checkpoint.checkpoint["id"] in seen:
-                raise CheckpointCorruptError("durable input recovery could not verify the checkpoint chain")
+                raise CheckpointCorruptError("durable message recovery could not verify the checkpoint chain")
             seen.add(checkpoint.checkpoint["id"])
             # LangGraph persists message deltas as task writes. An input can
             # also be durable in the start channel before the task applies it.
@@ -487,10 +522,9 @@ class DeepAgentsAdapter:
             for _, channel, value in checkpoint.pending_writes or ():
                 if channel == "messages":
                     messages.extend(value if isinstance(value, (list, tuple)) else [value])
-            if any(str(getattr(message, "id", "")).startswith(prefix) for message in messages):
-                return True
+            for message in messages:
+                yield message
             config = checkpoint.parent_config
-        return False
 
     async def _execute(
         self,
@@ -498,7 +532,7 @@ class DeepAgentsAdapter:
         messages: list[dict[str, Any]] | None,
         *,
         resume: bool = False,
-        input_revision_id: str | None = None,
+        input_revision_ids: dict[int, str] | None = None,
     ) -> RunResult:
         collector = handle._collector
         recorder = handle._recorder
@@ -513,9 +547,9 @@ class DeepAgentsAdapter:
             # message list on a resume is the durable input revision
             # (补件) — appended after the checkpointed history.
             conversation = to_langchain_messages(messages) if messages else (None if resume else [])
-            if input_revision_id is not None and conversation:
-                for index, message in enumerate(conversation):
-                    message.id = f"{_INPUT_MESSAGE_ID}{input_revision_id}:{index}"
+            if conversation:
+                for index, revision_id in (input_revision_ids or {}).items():
+                    conversation[index].id = f"{_INPUT_MESSAGE_ID}{revision_id}:{index}"
             with tracing_context(enabled=False, parent=False):
                 agent = self._build_agent(recorder, binding)
                 return await self._drive(handle, agent, conversation, binding=binding, resume=resume)
@@ -538,14 +572,18 @@ class DeepAgentsAdapter:
             "configurable": {"thread_id": handle.run_id},
         }
         governed: GovernedToolMiddleware | None = None
+        checkpointed_proposal: AIMessage | None = None
         if self._gateway is not None:
             governed = self._governed_middleware()
             if governed is None:
                 return self._finalize(
                     handle, FAILED, collector, recorder, error="governed middleware missing", binding=binding
                 )
-            if resume:
-                await governed.recover_on_resume()
+            if resume and await governed.recover_on_resume() is not None:
+                snapshot = await agent.aget_state(config)
+                history = (snapshot.values or {}).get("messages") or []
+                if history and isinstance(history[-1], AIMessage) and history[-1].tool_calls:
+                    checkpointed_proposal = history[-1]
         proposal_seen: set[str] = set()
         last_model_message: AIMessage | None = None
         timeout = self._limits.timeout_seconds
@@ -585,7 +623,13 @@ class DeepAgentsAdapter:
                                         proposal_seen.update(call["id"] for call in event["calls"])
                                         if fresh:
                                             collector.emit({**event, "calls": fresh})
-                                    if governed is not None:
+                                    is_checkpoint_replay = (
+                                        checkpointed_proposal is not None
+                                        and node_update.id is not None
+                                        and node_update.id == checkpointed_proposal.id
+                                        and node_update.tool_calls == checkpointed_proposal.tool_calls
+                                    )
+                                    if governed is not None and not is_checkpoint_replay:
                                         # Commit the whole proposal batch BEFORE
                                         # the tools node runs — the first external
                                         # side effect of this turn must happen
@@ -595,10 +639,12 @@ class DeepAgentsAdapter:
                                                 call_id=str(call.get("id") or ""),
                                                 name=str(call.get("name") or ""),
                                                 arguments=dict(call.get("args") or {}),
+                                                message_id=node_update.id,
                                             )
                                             for call in node_update.tool_calls
                                         ]
                                         await governed.register_proposals(proposals)
+                                    checkpointed_proposal = None
                                 last_model_message = node_update
                             elif isinstance(node_update, ToolMessage):
                                 event = tool_result_event(node_update)
@@ -706,11 +752,14 @@ class DeepAgentsAdapter:
     def _tool_error_gate(exc: Exception, request: ToolCallRequest) -> str | None:
         """Convert governed failures to tool errors; let control states pass.
 
-        Durable waits, lost leases and unknown outcomes must cross the
-        framework error boundary unconverted (plan §6.3 tool-error table) —
-        returning ``None`` propagates them to the adapter's handlers.
+        Durable waits, lost leases, unknown outcomes and host-requested
+        cancellation must cross the framework error boundary unconverted
+        (plan §6.3 tool-error table) — returning ``None`` propagates them
+        to the adapter's handlers.
         """
-        if isinstance(exc, (HarnessPauseRequested, ExecutionLeaseLostError, OutcomeUnknownBlockError)):
+        if isinstance(
+            exc, (CancelRequestedError, HarnessPauseRequested, ExecutionLeaseLostError, OutcomeUnknownBlockError)
+        ):
             return None
         return _tool_error_content(exc, request)
 

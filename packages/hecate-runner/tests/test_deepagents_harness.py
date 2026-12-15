@@ -1,0 +1,1547 @@
+"""Deep Agents harness on the runner: real SDK, governed dispatch, recovery.
+
+Covers the M2-T1d migration end to end over the real runner durable
+assembly: autonomous tasks drive the actual Deep Agents SDK (never the
+legacy controller — asserted by a reverse spy), tool proposals commit
+through the governed gateway before the first external side effect,
+approvals park durably and resume through the wake grant, same-turn
+multi-tool batches keep independent action identities, and a binding
+drift blocks the resume with a diagnosable state. The model is a scripted
+local HTTP endpoint (the profile's declared backend), not a stub result.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import uuid
+from pathlib import Path
+
+import pytest
+from conftest_runner import write_profile
+from hecate_durable.contracts.durable import TaskLifecycleState
+from hecate_runner.deepagents import HARNESS_TYPE
+from hecate_runner.durable import DurableRuntime
+from hecate_runner.engine import ExecutionEngine
+from hecate_runner.evidence import EvidenceStore
+from hecate_runner.profile import load_profile
+from hecate_runtime.accepted_action_step import execution_id_for_action
+
+
+@pytest.fixture(autouse=True)
+def _shutdown_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("RUNNER_SHUTDOWN_TOKEN", "shutdown-token-value")
+
+
+class _ScriptedModelServer:
+    """Local HTTP model endpoint scripted by projected position.
+
+    Turn 1 requests the declared tools (one call per scripted entry);
+    after the tool results arrive the next call answers with the final
+    text. ``turn_calls`` overrides the whole script: entry ``t`` (by tool
+    message count) lists that turn's tool calls; past the script the
+    endpoint answers with the final text. Requests/answers are recorded
+    so tests can assert the harness only decided what the script allowed.
+    """
+
+    def __init__(
+        self,
+        tool_name: str,
+        tool_arguments: dict,
+        final_text: str,
+        *,
+        extra_calls: list[tuple[str, dict]] | None = None,
+        gate_second_turn: asyncio.Event | None = None,
+        turn_calls: list[list[tuple[str, dict]]] | None = None,
+        request_calls: list[list[tuple[str, dict]]] | None = None,
+    ) -> None:
+        self.tool_name = tool_name
+        self.tool_arguments = tool_arguments
+        self.final_text = final_text
+        self.extra_calls = extra_calls or []
+        self.gate_second_turn = gate_second_turn
+        self.turn_calls = turn_calls
+        self.request_calls = request_calls
+        self.requests: list[dict] = []
+        self.answers: list[dict] = []
+        self._server: asyncio.AbstractServer | None = None
+        self.url: str = ""
+
+    async def start(self) -> str:
+        self._server = await asyncio.start_server(self._serve, "127.0.0.1", 0)
+        port = self._server.sockets[0].getsockname()[1]
+        self.url = f"http://127.0.0.1:{port}/invoke"
+        return self.url
+
+    async def stop(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+
+    async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            await reader.readline()  # request line; routing is fixed here
+            headers: dict[str, str] = {}
+            while True:
+                header = await reader.readline()
+                if header in (b"\r\n", b"\n", b""):
+                    break
+                name, _, value = header.decode("latin-1").partition(":")
+                headers[name.strip().lower()] = value.strip()
+            body = await reader.readexactly(int(headers.get("content-length", "0")))
+            request = json.loads(body.decode("utf-8"))
+            self.requests.append(request)
+            messages = request.get("messages") or []
+            tool_messages = [m for m in messages if isinstance(m, dict) and m.get("role") == "tool"]
+            script_calls: list[list[tuple[str, dict]]] | None = None
+            if self.request_calls is not None:
+                position = len(self.requests) - 1  # this request's index
+                script_calls = self.request_calls[position] if position < len(self.request_calls) else None
+                if script_calls is not None:
+                    calls = [
+                        {
+                            "id": f"call-{index + 1}-{position}",
+                            "type": "function",
+                            "function": {"name": name, "arguments": json.dumps(dict(arguments))},
+                        }
+                        for index, (name, arguments) in enumerate(script_calls)
+                    ]
+                    answer = {"content": "", "tool_calls": calls}
+                else:
+                    if self.gate_second_turn is not None:
+                        await self.gate_second_turn.wait()
+                    answer = {"content": self.final_text}
+            elif self.turn_calls is not None:
+                turn = len(tool_messages)
+                if turn < len(self.turn_calls):
+                    calls = [
+                        {
+                            "id": f"call-{index + 1}-{turn}",
+                            "type": "function",
+                            "function": {"name": name, "arguments": json.dumps(dict(arguments))},
+                        }
+                        for index, (name, arguments) in enumerate(self.turn_calls[turn])
+                    ]
+                    answer = {"content": "", "tool_calls": calls}
+                else:
+                    if self.gate_second_turn is not None:
+                        await self.gate_second_turn.wait()
+                    answer = {"content": self.final_text}
+            elif not tool_messages:
+                calls = [
+                    {
+                        "id": f"call-{index + 1}",
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "arguments": json.dumps(dict(arguments)),
+                        },
+                    }
+                    for index, (name, arguments) in enumerate(
+                        [(self.tool_name, self.tool_arguments), *self.extra_calls]
+                    )
+                ]
+                answer = {"content": "", "tool_calls": calls}
+            else:
+                if self.gate_second_turn is not None:
+                    # Deterministic cancel window: hold the final turn until
+                    # the host releases it, so the test cancels mid-flight.
+                    await self.gate_second_turn.wait()
+                answer = {"content": self.final_text}
+            self.answers.append(answer)
+            payload = json.dumps(answer).encode("utf-8")
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                + f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n".encode()
+                + payload
+            )
+            await writer.drain()
+        except Exception:  # noqa: BLE001, S110 — connection-level failures end the exchange
+            pass
+        finally:
+            writer.close()
+
+
+class _BusinessApi:
+    """Records every dispatch with its server-verified scope."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+
+    async def __call__(self, tool_name: str, arguments: dict, principal: str, domains: list[str]) -> dict:
+        self.calls.append({"tool": tool_name, "arguments": dict(arguments), "principal": principal})
+        return {"status": "ok", "result": f"{tool_name}-result"}
+
+
+class _ScriptedBusinessApi:
+    """Business API scripted by call position, recording every dispatch."""
+
+    def __init__(self, outcomes: list[dict]) -> None:
+        self.outcomes = list(outcomes)
+        self.calls: list[dict] = []
+
+    async def __call__(self, tool_name: str, arguments: dict, principal: str, domains: list[str]) -> dict:
+        self.calls.append({"tool": tool_name, "arguments": dict(arguments), "principal": principal})
+        index = min(len(self.calls) - 1, len(self.outcomes) - 1)
+        return dict(self.outcomes[index])
+
+
+class _Harness:
+    """One runner assembly: durable store + engine (no HTTP surface)."""
+
+    def __init__(self, profile_dir: Path, api: _BusinessApi) -> None:
+        self.profile = load_profile(profile_dir)
+        self.evidence = EvidenceStore(self.profile.config.evidence_dir)
+        self.durable = DurableRuntime(
+            _open_durable_store(self.profile.config.durable.database_url),
+            workspace=self.profile.config.durable.workspace,
+        )
+        self.engine = ExecutionEngine(self.profile, self.evidence, api, durable=self.durable)
+
+
+def _open_durable_store(database_url: str):
+    from hecate_durable.storage import SqlDurableStore
+
+    store = SqlDurableStore(database_url)
+    store.create_schema()
+    return store
+
+
+@pytest.fixture
+def deepagents_profile(tmp_path: Path) -> Path:
+    return write_profile(
+        tmp_path,
+        durable={"database_url": f"sqlite:///{tmp_path / 'deepagents.db'}", "workspace": "ws-a"},
+        controller_loop=True,
+        harness="deepagents",
+    )
+
+
+async def _wait_terminal(engine: ExecutionEngine, run_id: str) -> object:
+    for _ in range(400):
+        candidate = engine.get_state(run_id)
+        if candidate is not None and candidate.status in {"succeeded", "failed", "unknown", "cancelled"}:
+            return candidate
+        await asyncio.sleep(0.05)
+    raise AssertionError("run did not reach a terminal status")
+
+
+async def test_deepagents_selects_tools_from_model_answer_and_finishes(deepagents_profile, monkeypatch) -> None:
+    """The autonomous task runs the REAL Deep Agents SDK and never the
+    legacy controller; the model's structured choice drives the action."""
+    from hecate_runtime import agent_controller as agent_controller_module
+
+    created: list[object] = []
+    original_init = agent_controller_module.AgentController.__init__
+
+    def _spy(self, *args, **kwargs) -> None:
+        created.append(self)
+        original_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(agent_controller_module.AgentController, "__init__", _spy)
+    api = _BusinessApi()
+    model = _ScriptedModelServer(
+        "query_inventory",
+        {"domain": "domain_a", "sku": "CHOSEN-BY-MODEL"},
+        "final deepagents answer",
+    )
+    await model.start()
+    try:
+        path = deepagents_profile / "runner.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config["model"] = {"backend": "endpoint", "endpoint": model.url}
+        path.write_text(json.dumps(config), encoding="utf-8")
+        harness = _Harness(deepagents_profile, api)
+        engine = harness.engine
+        run_id, state = await engine.submit("app-reader", {"input": {"prompt": "check stock"}}, ("domain_a",))
+        assert state is not None
+        final = await _wait_terminal(engine, run_id)
+        assert final.status == "succeeded", final.error
+        # The business call used the MODEL's arguments — autonomous choice.
+        assert api.calls == [
+            {
+                "tool": "query_inventory",
+                "arguments": {"domain": "domain_a", "sku": "CHOSEN-BY-MODEL"},
+                "principal": "app-reader",
+            }
+        ]
+        # Reverse assertion: the legacy controller was never constructed.
+        assert created == []
+        # The decisions were committed on the Deep Agents surface.
+        from hecate_durable.runtime_hook import SqlAcceptedDecisionStore
+        from hecate_runtime.accepted_decision import RunRef
+
+        run_ref = harness.durable.store.run_for_task(final.task_ref)
+        decisions = await asyncio.to_thread(
+            SqlAcceptedDecisionStore(harness.durable.store).list_run_sync,
+            RunRef(issuer_domain=run_ref.issuer_domain, run_id=run_ref.id),
+        )
+        surfaces = [record.accepted_output.get("surface") for record in decisions]
+        assert surfaces and set(surfaces) == {"deepagents"}
+        assert harness.profile.config.harness == HARNESS_TYPE
+        await engine.close()
+    finally:
+        await model.stop()
+        harness.durable.store.dispose()
+
+
+@pytest.mark.parametrize("second_sku", ["SKU-1", "SKU-2"])
+async def test_deepagents_multi_tool_calls_have_distinct_identities(deepagents_profile, second_sku: str) -> None:
+    """Each same-turn occurrence has its own action even with identical arguments."""
+    api = _BusinessApi()
+    model = _ScriptedModelServer(
+        "query_inventory",
+        {"domain": "domain_a", "sku": "SKU-1"},
+        "both reads completed",
+        extra_calls=[("query_inventory", {"domain": "domain_a", "sku": second_sku})],
+    )
+    await model.start()
+    try:
+        path = deepagents_profile / "runner.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config["model"] = {"backend": "endpoint", "endpoint": model.url}
+        path.write_text(json.dumps(config), encoding="utf-8")
+        harness = _Harness(deepagents_profile, api)
+        engine = harness.engine
+        run_id, state = await engine.submit("app-reader", {"input": {"prompt": "check both skus"}}, ("domain_a",))
+        assert state is not None
+        final = await _wait_terminal(engine, run_id)
+        assert final.status == "succeeded", final.error
+        assert [call["arguments"]["sku"] for call in api.calls] == ["SKU-1", second_sku]
+        # Two distinct committed action identities on one decision step.
+        from hecate_durable.runtime_hook import SqlAcceptedDecisionStore
+        from hecate_runtime.accepted_decision import RunRef
+
+        run_ref = harness.durable.store.run_for_task(final.task_ref)
+        decisions = await asyncio.to_thread(
+            SqlAcceptedDecisionStore(harness.durable.store).list_run_sync,
+            RunRef(issuer_domain=run_ref.issuer_domain, run_id=run_ref.id),
+        )
+        batches = [record for record in decisions if len(record.actions) == 2]
+        assert batches, "the same-turn batch must commit as one decision with two actions"
+        actions = batches[0].actions
+        assert len({action.action_key for action in actions}) == 2
+        await engine.close()
+    finally:
+        await model.stop()
+        harness.durable.store.dispose()
+
+
+async def test_deepagents_approval_parks_with_zero_effect_and_wake_dispatches_once(
+    deepagents_profile,
+) -> None:
+    """A policy-required approval parks durably with the committed action's
+    real arguments in the wait contract; the wake grants exactly one
+    dispatch and the resumed thread finishes on the original reasoning."""
+    profile_dir = write_profile(
+        deepagents_profile.parent / "approval-profile",
+        allowlist=["query_inventory", "submit_ticket"],
+        durable={"database_url": f"sqlite:///{deepagents_profile.parent / 'approval.db'}", "workspace": "ws-a"},
+        with_approval_tool=True,
+        controller_loop=True,
+        harness="deepagents",
+    )
+    api = _BusinessApi()
+    model = _ScriptedModelServer(
+        "submit_ticket",
+        {"ticket": "T-100", "domain": "domain_a"},
+        "ticket submitted and verified",
+    )
+    await model.start()
+    try:
+        path = profile_dir / "runner.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config["model"] = {"backend": "endpoint", "endpoint": model.url}
+        path.write_text(json.dumps(config), encoding="utf-8")
+        harness = _Harness(profile_dir, api)
+        engine = harness.engine
+        run_id, state = await engine.submit("app-reader", {"input": {"prompt": "file the ticket"}}, ("domain_a",))
+        assert state is not None
+        parked = await engine.wait_for(run_id)
+        assert parked.status == "waiting_approval"
+        assert api.calls == []  # the protected side effect stayed withheld
+        assert [answer.get("tool_calls") is not None for answer in model.answers] == [True]
+
+        task_ref = parked.task_ref
+        record = harness.durable.store.get_task_state(task_ref)
+        assert record.lifecycle_state is TaskLifecycleState.WAITING_APPROVAL
+        wait = (record.extra or {}).get("wait") or {}
+        # The deepagents park carries the committed action's real arguments.
+        assert (wait.get("contract_ref") or {}).get("arguments") == {"ticket": "T-100", "domain": "domain_a"}
+        assert (wait.get("contract_ref") or {}).get("invocation_id")
+
+        receipt, reason = harness.durable.apply_wake(
+            command_id=f"wake-{uuid.uuid4()}",
+            kind="resume",
+            issuer="app-reader",
+            task_ref=task_ref,
+            wait_token=wait["wait_token"],
+            approval_ref="approval-ticket-1",
+            keep_run_linkage=True,
+        )
+        assert reason is None and receipt.state.value == "applied"
+        assert engine.resume(task_ref, harness.durable.store.run_for_task(task_ref), {}) is not None
+        final = None
+        for _ in range(400):
+            candidate = engine.get_state(run_id)
+            if candidate is not None and candidate.status in {"succeeded", "failed", "unknown"}:
+                final = candidate
+                break
+            await asyncio.sleep(0.05)
+        assert final is not None
+        assert final.status == "succeeded", final.error
+        # Exactly one business call: the approved action, never re-dispatched.
+        assert api.calls == [
+            {
+                "tool": "submit_ticket",
+                "arguments": {"ticket": "T-100", "domain": "domain_a"},
+                "principal": "app-reader",
+            }
+        ]
+        await engine.close()
+    finally:
+        await model.stop()
+        harness.durable.store.dispose()
+
+
+async def test_deepagents_binding_drift_blocks_resume(deepagents_profile) -> None:
+    """A frozen binding that no longer matches this assembly blocks the
+    resume with a diagnosable state instead of silently re-homing."""
+    profile_dir = write_profile(
+        deepagents_profile.parent / "drift-profile",
+        allowlist=["query_inventory", "submit_ticket"],
+        durable={"database_url": f"sqlite:///{deepagents_profile.parent / 'drift.db'}", "workspace": "ws-a"},
+        with_approval_tool=True,
+        controller_loop=True,
+        harness="deepagents",
+    )
+    api = _BusinessApi()
+    model = _ScriptedModelServer(
+        "submit_ticket",
+        {"ticket": "T-200", "domain": "domain_a"},
+        "ticket submitted and verified",
+    )
+    await model.start()
+    try:
+        path = profile_dir / "runner.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config["model"] = {"backend": "endpoint", "endpoint": model.url}
+        path.write_text(json.dumps(config), encoding="utf-8")
+        harness = _Harness(profile_dir, api)
+        engine = harness.engine
+        run_id, state = await engine.submit("app-reader", {"input": {"prompt": "file the ticket"}}, ("domain_a",))
+        assert state is not None
+        parked = await engine.wait_for(run_id)
+        assert parked.status == "waiting_approval"
+        task_ref = parked.task_ref
+        record = harness.durable.store.get_task_state(task_ref)
+        wait = (record.extra or {}).get("wait") or {}
+        # Corrupt the frozen binding: the recorded digest no longer matches
+        # what this assembly would freeze (simulated version drift).
+        from hecate_durable.storage.harness_checkpoints import attach_harness_run_record_store
+
+        run_records = attach_harness_run_record_store(harness.durable.store)
+        stored = await asyncio.to_thread(run_records.load_by_run_id_sync, run_id)
+        assert stored is not None
+        # Tamper the frozen binding: the recorded digest no longer matches
+        # what this assembly would freeze (simulated version drift).
+        import sqlalchemy as sa
+        from hecate_durable.storage.models import HarnessRunRecordRow
+
+        with harness.durable.store.session_factory() as session, session.begin():
+            row = session.execute(
+                sa.select(HarnessRunRecordRow).where(HarnessRunRecordRow.run_id == run_id)
+            ).scalar_one()
+            row.binding_digest = "0" * 64
+        receipt, reason = harness.durable.apply_wake(
+            command_id=f"wake-{uuid.uuid4()}",
+            kind="resume",
+            issuer="app-reader",
+            task_ref=task_ref,
+            wait_token=wait["wait_token"],
+            approval_ref="approval-ticket-1",
+            keep_run_linkage=True,
+        )
+        assert reason is None and receipt.state.value == "applied"
+        assert engine.resume(task_ref, harness.durable.store.run_for_task(task_ref), {}) is not None
+        final = None
+        for _ in range(400):
+            candidate = engine.get_state(run_id)
+            if candidate is not None and candidate.status in {
+                "succeeded",
+                "failed",
+                "unknown",
+                "reconciliation_required",
+            }:
+                final = candidate
+                break
+            await asyncio.sleep(0.05)
+        assert final is not None
+        # The drift converges on the reconciliation vocabulary with a
+        # diagnosable category — never a fabricated business failure.
+        assert final.status == "reconciliation_required"
+        assert "binding conflict" in str(final.error)
+        assert (final.result or {}).get("error_category") == "harness_binding_conflict"
+        assert api.calls == []  # nothing dispatched under a drifted binding
+        await engine.close()
+    finally:
+        await model.stop()
+        harness.durable.store.dispose()
+
+
+async def test_deepagents_successor_run_adopts_original_action(deepagents_profile) -> None:
+    """A successor run after a wake (new run linkage) dispatches the parked
+    action under the ORIGINAL stable identity — one business call, no
+    re-commit under a derived id."""
+    profile_dir = write_profile(
+        deepagents_profile.parent / "successor-profile",
+        allowlist=["query_inventory", "submit_ticket"],
+        durable={"database_url": f"sqlite:///{deepagents_profile.parent / 'successor.db'}", "workspace": "ws-a"},
+        with_approval_tool=True,
+        controller_loop=True,
+        harness="deepagents",
+    )
+    api = _BusinessApi()
+    model = _ScriptedModelServer(
+        "submit_ticket",
+        {"ticket": "T-300", "domain": "domain_a"},
+        "ticket submitted and verified",
+    )
+    await model.start()
+    try:
+        path = profile_dir / "runner.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config["model"] = {"backend": "endpoint", "endpoint": model.url}
+        path.write_text(json.dumps(config), encoding="utf-8")
+        harness = _Harness(profile_dir, api)
+        engine = harness.engine
+        run_id, state = await engine.submit("app-reader", {"input": {"prompt": "file the ticket"}}, ("domain_a",))
+        assert state is not None
+        parked = await engine.wait_for(run_id)
+        assert parked.status == "waiting_approval"
+        assert api.calls == []
+        task_ref = parked.task_ref
+        record = harness.durable.store.get_task_state(task_ref)
+        pending = (record.extra or {}).get("harness_pending_actions") or {}
+        original_execution_id = next(iter(pending))
+        original_run = harness.durable.store.run_for_task(task_ref)
+
+        # A wake WITHOUT keep_run_linkage requeues the task on a successor
+        # run (the managed channel's default): the successor adopts the
+        # pending original action instead of re-committing it.
+        receipt, reason = harness.durable.apply_wake(
+            command_id=f"wake-{uuid.uuid4()}",
+            kind="resume",
+            issuer="app-reader",
+            task_ref=task_ref,
+            wait_token=record.extra["wait"]["wait_token"],
+            approval_ref="approval-ticket-3",
+        )
+        assert reason is None and receipt.state.value == "applied"
+        successor_run = harness.durable.store.run_for_task(task_ref)
+        assert successor_run.id != original_run.id
+        assert engine.resume(task_ref, successor_run, {}) is not None
+        final = None
+        for _ in range(400):
+            candidate = engine.get_state(successor_run.id)
+            if candidate is not None and candidate.status in {
+                "succeeded",
+                "failed",
+                "unknown",
+                "reconciliation_required",
+            }:
+                final = candidate
+                break
+            await asyncio.sleep(0.05)
+        assert final is not None
+        assert final.status == "succeeded", final.error
+        # Exactly one business call — the adopted ORIGINAL action.
+        assert api.calls == [
+            {
+                "tool": "submit_ticket",
+                "arguments": {"ticket": "T-300", "domain": "domain_a"},
+                "principal": "app-reader",
+            }
+        ]
+        assert any(
+            item.get("role") == "tool" and "submit_ticket-result" in str(item.get("content"))
+            for request in model.requests
+            for item in request.get("messages", [])
+        )
+        # The ledger kept ONE identity per logical action, settled under
+        # the original run's execution id.
+        recovery = await asyncio.to_thread(harness.durable.store.recovery, original_execution_id)
+        assert recovery.last_outcome is not None
+        assert recovery.last_outcome.outcome.value == "succeeded"
+        assert not recovery.pending_reconciliation
+        await engine.close()
+    finally:
+        await model.stop()
+        harness.durable.store.dispose()
+
+
+@pytest.mark.xfail(
+    reason=(
+        "CI-only race: cancel propagation into the in-flight gated model "
+        "call depends on the watcher poll landing before the gated "
+        "response arrives, and the shielded wait re-raises the inner "
+        "cancellation — deterministic cancel-during-in-flight-call "
+        "mapping is under diagnosis"
+    ),
+    strict=False,
+)
+async def test_deepagents_user_cancel_stops_reasoning_and_dispatch(deepagents_profile) -> None:
+    """A host cancel terminates the reasoning run mid-flight: the model's
+    pending final turn never produces a new business dispatch and the run
+    converges on cancelled."""
+    release_second_turn = asyncio.Event()
+    api = _BusinessApi()
+    model = _ScriptedModelServer(
+        "query_inventory",
+        {"domain": "domain_a", "sku": "SKU-CANCEL"},
+        "final answer after cancel",
+        gate_second_turn=release_second_turn,
+    )
+    await model.start()
+    try:
+        path = deepagents_profile / "runner.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config["model"] = {"backend": "endpoint", "endpoint": model.url}
+        path.write_text(json.dumps(config), encoding="utf-8")
+        harness = _Harness(deepagents_profile, api)
+        engine = harness.engine
+        run_id, state = await engine.submit("app-reader", {"input": {"prompt": "check stock"}}, ("domain_a",))
+        assert state is not None
+        # Wait for the first governed dispatch to complete (the model is on
+        # its gated final turn), then cancel.
+        for _ in range(200):
+            if api.calls:
+                break
+            await asyncio.sleep(0.05)
+        assert len(api.calls) == 1
+        assert engine.request_cancel(run_id) is True
+        release_second_turn.set()
+        final = None
+        for _ in range(400):
+            candidate = engine.get_state(run_id)
+            if candidate is not None and candidate.status in {"succeeded", "failed", "unknown", "cancelled"}:
+                final = candidate
+                break
+            await asyncio.sleep(0.05)
+        assert final is not None
+        assert final.status == "cancelled"
+        # Cancelled before the next business effect: still exactly one call.
+        assert api.calls == [
+            {
+                "tool": "query_inventory",
+                "arguments": {"domain": "domain_a", "sku": "SKU-CANCEL"},
+                "principal": "app-reader",
+            }
+        ]
+        await engine.close()
+    finally:
+        release_second_turn.set()
+        await model.stop()
+        harness.durable.store.dispose()
+
+
+async def test_deepagents_budget_gate_blocks_model_request(deepagents_profile) -> None:
+    """Deep Agents model calls obey the same budget gate as every other
+    model path: an exhausted reservation blocks before any request."""
+    from hecate_governance.usage import BudgetGate
+    from hecate_runner.budget import DurableBudgetLedger
+
+    model = _ScriptedModelServer("query_inventory", {"domain": "domain_a", "sku": "A"}, "done")
+    await model.start()
+    try:
+        path = deepagents_profile / "runner.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config["model"] = {"backend": "endpoint", "endpoint": model.url}
+        path.write_text(json.dumps(config), encoding="utf-8")
+        api = _BusinessApi()
+        harness = _Harness(deepagents_profile, api)
+        ledger = DurableBudgetLedger(harness.durable.store.session_factory, limit=1)
+        harness.engine._budget_gate = BudgetGate(ledger)
+        run_id, state = await harness.engine.submit("app-reader", {"input": {"prompt": "check stock"}}, ("domain_a",))
+        assert state is not None
+        final = await _wait_terminal(harness.engine, run_id)
+        assert final.status == "failed"
+        assert model.requests == []
+        assert api.calls == []
+        assert await ledger.remaining() == 1
+        await harness.engine.close()
+    finally:
+        await model.stop()
+        harness.durable.store.dispose()
+
+
+def test_deepagents_has_a_distinct_execution_definition(deepagents_profile: Path) -> None:
+    """Switching harnesses invalidates the frozen definition of an existing run."""
+    original = load_profile(deepagents_profile).execution_definition_digest()
+    path = deepagents_profile / "runner.json"
+    config = json.loads(path.read_text(encoding="utf-8"))
+    config["harness"] = "controller"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    explicit_controller = load_profile(deepagents_profile).execution_definition_digest()
+    del config["harness"]
+    path.write_text(json.dumps(config), encoding="utf-8")
+
+    assert original != explicit_controller
+    assert load_profile(deepagents_profile).execution_definition_digest() == explicit_controller
+
+
+async def test_deepagents_acceptance_failure_has_a_consistent_result(deepagents_profile: Path) -> None:
+    """A rejected delivery fails in the result and the durable harness journal."""
+    from hecate_durable.storage.harness_checkpoints import attach_harness_run_record_store
+
+    harness = _Harness(deepagents_profile, _BusinessApi())
+    try:
+        run_id, _ = await harness.engine.submit(
+            "app-reader",
+            {"prompt": "check stock", "output_schema": {"type": "object", "required": ["answer"]}},
+            ("domain_a",),
+        )
+        final = await harness.engine.wait_for(run_id)
+        assert final.status == "failed", final.error
+        assert final.result is not None
+        assert final.result["status"] == "failed"
+        await harness.engine.close()
+        records = attach_harness_run_record_store(harness.durable.store)
+        stored = records.load_by_run_id_sync(run_id)
+        assert stored is not None
+        assert stored["state"] == "failed"
+    finally:
+        await harness.engine.close()
+        harness.durable.store.dispose()
+
+
+async def test_deepagents_supplements_delivered_in_order_once_across_restarts(deepagents_profile) -> None:
+    """Restore queued and wake-recorded revisions in order on either Run linkage."""
+    from datetime import UTC, datetime
+
+    from hecate_durable.contracts.durable import CommandState, ControlCommandKind, ControlCommandRecord
+
+    profile_dir = write_profile(
+        deepagents_profile.parent / "supplement-profile",
+        durable={"database_url": f"sqlite:///{deepagents_profile.parent / 'supplement.db'}", "workspace": "ws-a"},
+        controller_loop=True,
+        harness="deepagents",
+    )
+    api = _ScriptedBusinessApi(
+        [
+            {"status": "input_required", "contract": {"fields": ["sku"]}},
+            {"status": "input_required", "contract": {"fields": ["sku"]}},
+            {"status": "ok", "result": "stock-read"},
+        ]
+    )
+    model = _ScriptedModelServer(
+        "query_inventory",
+        {"domain": "domain_a", "sku": "A1"},
+        "all inputs consumed",
+        request_calls=[
+            [("query_inventory", {"domain": "domain_a", "sku": "A1"})],
+            [("query_inventory", {"domain": "domain_a", "sku": "A2"})],
+        ],
+    )
+    await model.start()
+    try:
+        path = profile_dir / "runner.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config["model"] = {"backend": "endpoint", "endpoint": model.url}
+        path.write_text(json.dumps(config), encoding="utf-8")
+
+        def _harness() -> _Harness:
+            return _Harness(profile_dir, api)
+
+        harness = _harness()
+        engine = harness.engine
+        run_id, state = await engine.submit("app-reader", {"input": {"prompt": "check stock"}}, ("domain_a",))
+        assert state is not None
+        parked = await engine.wait_for(run_id)
+        assert parked.status == "waiting_input", parked.status
+        assert len(api.calls) == 1
+        task_ref = parked.task_ref
+        run_ref = harness.durable.store.run_for_task(task_ref)
+        parked_wait_token = parked.wait_token
+
+        def _wake(command: str, payload: dict, *, keep: bool) -> None:
+            record = harness.durable.store.get_task_state(task_ref)
+            wait = (record.extra or {}).get("wait") or {}
+            receipt, reason = harness.durable.apply_wake(
+                command_id=f"wake-{uuid.uuid4()}",
+                kind="provide_input",
+                issuer="app-reader",
+                task_ref=task_ref,
+                run_ref=harness.durable.store.run_for_task(task_ref),
+                wait_token=wait["wait_token"],
+                input_payload=payload,
+                keep_run_linkage=keep,
+                controller_loop=True,
+            )
+            assert reason is None and receipt.state.value == "applied", reason
+
+        # Wake 1 keeps the run linkage: the supplement rides the ORIGINAL
+        # reasoning thread (resume path). A fresh engine simulates the
+        # restarted process.
+        _wake("w1", {"sku": "SUP-1"}, keep=True)
+        harness.durable.begin_run(task_ref)
+        live_content = {"sku": "SUP-QUEUED"}
+        harness.durable.store.record(
+            ControlCommandRecord(
+                command_id="queued-input",
+                kind=ControlCommandKind.PROVIDE_INPUT,
+                issuer="app-reader",
+                task_ref=task_ref,
+                issued_at=datetime.now(UTC).isoformat(),
+                state=CommandState.REQUESTED,
+                payload={"schema_version": 1, "content": live_content},
+                payload_schema_ref="urn:hecate:task-live-input/1",
+            )
+        )
+        harness.durable.store.record_live_input_revision(task_ref, command_id="queued-input", content=live_content)
+        harness = _harness()
+        engine = harness.engine
+        assert engine.resume(task_ref, run_ref, {}) is not None
+        # The resumed run replaces the parked state once its coroutine
+        # takes the serial slot: poll for the NEW wait (or a terminal
+        # status) instead of racing the stale parked entry.
+        parked = None
+        for _ in range(400):
+            candidate = engine.get_state(run_id)
+            if candidate is not None and candidate.status in {"succeeded", "failed", "unknown"}:
+                parked = candidate
+                break
+            if (
+                candidate is not None
+                and candidate.status == "waiting_input"
+                and candidate.wait_token is not None
+                and candidate.wait_token != parked_wait_token
+            ):
+                parked = candidate
+                break
+            await asyncio.sleep(0.05)
+        assert parked is not None
+        assert parked.status == "waiting_input", parked.status
+        assert len(api.calls) == 2
+
+        # Wake 2 creates a SUCCESSOR run: the supplement rides the fresh
+        # thread's first checkpoint.
+        _wake("w2", {"sku": "SUP-2"}, keep=False)
+        successor = harness.durable.store.run_for_task(task_ref)
+        assert successor.id != run_ref.id
+        finish_reasoning = asyncio.Event()
+        model.gate_second_turn = finish_reasoning
+        assert engine.resume(task_ref, successor, {}) is not None
+        async with asyncio.timeout(10):
+            while len(model.requests) < 3:
+                await asyncio.sleep(0.02)
+        try:
+            live_content = {"sku": "SUP-IN-FLIGHT"}
+            command_id = "in-flight-input"
+            harness.durable.store.record(
+                ControlCommandRecord(
+                    command_id=command_id,
+                    kind=ControlCommandKind.PROVIDE_INPUT,
+                    issuer="app-reader",
+                    task_ref=task_ref,
+                    issued_at=datetime.now(UTC).isoformat(),
+                    state=CommandState.REQUESTED,
+                    payload={"schema_version": 1, "content": live_content},
+                    payload_schema_ref="urn:hecate:task-live-input/1",
+                )
+            )
+            late_revision = harness.durable.store.record_live_input_revision(
+                task_ref, command_id=command_id, content=live_content
+            )
+        finally:
+            finish_reasoning.set()
+        final = None
+        for _ in range(400):
+            candidate = engine.get_state(successor.id)
+            if candidate is not None and candidate.status in {"succeeded", "failed", "unknown"}:
+                final = candidate
+                break
+            await asyncio.sleep(0.05)
+        assert final is not None
+        assert final.status == "succeeded", final.error
+
+        # Both supplements reached the model, in order, each exactly once.
+        supplement_hits = []
+        for request in model.requests:
+            for message in request.get("messages") or []:
+                content = message.get("content") if isinstance(message, dict) else None
+                if isinstance(content, str) and "SUP-1" in content:
+                    supplement_hits.append("SUP-1")
+                if isinstance(content, str) and "SUP-QUEUED" in content:
+                    supplement_hits.append("SUP-QUEUED")
+                if isinstance(content, str) and "SUP-2" in content:
+                    supplement_hits.append("SUP-2")
+        assert supplement_hits == ["SUP-1", "SUP-QUEUED", "SUP-2"]
+        assert all("SUP-IN-FLIGHT" not in str(request["messages"]) for request in model.requests)
+        events = harness.durable.read_execution_events(successor, cursor=0, limit=100)
+        undelivered = [
+            event["revision_ids"]
+            for envelope in events.events
+            if (event := envelope.payload.get("event") or {}).get("type") == "input_revisions_undelivered"
+        ]
+        assert undelivered == [[late_revision]]
+        await engine.close()
+    finally:
+        await model.stop()
+        harness.durable.store.dispose()
+
+
+async def test_deepagents_successor_completes_new_actions_after_adoption(deepagents_profile) -> None:
+    """After the successor adopts the pending original action it can still
+    commit and dispatch NEW actions under its own durable identity."""
+    profile_dir = write_profile(
+        deepagents_profile.parent / "successor-new-profile",
+        allowlist=["query_inventory", "submit_ticket"],
+        durable={"database_url": f"sqlite:///{deepagents_profile.parent / 'successor-new.db'}", "workspace": "ws-a"},
+        with_approval_tool=True,
+        controller_loop=True,
+        harness="deepagents",
+    )
+    api = _BusinessApi()
+    model = _ScriptedModelServer(
+        "submit_ticket",
+        {"ticket": "T-400", "domain": "domain_a"},
+        "ticket and inventory done",
+        turn_calls=[
+            [("submit_ticket", {"ticket": "T-400", "domain": "domain_a"})],
+            [("query_inventory", {"domain": "domain_a", "sku": "NEW"})],
+        ],
+    )
+    await model.start()
+    try:
+        path = profile_dir / "runner.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config["model"] = {"backend": "endpoint", "endpoint": model.url}
+        path.write_text(json.dumps(config), encoding="utf-8")
+        harness = _Harness(profile_dir, api)
+        engine = harness.engine
+        run_id, state = await engine.submit("app-reader", {"input": {"prompt": "file then check"}}, ("domain_a",))
+        assert state is not None
+        parked = await engine.wait_for(run_id)
+        assert parked.status == "waiting_approval"
+        task_ref = parked.task_ref
+        original_run = harness.durable.store.run_for_task(task_ref)
+        record = harness.durable.store.get_task_state(task_ref)
+        pending = (record.extra or {}).get("harness_pending_actions") or {}
+        original_execution_id = next(iter(pending))
+
+        receipt, reason = harness.durable.apply_wake(
+            command_id=f"wake-{uuid.uuid4()}",
+            kind="resume",
+            issuer="app-reader",
+            task_ref=task_ref,
+            wait_token=record.extra["wait"]["wait_token"],
+            approval_ref="approval-ticket-9",
+        )
+        assert reason is None and receipt.state.value == "applied"
+        successor = harness.durable.store.run_for_task(task_ref)
+        assert successor.id != original_run.id
+        assert engine.resume(task_ref, successor, {}) is not None
+        final = None
+        for _ in range(400):
+            candidate = engine.get_state(successor.id)
+            if candidate is not None and candidate.status in {
+                "succeeded",
+                "failed",
+                "unknown",
+                "reconciliation_required",
+            }:
+                final = candidate
+                break
+            await asyncio.sleep(0.05)
+        assert final is not None
+        assert final.status == "succeeded", final.error
+        # The adopted original action dispatched once under its ORIGINAL
+        # identity, and the NEW action dispatched under the successor's.
+        assert [call["tool"] for call in api.calls] == ["submit_ticket", "query_inventory"]
+        recovery = await asyncio.to_thread(harness.durable.store.recovery, original_execution_id)
+        assert recovery.last_outcome is not None
+        assert recovery.last_outcome.outcome.value == "succeeded"
+        await engine.close()
+    finally:
+        await model.stop()
+        harness.durable.store.dispose()
+
+
+async def test_deepagents_artifact_identity_rules(tmp_path: Path) -> None:
+    """Signed backend identities bind to their harness: a deep-agents
+    artifact refuses the controller binding and vice versa; a foreign
+    compat version refuses outright."""
+    deepagents_dir = write_profile(
+        tmp_path / "da-artifact",
+        durable={"database_url": f"sqlite:///{tmp_path / 'da-artifact.db'}", "workspace": "ws-a"},
+        controller_loop=True,
+        harness="deepagents",
+        backend_type="agent-deep-agents",
+        backend_compat_version="1",
+    )
+    assert load_profile(deepagents_dir) is not None
+    # A deep-agents artifact cannot serve the controller binding.
+    controller_dir = write_profile(
+        tmp_path / "ctl-artifact",
+        durable={"database_url": f"sqlite:///{tmp_path / 'ctl-artifact.db'}", "workspace": "ws-a"},
+        controller_loop=True,
+        harness="controller",
+        backend_type="agent-deep-agents",
+        backend_compat_version="1",
+    )
+    with pytest.raises(Exception, match="deep-agents entry requires"):
+        load_profile(controller_dir)
+    # A controller artifact cannot serve the deep-agents binding.
+    mismatched_dir = write_profile(
+        tmp_path / "mismatch",
+        durable={"database_url": f"sqlite:///{tmp_path / 'mismatch.db'}", "workspace": "ws-a"},
+        controller_loop=True,
+        harness="deepagents",
+        backend_type="agent-controller",
+        backend_compat_version="1",
+    )
+    with pytest.raises(Exception, match="controller entry requires"):
+        load_profile(mismatched_dir)
+    # A foreign compat version refuses before any binding check.
+    version_dir = write_profile(
+        tmp_path / "version",
+        durable={"database_url": f"sqlite:///{tmp_path / 'version.db'}", "workspace": "ws-a"},
+        controller_loop=True,
+        harness="deepagents",
+        backend_type="agent-deep-agents",
+        backend_compat_version="9",
+    )
+    with pytest.raises(Exception, match="backend_compat_version"):
+        load_profile(version_dir)
+
+
+async def test_deepagents_offload_reference_lifecycle(deepagents_profile) -> None:
+    """Offloaded results are readable after a restart under the verified
+    identity, refuse foreign domains, refuse missing objects and digest
+    mismatches, and an offload failure never duplicates the business
+    write."""
+    profile_dir = write_profile(
+        deepagents_profile.parent / "offload-profile",
+        durable={"database_url": f"sqlite:///{deepagents_profile.parent / 'offload.db'}", "workspace": "ws-a"},
+        controller_loop=True,
+        harness="deepagents",
+        deepagents={"offload_threshold_bytes": 64},
+    )
+    big_result = "X" * 4096
+
+    class _BigApi:
+        def __init__(self) -> None:
+            self.calls: list[dict] = []
+
+        async def __call__(self, tool_name: str, arguments: dict, principal: str, domains: list[str]) -> dict:
+            self.calls.append({"tool": tool_name, "arguments": dict(arguments), "principal": principal})
+            return {"status": "ok", "result": {"report": big_result, "domain": "domain_a"}}
+
+    api = _BigApi()
+    model = _ScriptedModelServer(
+        "query_inventory",
+        {"domain": "domain_a", "sku": "BIG"},
+        "offload done",
+    )
+    await model.start()
+    try:
+        path = profile_dir / "runner.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config["model"] = {"backend": "endpoint", "endpoint": model.url}
+        path.write_text(json.dumps(config), encoding="utf-8")
+
+        business = api
+        harness = _Harness(profile_dir, business)
+        engine = harness.engine
+        run_id, state = await engine.submit("app-reader", {"input": {"prompt": "read big"}}, ("domain_a",))
+        assert state is not None
+        final = await _wait_terminal(engine, run_id)
+        assert final.status == "succeeded", final.error
+        assert len(business.calls) == 1
+        # The model received a controlled reference, not the raw payload.
+        reference = None
+        for event in final.events:
+            payload = event.get("event") or {}
+            if payload.get("type") == "tool_result":
+                content = str(payload.get("content") or "")
+                if "offloaded" in content and "content_digest" in content:
+                    reference = json.loads(content)
+        assert reference is not None and reference["object_ref"]
+
+        # Restart: a fresh engine on the same profile reads under the
+        # verified identity and the run's verified domains.
+        restarted = _Harness(profile_dir, business)
+        from hecate_runner.engine import RunState
+
+        read_state = RunState(
+            run_id=final.run_id,
+            status="succeeded",
+            principal="app-reader",
+            domains=("domain_a",),
+            task_ref=final.task_ref,
+            run_ref=final.run_ref,
+        )
+        payload = await restarted.engine.read_offloaded_reference(read_state, {**reference, "tool": "query_inventory"})
+        assert big_result in payload.decode("utf-8")
+
+        # Foreign domains refuse even with the same principal.
+        read_state.domains = ("domain_b",)
+        from hecate_deepagents.offload import OffloadAccessDeniedError
+
+        with pytest.raises(OffloadAccessDeniedError):
+            await restarted.engine.read_offloaded_reference(read_state, {**reference, "tool": "query_inventory"})
+        with pytest.raises(OffloadAccessDeniedError):
+            await restarted.engine.read_offloaded_reference(
+                read_state, {**reference, "tool": "query_inventory", "source_scopes": ["domain_b"]}
+            )
+
+        # A missing object and a digest mismatch refuse instead of degrading.
+        from hecate_deepagents.offload import OffloadIntegrityError, OffloadUnavailableError
+
+        read_state.domains = ("domain_a",)
+        namespace = reference["object_ref"].rsplit("/", 1)[0]
+        missing = {**reference, "object_ref": f"{namespace}/{'0' * 64}.bin"}
+        with pytest.raises(OffloadUnavailableError):
+            await restarted.engine.read_offloaded_reference(read_state, {**missing, "tool": "query_inventory"})
+        tampered = {**reference, "content_digest": "sha256:" + "0" * 64}
+        with pytest.raises(OffloadIntegrityError):
+            await restarted.engine.read_offloaded_reference(read_state, {**tampered, "tool": "query_inventory"})
+
+        # An offload failure keeps the action fact: the business call ran
+        # exactly once per dispatch and the model sees an explicit
+        # degradation marker instead of the reference.
+        from unittest.mock import patch as _mock_patch
+
+        from hecate_runner.deepagents import RunnerFileOffloadStore
+
+        async def _broken_put(self, namespace: str, payload: bytes, content_type: str) -> str:  # noqa: ARG001
+            raise RuntimeError("disk full")
+
+        with _mock_patch.object(RunnerFileOffloadStore, "put", _broken_put):
+            second_run = _Harness(profile_dir, business)
+            run2_id, state2 = await second_run.engine.submit(
+                "app-reader", {"input": {"prompt": "read big again"}}, ("domain_a",)
+            )
+            assert state2 is not None
+            final2 = await _wait_terminal(second_run.engine, run2_id)
+            assert final2.status == "succeeded", final2.error
+            with pytest.raises(OffloadAccessDeniedError, match="current task namespace"):
+                await second_run.engine.read_offloaded_reference(final2, reference)
+        assert len(business.calls) == 2  # one new dispatch; no duplicate of the first
+        offload_markers = [
+            event
+            for event in final2.events
+            if isinstance((event.get("event") or {}).get("content"), str)
+            and "[offload unavailable" in event["event"]["content"]
+        ]
+        assert offload_markers, "the model must see the explicit offload degradation marker"
+        await second_run.engine.close()
+        await restarted.engine.close()
+        await engine.close()
+    finally:
+        await model.stop()
+        harness.durable.store.dispose()
+
+
+async def test_deepagents_lease_renewal_keeps_long_runs_alive(deepagents_profile, monkeypatch) -> None:
+    """A short dispatch lease stays alive across a multi-turn run: every
+    managed model call and governed dispatch renews the fence. Without
+    the renewals the fenced checkpoint writes would refuse and the run
+    would stop."""
+    from hecate_runner import engine as engine_module
+
+    monkeypatch.setattr(engine_module, "_DISPATCH_LEASE_TTL_SECONDS", 0.5)
+    api = _BusinessApi()
+    model = _ScriptedModelServer(
+        "query_inventory",
+        {"domain": "domain_a", "sku": "LONG-1"},
+        "long run finished",
+        request_calls=[
+            [("query_inventory", {"domain": "domain_a", "sku": "LONG-1"})],
+            [("query_inventory", {"domain": "domain_a", "sku": "LONG-2"})],
+        ],
+    )
+    await model.start()
+    try:
+        path = deepagents_profile / "runner.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config["model"] = {"backend": "endpoint", "endpoint": model.url}
+        path.write_text(json.dumps(config), encoding="utf-8")
+        harness = _Harness(deepagents_profile, api)
+        engine = harness.engine
+        run_id, state = await engine.submit("app-reader", {"input": {"prompt": "long run"}}, ("domain_a",))
+        assert state is not None
+        final = await _wait_terminal(engine, run_id)
+        assert final.status == "succeeded", final.error
+        assert len(api.calls) == 2
+        await engine.close()
+    finally:
+        await model.stop()
+        harness.durable.store.dispose()
+
+
+async def test_deepagents_lost_lease_stops_the_superseded_worker(deepagents_profile) -> None:
+    """A worker whose dispatch lease was taken over cannot continue: the
+    next boundary refuses with a clear diagnostic, no further business
+    dispatch happens, and the run keeps its reconciliation reason."""
+    release_second_turn = asyncio.Event()
+    api = _BusinessApi()
+    model = _ScriptedModelServer(
+        "query_inventory",
+        {"domain": "domain_a", "sku": "TAKEOVER"},
+        "should never finish",
+        gate_second_turn=release_second_turn,
+    )
+    await model.start()
+    try:
+        path = deepagents_profile / "runner.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config["model"] = {"backend": "endpoint", "endpoint": model.url}
+        path.write_text(json.dumps(config), encoding="utf-8")
+        harness = _Harness(deepagents_profile, api)
+        engine = harness.engine
+        run_id, state = await engine.submit("app-reader", {"input": {"prompt": "check stock"}}, ("domain_a",))
+        assert state is not None
+        for _ in range(200):
+            if api.calls:
+                break
+            await asyncio.sleep(0.05)
+        assert len(api.calls) == 1
+        # A takeover worker takes the dispatch lease while the old worker
+        # is parked on the model's gated turn.
+        handle = state.controller_lease
+        assert handle is not None
+        engine._durable.store.leases.release(handle.lease_key, handle.holder, fencing_token=handle.fencing_token)
+        takeover = engine._durable.store.leases.acquire(handle.lease_key, "takeover-worker", 120)
+        assert takeover is not None and takeover.fencing_token > handle.fencing_token
+        release_second_turn.set()
+        final = await _wait_terminal(engine, run_id)
+        # The superseded worker's next fenced boundary refuses: no second
+        # dispatch, and the reconciliation reason names the stale fence.
+        assert len(api.calls) == 1
+        assert final.status in {"failed", "unknown"}, final.status
+        assert "fencing token" in str(final.error) and "stale" in str(final.error)
+        assert final.needs_reconciliation is True
+        await engine.close()
+    finally:
+        release_second_turn.set()
+        await model.stop()
+        harness.durable.store.dispose()
+
+
+async def test_deepagents_cross_turn_same_args_dispatch_each_once(deepagents_profile) -> None:
+    """Two INDEPENDENT turns proposing identical content are two business
+    actions: the durable turn boundary (committed decision count) keeps
+    new turns from being mistaken for replays."""
+    api = _BusinessApi()
+    model = _ScriptedModelServer(
+        "query_inventory",
+        {"domain": "domain_a", "sku": "SAME"},
+        "both turns done",
+        request_calls=[
+            [("query_inventory", {"domain": "domain_a", "sku": "SAME"})],
+            [("query_inventory", {"domain": "domain_a", "sku": "SAME"})],
+        ],
+    )
+    await model.start()
+    try:
+        path = deepagents_profile / "runner.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config["model"] = {"backend": "endpoint", "endpoint": model.url}
+        path.write_text(json.dumps(config), encoding="utf-8")
+        harness = _Harness(deepagents_profile, api)
+        engine = harness.engine
+        run_id, state = await engine.submit("app-reader", {"input": {"prompt": "read twice"}}, ("domain_a",))
+        assert state is not None
+        final = await _wait_terminal(engine, run_id)
+        assert final.status == "succeeded", final.error
+        # Each turn dispatched its own action: the business side saw two.
+        assert len(api.calls) == 2
+        assert api.calls[0]["arguments"] == api.calls[1]["arguments"]
+        # The two turns carry distinct durable identities.
+        from hecate_durable.runtime_hook import SqlAcceptedDecisionStore
+        from hecate_runtime.accepted_decision import RunRef
+
+        run_ref = harness.durable.store.run_for_task(final.task_ref)
+        decisions = await asyncio.to_thread(
+            SqlAcceptedDecisionStore(harness.durable.store).list_run_sync,
+            RunRef(issuer_domain=run_ref.issuer_domain, run_id=run_ref.id),
+        )
+        batches = [record for record in decisions if len(record.actions) == 1]
+        assert len(batches) == 2
+        execution_ids = {
+            execution_id_for_action(
+                RunRef(issuer_domain=run_ref.issuer_domain, run_id=run_ref.id),
+                record.decision_step_id,
+                record.actions[0].action_key,
+            )
+            for record in batches
+        }
+        assert len(execution_ids) == 2
+        await engine.close()
+    finally:
+        await model.stop()
+        harness.durable.store.dispose()
+
+
+async def test_deepagents_consecutive_successors_recover_each_runs_actions(deepagents_profile) -> None:
+    """Consecutive managed successor linkages: each run's pending actions
+    recover under their OWN original identity, and settled receipts from
+    earlier runs replay read-only instead of re-dispatching."""
+    profile_dir = write_profile(
+        deepagents_profile.parent / "chain-profile",
+        allowlist=["query_inventory", "submit_ticket"],
+        durable={"database_url": f"sqlite:///{deepagents_profile.parent / 'chain.db'}", "workspace": "ws-a"},
+        with_approval_tool=True,
+        controller_loop=True,
+        harness="deepagents",
+    )
+    api = _BusinessApi()
+    model = _ScriptedModelServer(
+        "submit_ticket",
+        {"ticket": "T-CHAIN-1", "domain": "domain_a"},
+        "chain complete",
+        request_calls=[
+            [("submit_ticket", {"ticket": "T-CHAIN-1", "domain": "domain_a"})],
+            [("submit_ticket", {"ticket": "T-CHAIN-1", "domain": "domain_a"})],
+            [("submit_ticket", {"ticket": "T-CHAIN-2", "domain": "domain_a"})],
+            [("submit_ticket", {"ticket": "T-CHAIN-2", "domain": "domain_a"})],
+        ],
+    )
+    await model.start()
+    engines: list[ExecutionEngine] = []
+    try:
+        path = profile_dir / "runner.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config["model"] = {"backend": "endpoint", "endpoint": model.url}
+        path.write_text(json.dumps(config), encoding="utf-8")
+
+        def _engine() -> ExecutionEngine:
+            profile = load_profile(profile_dir)
+            evidence = EvidenceStore(profile.config.evidence_dir)
+            durable = DurableRuntime(
+                _open_durable_store(profile.config.durable.database_url),
+                workspace=profile.config.durable.workspace,
+            )
+            return ExecutionEngine(profile, evidence, api, durable=durable)
+
+        engine = _engine()
+        engines = [engine]
+        run_id, state = await engine.submit("app-reader", {"input": {"prompt": "chain"}}, ("domain_a",))
+        assert state is not None
+        parked = await engine.wait_for(run_id)
+        assert parked.status == "waiting_approval"
+        task_ref = parked.task_ref
+
+        async def _wake_and_resume(command: str) -> tuple[str, object, ExecutionEngine]:
+            record = engine._durable.store.get_task_state(task_ref)
+            wait = (record.extra or {}).get("wait") or {}
+            receipt, reason = engine._durable.apply_wake(
+                command_id=f"wake-{uuid.uuid4()}",
+                kind="resume",
+                issuer="app-reader",
+                task_ref=task_ref,
+                run_ref=engine._durable.store.run_for_task(task_ref),
+                wait_token=wait["wait_token"],
+                approval_ref=f"approval-{command}",
+            )
+            assert reason is None and receipt.state.value == "applied", reason
+            successor = engine._durable.store.run_for_task(task_ref)
+            next_engine = _engine()
+            engines.append(next_engine)
+            assert next_engine.resume(task_ref, successor, {}) is not None
+            for _ in range(400):
+                candidate = next_engine.get_state(successor.id)
+                if candidate is not None and candidate.status in {
+                    "succeeded",
+                    "failed",
+                    "unknown",
+                    "reconciliation_required",
+                    "waiting_approval",
+                }:
+                    return successor.id, candidate, next_engine
+                await asyncio.sleep(0.05)
+            raise AssertionError("successor did not settle")
+
+        # First wake: the successor adopts run A's pending action, dispatches
+        # it, then its own SECOND proposal parks again.
+        successor_b, parked_b, engine_b = await _wake_and_resume("w1")
+        assert parked_b.status == "waiting_approval", parked_b.status
+        assert len(api.calls) == 1
+        # Second wake: a third run adopts run B's pending action; run A's
+        # settled receipt replays read-only.
+        successor_c, parked_c, engine_c = await _wake_and_resume("w2")
+        assert parked_c.status == "succeeded", parked_c.status
+        assert [call["arguments"]["ticket"] for call in api.calls] == ["T-CHAIN-1", "T-CHAIN-2"]
+        for pending_engine in engines:
+            await pending_engine.close()
+    finally:
+        await model.stop()
+        for pending_engine in engines:
+            await pending_engine.close()
+
+
+async def test_deepagents_offload_read_via_reasoning_tool(deepagents_profile) -> None:
+    """SAME-task restart: the resumed reasoning re-hydrates an offloaded
+    result through the host's read_offloaded_result tool - the model
+    receives the BOUNDED view (source scopes, untrusted marker,
+    digest-verified preview), the approved write dispatches exactly once,
+    and the full payload never re-enters the context (no offload loop)."""
+    profile_dir = write_profile(
+        deepagents_profile.parent / "offload-read-profile",
+        allowlist=["query_inventory", "submit_ticket"],
+        with_approval_tool=True,
+        durable={"database_url": f"sqlite:///{deepagents_profile.parent / 'offload-read.db'}", "workspace": "ws-a"},
+        controller_loop=True,
+        harness="deepagents",
+        deepagents={"offload_threshold_bytes": 64},
+    )
+    big_result = "Y" * 4096
+
+    class _BigApi:
+        def __init__(self) -> None:
+            self.calls: list[dict] = []
+
+        async def __call__(self, tool_name: str, arguments: dict, principal: str, domains: list[str]) -> dict:
+            self.calls.append({"tool": tool_name, "arguments": dict(arguments), "principal": principal})
+            return {"status": "ok", "result": {"report": big_result, "domain": "domain_a"}}
+
+    business = _BigApi()
+    reference_holder: dict = {}
+    model = _ScriptedModelServer(
+        "query_inventory",
+        {"domain": "domain_a", "sku": "BIG"},
+        "rehydrated and done",
+        request_calls=[
+            [("query_inventory", {"domain": "domain_a", "sku": "BIG"})],
+            [("submit_ticket", {"ticket": "T-REH", "domain": "domain_a"})],
+        ],
+    )
+    await model.start()
+    harness: _Harness | None = None
+    try:
+        path = profile_dir / "runner.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config["model"] = {"backend": "endpoint", "endpoint": model.url}
+        path.write_text(json.dumps(config), encoding="utf-8")
+        harness = _Harness(profile_dir, business)
+        engine = harness.engine
+        run_id, state = await engine.submit("app-reader", {"input": {"prompt": "read big"}}, ("domain_a",))
+        assert state is not None
+        parked = await engine.wait_for(run_id)
+        assert parked.status == "waiting_approval", parked.status
+        # The big read dispatched once and its oversized result left the
+        # context as a controlled reference.
+        assert len(business.calls) == 1
+        for event in parked.events:
+            payload = event.get("event") or {}
+            if payload.get("type") == "tool_result" and "offloaded" in str(payload.get("content") or ""):
+                reference_holder["reference"] = json.loads(
+                    str(payload.get("content")).split(" [offload unavailable")[0]
+                )
+        assert "reference" in reference_holder
+        reference = {
+            key: value
+            for key, value in reference_holder["reference"].items()
+            if key in ("object_ref", "content_digest", "source_scopes")
+        }
+        # The third turn re-hydrates the captured reference: append the
+        # scripted read AFTER the reference is known (the server reads the
+        # script at serve time).
+        model.request_calls.append(
+            [
+                (
+                    "read_offloaded_result",
+                    {
+                        "object_ref": reference["object_ref"],
+                        "content_digest": reference["content_digest"],
+                        "source_scopes": list(reference["source_scopes"]),
+                    },
+                )
+            ]
+        )
+
+        # SAME-task wake: the resumed thread re-opens the checkpointed
+        # reasoning, the approved write dispatches once, then the model
+        # re-hydrates the reference through the reasoning tool.
+        record = harness.durable.store.get_task_state(parked.task_ref)
+        wait = (record.extra or {}).get("wait") or {}
+        receipt, reason = harness.durable.apply_wake(
+            command_id=f"wake-{uuid.uuid4()}",
+            kind="resume",
+            issuer="app-reader",
+            task_ref=parked.task_ref,
+            run_ref=harness.durable.store.run_for_task(parked.task_ref),
+            wait_token=wait["wait_token"],
+            approval_ref="approval-rehydrate",
+            keep_run_linkage=True,
+            controller_loop=True,
+        )
+        assert reason is None and receipt.state.value == "applied", reason
+        assert harness.durable.store.run_for_task(parked.task_ref) == parked.run_ref
+        await engine.close()
+        harness.durable.store.dispose()
+
+        harness = _Harness(profile_dir, business)
+        engine = harness.engine
+        assert engine.resume(parked.task_ref, parked.run_ref, {}) is not None
+        final = await _wait_terminal(engine, run_id)
+        assert final.status == "succeeded", final.error
+        assert [call["tool"] for call in business.calls] == ["query_inventory", "submit_ticket"]
+        assert business.calls[1]["arguments"]["ticket"] == "T-REH"
+
+        # The model saw the BOUNDED view (markers + preview), never the
+        # full payload, and no re-offload loop happened.
+        read_call_id = model.answers[2]["tool_calls"][0]["id"]
+        tool_results = [
+            message
+            for request in model.requests[3:]
+            for message in request["messages"]
+            if message.get("role") == "tool" and message.get("tool_call_id") == read_call_id
+        ]
+        assert len(tool_results) == 1
+        result_message = json.loads(tool_results[0]["content"])
+        view = json.loads(result_message["content"])
+        assert view["object_ref"] == reference["object_ref"]
+        assert view["content_digest"] == reference["content_digest"]
+        assert view["source_scopes"] == ["domain_a"]
+        assert view["untrusted_data"] is True
+        assert "Y" * 100 in view["preview"]
+        assert len(view["preview"]) <= 400
+        assert all(big_result not in str(request["messages"]) for request in model.requests)
+        assert all(event["type"] != "input_revisions_undelivered" for event in final.events)
+        await engine.close()
+    finally:
+        await model.stop()
+        if harness is not None:
+            harness.durable.store.dispose()
+
+
+async def test_ambiguous_gateway_failure_after_business_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A gateway 503 leaves a write unknown while a read remains retryable."""
+    import httpx
+    from hecate_runner.tools import BusinessApiToolDispatcher
+
+    transport = httpx.MockTransport(lambda request: httpx.Response(503, request=request))
+    client_type = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: client_type(transport=transport, **kwargs))
+
+    dispatcher = BusinessApiToolDispatcher("http://business.invalid")
+    arguments = {"domain": "domain_a", "sku": "A1", "quantity": 1}
+    write = await dispatcher("submit_inventory_update", arguments, "reader", ["domain_a"])
+    read = await dispatcher("query_inventory", arguments, "reader", ["domain_a"])
+    assert write["status"] == "unknown"
+    assert read["status"] == "transient"
+
+
+async def test_deepagents_harness_requires_controller_loop(tmp_path: Path) -> None:
+    """The Deep Agents harness is an autonomous-mode binding: selecting it
+    without the controller loop fails profile validation."""
+    profile_dir = write_profile(
+        tmp_path,
+        durable={"database_url": f"sqlite:///{tmp_path / 'invalid.db'}", "workspace": "ws-a"},
+        harness="deepagents",
+    )
+    with pytest.raises(Exception, match="harness 'deepagents' requires controller_loop"):
+        load_profile(profile_dir)

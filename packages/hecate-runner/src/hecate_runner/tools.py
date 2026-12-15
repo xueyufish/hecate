@@ -46,6 +46,13 @@ class BusinessApiToolDispatcher:
         except httpx.TimeoutException:
             return {"status": "unknown", "detail": "business API timeout; outcome not established"}
         except httpx.HTTPError as exc:
+            if path == "/inventory/write" and isinstance(
+                exc, (httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError)
+            ):
+                return {
+                    "status": "unknown",
+                    "detail": "business API response interrupted; write outcome not established",
+                }
             return {"status": "transient", "detail": f"business API unreachable: {exc}"}
 
         if response.status_code == 200:
@@ -55,6 +62,8 @@ class BusinessApiToolDispatcher:
             return {"status": "authorization", "detail": response.json().get("detail", "denied by business API")}
         if response.status_code == 422:
             return {"status": "business", "detail": response.json().get("detail", "business rejection")}
-        if response.status_code == 503:
+        if response.status_code == 503 and path != "/inventory/write":
             return {"status": "transient", "detail": "business API unavailable"}
+        # An intermediary can report 503 after a write reached the business API.
+
         return {"status": "unknown", "detail": f"unexpected business API status {response.status_code}"}

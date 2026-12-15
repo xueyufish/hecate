@@ -47,7 +47,36 @@ def test_sc01_clean_venv_has_no_full_hecate(runner_stack: runner_harness.RunnerI
     installed = result.stdout.splitlines()
     assert not any(line.lower().startswith("hecate==") for line in installed), installed
     assert any(line.lower().startswith("hecate-runtime==") for line in installed), installed
+    assert any(line.lower().startswith("hecate-deepagents==") for line in installed), installed
     assert any(line.lower().startswith("hecate-runner==") for line in installed), installed
+
+
+def test_sc01_clean_venv_imports_deepagents_adapter(runner_stack: runner_harness.RunnerInstance) -> None:
+    """The Deep Agents adapter and SDK import standalone; the full
+    application package does not exist in the runner's closure (D01)."""
+
+    result = subprocess.run(
+        [
+            str(runner_stack.python_exe),
+            "-I",
+            "-c",
+            (
+                "from importlib.util import find_spec\n"
+                "assert find_spec('hecate') is None\n"
+                "assert find_spec('hecate_runner') is not None\n"
+                "assert find_spec('hecate_deepagents') is not None\n"
+                "assert find_spec('deepagents') is not None\n"
+                "import hecate_deepagents\n"
+                "print(hecate_deepagents.__version__)\n"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+        cwd=str(runner_stack.workdir),
+    )
+    assert result.stdout.strip(), result.stderr
 
 
 def test_sc01_health_reports_ready_profile(runner_stack: runner_harness.RunnerInstance) -> None:

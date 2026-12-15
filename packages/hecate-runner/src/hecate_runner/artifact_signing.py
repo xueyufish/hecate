@@ -99,14 +99,21 @@ CONTROLLER_COMPAT_VERSION = "1"
 LEGACY_GRAPH_BACKEND_TYPE = "pregel"
 LEGACY_GRAPH_COMPAT_VERSION = "0.1"
 GRAPH_ARTIFACT_RETIRED = "graph_artifact_retired"
+# M2-T1d: the Deep Agents entry declares its own signed identity — a
+# controller artifact must never be silently re-interpreted by the Deep
+# Agents harness, and a deep-agents artifact must never fall back to the
+# controller loop.
+DEEPAGENTS_BACKEND_TYPE = "agent-deep-agents"
+DEEPAGENTS_COMPAT_VERSION = "1"
 
 
 def manifest_backend_compat_error(manifest: object) -> str | None:
     """Return the stable refusal reason for an unsupported execution identity.
 
     ``None`` means the manifest declares an identity an entry executes:
-    the graph-free controller entry (new artifacts) or the legacy
-    read-only linear preview class (provably equivalent, still admitted).
+    the graph-free controller entry (new artifacts), the Deep Agents
+    entry (M2-T1d), or the legacy read-only linear preview class
+    (provably equivalent, still admitted).
     """
     backend_type = getattr(manifest, "backend_type", None)
     compat_version = getattr(manifest, "backend_compat_version", None)
@@ -115,6 +122,13 @@ def manifest_backend_compat_error(manifest: object) -> str | None:
             return (
                 f"unsupported backend_compat_version {compat_version!r} for the controller entry "
                 f"(expected {CONTROLLER_COMPAT_VERSION!r}; reason: {GRAPH_ARTIFACT_RETIRED})"
+            )
+        return None
+    if backend_type == DEEPAGENTS_BACKEND_TYPE:
+        if compat_version != DEEPAGENTS_COMPAT_VERSION:
+            return (
+                f"unsupported backend_compat_version {compat_version!r} for the deep-agents entry "
+                f"(expected {DEEPAGENTS_COMPAT_VERSION!r})"
             )
         return None
     if backend_type == LEGACY_GRAPH_BACKEND_TYPE and compat_version == LEGACY_GRAPH_COMPAT_VERSION:

@@ -230,7 +230,7 @@ class SqlEventLog:
 
     # -- standalone ingestion with dedup ------------------------------------
 
-    def append(self, envelope: EventEnvelope) -> int:
+    def append(self, envelope: EventEnvelope, *, validate_write: Callable[[Session], None] | None = None) -> int:
         """Ingest one external envelope; idempotent per ``event_id``.
 
         Returns the stored ``source_sequence``. Raises
@@ -238,6 +238,7 @@ class SqlEventLog:
         different content or when a different event claims an occupied stream
         position. The envelope's own source is used for the stream position;
         it is written verbatim (no re-attribution of actor/source).
+        Hosts can validate write ownership in the event insert transaction.
         """
 
         validate_governance_event(envelope)
@@ -249,6 +250,8 @@ class SqlEventLog:
         for attempt in range(3):
             try:
                 with self._session_factory() as session, session.begin():
+                    if validate_write is not None:
+                        validate_write(session)
                     session.add(
                         EventRow(
                             run_issuer=envelope.run_ref.issuer_domain,
