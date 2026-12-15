@@ -395,6 +395,8 @@ sc_scenarios:
     run_mode: standalone
     status: planned
     tier: 1
+    implemented_slices:
+      - deepagents_restart_recovery
     responsible_step: 5（最小校验）、11/16（完整门禁）
     blocked_by: standalone-release-conformance
     assertions: >-
@@ -406,6 +408,8 @@ sc_scenarios:
     run_mode: standalone
     status: planned
     tier: 1
+    implemented_slices:
+      - deepagents_managed_two_wake_chain
     responsible_step: 5/7/10、16
     blocked_by: runtime-standalone-distribution
     assertions: >-
