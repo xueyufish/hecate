@@ -2402,6 +2402,12 @@ class ExecutionEngine:
         watcher = _asyncio.get_running_loop().create_task(_cancel_watcher())
         try:
             result = await adapter_handle.wait()
+        except _asyncio.CancelledError:
+            # The cancel watcher cancelled the run handle; the adapter's
+            # _drive converts the cancellation into a terminal cancelled
+            # RunResult, but the shielded wait re-raises the inner
+            # cancellation — retrieve the finalized result directly.
+            result = await adapter_handle.wait()
         finally:
             _adapter_handle_done = True
             if watcher is not None:
