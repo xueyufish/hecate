@@ -229,5 +229,31 @@ managed compaction, and thread-scoped files.
   coverage is still needed for platform approval consumption and for a
   worker exiting after binding a revision but before delivering it.
 
+### Platform entry migration (M2-T1c)
+
+- The platform assembles durable task dispatch through
+  `hecate.core.composition.harness.assemble_platform_harness` with the
+  governed gateway, durable checkpoint and run-record stores, the
+  offload sink over platform ObjectStorage, and the host model callback
+  from the shared `RuntimePort`. The current interactive entry uses
+  an in-process backend and still needs durable governance and verification.
+- Supplement content is delivered through the durable delivery journal:
+  a revision carrying its own `messages` envelope delivers verbatim; any
+  other non-empty JSON object (the platform's raw `provide_input` fields)
+  renders as ONE user turn carrying the field content
+  (`supplement_messages` in `hecate.execution.deepagents_backend`). The
+  run-record store's bind flow returns the task's full revision history
+  (live supplements AND wake answers) and the delivery journal delivers
+  each revision exactly once across resumes; a resume whose interrupted
+  turn's committed actions are all settled re-delivers them inside the
+  resumed turn, while an unresolved action arbitrates through the plain
+  resume first.
+- Platform wait envelopes (input request, versioned timer declaration,
+  agent-child acceptance) pause the harness through
+  `PlatformHarnessActionGateway` after the action's ledger outcome
+  settled — the pause payload carries the action's stable execution
+  identity. Migration evidence and acceptance scope:
+  [M2-T1c record](../../docs/research/m2-t1c-deep-agents-platform-migration.md).
+
 See the [recovery evidence and remaining acceptance tests](../../docs/research/m2-t1b-deep-agents-recovery.md)
 for the scope of the SQLite, HTTP, and checkpointer tests.

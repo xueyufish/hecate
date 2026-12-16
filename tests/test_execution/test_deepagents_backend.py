@@ -426,3 +426,44 @@ async def test_composition_entry_binds_the_runtime_port_stream():
     assert port.seen and any("经组合根提交" in str(m.get("content")) for m in port.seen[0])
     assert backend.get_run(receipt.run_ref).detail_ns["final_text"] == "端口路径"
     assert port.configs == [{"model": "authorized/order-model", "max_tokens": 321, "tools": None}]
+
+
+async def test_offloaded_result_read_uses_run_binding_and_current_source_grant() -> None:
+    """The platform reader accepts its own durable reference under a live grant."""
+    import json
+
+    from hecate_deepagents.offload import OffloadAccessDeniedError
+
+    from hecate.core.composition.deepagents import build_offload_sink, build_run_offload_read_tool
+    from hecate.core.storage.memory import InMemoryObjectStorage
+
+    storage = InMemoryObjectStorage()
+    owner = {"workspace_id": "workspace", "task_id": "task", "run_id": "run"}
+    sink = build_offload_sink(storage, **owner, threshold_bytes=1, source_scopes=("orders",))
+    data = "发货记录" * 500
+    reference = json.loads(await sink("query_inventory", {}, data))
+    current_scopes: list[str] = []
+
+    async def resolve_scopes() -> list[str]:
+        return current_scopes
+
+    reader = build_run_offload_read_tool(storage, **owner, resolve_scopes=resolve_scopes)
+    current_scopes.append("orders")
+    first = await reader.execute("read_offloaded_result", {"reference": reference}, {})
+    second = await reader.execute("read_offloaded_result", {"reference": reference, "offset": first["next_offset"]}, {})
+    assert first["content"] + second["content"] == data
+    assert second["next_offset"] is None
+
+    foreign_reader = build_run_offload_read_tool(
+        storage,
+        workspace_id=owner["workspace_id"],
+        task_id=owner["task_id"],
+        run_id="other-run",
+        resolve_scopes=resolve_scopes,
+    )
+    with pytest.raises(OffloadAccessDeniedError):
+        await foreign_reader.execute("read_offloaded_result", {"reference": reference}, {})
+
+    current_scopes.clear()
+    with pytest.raises(OffloadAccessDeniedError):
+        await reader.execute("read_offloaded_result", {"reference": {"object_ref": reference["object_ref"]}}, {})

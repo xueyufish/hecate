@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import json
 import uuid
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from hecate_runtime.errors import ApprovalWaitSignal
 
 from hecate.core.deps import get_current_user_id
 from hecate.main import app
@@ -20,6 +22,35 @@ def _override_user_id():
 
 
 class TestChatRegression:
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_approval_wait_exposes_correlation(self, client, monkeypatch, stream):
+        correlation = {"status": "registered", "task_ref": {"id": str(uuid.uuid4())}}
+
+        async def pause_for_approval(*args, **kwargs):
+            signal = ApprovalWaitSignal("protected_tool", {"internal_argument": "private"})
+            signal.platform_correlation = correlation
+            raise signal
+
+        monkeypatch.setattr("hecate.channel.api.v1.chat._process_chat_impl", pause_for_approval)
+        request = {
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "Run the task"}],
+            "stream": stream,
+        }
+        if stream:
+            request["output_schema"] = {"type": "object"}
+        response = await client.post("/v1/chat/completions", json=request)
+        assert response.status_code == (200 if stream else 409)
+        if stream:
+            first, done = response.text.strip().split("\n\n")
+            assert done == "data: [DONE]"
+            payload = json.loads(first.removeprefix("data: "))
+        else:
+            payload = response.json()
+        assert payload["error"]["reason_category"] == "waiting_approval"
+        assert payload["correlation"] == correlation
+        assert "internal_argument" not in response.text
+
     async def test_non_streaming_basic(self, client):
         with patch("hecate.channel.api.v1.chat.llm_service") as mock_llm:
             mock_llm.chat = AsyncMock(

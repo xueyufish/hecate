@@ -526,6 +526,20 @@ class DeepAgentsAdapter:
                 yield message
             config = checkpoint.parent_config
 
+    async def checkpoint_exists(self, run_id: str) -> bool:
+        """Whether this thread has a durable checkpoint to resume from.
+
+        A worker that died before its first checkpoint left no thread
+        state: the takeover restarts the frozen input on the SAME run
+        identity instead of resuming an empty conversation.
+        """
+        if self._checkpoint_store is None:
+            return False
+        binding = self.binding_for(run_id)
+        saver = HecateCheckpointSaver(self._checkpoint_store, binding_digest=binding.binding_digest)
+        config: RunnableConfig | None = {"configurable": {"thread_id": run_id}}
+        return await saver.aget_tuple(config) is not None
+
     async def _execute(
         self,
         handle: RunHandle,

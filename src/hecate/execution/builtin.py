@@ -77,6 +77,16 @@ def _now_iso() -> str:
     return datetime.now(tz=UTC).isoformat()
 
 
+async def _maybe_call(value: Any) -> bool:
+    """Resolve a gate that may be a sync bool or an async/sync callable."""
+    if callable(value):
+        result = value()
+        if asyncio.iscoroutine(result):
+            result = await result
+        return bool(result)
+    return bool(value)
+
+
 @dataclass(frozen=True)
 class _BuiltinDeps:
     """Engine-injected dependencies for the builtin preview backend."""
@@ -146,6 +156,7 @@ class HecateExecutionBackend(AgentExecutionBackend):
         context_offload_threshold_tokens: int | None = None,
         issuer_domain: str = "hecate-builtin",
         supported_contract_major: str = "0",
+        harness_gate: Any | None = None,
     ) -> None:
         self._deps = _BuiltinDeps(
             port=port,
@@ -170,6 +181,10 @@ class HecateExecutionBackend(AgentExecutionBackend):
         self._context_offload_threshold_tokens = context_offload_threshold_tokens
         self._issuer_domain = issuer_domain
         self._supported_major = supported_contract_major
+        # M2-T1c: when the caller-supplied migration gate resolves True,
+        # submissions execute on the Deep Agents harness entry engine
+        # instead of the controller engine — same deps, same contract.
+        self._harness_gate = harness_gate
         self._records: dict[str, _RunRecord] = {}
 
     # --- capability declaration -------------------------------------------------
@@ -362,6 +377,48 @@ class HecateExecutionBackend(AgentExecutionBackend):
         record.state = RunState.RUNNING
         try:
             session_id = uuid.UUID(str(cfg["session_id"]))
+            if self._harness_gate is not None and await _maybe_call(self._harness_gate):
+                # M2-T1c: the harness entry engine over the same injected
+                # deps — the reasoning loop is the Deep Agents backend, the
+                # governance is the entry assembly's shared executor.
+                from hecate.execution.harness_entry import HarnessEntryEngine
+
+                engine = HarnessEntryEngine(
+                    self._deps.port,
+                    pre_tool_hook=self._deps.pre_tool_hook,
+                    post_tool_hook=self._deps.post_tool_hook,
+                    checkpoint_store=self._session_state_store,
+                    event_store=self._deps.event_store,
+                    access_policy=self._deps.access_policy,
+                    approval_callback=self._deps.approval_callback,
+                    tool_policy_rules=self._deps.tool_policy_rules,
+                    middleware_chains=self._deps.middleware_chains,
+                    denial_tracker=self._deps.denial_tracker,
+                )
+                engine._session_id = session_id
+                result = await engine.execute(
+                    agent_mode="chat",
+                    messages=list(request.input.get("messages") or []),
+                    model=cfg.get("model", "gpt-4o"),
+                    system_prompt=cfg.get("system_prompt", "You are a helpful assistant."),
+                    tools=cfg.get("tools"),
+                    session_id=session_id,
+                    agent_id=cfg.get("agent_id"),
+                    user_id=cfg.get("user_id"),
+                    agent_persona=cfg.get("agent_persona"),
+                    max_iterations=int(cfg.get("max_iterations", 10)),
+                    workspace_id=cfg.get("workspace_id"),
+                    run_ref={"issuer_domain": run_ref.issuer_domain, "run_id": run_ref.id},
+                )
+                events = result.get("_engine_events") if isinstance(result, dict) else None
+                for seq, event in enumerate(events or []):
+                    record.events.append(self._envelope(request, run_ref, seq, event))
+                record.detail = {
+                    "content": result.get("content") if isinstance(result, dict) else "",
+                    "usage": result.get("usage") if isinstance(result, dict) else {},
+                }
+                record.state = RunState.SUCCEEDED
+                return
             engine = ControllerEntryEngine(
                 self._deps.port,
                 event_store=self._deps.event_store,

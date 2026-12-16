@@ -129,7 +129,12 @@ def _refusal(payload: Any) -> dict[str, Any] | None:
 
 @asynccontextmanager
 async def _serve_task_routes(
-    environment: platform_driver.PlatformEnvironment, worker: Any
+    environment: platform_driver.PlatformEnvironment,
+    worker: Any,
+    *,
+    workspace_id: uuid.UUID = platform_driver.WS,
+    owner_id: uuid.UUID = platform_driver.OWNER,
+    organization_id: uuid.UUID = platform_driver.ORG,
 ) -> AsyncIterator[tuple[AsyncClient, Any]]:
     from fastapi import FastAPI
     from hecate_durable.worker import OutboxRelay
@@ -142,10 +147,8 @@ async def _serve_task_routes(
     from tests.scenarios.tools.managed_platform import serve_over_tcp, stop_tcp_server
 
     sessions = environment.session_factory
-    workspace = platform_driver.WS
-    owner = platform_driver.OWNER
     async with sessions() as db:
-        db.add(WorkspaceMemberModel(user_id=owner, workspace_id=workspace, role=WorkspaceRole.EDITOR))
+        db.add(WorkspaceMemberModel(user_id=owner_id, workspace_id=workspace_id, role=WorkspaceRole.EDITOR))
         await db.commit()
 
     async def request_db() -> AsyncIterator[Any]:
@@ -161,7 +164,7 @@ async def _serve_task_routes(
         environment.store.session_factory, PlatformOutboxProjector(environment.store, sessions), relay_key="platform"
     )
     state = SimpleNamespace(durable_worker=worker, durable_outbox_relay=relay)
-    token = create_access_token(owner, platform_driver.ORG, workspace, WorkspaceRole.EDITOR.value)
+    token = create_access_token(owner_id, organization_id, workspace_id, WorkspaceRole.EDITOR.value)
     async with AsyncExitStack() as stack:
         stack.enter_context(patch_attribute.object(tasks_api, "get_durable_suite", return_value=environment.suite))
         tasks_api.bind_worker_state(state)

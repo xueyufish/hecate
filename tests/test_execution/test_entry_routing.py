@@ -34,6 +34,7 @@ ZERO_WS = uuid.UUID("00000000-0000-0000-0000-000000000000")
 @pytest.fixture(autouse=True)
 def _restore_global_flag(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(settings, "CHAT_TOOL_LOOP_ENGINE_ENABLED", False)
+    monkeypatch.setattr(settings, "DEEPAGENTS_HARNESS_ENABLED", False)
     yield
 
 
@@ -117,6 +118,32 @@ async def test_record_session_path_is_first_touch_only(db_session) -> None:
     assert await record_session_path(db_session, session.id, "engine")
     assert not await record_session_path(db_session, session.id, "direct")
     assert await read_session_path(db_session, session.id) == "engine"
+
+
+@pytest.mark.parametrize("legacy_path", ["direct", "engine"])
+async def test_harness_rollout_preserves_old_and_new_session_paths(db_session, monkeypatch, legacy_path) -> None:
+    old_session = await _session(db_session, ZERO_WS)
+    new_session = await _session(db_session, ZERO_WS)
+    assert await record_session_path(db_session, old_session.id, legacy_path)
+
+    monkeypatch.setattr(settings, "DEEPAGENTS_HARNESS_ENABLED", True)
+    assert (
+        await resolve_chat_engine_path(
+            db_session, ZERO_WS, session_path=await read_session_path(db_session, old_session.id), tool_driven=True
+        )
+        == legacy_path
+    )
+    harness_path = await resolve_chat_engine_path(db_session, ZERO_WS, tool_driven=True)
+    assert harness_path == "harness"
+    assert await record_session_path(db_session, new_session.id, harness_path)
+
+    monkeypatch.setattr(settings, "DEEPAGENTS_HARNESS_ENABLED", False)
+    assert (
+        await resolve_chat_engine_path(
+            db_session, ZERO_WS, session_path=await read_session_path(db_session, new_session.id), tool_driven=True
+        )
+        == harness_path
+    )
 
 
 async def test_record_session_path_without_row_is_noop(db_session) -> None:
