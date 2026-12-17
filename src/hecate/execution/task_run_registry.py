@@ -267,8 +267,16 @@ class TaskRunRegistry:
         # its frozen enforcement surface are admission authority (frozen
         # once from server context), not deployment configuration, so both
         # are excluded from the deployment equality check and verified
-        # separately below.
-        bookkeeping = {"definition_digest", "handler_binding", "authorization_snapshot", "authorization_surface"}
+        # separately below. M2-T1c: the frozen harness binding (platform
+        # Run ↔ backend Run ↔ Thread association) is likewise dispatcher
+        # bookkeeping — its own resume validation refuses drift.
+        bookkeeping = {
+            "definition_digest",
+            "handler_binding",
+            "authorization_snapshot",
+            "authorization_surface",
+            "harness_binding",
+        }
         actual = {k: v for k, v in (run.execution_snapshot or {}).items() if k not in bookkeeping}
         expected = {k: v for k, v in (await self._execution_snapshot(deployment)).items() if k not in bookkeeping}
         if actual != expected:
@@ -389,6 +397,15 @@ class TaskRunRegistry:
             raise TaskRunValidationError("terminal state must be one of: " + ", ".join(sorted(_ENTRY_TERMINAL_STATES)))
         projection: dict[str, Any] = {"state": state}
         registered = await self._locked_run(run_id, workspace_id)
+        if state == "cancelled":
+            # A LATE entry-side cancellation (a crashed interactive entry's
+            # coroutine being reaped AFTER the platform already took the run
+            # over) must never overwrite a projection the platform has
+            # settled — a takeover's reconciliation_required in particular.
+            # Cancelled itself stays idempotent.
+            current = registered.projection.get("state")
+            if current in {"succeeded", "failed", "reconciliation_required"}:
+                return registered
         if registered.projection.get("entry_name"):
             projection["entry_name"] = registered.projection["entry_name"]
         if summary is not None:

@@ -11,7 +11,10 @@ existing ``AgentExecutionBackend`` contract without touching ORM.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import json
+import re
+from collections.abc import Awaitable, Callable, Mapping
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 from hecate_runtime.ports import RuntimePort
@@ -114,7 +117,9 @@ def build_offload_sink(
             context,
             "application/json",
         )
-        return offload_reference_view(result)
+        reference = offload_reference_view(result)
+        await object_storage.upload(f"{result.object_ref}.meta.json", reference.encode("utf-8"), "application/json")
+        return reference
 
     return sink
 
@@ -138,6 +143,67 @@ def build_offload_reader(
         return await offloader.read(reference, context, authorize)
 
     return read
+
+
+def build_run_offload_read_tool(
+    storage: Any,
+    *,
+    workspace_id: str,
+    task_id: str,
+    run_id: str,
+    resolve_scopes: Callable[[], Awaitable[list[str] | None]],
+) -> Any:
+    """Build a governed reader for references written by this platform Run."""
+    from hecate_deepagents.offload import OffloadAccessDeniedError, OffloadContext, OffloadIntegrityError
+
+    owner_prefix = f"hecate-offload/{workspace_id}/{task_id}/{run_id}/"
+    offload_context = OffloadContext(workspace_id, task_id, run_id, "read_offloaded_result")
+
+    async def verify_owner(object_ref: str, _context: OffloadContext) -> None:
+        if (
+            not object_ref.startswith(owner_prefix)
+            or re.fullmatch(r"[0-9a-f]{32}\.bin", object_ref.removeprefix(owner_prefix)) is None
+        ):
+            raise OffloadAccessDeniedError("offloaded result belongs to a different execution")
+
+    read = build_offload_reader(storage, authorize=verify_owner)
+
+    async def execute(_name: str, args: dict[str, Any], _context: dict[str, Any] | None = None) -> dict[str, Any]:
+        supplied = args.get("reference")
+        object_ref = supplied.get("object_ref") if isinstance(supplied, dict) else None
+        offset = args.get("offset", 0)
+        if not isinstance(object_ref, str) or type(offset) is not int or offset < 0:
+            raise ValueError("a controlled reference and nonnegative offset are required")
+        await verify_owner(object_ref, offload_context)
+        trusted = json.loads(await storage.download(f"{object_ref}.meta.json"))
+        if not isinstance(trusted, dict) or trusted.get("object_ref") != object_ref:
+            raise OffloadIntegrityError("offload metadata does not match the requested object")
+        scopes = trusted.get("source_scopes")
+        if not isinstance(scopes, list) or not all(isinstance(scope, str) for scope in scopes):
+            raise OffloadIntegrityError("offload metadata has no trusted source scopes")
+        granted = await resolve_scopes()
+        if granted is None or not set(scopes).issubset(granted):
+            raise OffloadAccessDeniedError("offloaded result is outside the current source grant")
+        content = (await read(trusted, offload_context)).decode("utf-8")
+        # Keep the read result below the offload threshold, including JSON escapes.
+        end = offset + 1000
+        return {"content": content[offset:end], "next_offset": end if end < len(content) else None}
+
+    return SimpleNamespace(
+        definition={
+            "name": "read_offloaded_result",
+            "description": "Read a bounded slice of a large tool result from this run",
+            "parameters": {
+                "type": "object",
+                "required": ["reference"],
+                "properties": {
+                    "reference": {"type": "object"},
+                    "offset": {"type": "integer", "minimum": 0, "description": "Character offset from next_offset"},
+                },
+            },
+        },
+        execute=execute,
+    )
 
 
 def assemble_deepagents_config(

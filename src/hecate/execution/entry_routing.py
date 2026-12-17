@@ -2,11 +2,13 @@
 
 Resolution order for one request:
 
-1. The ``chat_tool_loop_engine_enabled`` feature flag with workspace
+1. The existing session's recorded execution path.
+2. The Deep Agents rollout for new tool-driven sessions.
+3. The ``chat_tool_loop_engine_enabled`` feature flag with workspace
    targeting: when the flag row is ``active`` + enabled and carries a
    non-empty ``tenant_allowlist``, the allowlist is the authoritative
    rollout surface (workspace in → engine, out → direct).
-2. Otherwise the global ``CHAT_TOOL_LOOP_ENGINE_ENABLED`` setting.
+4. Otherwise the global ``CHAT_TOOL_LOOP_ENGINE_ENABLED`` setting.
 
 Session affinity rides on the session row's metadata: the first tool
 loop of a session records the resolved path, and continuations
@@ -34,6 +36,8 @@ SESSION_PATH_METADATA_KEY = "chat_execution_path"
 
 PATH_ENGINE = "engine"
 PATH_DIRECT = "direct"
+PATH_HARNESS = "harness"
+_SESSION_PATHS = (PATH_ENGINE, PATH_DIRECT, PATH_HARNESS)
 
 
 async def resolve_chat_engine_path(
@@ -41,15 +45,21 @@ async def resolve_chat_engine_path(
     workspace_id: uuid.UUID | None,
     *,
     session_path: str | None = None,
+    tool_driven: bool = False,
 ) -> str:
     """Resolve the effective chat execution path for one request.
 
     ``session_path`` (when recorded on the session) wins: an existing
     conversation keeps its established path regardless of flag changes.
-    Missing workspace context falls through to the global setting.
+    New tool-driven sessions can opt in to the workspace harness rollout.
     """
-    if session_path in (PATH_ENGINE, PATH_DIRECT):
+    if session_path is not None and session_path in _SESSION_PATHS:
         return session_path
+    if tool_driven:
+        from hecate.core.composition.harness import resolve_harness_enabled
+
+        if await resolve_harness_enabled(db, workspace_id):
+            return PATH_HARNESS
     if db is not None and workspace_id is not None:
         override = await _workspace_override(db, workspace_id)
         if override is not None:
@@ -87,7 +97,7 @@ async def read_session_path(db: AsyncSession, session_id: uuid.UUID | str | None
     if session is None or session.deleted:
         return None
     recorded = (session.metadata_ or {}).get(SESSION_PATH_METADATA_KEY)
-    return recorded if recorded in (PATH_ENGINE, PATH_DIRECT) else None
+    return recorded if recorded in _SESSION_PATHS else None
 
 
 async def record_session_path(db: AsyncSession, session_id: uuid.UUID | str | None, path: str) -> bool:
@@ -97,7 +107,7 @@ async def record_session_path(db: AsyncSession, session_id: uuid.UUID | str | No
     session id kept by the client) simply do not record, and the next
     request re-resolves. Never raises.
     """
-    if db is None or session_id is None or path not in (PATH_ENGINE, PATH_DIRECT):
+    if db is None or session_id is None or path not in _SESSION_PATHS:
         return False
     from hecate.models.session import SessionModel
 
@@ -107,7 +117,7 @@ async def record_session_path(db: AsyncSession, session_id: uuid.UUID | str | No
         if session is None or session.deleted:
             return False
         metadata = dict(session.metadata_ or {})
-        if metadata.get(SESSION_PATH_METADATA_KEY) in (PATH_ENGINE, PATH_DIRECT):
+        if metadata.get(SESSION_PATH_METADATA_KEY) in _SESSION_PATHS:
             return False
         metadata[SESSION_PATH_METADATA_KEY] = path
         session.metadata_ = metadata

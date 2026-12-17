@@ -1,0 +1,668 @@
+"""Platform dispatch of autonomous tasks on the Deep Agents harness (M2-T1c).
+
+Deterministic SQLite coverage for the server-controlled harness migration:
+the durable ``controller_loop`` dispatch executes on the real Deep Agents
+backend when the migration gate is on (and the old AgentController provably
+does not), the model-chosen write dispatches once through the governed
+gateway, a human-input wait parks with zero further inference and resumes
+in order through the platform wake, a frozen binding survives a gate flip
+while a drifted binding is refused, and ineligible tasks keep their
+original controller chain. The model and tool capabilities are scripted at
+the same composition seams the real assembly consumes
+(``create_runtime_port``, ``load_agent_tools``).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import uuid
+from typing import Any
+
+import pytest
+from hecate_runtime.ports import StubRuntimePort
+from sqlalchemy import event, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+from hecate.contracts.execution.durable import ControlCommandKind, TaskLifecycleState
+from hecate.core.database import Base
+from hecate.execution.task_control import TASK_USER_INPUT_SCHEMA_REF, TaskControlService, task_ref_of
+from hecate.models.agent import AgentModel
+from hecate.models.agent_deployment import AccessMode, AgentDeploymentModel, BackendType
+from hecate.models.agent_principal import AgentPrincipalModel
+from hecate.models.agent_version import AgentVersionModel
+from hecate.models.feature_flag import FeatureFlagModel
+from hecate.models.managed_delivery import ManagedDeliveryModel  # noqa: F401
+from hecate.models.organization import OrganizationModel
+from hecate.models.run import RunModel
+from hecate.models.standalone_enrollment import StandaloneEnrollmentModel  # noqa: F401
+from hecate.models.user import UserModel
+from hecate.models.workspace import WorkspaceModel
+
+WS = uuid.UUID("00000000-0000-0000-0000-000000000030")
+ORG = uuid.UUID("00000000-0000-0000-0000-000000000032")
+OWNER = uuid.UUID("00000000-0000-0000-0000-000000000033")
+
+HARNESS_FLAG_KEY = "deepagents_harness_enabled"
+
+TOOL_DEFINITION = {
+    "type": "function",
+    "function": {
+        "name": "query_inventory",
+        "description": "query stock",
+        "parameters": {
+            "type": "object",
+            "required": ["sku"],
+            "properties": {"sku": {"type": "string"}},
+        },
+    },
+}
+
+
+def _forbid_agent_controller(monkeypatch: Any) -> None:
+    """Reverse assertion: constructing the old controller fails loudly."""
+
+    from hecate_runtime.agent_controller import AgentController
+
+    def _refuse(self, *args: Any, **kwargs: Any) -> None:
+        raise AssertionError("AgentController was constructed on a migrated harness path")
+
+    monkeypatch.setattr(AgentController, "__init__", _refuse, raising=False)
+
+
+class ScriptedLoopPort(StubRuntimePort):
+    """Structured model + governed business tool, scripted per turn.
+
+    The first call (no tool results yet) proposes the tool with the
+    MODEL-chosen arguments; once a tool result is present the scripted
+    final answer follows — unless ``require_tool_result_fields`` names
+    facts that are still missing, in which case the model asks again
+    (the delivery-refusal shape an input wait exercises).
+    """
+
+    def __init__(
+        self,
+        *,
+        final_text: str,
+        tool_arguments: dict | None = None,
+        tool_result: Any = None,
+        require_tool_result_fields: list[str] | None = None,
+    ) -> None:
+        super().__init__()
+        self.final_text = final_text
+        self.tool_arguments = tool_arguments or {"sku": "MODEL-CHOSEN"}
+        self.tool_result = tool_result
+        self.require_tool_result_fields = require_tool_result_fields or []
+        self.model_calls = 0
+        self.tool_calls: list[tuple[str, dict]] = []
+        self.messages_seen: list[list[dict]] = []
+
+    async def llm_invoke_structured(self, messages: list[dict], config: dict):
+        self.model_calls += 1
+        self.messages_seen.append([dict(m) for m in messages])
+        missing = [
+            field
+            for field in self.require_tool_result_fields
+            if not any(str(field) in str(message.get("content")) for message in messages)
+        ]
+        if missing:
+            yield {
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": f"call-{self.model_calls}",
+                        "type": "function",
+                        "function": {"name": "query_inventory", "arguments": json.dumps(self.tool_arguments)},
+                    }
+                ],
+            }
+            return
+        tool_messages = [m for m in messages if isinstance(m, dict) and m.get("role") == "tool"]
+        if not tool_messages:
+            yield {
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call-1",
+                        "type": "function",
+                        "function": {"name": "query_inventory", "arguments": json.dumps(self.tool_arguments)},
+                    }
+                ],
+            }
+            return
+        yield {"content": self.final_text, "tool_calls": None}
+
+    async def tool_execute(self, name, args, context=None):
+        self.tool_calls.append((name, dict(args)))
+        if self.tool_result is not None:
+            return dict(self.tool_result) if isinstance(self.tool_result, dict) else self.tool_result
+        return {"quantity": 3}
+
+
+class _ScriptedAssembly:
+    """Patch the composition seams the harness assembly consumes."""
+
+    def __init__(self, port: ScriptedLoopPort) -> None:
+        self._port = port
+        self._saved: dict[str, Any] = {}
+
+    def patch(self) -> None:
+        import hecate.core.composition.entry_assembly as entry_assembly
+        import hecate.core.composition.guardrail_platform as guardrail_platform
+        import hecate.core.composition.runtime_port_adapter as port_adapter
+
+        self._saved = {
+            "load_agent_tools": entry_assembly.load_agent_tools,
+            "build_tool_registry": entry_assembly.build_tool_registry,
+            "get_shared_event_store": entry_assembly.get_shared_event_store,
+            "assemble_guardrails": guardrail_platform.assemble_guardrails,
+            "create_runtime_port": port_adapter.create_runtime_port,
+        }
+
+        async def _load_tools(db, tool_names, *, workspace_id=None):
+            return [TOOL_DEFINITION]
+
+        entry_assembly.load_agent_tools = _load_tools
+        entry_assembly.build_tool_registry = lambda *args, **kwargs: None
+        entry_assembly.get_shared_event_store = lambda: None
+        guardrail_platform.assemble_guardrails = _no_guardrails
+        port_adapter.create_runtime_port = lambda *args, **kwargs: self._port
+
+    def unpatch(self) -> None:
+        import hecate.core.composition.entry_assembly as entry_assembly
+        import hecate.core.composition.guardrail_platform as guardrail_platform
+        import hecate.core.composition.runtime_port_adapter as port_adapter
+
+        entry_assembly.load_agent_tools = self._saved["load_agent_tools"]
+        entry_assembly.build_tool_registry = self._saved["build_tool_registry"]
+        entry_assembly.get_shared_event_store = self._saved["get_shared_event_store"]
+        guardrail_platform.assemble_guardrails = self._saved["assemble_guardrails"]
+        port_adapter.create_runtime_port = self._saved["create_runtime_port"]
+
+
+async def _no_guardrails(*args: Any, **kwargs: Any) -> None:
+    return None
+
+
+@pytest.fixture
+async def harness_env(tmp_path):
+    db_file = tmp_path / "harness_migration.db"
+    async_engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}", connect_args={"timeout": 30})
+
+    @event.listens_for(async_engine.sync_engine, "connect")
+    def _busy_async(dbapi_conn, _record):
+        dbapi_conn.execute("PRAGMA busy_timeout=30000")
+
+    import sqlite3 as _sqlite3
+
+    from hecate_durable.storage import SqlDurableStore
+
+    with _sqlite3.connect(db_file) as raw:
+        raw.execute("PRAGMA journal_mode=WAL")
+    store = SqlDurableStore(f"sqlite:///{db_file}", source="platform")
+    store.create_schema()
+
+    async with async_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = async_sessionmaker(async_engine, class_=AsyncSession, expire_on_commit=False)
+
+    from hecate.core.composition.durable_platform import DurableSuite
+
+    suite = DurableSuite(store=store, recorder=store, ledger=store, backend="postgres", ledger_source="core")
+
+    async with session_factory() as db:
+        db.add(OrganizationModel(id=ORG, name="org", slug=f"org-{ORG.hex[:12]}", owner_id=OWNER))
+        db.add(WorkspaceModel(id=WS, org_id=ORG, name="ws", slug=f"ws-{WS.hex}"))
+        db.add(UserModel(id=OWNER, email="owner@example.com", hashed_password=uuid.uuid4().hex))
+        db.add(_flag(enabled=True))
+        agent = AgentModel(workspace_id=WS, name="harness-agent")
+        db.add(agent)
+        await db.flush()
+        version = AgentVersionModel(
+            agent_id=agent.id,
+            version=1,
+            config_snapshot={
+                "model": "stub",
+                "persona": "Follow the frozen stock policy.",
+                "tools": ["query_inventory"],
+                "model_config": {"model": "test-model", "temperature": 0.2},
+            },
+            content_hash="a" * 64,
+        )
+        db.add(version)
+        await db.flush()
+        db.add(
+            AgentPrincipalModel(
+                id=agent.id, agent_id=agent.id, workspace_id=WS, organization_id=ORG, owner_user_id=OWNER
+            )
+        )
+        db.add(
+            AgentDeploymentModel(
+                agent_id=agent.id,
+                agent_version_id=version.id,
+                workspace_id=WS,
+                backend_type=BackendType.BUILTIN,
+                access_mode=AccessMode.IN_PROCESS,
+                issuer_domain="hecate",
+                capability_snapshot={},
+                axes_harness="hecate",
+                axes_environment="none",
+                axes_tool_execution="hecate_gateway",
+                is_default=True,
+            )
+        )
+        await db.commit()
+        agent_id = agent.id
+
+    state = {
+        "session_factory": session_factory,
+        "suite": suite,
+        "agent_id": agent_id,
+        "engine": async_engine,
+        "store": store,
+        "cleanups": [],
+    }
+    yield state
+
+    for cleanup in reversed(state["cleanups"]):
+        cleanup()
+    await async_engine.dispose()
+    store.dispose()
+
+
+def _flag(enabled: bool) -> FeatureFlagModel:
+    return FeatureFlagModel(
+        key=HARNESS_FLAG_KEY,
+        status="active",
+        enabled=enabled,
+        targeting_rules={},
+        description="test migration gate",
+    )
+
+
+async def _service_for(env, *, port: ScriptedLoopPort, monkeypatch: Any, forbid_controller: bool = True):
+    """A TaskControlService whose dispatches run the scripted assembly."""
+    from hecate_durable.worker import DurableWorker
+
+    from hecate.execution.task_dispatcher import PlatformTaskDispatcher
+
+    assembly = _ScriptedAssembly(port)
+    assembly.patch()
+    env["cleanups"].append(assembly.unpatch)
+    if forbid_controller:
+        _forbid_agent_controller(monkeypatch)
+    dispatcher = PlatformTaskDispatcher(env["store"], env["session_factory"])
+    worker = DurableWorker(env["store"], dispatcher, leases=env["store"].leases)
+    return worker
+
+
+async def _submit(env, worker, **input_overrides: Any) -> uuid.UUID:
+    async with env["session_factory"]() as db:
+        service = TaskControlService(
+            db,
+            store=env["suite"].store,
+            recorder=env["suite"].recorder,
+            backend="postgres",
+            ledger_source="core",
+            session_factory=env["session_factory"],
+            dispatcher=None,
+            worker=worker,
+        )
+        result = await service.submit(
+            workspace_id=WS,
+            user_id=OWNER,
+            goal="run the harness loop",
+            agent_id=env["agent_id"],
+            input={
+                "messages": [{"role": "user", "content": "check the stock"}],
+                "controller_loop": True,
+                "controller": input_overrides.pop("controller", {"max_turns": 4}),
+                **input_overrides,
+            },
+        )
+    return uuid.UUID(result.task_ref.id)
+
+
+async def _wait_terminal(env, task_uuid: uuid.UUID, timeout: float = 25.0, *, waiting_ok: bool = False) -> Any:
+    t_ref = task_ref_of(task_uuid)
+    waiting = {"waiting_input", "waiting_approval"} if waiting_ok else set()
+    deadline = asyncio.get_running_loop().time() + timeout
+    while asyncio.get_running_loop().time() < deadline:
+        record = await asyncio.to_thread(env["store"].get_task_state, t_ref)
+        if record is not None and record.lifecycle_state.value in {
+            "succeeded",
+            "failed",
+            "cancelled",
+            "reconciliation_required",
+            *waiting,
+        }:
+            return record
+        await asyncio.sleep(0.05)
+    record = await asyncio.to_thread(env["store"].get_task_state, t_ref)
+    raise AssertionError(
+        f"task never reached a terminal state; last={record.lifecycle_state.value if record else None}; "
+        f"extra={record.extra if record else None}"
+    )
+
+
+async def _drive_once(env, worker, task_uuid: uuid.UUID) -> None:
+    """One worker pass over the task (the wake's requeued dispatch)."""
+    await worker.dispatch_once(task_ref_of(task_uuid))
+
+
+async def test_harness_dispatch_finishes_through_deep_agents(harness_env, monkeypatch) -> None:
+    """Gate on: the durable task executes on Deep Agents, never the controller."""
+    from importlib.metadata import version
+
+    from sqlalchemy import text
+
+    from hecate.execution import harness_migration
+
+    persist_binding = harness_migration.persist_harness_binding
+
+    async def start_transaction_and_persist(db, *args, **kwargs):
+        # sqlite3's default legacy mode lets a standalone SAVEPOINT
+        # commit when released. Force the outer transaction PostgreSQL
+        # would already have opened before the binding SAVEPOINT.
+        await db.execute(text("BEGIN"))
+        await persist_binding(db, *args, **kwargs)
+
+    monkeypatch.setattr(harness_migration, "persist_harness_binding", start_transaction_and_persist)
+    bindings_at_first_model = []
+
+    class BindingObservingPort(ScriptedLoopPort):
+        async def llm_invoke_structured(self, messages: list[dict], config: dict):
+            if self.model_calls == 0:
+                async with harness_env["session_factory"]() as db:
+                    run = (await db.execute(select(RunModel).where(RunModel.workspace_id == WS))).scalar_one()
+                    bindings_at_first_model.append((run.execution_snapshot or {}).get("harness_binding"))
+            async for chunk in super().llm_invoke_structured(messages, config):
+                yield chunk
+
+    port = BindingObservingPort(final_text=json.dumps({"answer": "three items in stock"}))
+    worker = await _service_for(harness_env, port=port, monkeypatch=monkeypatch)
+    task_uuid = await _submit(harness_env, worker)
+    record = await _wait_terminal(harness_env, task_uuid)
+    assert record.lifecycle_state is TaskLifecycleState.SUCCEEDED
+    result = (record.extra or {}).get("result") or {}
+    assert result["content"] == json.dumps({"answer": "three items in stock"})
+    # The model chose the arguments; the governed gateway dispatched once.
+    assert port.tool_calls == [("query_inventory", {"sku": "MODEL-CHOSEN"})]
+    assert port.model_calls == 2
+    # The platform run froze the harness binding before the first side effect.
+    async with harness_env["session_factory"]() as db:
+        runs = (await db.execute(select(RunModel).where(RunModel.workspace_id == WS))).scalars().all()
+    assert len(runs) == 1
+    binding = (runs[0].execution_snapshot or {}).get("harness_binding")
+    assert isinstance(binding, dict)
+    assert binding["harness_type"] == "deepagents"
+    assert bindings_at_first_model == [binding]
+    assert binding["harness_sdk_version"] == version("deepagents")
+    assert binding["tool_names"] == ["query_inventory"]
+    assert binding["agent_version"]
+    assert binding["checkpoint_store"] is True and binding["gateway"] is True
+    # The harness facts ride the terminal result.
+    assert result["harness"]["thread_ref"]
+    assert result["harness"]["model_calls"] == 2
+    # The frozen persona reached the model as the system prompt.
+    assert port.messages_seen[0][0]["role"] == "system"
+    assert "Follow the frozen stock policy." in port.messages_seen[0][0]["content"]
+
+
+async def test_input_wait_parks_then_resumes_in_order(harness_env, monkeypatch) -> None:
+    """C06/C17 shape: an input request parks zero-dispatch, the wake resumes."""
+    port = ScriptedLoopPort(
+        final_text="shipment booked for Berlin",
+        tool_result={
+            "status": "input_required",
+            "contract": {"fields": ["destination"], "prompt": "Where should it go?"},
+        },
+        require_tool_result_fields=["Berlin"],
+    )
+    worker = await _service_for(harness_env, port=port, monkeypatch=monkeypatch)
+    task_uuid = await _submit(harness_env, worker)
+    record = await _wait_terminal(harness_env, task_uuid, waiting_ok=True)
+    assert record.lifecycle_state is TaskLifecycleState.WAITING_INPUT
+    wait = (record.extra or {}).get("wait") or {}
+    contract = wait.get("contract_ref") or {}
+    # The park contract binds the accepted action's stable identity.
+    assert contract.get("tool") == "query_inventory"
+    assert contract.get("execution_id")
+    assert contract.get("arguments_digest")
+    assert contract.get("contract", {}).get("fields") == ["destination"]
+    # Zero further inference while parked: no second model call yet.
+    assert port.model_calls == 1
+
+    async with harness_env["session_factory"]() as db:
+        service = TaskControlService(
+            db,
+            store=harness_env["suite"].store,
+            recorder=harness_env["suite"].recorder,
+            backend="postgres",
+            ledger_source="core",
+            session_factory=harness_env["session_factory"],
+            dispatcher=None,
+            worker=worker,
+        )
+        wake = await service.issue_command(
+            workspace_id=WS,
+            task_id=task_uuid,
+            kind=ControlCommandKind.PROVIDE_INPUT,
+            issuer="test",
+            payload={"destination": "Berlin"},
+            payload_schema_ref=TASK_USER_INPUT_SCHEMA_REF,
+            detail_ns={"wait_token": wait.get("wait_token")},
+        )
+    await _drive_once(harness_env, worker, task_uuid)
+    assert "reject" not in (wake.detail or "").lower()
+    record = await _wait_terminal(harness_env, task_uuid)
+    assert record.lifecycle_state is TaskLifecycleState.SUCCEEDED, record.extra
+    result = (record.extra or {}).get("result") or {}
+    assert result["content"] == "shipment booked for Berlin"
+    # The supplement reached the model exactly once and the answer followed.
+    assert any("Berlin" in str(message.get("content")) for run in port.messages_seen for message in run)
+    # Exactly one resumed model call: the supplement delivery answers the
+    # original proposal — no re-proposal, no re-execution of the request.
+    assert port.model_calls == 2
+    assert len(port.tool_calls) == 1
+
+
+async def test_gate_flip_keeps_frozen_harness_binding(harness_env, monkeypatch) -> None:
+    """In-flight runs keep their frozen binding even after the gate turns off."""
+    port = ScriptedLoopPort(
+        final_text="shipment booked",
+        tool_result={
+            "status": "input_required",
+            "contract": {"fields": ["destination"], "prompt": "Where?"},
+        },
+        require_tool_result_fields=["Berlin"],
+    )
+    worker = await _service_for(harness_env, port=port, monkeypatch=monkeypatch)
+    task_uuid = await _submit(harness_env, worker)
+    record = await _wait_terminal(harness_env, task_uuid, waiting_ok=True)
+    assert record.lifecycle_state is TaskLifecycleState.WAITING_INPUT
+    wait = (record.extra or {}).get("wait") or {}
+    async with harness_env["session_factory"]() as db:
+        flag = await db.get(FeatureFlagModel, HARNESS_FLAG_KEY)
+        flag.enabled = False
+        await db.commit()
+    async with harness_env["session_factory"]() as db:
+        service = TaskControlService(
+            db,
+            store=harness_env["suite"].store,
+            recorder=harness_env["suite"].recorder,
+            backend="postgres",
+            ledger_source="core",
+            session_factory=harness_env["session_factory"],
+            dispatcher=None,
+            worker=worker,
+        )
+        await service.issue_command(
+            workspace_id=WS,
+            task_id=task_uuid,
+            kind=ControlCommandKind.PROVIDE_INPUT,
+            issuer="test",
+            payload={"destination": "Berlin"},
+            payload_schema_ref=TASK_USER_INPUT_SCHEMA_REF,
+            detail_ns={"wait_token": wait.get("wait_token")},
+        )
+    await _drive_once(harness_env, worker, task_uuid)
+    record = await _wait_terminal(harness_env, task_uuid)
+    assert record.lifecycle_state is TaskLifecycleState.SUCCEEDED
+
+
+async def test_binding_drift_refuses_silent_upgrade(harness_env, monkeypatch) -> None:
+    """A drifted frozen binding converges to reconciliation, never a re-run."""
+    port = ScriptedLoopPort(
+        final_text="must not be asked",
+        tool_result={
+            "status": "input_required",
+            "contract": {"fields": ["destination"], "prompt": "Where?"},
+        },
+        require_tool_result_fields=["Berlin"],
+    )
+    worker = await _service_for(harness_env, port=port, monkeypatch=monkeypatch)
+    task_uuid = await _submit(harness_env, worker)
+    record = await _wait_terminal(harness_env, task_uuid, waiting_ok=True)
+    assert record.lifecycle_state is TaskLifecycleState.WAITING_INPUT
+    wait = (record.extra or {}).get("wait") or {}
+    # Simulate a configuration upgrade attempt against the frozen run.
+    async with harness_env["session_factory"]() as db:
+        run = (await db.execute(select(RunModel).where(RunModel.workspace_id == WS))).scalar_one()
+        binding = dict(run.execution_snapshot["harness_binding"])
+        binding["system_prompt"] = "an upgraded prompt that was never frozen"
+        run.execution_snapshot = {**run.execution_snapshot, "harness_binding": binding}
+        await db.commit()
+    async with harness_env["session_factory"]() as db:
+        service = TaskControlService(
+            db,
+            store=harness_env["suite"].store,
+            recorder=harness_env["suite"].recorder,
+            backend="postgres",
+            ledger_source="core",
+            session_factory=harness_env["session_factory"],
+            dispatcher=None,
+            worker=worker,
+        )
+        await service.issue_command(
+            workspace_id=WS,
+            task_id=task_uuid,
+            kind=ControlCommandKind.PROVIDE_INPUT,
+            issuer="test",
+            payload={"destination": "Berlin"},
+            payload_schema_ref=TASK_USER_INPUT_SCHEMA_REF,
+            detail_ns={"wait_token": wait.get("wait_token")},
+        )
+    await _drive_once(harness_env, worker, task_uuid)
+    record = await _wait_terminal(harness_env, task_uuid)
+    assert record.lifecycle_state is TaskLifecycleState.RECONCILIATION_REQUIRED
+    result = (record.extra or {}).get("result") or {}
+    assert result["error_category"] == "harness_binding_drift"
+    # The drift was refused before any new model call.
+    assert port.model_calls == 1
+
+
+async def test_gate_off_or_ineligible_keeps_controller(harness_env, monkeypatch) -> None:
+    """Gate off: the controller chain stays; the harness never engages."""
+    port = ScriptedLoopPort(final_text=json.dumps({"answer": "controller answer"}))
+    worker = await _service_for(harness_env, port=port, monkeypatch=monkeypatch, forbid_controller=False)
+    async with harness_env["session_factory"]() as db:
+        flag = await db.get(FeatureFlagModel, HARNESS_FLAG_KEY)
+        flag.enabled = False
+        await db.commit()
+    task_uuid = await _submit(harness_env, worker)
+    record = await _wait_terminal(harness_env, task_uuid)
+    assert record.lifecycle_state is TaskLifecycleState.SUCCEEDED
+    result = (record.extra or {}).get("result") or {}
+    assert result["content"] == json.dumps({"answer": "controller answer"})
+    assert "harness" not in result
+    # The controller engine ran (no harness binding on the run).
+    async with harness_env["session_factory"]() as db:
+        runs = (await db.execute(select(RunModel).where(RunModel.workspace_id == WS))).scalars().all()
+    assert all("harness_binding" not in (run.execution_snapshot or {}) for run in runs)
+
+
+async def test_ineligible_declaration_keeps_controller(harness_env, monkeypatch) -> None:
+    """A no-progress declaration keeps its original controller chain."""
+    port = ScriptedLoopPort(final_text=json.dumps({"answer": "controller answer"}))
+    worker = await _service_for(harness_env, port=port, monkeypatch=monkeypatch, forbid_controller=False)
+    task_uuid = await _submit(
+        harness_env,
+        worker,
+        controller={"max_turns": 4, "no_progress": {"version": 1, "limit": 2, "observations": ["web_search"]}},
+    )
+    record = await _wait_terminal(harness_env, task_uuid)
+    assert record.lifecycle_state is TaskLifecycleState.SUCCEEDED
+    result = (record.extra or {}).get("result") or {}
+    assert "harness" not in result
+
+
+async def test_harness_uses_task_access_policy_before_tool_dispatch(harness_env, monkeypatch) -> None:
+    """A refusal from the platform task policy suppresses the business call."""
+    from hecate_runtime.tool_access import AccessDecision
+
+    from hecate.execution.task_dispatcher import PlatformTaskDispatcher
+
+    evaluated = []
+
+    class DenyInventoryPolicy:
+        def evaluate(self, tool_meta, rules, context, arguments):
+            evaluated.append((tool_meta["name"], context["workspace_id"], arguments))
+            return AccessDecision.DENY
+
+    async def deny_inventory(self, db, context, snapshot, inner):
+        return DenyInventoryPolicy()
+
+    monkeypatch.setattr(PlatformTaskDispatcher, "_authorized_access_policy", deny_inventory)
+    port = ScriptedLoopPort(final_text="inventory result")
+    worker = await _service_for(harness_env, port=port, monkeypatch=monkeypatch)
+    task_uuid = await _submit(harness_env, worker)
+    await _wait_terminal(harness_env, task_uuid)
+    assert evaluated
+    assert set(tool for tool, _, _ in evaluated) == {"query_inventory"}
+    assert all(workspace_id == str(WS) for _, workspace_id, _ in evaluated)
+    assert port.tool_calls == []
+
+
+async def test_cancel_running_harness_task_stops_inference_and_applies_command(harness_env, monkeypatch) -> None:
+    """A real TaskControlService cancel reaches an active SDK model stream."""
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+    wait_for_cancel = asyncio.Event()
+
+    class BlockingModelPort(ScriptedLoopPort):
+        async def llm_invoke_structured(self, messages: list[dict], config: dict):
+            started.set()
+            try:
+                await wait_for_cancel.wait()
+                async for chunk in super().llm_invoke_structured(messages, config):
+                    yield chunk
+            finally:
+                stopped.set()
+
+    port = BlockingModelPort(final_text="no answer after cancellation")
+    worker = await _service_for(harness_env, port=port, monkeypatch=monkeypatch)
+    task_uuid = await _submit(harness_env, worker)
+    try:
+        await asyncio.wait_for(started.wait(), timeout=8)
+        async with harness_env["session_factory"]() as db:
+            service = TaskControlService(
+                db,
+                store=harness_env["store"],
+                recorder=harness_env["store"],
+                backend="postgres",
+                ledger_source="core",
+                session_factory=harness_env["session_factory"],
+                worker=worker,
+            )
+            command = await service.issue_command(
+                workspace_id=WS, task_id=task_uuid, kind=ControlCommandKind.CANCEL, issuer="test"
+            )
+        record = await _wait_terminal(harness_env, task_uuid, timeout=8)
+        assert record.lifecycle_state is TaskLifecycleState.CANCELLED
+        assert stopped.is_set()
+        applied = await asyncio.to_thread(harness_env["store"].get, command.record.command_id)
+        assert applied.state.value == "applied"
+        assert port.tool_calls == []
+    finally:
+        wait_for_cancel.set()

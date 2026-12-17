@@ -24,6 +24,7 @@ Honesty boundaries (mirroring the builtin backend):
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import uuid
 from contextlib import aclosing
@@ -31,6 +32,8 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
+
+from hecate_durable.storage.harness_checkpoints import HARNESS_EVENT_TAIL_SIZE
 
 from hecate.contracts.execution.capabilities import (
     BackendCapabilities,
@@ -43,7 +46,7 @@ from hecate.contracts.execution.capabilities import (
     ToolExecutionPoint,
 )
 from hecate.contracts.execution.errors import BackendErrorCode
-from hecate.contracts.execution.events import EventEnvelope, EventKind
+from hecate.contracts.execution.events import EventEnvelope, EventKind, GapRange
 from hecate.contracts.execution.references import BackendRef, RefKind
 from hecate.contracts.execution.request import ExecutionRequest
 from hecate.execution.backend import (
@@ -94,11 +97,33 @@ class _RunRecord:
     receipt: SubmitReceipt | None = None
     state: RunState = RunState.PENDING
     events: list[EventEnvelope] = field(default_factory=list)
+    first_event_sequence: int = 0
     cancel_state: CancelRequestState | None = None
     detail: dict[str, Any] = field(default_factory=dict)
     handle: RunHandle | None = None
     binding_digest: str | None = None
     wait: dict[str, Any] | None = None
+
+
+def supplement_messages(content: Any) -> list[dict[str, Any]]:
+    """The model-visible messages of one bound input revision.
+
+    A revision that carries its own ``messages`` envelope delivers it
+    verbatim; any other non-empty JSON object (the platform's raw
+    ``provide_input`` fields) renders as ONE user turn carrying the
+    field content, so every durable supplement is deliverable without a
+    host-side shape contract.
+    """
+    if not isinstance(content, dict) or not content:
+        return []
+    pending = content.get("messages")
+    if isinstance(pending, list):
+        return [dict(m) for m in pending if isinstance(m, dict)]
+    try:
+        rendered = json.dumps(content, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        return []
+    return [{"role": "user", "content": rendered}]
 
 
 def _persistable_facts(cfg: dict[str, Any]) -> dict[str, Any]:
@@ -290,7 +315,10 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
 
         # Cross-process resume entry: a durable record for this key arbitrates
         # the re-submission — drifted content is a version conflict (the
-        # contract's idempotency semantics), a paused state re-arms.
+        # contract's idempotency semantics); a paused/resuming state re-arms,
+        # and a RUNNING record whose recorded fence is OLDER than the
+        # caller's lease is a worker-death takeover: the in-memory run of a
+        # dead worker is unrecoverable, only its durable facts remain.
         if self._durable_mode and self._run_records is not None:
             durable = self._run_records.load_by_idempotency_key_sync(request.idempotency_key, self._workspace_id)
             if durable is not None:
@@ -305,7 +333,7 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
                             "attempted_digest": digest,
                         },
                     )
-                if durable.get("state") in ("paused", "resuming"):
+                if durable.get("state") in ("paused", "resuming", "running"):
                     return self._resume_from_durable(request, cfg, digest, durable)
                 snapshot = durable.get("request_snapshot") or {}
                 return SubmitReceipt(
@@ -314,6 +342,10 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
                     detail_ns={"idempotency_key": request.idempotency_key},
                 )
 
+        if cfg.get("require_resume_checkpoint"):
+            raise backend_error(
+                BackendErrorCode.OUTCOME_UNKNOWN, request.run_ref, "interactive takeover has no durable run record"
+            )
         run_ref = BackendRef(kind=RefKind.RUN, issuer_domain=self._issuer_domain, id=str(uuid.uuid4()))
         receipt = SubmitReceipt(
             run_ref=run_ref,
@@ -321,6 +353,12 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
             detail_ns={"idempotency_key": request.idempotency_key},
         )
         record = _RunRecord(request=request, digest=digest, run_ref=run_ref, receipt=receipt)
+        lease = cfg.get("lease")
+        if lease is not None:
+            # The creation fence arbitrates worker-death takeover of a
+            # RUNNING record: a fresh worker re-submits with a newer lease
+            # generation only after this worker's lease is gone.
+            record.detail["harness_worker_fence"] = lease.fencing_token
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -392,6 +430,9 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
             wait=durable.get("wait"),
         )
         record.detail["resume_claim_holder"] = lease.holder
+        tail, record.first_event_sequence = self._event_tail(claim)
+        for event in tail:
+            self._append_event(record, event)
         self._records[request.idempotency_key] = record
         loop.create_task(self._resume_run(record))
         return receipt
@@ -442,22 +483,81 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
         return RunStatus(run_ref=run_ref, state=state, detail_ns=deepcopy(durable.get("detail") or {}))
 
     def read_events(self, run_ref: BackendRef, cursor: str | None = None) -> EventPage:
-        """Read normalized adapter events from a sequence cursor; gaps are explicit."""
-        record = self._find(run_ref)
+        """Read live or retained events from an absolute cursor."""
         try:
-            start = max(int(cursor) if cursor is not None else 0, 0)
+            record = self._find(run_ref)
+        except ExecutionBackendError as error:
+            if error.error.code is not BackendErrorCode.OUTCOME_UNKNOWN:
+                raise
+            return self._durable_read_events(run_ref, cursor)
+        return self._event_page(record.events, record.first_event_sequence, self._event_cursor(run_ref, cursor))
+
+    def _durable_read_events(self, run_ref: BackendRef, cursor: str | None) -> EventPage:
+        """Read the bounded persisted history without an in-process run."""
+        durable = (
+            self._run_records.load_by_run_id_sync(run_ref.id)
+            if self._durable_mode and self._run_records is not None
+            else None
+        )
+        if durable is None or durable["workspace_id"] != self._workspace_id:
+            raise backend_error(
+                BackendErrorCode.OUTCOME_UNKNOWN,
+                run_ref,
+                "unknown run reference in this workspace",
+            )
+        start = self._event_cursor(run_ref, cursor)
+        tail, first_sequence = self._event_tail(durable)
+        snapshot = durable.get("request_snapshot") or {}
+        events = []
+        if tail:
+            task_ref = BackendRef.from_dict(snapshot["task_ref"])
+            events = [
+                self._envelope(run_ref, task_ref, snapshot.get("contract_version") or "0.1", sequence, event)
+                for sequence, event in enumerate(tail, start=first_sequence)
+            ]
+        return self._event_page(events, first_sequence, start)
+
+    @staticmethod
+    def _event_tail(durable: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
+        tail = (durable.get("detail") or {}).get("event_tail") or {}
+        events = tail.get("events") or []
+        return events, max(int(tail.get("cursor") or 0) - len(events), 0)
+
+    @staticmethod
+    def _event_cursor(run_ref: BackendRef, cursor: str | None) -> int:
+        try:
+            return max(int(cursor) if cursor is not None else 0, 0)
         except ValueError:
             raise backend_error(
                 BackendErrorCode.UNSUPPORTED,
                 run_ref,
                 f"cursor {cursor!r} is not a valid sequence position",
             ) from None
-        page = record.events[start : start + _EVENT_PAGE_SIZE]
-        next_pos = start + len(page)
+
+    @staticmethod
+    def _event_page(events: list[EventEnvelope], first_sequence: int, cursor: int) -> EventPage:
+        start = max(first_sequence, cursor)
+        index = start - first_sequence
+        page = deepcopy(events[index : index + _EVENT_PAGE_SIZE])
+        next_position = start + len(page)
+        if cursor < first_sequence and page:
+            first = page[0]
+            page.insert(
+                0,
+                replace(
+                    first,
+                    kind=EventKind.GAP,
+                    event_id=f"{first.run_ref.id}:gap:{cursor}:{first_sequence - 1}",
+                    source_sequence=first_sequence - 1,
+                    payload_schema_ref=None,
+                    payload={},
+                    gap=GapRange(from_sequence=cursor, to_sequence=first_sequence - 1),
+                ),
+            )
         return EventPage(
-            events=tuple(deepcopy(page)),
-            next_cursor=str(next_pos),
-            has_more=next_pos < len(record.events),
+            events=tuple(page),
+            next_cursor=str(next_position),
+            has_more=next_position < first_sequence + len(events),
         )
 
     def list_artifacts(self, run_ref: BackendRef) -> tuple[BackendRef, ...]:
@@ -538,6 +638,13 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
         """Mirror one run's recovery facts into the durable record store."""
         if self._run_records is None:
             return
+        lease = (record.request.backend_config_ns.get("deepagents") or {}).get("lease")
+        detail = dict(record.detail)
+        if lease is not None and record.events:
+            detail["event_tail"] = {
+                "events": [event.payload for event in record.events[-HARNESS_EVENT_TAIL_SIZE:]],
+                "cursor": record.first_event_sequence + len(record.events),
+            }
         try:
             self._run_records.save_sync(
                 run_id=record.run_ref.id,
@@ -548,12 +655,13 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
                 config_digest=record.digest,
                 request_snapshot={
                     "thread_ref": record.run_ref.id,
+                    "contract_version": record.request.contract_version,
                     "received_at": record.receipt.received_at if record.receipt else None,
                     "task_ref": record.request.task_ref.to_dict(),
                 },
                 wait=record.wait,
-                detail=record.detail,
-                lease=(record.request.backend_config_ns.get("deepagents") or {}).get("lease"),
+                detail=detail,
+                lease=lease,
             )
         except Exception as exc:  # noqa: BLE001 — a record-write failure must not fake a state change
             if required:
@@ -570,7 +678,7 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
         if record.cancel_state == CancelRequestState.REQUESTED:
             reason = "cancelled before execution started"
             terminal_event = {"sequence": 1, "type": "run_result", "status": "cancelled", "error": reason}
-            record.events.append(self._envelope(request, run_ref, 0, terminal_event))
+            self._append_event(record, terminal_event)
             record.state = RunState.CANCELLED
             record.cancel_state = CancelRequestState.APPLIED
             record.detail = {"reason": reason, "model_calls": 0, "usage": None}
@@ -600,7 +708,7 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
             record.handle = handle
             async with aclosing(handle.listen()) as events:
                 async for event in events:
-                    record.events.append(self._envelope(request, run_ref, event["sequence"] - 1, event))
+                    self._append_event(record, event)
             result = await handle.wait()
             record.detail = {"usage": result.usage, "model_calls": result.model_calls}
             record.binding_digest = result.binding_digest
@@ -636,7 +744,21 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
             self._persist_run_record(record, record.state.value)
 
     async def _resume_run(self, record: _RunRecord) -> None:
-        """Continue a paused run from its persisted checkpoint (§6.4)."""
+        """Continue a paused or taken-over run from durable facts (§6.4).
+
+        Undelivered platform supplements drive the resumed turn: its
+        ``resume=True`` start runs the governed middleware's pending-batch
+        recovery first — the committed actions of the interrupted turn
+        arbitrate through the ledger (settled receipts replay without
+        re-dispatch, undecided ones stop claim-free) — and the model then
+        sees the tool results AND the supplement in the same turn, so it
+        never re-decides without the awaited facts. Without supplements
+        the plain resume (or, for a worker that died before its first
+        checkpoint, a restart of the frozen input on the SAME run
+        identity) resolves the pending actions alone.
+        """
+        from hecate_deepagents.tools import OutcomeUnknownBlockError
+
         run_ref = record.run_ref
         request = record.request
         record.state = RunState.RUNNING
@@ -666,92 +788,163 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
                 # A config or version drift must never silently upgrade an
                 # existing reasoning session (plan §6.1 rule 7).
                 raise BindingConflictError(record.binding_digest, binding.binding_digest, {"binding": "drift"})
-            # 补件 (finding 3): durable supplement-delivery progress written by
-            # an earlier worker generation — bound turns carry their messages,
-            # the delivered set names completed revision ids. A fresh worker
-            # continues from bound-but-undelivered supplements. Binding only
-            # ever happens AFTER pending-action resolution succeeded, so
-            # bound progress proves phase 1 already completed.
+            # 补件 (finding 3): durable supplement-delivery progress written
+            # by an earlier generation — bound turns carry their messages,
+            # the delivered set names completed revision ids. The platform
+            # binds supplements at its own boundary; the run-record store's
+            # bind flow returns the task's full revision history and the
+            # delivery journal dedupes it per revision id.
             durable_detail: dict[str, Any] = {}
             if self._run_records is not None:
                 durable = await asyncio.to_thread(self._run_records.load_by_run_id_sync, run_ref.id)
                 durable_detail = (durable or {}).get("detail") or {}
             progress = dict(durable_detail.get("input_delivery") or {})
+            delivered: list[str] = list(progress.get("delivered") or [])
             bound_turns: list[dict[str, Any]] = [
                 {"revision_id": entry.get("revision_id"), "messages": entry.get("messages") or []}
                 for entry in progress.get("bound") or []
             ]
-            last_status = (progress.get("last_delivery_result") or {}).get("status")
+            # Delivery-first is safe only when the interrupted turn's
+            # committed actions are ALL settled in the ledger: their
+            # receipts replay inside the resumed turn without re-dispatch.
+            # An unresolved action (a pending approval, an unknown outcome)
+            # must arbitrate through the plain resume FIRST — never
+            # continue inference over an unsettled action, and never bind
+            # new supplements before that arbitration (the T1b invariant:
+            # binding happens only after pending-action resolution).
+            pending_unsettled = False
+            recovered = {}
+            gateway = cfg.get("gateway")
+            if gateway is not None:
+                try:
+                    recovered = await gateway.recover_pending_batch()
+                    for ref in (recovered or {}).values():
+                        recovery = await asyncio.to_thread(gateway.store.recovery, ref.execution_id)
+                        if recovery.last_outcome is None or recovery.pending_reconciliation:
+                            pending_unsettled = True
+                            break
+                except Exception as exc:  # noqa: BLE001 — unreadable arbitration facts stop the shortcut
+                    logger.warning("harness pending-action arbitration failed for run %s: %s", run_ref.id, exc)
+                    pending_unsettled = True
+            has_checkpoint = await adapter.checkpoint_exists(run_ref.id)
+            if not has_checkpoint and (
+                cfg.get("require_resume_checkpoint") or recovered or pending_unsettled or progress or record.wait
+            ):
+                raise OutcomeUnknownBlockError("harness checkpoint is missing for a run with durable execution history")
+
+            if has_checkpoint and not pending_unsettled and self._run_records is not None:
+                bound = await self._bind_resume_supplements(record, cfg.get("lease"))
+                seen = {turn["revision_id"] for turn in bound_turns}
+                for revision in bound:
+                    revision_id = revision.get("revision_id")
+                    if revision_id in seen or revision_id in delivered:
+                        continue
+                    seen.add(revision_id)
+                    messages = supplement_messages(revision.get("content"))
+                    if messages:
+                        bound_turns.append({"revision_id": revision_id, "messages": messages})
+            undelivered = [
+                turn
+                for turn in bound_turns
+                if isinstance(turn.get("revision_id"), str) and turn["revision_id"] not in delivered
+            ]
 
             result = None
-            if bound_turns and last_status != "paused":
-                # Phase 1 completed in a prior generation — continue the
-                # supplement delivery exactly where the durable progress says.
+            if has_checkpoint and undelivered and not pending_unsettled:
+                # The resumed turn recovers the interrupted turn's pending
+                # actions and carries the supplements in one pass (durable
+                # order; a paused delivery blocks later revisions).
                 record.detail = {
                     "usage": progress.get("usage"),
                     "model_calls": progress.get("model_calls"),
                     "binding_digest": progress.get("binding_digest"),
                     "input_delivery": progress,
                 }
-                if last_status in (None, "succeeded"):
-                    result = await self._deliver_supplement_turns(record, adapter, run_ref, bound_turns)
-                if result is None:
-                    result = _DeliveryOutcome(**(progress.get("last_delivery_result") or {"status": "succeeded"}))
+                result = await self._deliver_supplement_turns(record, adapter, run_ref, bound_turns)
             else:
-                # Phase 1: complete the checkpoint's pending tool calls (and,
-                # when the last delivered supplement turn itself paused on a
-                # NEW approval, resume that turn before further supplements).
-                handle = adapter.start(None, run_id=run_ref.id, resume=True)
+                # Phase 1: complete the checkpoint's pending tool calls —
+                # a fresh drive when the dead worker left no checkpoint.
+                if has_checkpoint:
+                    handle = adapter.start(None, run_id=run_ref.id, resume=True)
+                else:
+                    handle = adapter.start(list(request.input.get("messages") or []), run_id=run_ref.id)
                 record.handle = handle
                 async with aclosing(handle.listen()) as events:
                     async for event in events:
-                        record.events.append(self._envelope(request, run_ref, event["sequence"] - 1, event))
+                        self._append_event(record, event)
                 result = await handle.wait()
                 record.detail = {"usage": result.usage, "model_calls": result.model_calls}
                 if result.binding_digest:
                     record.detail["binding_digest"] = result.binding_digest
                 if progress:
                     record.detail["input_delivery"] = progress
-                if result.status == "succeeded" and not bound_turns and self._run_records is not None:
-                    # 补件: the durable input revisions bind at the platform
-                    # input boundary (consumed once each, durable order) —
-                    # only AFTER pending-action resolution succeeded. Every
-                    # bound supplement then starts a follow-up turn on the
-                    # SAME thread, strictly after the original history.
-                    task_ref = record.request.task_ref
-                    bound = await asyncio.to_thread(
-                        self._run_records.bind_pending_supplements_sync,
-                        task_ref.issuer_domain,
-                        task_ref.id,
-                        lease=cfg.get("lease"),
-                    )
-                    for revision in bound:
-                        pending = (revision.get("content") or {}).get("messages") or []
-                        messages = [dict(m) for m in pending if isinstance(m, dict)]
-                        if messages:
-                            bound_turns.append({"revision_id": revision.get("revision_id"), "messages": messages})
-                    if bound_turns:
-                        progress = {
-                            "bound": bound_turns,
-                            "delivered": [],
-                            "binding_digest": result.binding_digest,
-                            "usage": result.usage,
-                            "model_calls": result.model_calls,
-                        }
-                        record.detail["input_delivery"] = progress
-                        # Still mid-recovery: the durable record stays
-                        # ``resuming`` so a worker exit here is takeover-able
-                        # instead of freezing the run as an in-flight ghost.
-                        self._persist_run_record(record, "resuming", required=True)
-                if result.status == "succeeded" and bound_turns:
+            if result is not None and result.status == "succeeded" and self._run_records is not None:
+                # 补件: the durable input revisions bind at the platform
+                # input boundary (consumed once each, durable order) —
+                # only AFTER pending-action resolution succeeded. Every
+                # bound supplement then starts a follow-up turn on the
+                # SAME thread, strictly after the original history. The
+                # delivery journal's delivered set is the once-only
+                # record: refresh it before computing what still needs a
+                # turn, and never re-append a known revision.
+                delivered = list((record.detail.get("input_delivery") or {}).get("delivered") or delivered)
+                bound = await self._bind_resume_supplements(record, cfg.get("lease"))
+                seen = {turn["revision_id"] for turn in bound_turns}
+                for revision in bound:
+                    revision_id = revision.get("revision_id")
+                    if revision_id in seen:
+                        continue
+                    seen.add(revision_id)
+                    messages = supplement_messages(revision.get("content"))
+                    if messages:
+                        bound_turns.append({"revision_id": revision_id, "messages": messages})
+                undelivered = [
+                    turn
+                    for turn in bound_turns
+                    if isinstance(turn.get("revision_id"), str) and turn["revision_id"] not in delivered
+                ]
+                if undelivered:
+                    progress = {
+                        "bound": bound_turns,
+                        "delivered": delivered,
+                        "binding_digest": record.detail.get("binding_digest"),
+                        "usage": record.detail.get("usage"),
+                        "model_calls": record.detail.get("model_calls"),
+                    }
+                    record.detail["input_delivery"] = progress
+                    # Still mid-recovery: the durable record stays
+                    # ``resuming`` so a worker exit here is takeover-able
+                    # instead of freezing the run as an in-flight ghost.
+                    self._persist_run_record(record, "resuming", required=True)
                     delivered_result = await self._deliver_supplement_turns(record, adapter, run_ref, bound_turns)
                     result = delivered_result or result
             self._map_turn_result(record, result)
+            self._persist_run_record(record, record.state.value)
+        except OutcomeUnknownBlockError as blocked:
+            self._map_turn_result(record, _DeliveryOutcome(status="stopped", error=blocked.detail))
             self._persist_run_record(record, record.state.value)
         except Exception as exc:  # noqa: BLE001 — resume failure is a run fact
             logger.warning("deepagents resume %s failed: %s", run_ref.id, exc, exc_info=True)
             record.state = RunState.FAILED
             record.detail["reason"] = str(exc)
+            self._persist_run_record(record, record.state.value)
+
+    async def _bind_resume_supplements(self, record: _RunRecord, lease: Any) -> list[dict]:
+        from hecate_deepagents.tools import OutcomeUnknownBlockError
+
+        if self._run_records is None:
+            return []
+        task_ref = record.request.task_ref
+        try:
+            return await asyncio.to_thread(
+                self._run_records.bind_pending_supplements_sync,
+                task_ref.issuer_domain,
+                task_ref.id,
+                lease=lease,
+            )
+        except Exception as exc:
+            logger.warning("harness supplement history unavailable for run %s", record.run_ref.id, exc_info=True)
+            raise OutcomeUnknownBlockError("durable supplement history is unavailable") from exc
 
     def _map_turn_result(self, record: _RunRecord, result: Any) -> None:
         """Map one adapter turn outcome onto the run record (single mapping)."""
@@ -811,7 +1004,7 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
             record.handle = handle
             async with aclosing(handle.listen()) as events:
                 async for event in events:
-                    record.events.append(self._envelope(record.request, run_ref, event["sequence"] - 1, event))
+                    self._append_event(record, event)
             last_result = await handle.wait()
             delivered.append(revision_id)
             progress["delivered"] = delivered
@@ -828,14 +1021,23 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
                 break  # durable order: an unresolved turn blocks later ones
         return last_result
 
-    def _envelope(self, request: ExecutionRequest, run_ref: BackendRef, seq: int, event: Any) -> EventEnvelope:
+    def _append_event(self, record: _RunRecord, event: Any) -> None:
+        sequence = record.first_event_sequence + len(record.events)
+        record.events.append(
+            self._envelope(record.run_ref, record.request.task_ref, record.request.contract_version, sequence, event)
+        )
+
+    @staticmethod
+    def _envelope(
+        run_ref: BackendRef, task_ref: BackendRef, contract_version: str, seq: int, event: Any
+    ) -> EventEnvelope:
         now = _now_iso()
         payload = event if isinstance(event, dict) else {"event": str(event)}
         return EventEnvelope(
-            contract_version=request.contract_version,
+            contract_version=contract_version,
             kind=EventKind.EVENT,
             event_id=f"{run_ref.id}:{seq}",
-            task_ref=request.task_ref,
+            task_ref=task_ref,
             run_ref=run_ref,
             source_sequence=seq,
             occurred_at=now,

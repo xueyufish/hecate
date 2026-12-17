@@ -19,7 +19,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from hecate_llm.service import LLMResponse, llm_service
 from hecate_llm.tool_calling import inject_tool_results, parse_tool_calls
-from hecate_runtime.errors import ExecutionStoppedError, MaxSuperstepsError
+from hecate_runtime.errors import ApprovalWaitSignal, ExecutionStoppedError, MaxSuperstepsError
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -344,7 +344,13 @@ async def _process_chat(
             preloaded_agent=preloaded_agent,
             cancel_check=cancel_check,
         )
-    except (ExecutionStoppedError, BudgetRefusedError, MaxSuperstepsError, RetiredFeatureError) as exc:
+    except (
+        ApprovalWaitSignal,
+        ExecutionStoppedError,
+        BudgetRefusedError,
+        MaxSuperstepsError,
+        RetiredFeatureError,
+    ) as exc:
         return _stopped_response(_as_loop_stop(exc))
 
 
@@ -494,6 +500,7 @@ async def _process_chat_impl(
     # loop below stays as the rollback path.
     from hecate.execution.entry_routing import (
         PATH_ENGINE,
+        PATH_HARNESS,
         read_session_path,
         record_session_path,
         resolve_chat_engine_path,
@@ -501,8 +508,10 @@ async def _process_chat_impl(
 
     effective_workspace = workspace_id if workspace_id is not None else (agent.workspace_id if agent else None)
     session_path = await read_session_path(db, request.session_id)
-    resolved_path = await resolve_chat_engine_path(db, effective_workspace, session_path=session_path)
-    use_engine_loop = bool(agent_tools) and resolved_path == PATH_ENGINE
+    resolved_path = await resolve_chat_engine_path(
+        db, effective_workspace, session_path=session_path, tool_driven=bool(agent_tools)
+    )
+    use_engine_loop = bool(agent_tools) and resolved_path in (PATH_ENGINE, PATH_HARNESS)
     if agent_tools:
         # Record affinity on the session row (best-effort) so continuations
         # never switch path mid-conversation.
@@ -631,6 +640,7 @@ async def _process_chat_impl(
             port=port,
             entry_name="http-chat",
             db=db,
+            harness_enabled=resolved_path == PATH_HARNESS,
             event_store=event_store,
             checkpoint_store=session_state_store,
             access_policy=bundle.access_policy if bundle else None,
@@ -1183,10 +1193,12 @@ class _LoopStopError(ExecutionStoppedError):
     """Terminal chat condition rendered as a machine-readable stop."""
 
 
-def _as_loop_stop(exc: Exception) -> _LoopStopError:
+def _as_loop_stop(exc: Exception | ApprovalWaitSignal) -> _LoopStopError:
     from hecate.execution.controller_entry import RetiredFeatureError
 
-    if isinstance(exc, ExecutionStoppedError):
+    if isinstance(exc, ApprovalWaitSignal):
+        stop = _LoopStopError("waiting_approval", "execution is waiting for an approval decision")
+    elif isinstance(exc, ExecutionStoppedError):
         stop = _LoopStopError(exc.reason_category, exc.detail, exc.action_ref)
     elif isinstance(exc, BudgetRefusedError):
         stop = _LoopStopError("budget_exhausted", str(exc))
@@ -1208,7 +1220,13 @@ async def _stop_safe_stream(source):
     try:
         async for chunk in source:
             yield chunk
-    except (ExecutionStoppedError, BudgetRefusedError, MaxSuperstepsError, RetiredFeatureError) as exc:
+    except (
+        ApprovalWaitSignal,
+        ExecutionStoppedError,
+        BudgetRefusedError,
+        MaxSuperstepsError,
+        RetiredFeatureError,
+    ) as exc:
         stop = _as_loop_stop(exc)
         payload: dict[str, Any] = {
             "error": {

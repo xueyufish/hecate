@@ -48,6 +48,8 @@ from hecate_durable.credential_guard import redact_plaintext_credentials
 from hecate_durable.storage.lease import LeaseHandle, StaleFenceError, task_dispatch_lease_key
 from hecate_durable.storage.models import HarnessCheckpointRow, HarnessRunRecordRow
 
+HARNESS_EVENT_TAIL_SIZE = 500
+
 
 class SqlHarnessCheckpointStore(HarnessCheckpointStore):
     """HarnessCheckpointStore implementation over SQLAlchemy 2.0 (sync engine).
@@ -488,17 +490,19 @@ class SqlHarnessRunRecordStore:
         self._store.leases.assert_valid(session, lease)
 
     def claim_resume_sync(self, run_id: str, *, lease: LeaseHandle) -> dict | None:
-        """Transactionally claim a paused run for resume (one winner).
+        """Transactionally claim a paused or dead-worker run for resume.
 
-        A conditional ``paused -> resuming`` CAS: concurrent or replayed
-        resume commands produce exactly one winner; the loser receives
-        ``None`` and must not re-arm.
+        A conditional CAS: concurrent or replayed resume commands produce
+        exactly one winner; the loser receives ``None`` and must not
+        re-arm.
 
-        A claim recorded by a worker that later DIED is taken over by a
-        NEWER lease generation: when the run is stuck in ``resuming`` and
-        the caller presents a fencing token strictly greater than the one
-        recorded with the stuck claim, the takeover succeeds. The same
-        generation (or an older one) is refused.
+        ``paused`` claims unconditionally (the run is suspended, nobody is
+        driving it). ``resuming`` and ``running`` take over only with a
+        fencing token STRICTLY greater than the one recorded with the run
+        (its creation write, or a stuck earlier claim): the in-memory run
+        of a worker that lost or released its lease is unrecoverable, so
+        the takeover arbitrates on the lease generation — the same or an
+        older generation is refused.
         """
         from sqlalchemy import select, update
 
@@ -515,8 +519,9 @@ class SqlHarnessRunRecordStore:
                 return None
             detail = dict(row.detail or {})
             stored_token = detail.get("resume_lease_token")
-            if row.state == "resuming":
-                takeover = isinstance(stored_token, int) and lease.fencing_token > stored_token
+            if row.state in ("resuming", "running"):
+                claimed_token = stored_token if isinstance(stored_token, int) else detail.get("harness_worker_fence")
+                takeover = isinstance(claimed_token, int) and lease.fencing_token > claimed_token
                 if not takeover:
                     return None
             elif row.state != "paused":
@@ -532,6 +537,27 @@ class SqlHarnessRunRecordStore:
                 .values(state="resuming", updated_at=now, detail=new_detail)
             )
             return self._row_dict(row) if claimed.rowcount == 1 else None
+
+    def save_event_tail(self, run_id: str, events: list[dict], *, next_cursor: int, lease: LeaseHandle) -> None:
+        """Persist a bounded, redacted event tail under the task's live lease."""
+        from sqlalchemy import select
+
+        redacted, _ = redact_plaintext_credentials(events[-HARNESS_EVENT_TAIL_SIZE:])
+        with self._session_factory() as session, session.begin():
+            row = session.execute(
+                select(HarnessRunRecordRow).where(HarnessRunRecordRow.run_id == run_id)
+            ).scalar_one_or_none()
+            if row is None:
+                raise ValueError("harness run record is missing")
+            self._assert_task_lease(session, row.request_snapshot, lease)
+            session.refresh(row)
+            detail = dict(row.detail or {})
+            saved_cursor = (detail.get("event_tail") or {}).get("cursor")
+            if isinstance(saved_cursor, int) and next_cursor <= saved_cursor:
+                return  # A slow reader can finish saving after the backend publishes its final page.
+            detail["event_tail"] = {"events": redacted, "cursor": next_cursor}
+            row.detail = detail
+            row.updated_at = datetime.now(UTC).isoformat()
 
     def pending_input_supplement_sync(self, task_issuer: str, task_id: str) -> dict | None:
         """The newest pending live input revision of the task's linked run (补件).
@@ -606,6 +632,11 @@ class SqlHarnessRunRecordStore:
 
         Return previously bound revisions as well, so a worker can recover
         after the platform bind commits and before it journals delivery.
+        Beyond the LIVE supplements this binds, the task's full replayable
+        revision history (the platform's ``provide_input`` wake answers,
+        bound at their causal boundaries) rides the same list: the harness
+        delivery journal dedupes per revision id, so each supplement
+        reaches the reasoning thread exactly once across resumes.
         """
         from sqlalchemy import select
 
@@ -624,12 +655,31 @@ class SqlHarnessRunRecordStore:
                 return []
         from hecate_durable.contracts.references import BackendRef, RefKind
 
-        return self._store.bind_pending_input_revisions(
+        run_ref = BackendRef(RefKind.RUN, task.run_issuer, task.run_id)
+        bound = self._store.bind_pending_input_revisions(
             BackendRef(RefKind.TASK, task_issuer, task_id),
-            BackendRef(RefKind.RUN, task.run_issuer, task.run_id),
+            run_ref,
             lease=lease,
             include_bound=True,
         )
+        bound_ids = {entry.get("revision_id") for entry in bound}
+        combined = list(bound)
+        history = self._store.list_input_revisions(BackendRef(RefKind.TASK, task_issuer, task_id), run_ref)
+        for row in history:
+            revision_id = row.get("revision_id")
+            if revision_id in bound_ids:
+                continue
+            bound_ids.add(revision_id)
+            combined.append(
+                {
+                    "revision_id": revision_id,
+                    "seq": row.get("seq"),
+                    "effective_turn": row.get("effective_turn"),
+                    "content": row.get("content") or {},
+                }
+            )
+        combined.sort(key=lambda entry: (entry.get("effective_turn") is None, entry.get("seq") or 0))
+        return combined
 
     async def record_judgment(self, idempotency_key: str, judgment: dict) -> None:
         await asyncio.to_thread(self.record_judgment_sync, idempotency_key, judgment)

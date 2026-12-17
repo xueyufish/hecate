@@ -2305,6 +2305,7 @@ async def test_backend_resume_reentry_with_a_rebuilt_host(service: WriteService,
         assemble_deepagents_config,
         create_deepagents_backend,
     )
+    from hecate.execution.backend import ExecutionBackendError
     from hecate.execution.backend import RunState as RunStateEnum
     from tests.test_execution.conftest import SAMPLES_DIR, load_sample
 
@@ -2346,7 +2347,16 @@ async def test_backend_resume_reentry_with_a_rebuilt_host(service: WriteService,
         data["input"] = {"messages": [{"role": "user", "content": "发货 A-1"}]}
         data["backend_config_ns"] = {"deepagents": config_a}
         request_data = data
-        receipt_a = backend_a.submit(ExecutionRequest.from_dict(data))
+        request = ExecutionRequest.from_dict(data)
+        receipt_a = backend_a.submit(request)
+        duplicate = create_deepagents_backend(
+            durable_mode=True,
+            run_record_store=attach_harness_run_record_store(worker_a.store),
+            workspace_id="ws-1",
+        )
+        with pytest.raises(ExecutionBackendError) as refused:
+            duplicate.submit(request)
+        assert refused.value.error.detail_ns["reason"] == "resume_already_claimed"
         deadline = asyncio.get_running_loop().time() + 15
         while asyncio.get_running_loop().time() < deadline:
             if backend_a.get_run(receipt_a.run_ref).state is RunStateEnum.PAUSED:
@@ -2354,6 +2364,10 @@ async def test_backend_resume_reentry_with_a_rebuilt_host(service: WriteService,
             await asyncio.sleep(0.02)
         assert backend_a.get_run(receipt_a.run_ref).state is RunStateEnum.PAUSED
         assert service.requests == [], "no dispatch while approval is pending"
+        retained = [{"type": "text_delta", "text": str(index)} for index in range(503)]
+        attach_harness_run_record_store(worker_a.store).save_event_tail(
+            receipt_a.run_ref.id, retained, next_cursor=len(retained), lease=worker_a.lease
+        )
     finally:
         worker_a.dispose()
 
@@ -2392,6 +2406,18 @@ async def test_backend_resume_reentry_with_a_rebuilt_host(service: WriteService,
             gateway=worker_b.gateway,
             lease=worker_b.lease,
         )
+        replay = backend_b.read_events(receipt_a.run_ref, "2")
+        skipped, first_retained, *_ = replay.events
+        assert skipped.gap is not None
+        assert (skipped.gap.from_sequence, skipped.gap.to_sequence) == (2, 2)
+        assert first_retained.source_sequence == 3
+        assert first_retained.payload == retained[3]
+        assert replay.has_more is True
+        last_retained = backend_b.read_events(receipt_a.run_ref, "502")
+        assert [event.payload for event in last_retained.events] == retained[502:]
+        assert last_retained.next_cursor == "503"
+        assert last_retained.has_more is False
+
         data_b = dict(request_data)
         data_b["backend_config_ns"] = {"deepagents": config_b}
         receipt_b = backend_b.submit(ExecutionRequest.from_dict(data_b))
@@ -2406,6 +2432,11 @@ async def test_backend_resume_reentry_with_a_rebuilt_host(service: WriteService,
         ).detail_ns
         assert len(service.requests) == 1, "the downstream received exactly one write request"
         assert verdicts == ["ship_order"], "the approval verdict was consumed exactly once"
+        resumed = backend_b.read_events(receipt_b.run_ref, "503")
+        assert resumed.events
+        assert [event.source_sequence for event in resumed.events] == list(range(503, int(resumed.next_cursor)))
+        assert len({event.event_id for event in resumed.events}) == len(resumed.events)
+        assert backend_b.read_events(receipt_b.run_ref, resumed.next_cursor).events == ()
 
         backend_fresh = create_deepagents_backend(
             durable_mode=True,

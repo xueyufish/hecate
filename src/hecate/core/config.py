@@ -661,6 +661,18 @@ class Settings(BaseSettings):
     # and the consistency regression suite passing in staging.
     CHAT_TOOL_LOOP_ENGINE_ENABLED: bool = False
 
+    # Deep Agents harness migration (M2-T1c): server-controlled switch that
+    # routes NEW autonomous executions (durable controller tasks and
+    # tool-driven interactive entries) through the Deep Agents execution
+    # backend. Default false keeps the AgentController paths. This is the
+    # GLOBAL fallback only — per-workspace rollout goes through the
+    # ``deepagents_harness_enabled`` feature flag (tenant allowlist),
+    # resolved by ``hecate.core.composition.harness``. In-flight runs keep
+    # their frozen binding; a task that already committed decisions is never
+    # silently switched, and production cutover still requires the
+    # evolution plan's acceptance gates.
+    DEEPAGENTS_HARNESS_ENABLED: bool = False
+
     COST_ANOMALY_THRESHOLD: float = 2.5
     COST_ROLLING_WINDOW_DAYS: int = 30
     COST_DEFAULT_POLICY: str = "alert"

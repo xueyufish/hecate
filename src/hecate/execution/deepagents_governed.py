@@ -656,6 +656,8 @@ class DurableGovernedActionGateway:
                         verdict = await self._approval_gate(
                             {
                                 **self._action_view(action),
+                                "arguments": dict(action.arguments),
+                                "policy": policy,
                                 "decision_step_id": step_id,
                                 "execution_id": execution_id,
                             }

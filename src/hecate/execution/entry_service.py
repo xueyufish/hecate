@@ -122,6 +122,7 @@ class EntryExecutionService:
         action_hook: Any | None = None,
         durable_store: Any | None = None,
         registry_session_factory: Any | None = None,
+        harness_enabled: bool | None = None,
     ) -> None:
         # Lazy sibling-domain import: the execution domain must not import
         # studio at module level (tests/test_layering_domain.py).
@@ -134,6 +135,17 @@ class EntryExecutionService:
 
         self._db = db
         self._entry_name = entry_name
+        self._port = port
+        self._checkpoint_store = checkpoint_store if checkpoint_store is not None else get_shared_session_state_store()
+        self._engine_kwargs = {
+            "access_policy": access_policy,
+            "approval_callback": approval_callback,
+            "tool_policy_rules": tool_policy_rules,
+            "middleware_chains": middleware_chains,
+            "denial_tracker": denial_tracker,
+        }
+        self._harness: Any | None = None
+        self._harness_enabled = harness_enabled
         self._event_store = event_store if event_store is not None else get_shared_event_store()
         if registry_session_factory is None:
             registry_session_factory = get_shared_registry_session_factory()
@@ -146,7 +158,7 @@ class EntryExecutionService:
             port=port,
             db=db,
             event_store=self._event_store,
-            checkpoint_store=checkpoint_store if checkpoint_store is not None else get_shared_session_state_store(),
+            checkpoint_store=self._checkpoint_store,
             access_policy=access_policy,
             approval_callback=approval_callback,
             tool_policy_rules=tool_policy_rules,
@@ -156,6 +168,39 @@ class EntryExecutionService:
             action_hook=action_hook if action_hook is not None else InProcessActionLedger(),
             durable_store=durable_store,
         )
+
+    async def _use_harness_engine(self, execute_kwargs: dict[str, Any], workspace_id: uuid.UUID | None) -> bool:
+        """Whether THIS entry execution runs on the Deep Agents harness.
+
+        Server-controlled migration (M2-T1c-2): only tool-driven chat
+        executions migrate — plain conversations, model passthrough and
+        retired-feature refusals keep the controller engine, and the gate
+        (global setting + workspace flag) decides who migrates first.
+        """
+        from hecate.core.composition.harness import resolve_harness_enabled
+
+        tools = execute_kwargs.get("tools")
+        if not tools:
+            return False
+        if execute_kwargs.get("agent_mode", "chat") != "chat":
+            return False
+        enabled = self._harness_enabled
+        if enabled is None:
+            enabled = await resolve_harness_enabled(self._db, workspace_id)
+        if not enabled:
+            return False
+        if self._harness is None:
+            from hecate.execution.harness_entry import HarnessEntryEngine
+
+            self._harness = HarnessEntryEngine(
+                self._port,
+                db=self._db,
+                checkpoint_store=self._checkpoint_store,
+                event_store=self._event_store,
+                registry_session_factory=self._registry_session_factory,
+                **self._engine_kwargs,
+            )
+        return True
 
     async def execute(
         self,
@@ -221,7 +266,24 @@ class EntryExecutionService:
                 lease_key=f"entry:{owner_id}", fence_token=1, holder=f"entry:{owner_id}"
             )
         try:
-            result = await self._service.execute(**execute_kwargs)
+            if await self._use_harness_engine(execute_kwargs, workspace_id):
+                # Use the registry's identities for the harness binding.
+                execute_kwargs["workspace_id"] = workspace_id
+                execute_kwargs["platform_task_id"] = (
+                    correlation_result.task_ref.id if correlation_result.task_ref is not None else None
+                )
+                execute_kwargs["platform_run_id"] = (
+                    correlation_result.run_ref.id if correlation_result.run_ref is not None else None
+                )
+                # The durable attribution rides the correlation's own
+                # identities: the task payload must carry the agent and the
+                # initiating user even when the caller omits them, or the
+                # approval decision surface cannot resolve responsibility.
+                execute_kwargs.setdefault("agent_id", correlation.agent_id)
+                execute_kwargs.setdefault("user_id", correlation.user_id)
+                result = await self._harness.execute(**execute_kwargs)
+            else:
+                result = await self._service.execute(**execute_kwargs)
             if not hasattr(result, "__aiter__"):
                 await self._record_engine_events(correlation_result, result, mapper=mapper)
                 if process_result is not None:
