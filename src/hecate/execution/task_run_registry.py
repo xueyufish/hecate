@@ -397,6 +397,15 @@ class TaskRunRegistry:
             raise TaskRunValidationError("terminal state must be one of: " + ", ".join(sorted(_ENTRY_TERMINAL_STATES)))
         projection: dict[str, Any] = {"state": state}
         registered = await self._locked_run(run_id, workspace_id)
+        if state == "cancelled":
+            # A LATE entry-side cancellation (a crashed interactive entry's
+            # coroutine being reaped AFTER the platform already took the run
+            # over) must never overwrite a projection the platform has
+            # settled — a takeover's reconciliation_required in particular.
+            # Cancelled itself stays idempotent.
+            current = registered.projection.get("state")
+            if current in {"succeeded", "failed", "reconciliation_required"}:
+                return registered
         if registered.projection.get("entry_name"):
             projection["entry_name"] = registered.projection["entry_name"]
         if summary is not None:
