@@ -87,6 +87,8 @@ _LEASE_REFRESH_POLL_SECONDS = 0.05
 # governed dispatch and evidence append, so a long reasoning run keeps a
 # live fence while a superseded worker loses it.
 _DISPATCH_LEASE_TTL_SECONDS = 120
+_DISPATCH_LEASE_POLL_SECONDS = 0.05
+_DISPATCH_LEASE_WAIT_GRACE_SECONDS = 5.0
 # The host-provided reasoning tool that re-hydrates an offloaded result
 # (M2-T1d §6.5): dispatched through the governed gateway, executed by the
 # engine's per-access authorized read with the CURRENT run's identity.
@@ -1644,6 +1646,21 @@ class ExecutionEngine:
             # worker cannot park a task it no longer owns.
             lease=state.controller_lease,
         )
+        # Release the dispatch lease BEFORE publishing the waiting status so
+        # a caller that immediately kills/restarts the worker upon observing
+        # waiting_approval/waiting_input does not leave a live stale lease
+        # blocking recovery.
+        if self._durable is not None and state.controller_lease is not None:
+            handle = state.controller_lease
+            state.controller_lease = None
+            try:
+                self._durable.store.leases.release(
+                    handle.lease_key,
+                    handle.holder,
+                    fencing_token=handle.fencing_token,
+                )
+            except Exception:  # noqa: BLE001 — wait is already durable; expiry still recovers
+                logger.warning("Could not release dispatch lease after parking run %s", run_id, exc_info=True)
         state.wait_token = token
         state.status = "waiting_input" if wait_request["wake_kind"] == "provide_input" else "waiting_approval"
         self._evidence.append(
@@ -2211,6 +2228,68 @@ class ExecutionEngine:
             for row in rows
         )
 
+    async def _acquire_dispatch_lease(
+        self,
+        state: RunState,
+        lease_key: str,
+        holder: str,
+        *,
+        deadline_at: Any | None = None,
+    ) -> LeaseHandle | None:
+        """Acquire the task dispatch lease, waiting for a dead worker's lease to expire.
+
+        After an abrupt process kill (e.g. SIGKILL right before lease release),
+        the previous worker's lease may still be unexpired when the new worker
+        resumes the task. Waiting until it expires avoids stranding the task in
+        ``running`` while still respecting shutdown, cancellation and task
+        deadlines.
+        """
+        from datetime import UTC, datetime
+
+        ttl = _DISPATCH_LEASE_TTL_SECONDS
+        max_wait = max(float(ttl) + float(_DISPATCH_LEASE_WAIT_GRACE_SECONDS), 1.0)
+        wait_until = time.monotonic() + max_wait
+        while not self._closing and not state.cancel_requested:
+            if deadline_at is not None and datetime.now(UTC) >= deadline_at:
+                return None
+            handle = await asyncio.to_thread(self._durable.store.leases.acquire, lease_key, holder, ttl)
+            if handle is not None:
+                return handle
+            remaining = wait_until - time.monotonic()
+            if remaining <= 0:
+                return None
+            await asyncio.sleep(min(_DISPATCH_LEASE_POLL_SECONDS, remaining))
+        return None
+
+    def _has_unsettled_dispatched_actions(self, durable_run: BackendRef | None, adopt_original_runs: list[Any]) -> bool:
+        """True when any externally claimed action on this task has an unknown outcome.
+
+        An action enters the durable action ledger only when claimed for
+        external dispatch (approval-parked actions are never claimed until
+        approved). If a deadline or cancellation interrupts an in-flight
+        business call, the ledger keeps the active/unsettled claim and the
+        task MUST converge on ``reconciliation_required`` rather than
+        ``failed`` or ``cancelled``.
+        """
+        from hecate_durable.contracts.references import RefKind
+
+        refs: list[BackendRef] = []
+        if durable_run is not None:
+            refs.append(durable_run)
+        for origin in adopt_original_runs:
+            ref = BackendRef(RefKind.RUN, origin.issuer_domain, origin.run_id)
+            if ref not in refs:
+                refs.append(ref)
+        for ref in refs:
+            for action in self._durable.store.list_run_actions(ref):
+                if (
+                    action.get("pending_reconciliation")
+                    or action.get("active_claim")
+                    or action.get("last_outcome") is None
+                ):
+                    return True
+        return False
+
     async def _run_deepagents(self, state: RunState, run_id: str, run_input: dict) -> None:
         """Drive the Deep Agents harness for one durable task dispatch.
 
@@ -2303,10 +2382,29 @@ class ExecutionEngine:
         state.event_seq = cursor
         lease_key = task_dispatch_lease_key(state.task_ref.issuer_domain, state.task_ref.id)
         holder = f"runner-deepagents:{_uuid.uuid4().hex}"
-        handle = self._durable.store.leases.acquire(lease_key, holder, _DISPATCH_LEASE_TTL_SECONDS)
+        handle = await self._acquire_dispatch_lease(
+            state,
+            lease_key,
+            holder,
+            deadline_at=resolved_limits.deadline_at,
+        )
         if handle is None:
-            state.status = "failed"
-            state.error = "deepagents dispatch lease unavailable"
+            if resolved_limits.deadline_at is not None and datetime.now(UTC) >= resolved_limits.deadline_at:
+                state.limit_stop_category = "controller_deadline"
+                state.status = "failed"
+                state.error = "controller deadline exceeded"
+                state.result = {
+                    "status": "failed",
+                    "error_category": "controller_deadline",
+                    "error": state.error,
+                }
+            elif state.cancel_requested:
+                state.status = "cancelled"
+                state.error = "cancelled while waiting for dispatch lease"
+            else:
+                state.status = "unknown"
+                state.needs_reconciliation = True
+                state.error = "deepagents dispatch lease unavailable"
             return
         state.controller_lease = handle
 
@@ -2639,6 +2737,34 @@ class ExecutionEngine:
                     "error_category": "controller_max_turns",
                     "error": state.error,
                 }
+        if result.status != "paused" and final_status != "unknown":
+            try:
+                has_unsettled_dispatch = await _asyncio.to_thread(
+                    self._has_unsettled_dispatched_actions,
+                    durable_run,
+                    adopt_original_runs,
+                )
+            except Exception:
+                logger.exception("Could not inspect action ledger outcomes for %s", run_id)
+                has_unsettled_dispatch = True
+            if has_unsettled_dispatch or state.needs_reconciliation:
+                state.needs_reconciliation = True
+                final_status = "unknown"
+                if _deadline_hit or state.limit_stop_category == "controller_deadline":
+                    state.error = "controller deadline exceeded while an external action outcome is unknown"
+                elif result.status == "cancelled" or state.cancel_requested:
+                    state.error = "cancellation interrupted an external action with unknown outcome"
+                else:
+                    state.error = state.error or result.error or "external action outcome is unknown"
+                state.result = {
+                    "status": "unknown",
+                    "error_category": "outcome_unknown",
+                    "error": state.error,
+                }
+                try:
+                    self._append_event(state, {"type": "reconciliation_required", "reason": state.error})
+                except Exception:  # noqa: BLE001 — do not mask reconciliation convergence
+                    logger.warning("Could not append reconciliation event for %s", run_id, exc_info=True)
         if final_status in ("succeeded", "failed", "cancelled"):
             try:
                 leftover = await _asyncio.to_thread(

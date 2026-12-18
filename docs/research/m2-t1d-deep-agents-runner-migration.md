@@ -107,9 +107,12 @@
 - **P2-1 · Runner 取消传播与测试稳定性**（`packages/hecate-runner/src/hecate_runner/engine.py`、`packages/hecate-deepagents/src/hecate_deepagents/adapter.py`、`packages/hecate-runner/tests/test_deepagents_harness.py`）：
   - 原取消观察者以固定轮询唤醒，且测试在未确认第二轮模型请求进入服务器前即解除门控，同时 `DeepAgentsAdapter._execute` 未在 `_drive` 之前捕获 `asyncio.CancelledError`。
   - 修复后：`RunState.cancel_event` 在 `request_cancel()` 时即时唤醒取消观察者；`DeepAgentsAdapter._execute` 捕获 `asyncio.CancelledError` 并统一收口为 `CANCELLED`；测试通过 `second_turn_entered` 事件确定性等待模型调用进入在途窗口后再发起取消，并校验终态、持久任务状态、Harness 运行记录与取消命令回执一致，移除 `xfail` 标记并通过连续重复执行验证。
+- **复评补充修复 · 写入途中中断对账与审批重启租约竞态**（`packages/hecate-runner/src/hecate_runner/engine.py`、`packages/hecate-runner/tests/test_deepagents_harness.py`）：
+  - **在途外部写入中断对账**：`_run_deepagents` 现对所有非暂停终态统一核查当前 Run 及接管原 Run 的动作账本（`_has_unsettled_dispatched_actions`）；一旦存在已声明但结果未知或待对账的外部动作，即使由 Deadline 到期或用户取消触发中断，也统一收敛到 `reconciliation_required`（`needs_reconciliation=True`）并保留原动作身份与对账证据，避免任务终态与动作账本不一致。
+  - **审批等待重启租约竞态**：`_persist_wait` 在对外发布 `waiting_approval`/`waiting_input` 状态前立即释放派发租约，消除停靠与释放之间的硬杀窗口；同时 `_acquire_dispatch_lease` 在旧 Worker 异常死亡遗留未过期租约时按租约 TTL 窗口持续等待并在过期后自动接管，避免审批唤醒后任务长期滞留 `running`。
 
 ### 回归验证与生产验收待办
 
-- 新增回归测试（`packages/hecate-runner/tests/test_deepagents_harness.py`）：覆盖过期 Deadline 零调用阻断、`controller.max_turns` 与 Profile 上限裁切、审批唤醒/重启/后继 Run 累计限制与原始 Deadline 保持、`controller.no_progress`/`continuation` 显式拒绝、`harness.sections` 优先级与重启无重复注入，以及确定性取消稳定性。
+- 新增回归测试（`packages/hecate-runner/tests/test_deepagents_harness.py`）：覆盖过期 Deadline 零调用阻断、`controller.max_turns` 与 Profile 上限裁切、审批唤醒/重启/后继 Run 累计限制与原始 Deadline 保持、`controller.no_progress`/`continuation` 显式拒绝、`harness.sections` 优先级与重启无重复注入、确定性取消稳定性、写入途中 Deadline/取消收敛 `reconciliation_required`，以及审批停靠释放租约与遗留旧租约过期后自动接管。
 - 验证结果：Runner/DeepAgents/Durable 检查点套件、SC07 与 SC08 真实子进程场景及共享检查（Ruff lint/format + mypy）全部通过。
 - 仍待真实环境验收：真实 PostgreSQL 持久化与并发门禁、私有化模型端点多轮工具往返、真实 S3/MinIO Offload 与操作系统级断网环境验证。
