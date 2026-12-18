@@ -52,6 +52,7 @@ class _ScriptedModelServer:
         *,
         extra_calls: list[tuple[str, dict]] | None = None,
         gate_second_turn: asyncio.Event | None = None,
+        second_turn_entered: asyncio.Event | None = None,
         turn_calls: list[list[tuple[str, dict]]] | None = None,
         request_calls: list[list[tuple[str, dict]]] | None = None,
     ) -> None:
@@ -60,6 +61,7 @@ class _ScriptedModelServer:
         self.final_text = final_text
         self.extra_calls = extra_calls or []
         self.gate_second_turn = gate_second_turn
+        self.second_turn_entered = second_turn_entered
         self.turn_calls = turn_calls
         self.request_calls = request_calls
         self.requests: list[dict] = []
@@ -109,6 +111,8 @@ class _ScriptedModelServer:
                     answer = {"content": "", "tool_calls": calls}
                 else:
                     if self.gate_second_turn is not None:
+                        if self.second_turn_entered is not None:
+                            self.second_turn_entered.set()
                         await self.gate_second_turn.wait()
                     answer = {"content": self.final_text}
             elif self.turn_calls is not None:
@@ -125,6 +129,8 @@ class _ScriptedModelServer:
                     answer = {"content": "", "tool_calls": calls}
                 else:
                     if self.gate_second_turn is not None:
+                        if self.second_turn_entered is not None:
+                            self.second_turn_entered.set()
                         await self.gate_second_turn.wait()
                     answer = {"content": self.final_text}
             elif not tool_messages:
@@ -144,8 +150,11 @@ class _ScriptedModelServer:
                 answer = {"content": "", "tool_calls": calls}
             else:
                 if self.gate_second_turn is not None:
-                    # Deterministic cancel window: hold the final turn until
-                    # the host releases it, so the test cancels mid-flight.
+                    # Deterministic cancel window: notify the host that the
+                    # second model request is in flight, then hold until
+                    # released (or until the host cancels the request).
+                    if self.second_turn_entered is not None:
+                        self.second_turn_entered.set()
                     await self.gate_second_turn.wait()
                 answer = {"content": self.final_text}
             self.answers.append(answer)
@@ -580,20 +589,14 @@ async def test_deepagents_successor_run_adopts_original_action(deepagents_profil
         harness.durable.store.dispose()
 
 
-@pytest.mark.xfail(
-    reason=(
-        "CI-only race: cancel propagation into the in-flight gated model "
-        "call depends on the watcher poll landing before the gated "
-        "response arrives, and the shielded wait re-raises the inner "
-        "cancellation — deterministic cancel-during-in-flight-call "
-        "mapping is under diagnosis"
-    ),
-    strict=False,
-)
 async def test_deepagents_user_cancel_stops_reasoning_and_dispatch(deepagents_profile) -> None:
-    """A host cancel terminates the reasoning run mid-flight: the model's
-    pending final turn never produces a new business dispatch and the run
-    converges on cancelled."""
+    """A host cancel terminates the reasoning run mid-flight during a model
+    call: the pending turn never produces a new business dispatch, and the
+    terminal state, durable task/run records and cancel receipt agree."""
+    from hecate_durable.contracts.durable import CommandState
+    from hecate_durable.storage.harness_checkpoints import attach_harness_run_record_store
+
+    second_turn_entered = asyncio.Event()
     release_second_turn = asyncio.Event()
     api = _BusinessApi()
     model = _ScriptedModelServer(
@@ -601,6 +604,7 @@ async def test_deepagents_user_cancel_stops_reasoning_and_dispatch(deepagents_pr
         {"domain": "domain_a", "sku": "SKU-CANCEL"},
         "final answer after cancel",
         gate_second_turn=release_second_turn,
+        second_turn_entered=second_turn_entered,
     )
     await model.start()
     try:
@@ -612,25 +616,23 @@ async def test_deepagents_user_cancel_stops_reasoning_and_dispatch(deepagents_pr
         engine = harness.engine
         run_id, state = await engine.submit("app-reader", {"input": {"prompt": "check stock"}}, ("domain_a",))
         assert state is not None
-        # Wait for the first governed dispatch to complete (the model is on
-        # its gated final turn), then cancel.
-        for _ in range(200):
-            if api.calls:
-                break
-            await asyncio.sleep(0.05)
+        # Deterministically wait until the first tool finished AND the
+        # second model HTTP request is actively in flight inside the server.
+        await asyncio.wait_for(second_turn_entered.wait(), timeout=10.0)
         assert len(api.calls) == 1
-        assert engine.request_cancel(run_id) is True
-        release_second_turn.set()
-        final = None
-        for _ in range(400):
-            candidate = engine.get_state(run_id)
-            if candidate is not None and candidate.status in {"succeeded", "failed", "unknown", "cancelled"}:
-                final = candidate
-                break
-            await asyncio.sleep(0.05)
-        assert final is not None
-        assert final.status == "cancelled"
-        # Cancelled before the next business effect: still exactly one call.
+        command_id = f"cancel-{uuid.uuid4()}"
+        harness.durable.record_cancel(
+            command_id=command_id,
+            issuer="app-reader",
+            task_ref=state.task_ref,
+            run_ref=state.run_ref,
+        )
+        # Cancel while the model HTTP call is still blocked (do not release
+        # the server gate first — cancellation must abort the in-flight call).
+        assert engine.request_cancel(run_id, command_id=command_id) is True
+        final = await _wait_terminal(engine, run_id)
+        assert final.status == "cancelled", final.error
+        # Cancelled before any next business effect: still exactly one call.
         assert api.calls == [
             {
                 "tool": "query_inventory",
@@ -638,6 +640,17 @@ async def test_deepagents_user_cancel_stops_reasoning_and_dispatch(deepagents_pr
                 "principal": "app-reader",
             }
         ]
+        # Terminal state, durable task state, harness run record and cancel
+        # command receipt must all agree on cancelled/applied.
+        task_record = harness.durable.store.get_task_state(state.task_ref)
+        assert task_record is not None
+        assert task_record.lifecycle_state is TaskLifecycleState.CANCELLED
+        run_record = attach_harness_run_record_store(harness.durable.store).load_by_run_id_sync(run_id)
+        assert run_record is not None
+        assert run_record["state"] == "cancelled"
+        cancel_receipt = harness.durable.store.get(command_id)
+        assert cancel_receipt is not None
+        assert cancel_receipt.state is CommandState.APPLIED
         await engine.close()
     finally:
         release_second_turn.set()
@@ -1545,3 +1558,341 @@ async def test_deepagents_harness_requires_controller_loop(tmp_path: Path) -> No
     )
     with pytest.raises(Exception, match="harness 'deepagents' requires controller_loop"):
         load_profile(profile_dir)
+
+
+async def test_deepagents_expired_deadline_blocks_reasoning_and_dispatch(deepagents_profile: Path) -> None:
+    """P1-1: an already-expired controller.deadline blocks model calls and tool dispatch."""
+    api = _BusinessApi()
+    model = _ScriptedModelServer(
+        "query_inventory",
+        {"domain": "domain_a", "sku": "SKU-EXPIRED"},
+        "should never run",
+    )
+    await model.start()
+    try:
+        path = deepagents_profile / "runner.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config["model"] = {"backend": "endpoint", "endpoint": model.url}
+        path.write_text(json.dumps(config), encoding="utf-8")
+        harness = _Harness(deepagents_profile, api)
+        engine = harness.engine
+        run_id, state = await engine.submit(
+            "app-reader",
+            {
+                "prompt": "check stock",
+                "controller": {"deadline": "2020-01-01T00:00:00+00:00"},
+            },
+            ("domain_a",),
+        )
+        assert state is not None
+        final = await _wait_terminal(engine, run_id)
+        assert final.status == "failed"
+        assert final.result is not None
+        assert final.result["error_category"] == "controller_deadline"
+        assert model.requests == []
+        assert api.calls == []
+        await engine.close()
+    finally:
+        await model.stop()
+        harness.durable.store.dispose()
+
+
+async def test_deepagents_max_turns_enforced_and_capped_by_profile(deepagents_profile: Path) -> None:
+    """P1-1: controller.max_turns=1 stops after one model call, and profile
+    max_model_calls remains an upper bound when controller.max_turns is higher."""
+    api = _BusinessApi()
+    model = _ScriptedModelServer(
+        "query_inventory",
+        {"domain": "domain_a", "sku": "SKU-LIMIT"},
+        "should not reach second call",
+    )
+    await model.start()
+    try:
+        path = deepagents_profile / "runner.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config["model"] = {"backend": "endpoint", "endpoint": model.url}
+        path.write_text(json.dumps(config), encoding="utf-8")
+        harness = _Harness(deepagents_profile, api)
+        engine = harness.engine
+        run_id, state = await engine.submit(
+            "app-reader",
+            {"prompt": "check stock", "controller": {"max_turns": 1}},
+            ("domain_a",),
+        )
+        assert state is not None
+        final = await _wait_terminal(engine, run_id)
+        assert final.status == "failed"
+        assert final.result is not None
+        assert final.result["error_category"] == "controller_max_turns"
+        assert len(model.requests) == 1
+        await engine.close()
+        harness.durable.store.dispose()
+
+        # Profile ceiling: profile.deepagents.max_model_calls=1 caps a larger task max_turns=5.
+        capped_dir = write_profile(
+            deepagents_profile.parent / "capped-profile",
+            durable={"database_url": f"sqlite:///{deepagents_profile.parent / 'capped.db'}", "workspace": "ws-a"},
+            controller_loop=True,
+            harness="deepagents",
+            deepagents={"max_model_calls": 1},
+        )
+        capped_path = capped_dir / "runner.json"
+        capped_cfg = json.loads(capped_path.read_text(encoding="utf-8"))
+        capped_cfg["model"] = {"backend": "endpoint", "endpoint": model.url}
+        capped_path.write_text(json.dumps(capped_cfg), encoding="utf-8")
+        model.requests.clear()
+        api_capped = _BusinessApi()
+        harness_capped = _Harness(capped_dir, api_capped)
+        run2_id, state2 = await harness_capped.engine.submit(
+            "app-reader",
+            {"prompt": "check stock", "controller": {"max_turns": 5}},
+            ("domain_a",),
+        )
+        assert state2 is not None
+        final2 = await _wait_terminal(harness_capped.engine, run2_id)
+        assert final2.status == "failed"
+        assert len(model.requests) == 1
+        await harness_capped.engine.close()
+        harness_capped.durable.store.dispose()
+    finally:
+        await model.stop()
+
+
+async def test_deepagents_cumulative_limits_and_deadline_survive_wake_and_successor(
+    deepagents_profile: Path,
+) -> None:
+    """P1-1: approval waits, restarts, and successor runs never reset
+    cumulative model call limits or the original absolute deadline."""
+    from datetime import UTC, datetime, timedelta
+
+    profile_dir = write_profile(
+        deepagents_profile.parent / "cum-limit-profile",
+        allowlist=["query_inventory", "submit_ticket"],
+        durable={"database_url": f"sqlite:///{deepagents_profile.parent / 'cum-limit.db'}", "workspace": "ws-a"},
+        with_approval_tool=True,
+        controller_loop=True,
+        harness="deepagents",
+    )
+    api = _BusinessApi()
+    model = _ScriptedModelServer(
+        "submit_ticket",
+        {"ticket": "T-LIMIT", "domain": "domain_a"},
+        "should never finish",
+    )
+    await model.start()
+    try:
+        path = profile_dir / "runner.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config["model"] = {"backend": "endpoint", "endpoint": model.url}
+        path.write_text(json.dumps(config), encoding="utf-8")
+
+        # 1) Cumulative max_turns=1 across approval wake (same-run resume).
+        harness = _Harness(profile_dir, api)
+        run_id, state = await harness.engine.submit(
+            "app-reader",
+            {"prompt": "file ticket", "controller": {"max_turns": 1}},
+            ("domain_a",),
+        )
+        assert state is not None
+        parked = await harness.engine.wait_for(run_id)
+        assert parked.status == "waiting_approval"
+        assert len(model.requests) == 1
+        task_ref = parked.task_ref
+        record = harness.durable.store.get_task_state(task_ref)
+        wait = (record.extra or {}).get("wait") or {}
+        receipt, reason = harness.durable.apply_wake(
+            command_id=f"wake-{uuid.uuid4()}",
+            kind="resume",
+            issuer="app-reader",
+            task_ref=task_ref,
+            wait_token=wait["wait_token"],
+            approval_ref="approval-cum-1",
+            keep_run_linkage=True,
+        )
+        assert reason is None and receipt.state.value == "applied"
+        await harness.engine.close()
+        harness.durable.store.dispose()
+
+        restarted = _Harness(profile_dir, api)
+        assert restarted.engine.resume(task_ref, parked.run_ref, {}) is not None
+        final = await _wait_terminal(restarted.engine, run_id)
+        assert final.status == "failed"
+        assert final.result is not None
+        assert final.result["error_category"] == "controller_max_turns"
+        # Approved action ran once, but NO second model call was allowed.
+        assert len(api.calls) == 1
+        assert len(model.requests) == 1
+        await restarted.engine.close()
+        restarted.durable.store.dispose()
+
+        # 2) Successor run after wake also inherits the original absolute deadline.
+        model.requests.clear()
+        api_dl = _BusinessApi()
+        harness_dl = _Harness(profile_dir, api_dl)
+        short_deadline = (datetime.now(UTC) + timedelta(seconds=1.5)).isoformat()
+        run_dl_id, state_dl = await harness_dl.engine.submit(
+            "app-reader",
+            {"prompt": "file ticket with deadline", "controller": {"deadline": short_deadline}},
+            ("domain_a",),
+        )
+        assert state_dl is not None
+        parked_dl = await harness_dl.engine.wait_for(run_dl_id)
+        assert parked_dl.status == "waiting_approval"
+        # Wait until the original absolute deadline has passed while parked.
+        await asyncio.sleep(1.7)
+        rec_dl = harness_dl.durable.store.get_task_state(parked_dl.task_ref)
+        wait_dl = (rec_dl.extra or {}).get("wait") or {}
+        receipt_dl, reason_dl = harness_dl.durable.apply_wake(
+            command_id=f"wake-{uuid.uuid4()}",
+            kind="resume",
+            issuer="app-reader",
+            task_ref=parked_dl.task_ref,
+            wait_token=wait_dl["wait_token"],
+            approval_ref="approval-dl-1",
+            keep_run_linkage=False,
+        )
+        assert reason_dl is None and receipt_dl.state.value == "applied"
+        successor = harness_dl.durable.store.run_for_task(parked_dl.task_ref)
+        assert successor.id != parked_dl.run_ref.id
+        assert harness_dl.engine.resume(parked_dl.task_ref, successor, {}) is not None
+        final_dl = await _wait_terminal(harness_dl.engine, successor.id)
+        assert final_dl.status == "failed"
+        assert final_dl.result is not None
+        assert final_dl.result["error_category"] == "controller_deadline"
+        assert len(model.requests) == 1  # zero new model calls on successor
+        assert api_dl.calls == []  # zero tool dispatches after deadline
+        await harness_dl.engine.close()
+        harness_dl.durable.store.dispose()
+    finally:
+        await model.stop()
+
+
+async def test_deepagents_unsupported_controller_policies_fail_fast(deepagents_profile: Path) -> None:
+    """P1-1: controller.no_progress and controller.continuation fail fast on deepagents."""
+    harness = _Harness(deepagents_profile, _BusinessApi())
+    try:
+        with pytest.raises(ValueError, match="controller.no_progress is unsupported by the deepagents harness"):
+            await harness.engine.submit(
+                "app-reader",
+                {
+                    "prompt": "check stock",
+                    "controller": {"no_progress": {"max_idle_turns": 2}},
+                },
+                ("domain_a",),
+            )
+        with pytest.raises(ValueError, match="controller.continuation is unsupported by the deepagents harness"):
+            await harness.engine.submit(
+                "app-reader",
+                {
+                    "prompt": "check stock",
+                    "acceptance": {"checks": [{"type": "non_empty"}]},
+                    "controller": {"continuation": {"max_continuations": 1}},
+                },
+                ("domain_a",),
+            )
+    finally:
+        await harness.engine.close()
+        harness.durable.store.dispose()
+
+
+async def test_deepagents_harness_sections_reach_model_preserve_priority_and_survive_restart(
+    deepagents_profile: Path,
+) -> None:
+    """P1-2: declared harness.sections enter model context in priority order
+    after trusted host instructions, stay bound in the durable config digest,
+    and neither drop nor duplicate across restart/resume."""
+    profile_dir = write_profile(
+        deepagents_profile.parent / "harness-sections-profile",
+        allowlist=["query_inventory", "submit_ticket"],
+        durable={"database_url": f"sqlite:///{deepagents_profile.parent / 'harness-sections.db'}", "workspace": "ws-a"},
+        with_approval_tool=True,
+        controller_loop=True,
+        harness="deepagents",
+        deepagents={"system_prompt": "HOST_TRUSTED_SYSTEM_POLICY"},
+    )
+    api = _BusinessApi()
+    model = _ScriptedModelServer(
+        "submit_ticket",
+        {"ticket": "T-HARNESS", "domain": "domain_a"},
+        '{"summary": "done"}',
+    )
+    await model.start()
+    try:
+        path = profile_dir / "runner.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config["model"] = {"backend": "endpoint", "endpoint": model.url}
+        path.write_text(json.dumps(config), encoding="utf-8")
+
+        harness = _Harness(profile_dir, api)
+        run_id, state = await harness.engine.submit(
+            "app-reader",
+            {
+                "prompt": "USER_TASK_PROMPT_42",
+                "output_schema": {"type": "object", "required": ["summary"]},
+                "harness": {
+                    "version": 1,
+                    "sections": [
+                        {"type": "instructions", "content": "HARNESS_INSTRUCTIONS_MARKER"},
+                        {"type": "skills", "content": ["skill-alpha"]},
+                        {"type": "memory", "content": {"fact": "memory-beta"}},
+                    ],
+                },
+            },
+            ("domain_a",),
+        )
+        assert state is not None
+        parked = await harness.engine.wait_for(run_id)
+        assert parked.status == "waiting_approval"
+        assert len(model.requests) == 1
+
+        first_messages = model.requests[0]["messages"]
+        system_messages = [m["content"] for m in first_messages if m.get("role") == "system"]
+        user_messages = [m["content"] for m in first_messages if m.get("role") == "user"]
+        assert system_messages, first_messages
+        sys_text = "\n".join(system_messages)
+        # Host trusted system prompt leads, followed by instructions, skills, memory, output_schema.
+        idx_host = sys_text.index("HOST_TRUSTED_SYSTEM_POLICY")
+        idx_instr = sys_text.index("HARNESS_INSTRUCTIONS_MARKER")
+        idx_skills = sys_text.index("skill-alpha")
+        idx_memory = sys_text.index("memory-beta")
+        idx_schema = sys_text.index("Return final output as JSON satisfying this schema:")
+        assert idx_host < idx_instr < idx_skills < idx_memory < idx_schema
+        # Ordinary task prompt stays strictly in user role, never promoted to system.
+        assert "USER_TASK_PROMPT_42" not in sys_text
+        assert user_messages == ["USER_TASK_PROMPT_42"]
+
+        # Wake and resume on a fresh restarted engine: instructions survive without duplication.
+        task_ref = parked.task_ref
+        record = harness.durable.store.get_task_state(task_ref)
+        wait = (record.extra or {}).get("wait") or {}
+        receipt, reason = harness.durable.apply_wake(
+            command_id=f"wake-{uuid.uuid4()}",
+            kind="resume",
+            issuer="app-reader",
+            task_ref=task_ref,
+            wait_token=wait["wait_token"],
+            approval_ref="approval-harness-1",
+            keep_run_linkage=True,
+        )
+        assert reason is None and receipt.state.value == "applied"
+        await harness.engine.close()
+        harness.durable.store.dispose()
+
+        restarted = _Harness(profile_dir, api)
+        assert restarted.engine.resume(task_ref, parked.run_ref, {}) is not None
+        final = await _wait_terminal(restarted.engine, run_id)
+        assert final.status == "succeeded", final.error
+        assert len(model.requests) == 2
+
+        second_messages = model.requests[1]["messages"]
+        second_sys = "\n".join(m["content"] for m in second_messages if m.get("role") == "system")
+        second_users = [m["content"] for m in second_messages if m.get("role") == "user"]
+        assert second_sys.count("HOST_TRUSTED_SYSTEM_POLICY") == 1
+        assert second_sys.count("HARNESS_INSTRUCTIONS_MARKER") == 1
+        assert second_sys.count("skill-alpha") == 1
+        assert second_sys.count("memory-beta") == 1
+        assert second_users.count("USER_TASK_PROMPT_42") == 1
+        await restarted.engine.close()
+        restarted.durable.store.dispose()
+    finally:
+        await model.stop()

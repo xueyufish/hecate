@@ -223,6 +223,11 @@ class RunState:
     # engine). Seeded from the persisted stream on re-entry so a resumed
     # run continues the sequence instead of colliding with it.
     event_seq: int = 0
+    # Task-level execution limits and immediate cancellation wakeup for
+    # the Deep Agents harness.
+    limit_stop_category: str | None = None
+    task_deadline_at: Any = None
+    cancel_event: asyncio.Event | None = None
 
 
 class EvidenceUnavailableError(Exception):
@@ -1076,6 +1081,12 @@ class ExecutionEngine:
             if not isinstance(controller, dict):
                 raise ValueError("controller must be an object")
             ControllerLimits(max_turns=controller.get("max_turns", 16), deadline=controller.get("deadline"))
+            if self._profile.config.harness == "deepagents":
+                if controller.get("no_progress") is not None:
+                    raise ValueError("controller.no_progress is unsupported by the deepagents harness")
+                if controller.get("continuation") is not None:
+                    raise ValueError("controller.continuation is unsupported by the deepagents harness")
+                return
             progress_policy = NoProgressPolicy.from_declaration(controller.get("no_progress"))
             if progress_policy is not None:
                 progress_policy.validate_observations(self._controller_readonly_observations())
@@ -1375,6 +1386,8 @@ class ExecutionEngine:
         self._evidence.append("cancel", state.principal, run_id, "requested")
         state.cancel_requested = True
         state.cancel_command_id = command_id
+        if state.cancel_event is not None:
+            state.cancel_event.set()
         return True
 
     def begin_shutdown(self) -> None:
@@ -2220,6 +2233,7 @@ class ExecutionEngine:
 
         import asyncio as _asyncio
         import uuid as _uuid
+        from datetime import UTC, datetime
 
         from hecate_durable.storage.harness_checkpoints import (
             attach_harness_checkpoint_store,
@@ -2228,10 +2242,52 @@ class ExecutionEngine:
         from hecate_durable.storage.lease import task_dispatch_lease_key
         from hecate_runtime.accepted_decision import RunRef
 
-        from .deepagents import assemble_adapter, run_messages, thread_ref_for
+        from .deepagents import (
+            DeepAgentsHostConfig,
+            assemble_adapter,
+            compose_runner_harness,
+            resolve_task_limits,
+            thread_ref_for,
+        )
 
         persisted_input = self._durable.store.get_task_input(state.task_ref) or {}
         run_input = {key: value for key, value in persisted_input.items() if not key.startswith("_")}
+        controller_options = run_input.get("controller") or {}
+        if isinstance(controller_options, dict) and (
+            controller_options.get("no_progress") is not None or controller_options.get("continuation") is not None
+        ):
+            unsupported = (
+                "controller.no_progress"
+                if controller_options.get("no_progress") is not None
+                else "controller.continuation"
+            )
+            state.status = "failed"
+            state.error = f"{unsupported} is unsupported by the deepagents harness"
+            state.result = {
+                "status": "failed",
+                "error_category": "unsupported_controller_option",
+                "error": state.error,
+            }
+            return
+        host_config = self._profile.config.deepagents or DeepAgentsHostConfig()
+        try:
+            resolved_limits = resolve_task_limits(host_config, run_input)
+            composed_harness = compose_runner_harness(host_config, run_input)
+        except Exception as exc:  # noqa: BLE001 — invalid persisted limits/harness fail closed
+            state.needs_reconciliation = True
+            state.status = "unknown"
+            state.error = f"deepagents persisted task configuration is invalid: {exc}"
+            state.result = {
+                "status": "unknown",
+                "error_category": "harness_config_invalid",
+                "error": state.error,
+            }
+            return
+        state.task_deadline_at = resolved_limits.deadline_at
+        state.limit_stop_category = None
+        state.cancel_event = _asyncio.Event()
+        if state.cancel_requested:
+            state.cancel_event.set()
         durable_run = self._durable.store.run_for_task(state.task_ref)
         controller_run = RunRef(
             issuer_domain=durable_run.issuer_domain if durable_run else "hecate-runner",
@@ -2286,6 +2342,9 @@ class ExecutionEngine:
             holder=holder,
             thread_ref=thread_ref,
             adopt_original_runs=tuple(adopt_original_runs),
+            run_input=run_input,
+            resolved_limits=resolved_limits,
+            composed_harness=composed_harness,
         )
         binding = adapter.binding_for(thread_ref)
         prior_record = await _asyncio.to_thread(run_records.load_by_run_id_sync, run_id)
@@ -2299,6 +2358,38 @@ class ExecutionEngine:
                 f"(recorded={prior_record.get('binding_digest')}, attempted={binding.binding_digest})"
             )
             state.result = {"status": "unknown", "error_category": "harness_binding_conflict", "error": state.error}
+            return
+        if resolved_limits.deadline_at is not None and datetime.now(UTC) >= resolved_limits.deadline_at:
+            # Expired absolute deadline blocks reasoning and tool dispatch
+            # immediately (both on fresh start and on resume).
+            state.limit_stop_category = "controller_deadline"
+            state.status = "failed"
+            state.error = "controller deadline exceeded"
+            state.result = {
+                "status": "failed",
+                "error_category": "controller_deadline",
+                "error": state.error,
+            }
+            self._append_event(state, {"type": "run_result", "status": "failed", "error": state.error})
+            try:
+                await _asyncio.to_thread(
+                    run_records.save_sync,
+                    run_id=run_id,
+                    idempotency_key=idempotency_key,
+                    workspace_id=self._durable.workspace,
+                    state="failed",
+                    binding_digest=binding.binding_digest,
+                    config_digest=binding.config_digest,
+                    request_snapshot={
+                        "task_ref": {"issuer_domain": state.task_ref.issuer_domain, "id": state.task_ref.id},
+                        "run_ref": {"issuer": controller_run.issuer_domain, "run_id": controller_run.run_id},
+                        "thread_ref": thread_ref,
+                    },
+                    detail={"reason": state.error, "error_category": "controller_deadline"},
+                    lease=handle,
+                )
+            except Exception:  # noqa: BLE001 — the run record mirrors the run
+                logger.warning("Could not persist deadline failure record for %s", run_id, exc_info=True)
             return
         has_checkpoint = await _asyncio.to_thread(checkpoint_store.load_latest_sync, thread_ref, "") is not None
         if prior_record is not None:
@@ -2337,7 +2428,7 @@ class ExecutionEngine:
             state.task_ref.issuer_domain,
             state.task_ref.id,
         )
-        messages = [] if has_checkpoint else run_messages(run_input)
+        messages = [] if has_checkpoint else list(composed_harness.task_messages)
         revision_ids: dict[int, str] = {}
         for supplement in supplements:
             revision_id = str(supplement.get("revision_id") or "")
@@ -2367,11 +2458,27 @@ class ExecutionEngine:
                 lease=handle,
             )
         watcher: _asyncio.Task | None = None
+        deadline_watcher: _asyncio.Task | None = None
+        _deadline_hit = False
 
         async def _cancel_watcher() -> None:
-            while not state.cancel_requested and not _adapter_handle_done:
-                await _asyncio.sleep(0.05)
+            cancel_event = state.cancel_event
+            if cancel_event is None:
+                return
+            await cancel_event.wait()
             if state.cancel_requested and not _adapter_handle_done:
+                adapter_handle.cancel()
+
+        async def _deadline_watcher() -> None:
+            nonlocal _deadline_hit
+            deadline_at = resolved_limits.deadline_at
+            if deadline_at is None:
+                return
+            remaining = max(0.0, (deadline_at - datetime.now(UTC)).total_seconds())
+            await _asyncio.sleep(remaining)
+            if not _adapter_handle_done:
+                _deadline_hit = True
+                state.limit_stop_category = "controller_deadline"
                 adapter_handle.cancel()
 
         _adapter_handle_done = False
@@ -2400,6 +2507,8 @@ class ExecutionEngine:
             state.error = f"deepagents harness could not start: {exc}"
             return
         watcher = _asyncio.get_running_loop().create_task(_cancel_watcher())
+        if resolved_limits.deadline_at is not None:
+            deadline_watcher = _asyncio.get_running_loop().create_task(_deadline_watcher())
         try:
             result = await adapter_handle.wait()
         except _asyncio.CancelledError:
@@ -2412,6 +2521,8 @@ class ExecutionEngine:
             _adapter_handle_done = True
             if watcher is not None:
                 watcher.cancel()
+            if deadline_watcher is not None:
+                deadline_watcher.cancel()
         _event_payload = {
             "type": "run_result",
             "status": result.status,
@@ -2501,6 +2612,10 @@ class ExecutionEngine:
             # The status flips only when the shared park flow commits the
             # durable wait (waiting_approval below) — never before the
             # wait record exists.
+        elif _deadline_hit or state.limit_stop_category == "controller_deadline":
+            final_status = "failed"
+            state.error = "controller deadline exceeded"
+            state.result = {"status": "failed", "error_category": "controller_deadline", "error": state.error}
         elif result.status == "cancelled":
             final_status = "cancelled"
             state.error = result.error or "cancelled by host request"
@@ -2518,6 +2633,12 @@ class ExecutionEngine:
         else:
             final_status = "failed"
             state.error = result.error or "deepagents harness failed"
+            if state.limit_stop_category == "controller_max_turns" or "model call budget exhausted" in state.error:
+                state.result = {
+                    "status": "failed",
+                    "error_category": "controller_max_turns",
+                    "error": state.error,
+                }
         if final_status in ("succeeded", "failed", "cancelled"):
             try:
                 leftover = await _asyncio.to_thread(

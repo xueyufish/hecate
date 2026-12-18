@@ -27,6 +27,7 @@ The assembly owns the host-side pieces the adapter requires:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -34,6 +35,7 @@ import os
 import re
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -47,6 +49,7 @@ from hecate_deepagents import (
     ToolBridge,
     ToolDefinition,
 )
+from hecate_deepagents.adapter import ModelCallLimitError
 from hecate_durable.storage.harness_checkpoints import attach_harness_checkpoint_store
 
 if TYPE_CHECKING:
@@ -60,6 +63,111 @@ HARNESS_TYPE = "deepagents"
 #: Stable thread-reference prefix; the full ref names the durable run so a
 #: same-run resume reopens the original reasoning thread.
 _THREAD_PREFIX = "runner-deepagents:"
+
+_OUTPUT_SCHEMA_INSTRUCTION = "Return final output as JSON satisfying this schema: "
+
+
+class TaskDeadlineExceededError(RuntimeError):
+    """The task reached its declared absolute controller deadline."""
+
+
+@dataclass(frozen=True)
+class ResolvedDeepAgentsLimits:
+    """Effective execution limits combining Runner profile caps and task declarations."""
+
+    max_model_calls: int
+    recursion_limit: int
+    timeout_seconds: float | None = None
+    deadline_raw: str | None = None
+    deadline_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class ComposedRunnerHarness:
+    """Composed system prompt and task input messages for one Deep Agents run."""
+
+    system_prompt: str
+    task_messages: list[dict[str, Any]]
+    harness_spec: Any | None = None
+
+
+def resolve_task_limits(profile_config: DeepAgentsHostConfig, run_input: dict[str, Any]) -> ResolvedDeepAgentsLimits:
+    """Resolve task-level controller limits capped by the Runner profile ceiling.
+
+    ``controller.max_turns`` narrows (never widens) the profile's
+    ``max_model_calls``. ``controller.deadline`` is parsed as an absolute
+    UTC instant and frozen into the run binding verbatim so resumes keep
+    enforcing the original deadline without triggering binding drift.
+    """
+    from hecate_runtime.agent_controller import ControllerLimits
+
+    controller = run_input.get("controller") or {}
+    if not isinstance(controller, dict):
+        raise ValueError("controller must be an object")
+    raw_max_turns = controller.get("max_turns")
+    raw_deadline = controller.get("deadline")
+    parsed = ControllerLimits(
+        max_turns=raw_max_turns if raw_max_turns is not None else 16,
+        deadline=raw_deadline,
+    )
+    effective_max_calls = (
+        min(parsed.max_turns, profile_config.max_model_calls)
+        if raw_max_turns is not None
+        else profile_config.max_model_calls
+    )
+    deadline_at: datetime | None = None
+    if parsed.deadline is not None:
+        dt = datetime.fromisoformat(parsed.deadline)
+        deadline_at = dt.astimezone(UTC) if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+    return ResolvedDeepAgentsLimits(
+        max_model_calls=effective_max_calls,
+        recursion_limit=profile_config.recursion_limit,
+        timeout_seconds=profile_config.timeout_seconds,
+        deadline_raw=parsed.deadline,
+        deadline_at=deadline_at,
+    )
+
+
+def compose_runner_harness(profile_config: DeepAgentsHostConfig, run_input: dict[str, Any]) -> ComposedRunnerHarness:
+    """Compose trusted host instructions, declared harness sections, and task input.
+
+    Reuses :class:`~hecate_runtime.agent_harness.HarnessDeclaration` and
+    :meth:`~hecate_runtime.agent_harness.HarnessSpec.compose_messages` so
+    ``persona``, ``instructions``, ``skills``, ``memory`` and
+    ``output_schema`` preserve their exact ordering and rendering. The
+    Runner profile's trusted ``system_prompt`` always leads, and ordinary
+    task input stays in user-role messages.
+    """
+    from hecate_runtime.agent_harness import HarnessSection, declared_harness
+
+    base_messages = run_messages(run_input)
+    output_schema = run_input.get("output_schema")
+    declaration = declared_harness(run_input.get("harness"))
+    if declaration is not None:
+        host_sections: list[HarnessSection] = []
+        if output_schema is not None:
+            host_sections.append(HarnessSection("output_schema", output_schema))
+        host_sections.append(HarnessSection("task", base_messages))
+        harness_spec = declaration.compose_spec(*host_sections)
+        composed = harness_spec.compose_messages()
+        system_parts = [str(msg["content"]) for msg in composed if msg.get("role") == "system"]
+        task_messages = [msg for msg in composed if msg.get("role") != "system"]
+        effective_system_prompt = "\n\n".join([profile_config.system_prompt, *system_parts])
+        return ComposedRunnerHarness(
+            system_prompt=effective_system_prompt,
+            task_messages=task_messages,
+            harness_spec=harness_spec,
+        )
+    effective_system_prompt = profile_config.system_prompt
+    if output_schema is not None:
+        effective_system_prompt = "\n\n".join(
+            [effective_system_prompt, _OUTPUT_SCHEMA_INSTRUCTION + json.dumps(output_schema, sort_keys=True)]
+        )
+    return ComposedRunnerHarness(
+        system_prompt=effective_system_prompt,
+        task_messages=base_messages,
+        harness_spec=None,
+    )
 
 
 @dataclass(frozen=True)
@@ -163,11 +271,18 @@ def run_messages(run_input: dict) -> list[dict]:
     return [{"role": "user", "content": json.dumps(persisted, ensure_ascii=False, sort_keys=True)}]
 
 
-def build_managed_stream(engine: Any, state: Any) -> Any:
+def build_managed_stream(
+    engine: Any,
+    state: Any,
+    *,
+    effective_max_calls: int | None = None,
+    deadline_at: datetime | None = None,
+) -> Any:
     """The host model callback bound to one run's governance context.
 
     Every model request — reasoning and compaction alike — re-verifies
-    artifact trust BEFORE reserving budget, reserves through the runner's
+    artifact trust BEFORE reserving budget, enforces cumulative task-level
+    model-call and absolute deadline limits, reserves through the runner's
     budget gate, streams the endpoint's structured answer (text deltas,
     assembled tool calls, ``finish_reason``, usage) and settles actual or
     estimated usage. An interrupted request settles UNKNOWN and holds the
@@ -185,9 +300,30 @@ def build_managed_stream(engine: Any, state: Any) -> Any:
         revoked = engine._trust_revocation(state, "model:deepagents")
         if revoked is not None:
             raise revoked
+        if deadline_at is not None and datetime.now(UTC) >= deadline_at:
+            state.limit_stop_category = "controller_deadline"
+            raise TaskDeadlineExceededError("controller deadline exceeded")
+        prior_calls: int | None = None
+        if effective_max_calls is not None and engine._durable is not None and state.task_ref is not None:
+            task_state = await asyncio.to_thread(engine._durable.store.get_task_state, state.task_ref)
+            prior_calls = int(((task_state.extra if task_state else None) or {}).get("harness_model_calls") or 0)
+            if prior_calls >= effective_max_calls:
+                state.limit_stop_category = "controller_max_turns"
+                raise ModelCallLimitError(f"controller max_turns limit reached: {effective_max_calls} model calls")
         refusal = await engine._reserve_model_budget(state)
         if refusal is not None:
             raise refusal.error or RuntimeError("model budget reservation refused")
+        if prior_calls is not None:
+            try:
+                await asyncio.to_thread(
+                    engine._durable.store.update_task_extra,
+                    state.task_ref,
+                    {"harness_model_calls": prior_calls + 1},
+                    lease=state.controller_lease,
+                )
+            except BaseException:
+                await engine._release_unissued_model_budget(state)
+                raise
         key = state.model_invocation_id
         gate = engine._budget_gate if key else None
         usage: dict | None = None
@@ -504,6 +640,9 @@ def assemble_adapter(
     holder: str,
     thread_ref: str,
     adopt_original_runs: tuple[Any, ...] | None = None,
+    run_input: dict[str, Any] | None = None,
+    resolved_limits: ResolvedDeepAgentsLimits | None = None,
+    composed_harness: ComposedRunnerHarness | None = None,
 ) -> tuple[DeepAgentsAdapter, Any]:
     """Assemble one Deep Agents adapter for one run on this engine.
 
@@ -530,7 +669,22 @@ def assemble_adapter(
     run_ref = state.run_ref
     if task_ref is None or run_ref is None:  # pragma: no cover — durable-only assembly
         raise ValueError("the Deep Agents harness requires the durable profile")
+    if run_input is None:
+        persisted = engine._durable.store.get_task_input(task_ref) or {}
+        run_input = {key: value for key, value in persisted.items() if not key.startswith("_")}
+    limits_resolved = resolved_limits or resolve_task_limits(config, run_input)
+    harness_composed = composed_harness or compose_runner_harness(config, run_input)
     controller_run = ControllerRunRef(issuer_domain=run_ref.issuer_domain, run_id=run_ref.id)
+    input_refs: dict[str, Any] = {
+        "definition": engine._definition_digest,
+        "model": profile.config.model_backend,
+        "output_schema": run_input.get("output_schema"),
+    }
+    if harness_composed.harness_spec is not None:
+        input_refs["harness_version"] = harness_composed.harness_spec.version
+        input_refs["harness_digest"] = harness_composed.harness_spec.sha256
+    if limits_resolved.deadline_raw is not None:
+        input_refs["controller_deadline"] = limits_resolved.deadline_raw
     gateway = RunnerGovernedActionGateway(
         store=engine._durable.store,
         task_ref=task_ref,
@@ -544,11 +698,7 @@ def assemble_adapter(
         record_wait=_gateway_wait_recorder(state),
         tool_side_effects={name: effect.value for name, effect in engine._side_effects.items()},
         tool_schemas=runner_tool_parameter_schemas(engine),
-        input_refs={
-            "definition": engine._definition_digest,
-            "model": profile.config.model_backend,
-            "output_schema": (engine._durable.store.get_task_input(task_ref) or {}).get("output_schema"),
-        },
+        input_refs=input_refs,
         render_result=_runner_render,
         workspace_id=profile.config.control_plane.workspace_id
         if state.managed and profile.config.control_plane is not None
@@ -567,18 +717,29 @@ def assemble_adapter(
         # reading run's current authorization (§6.5 逐次鉴权).
         source_scopes=tuple(state.domains),
     )
+    model_config: dict[str, Any] = {
+        "model": profile.config.model_backend,
+        "runner_execution_definition": engine._definition_digest,
+    }
+    if harness_composed.harness_spec is not None:
+        model_config["harness_version"] = harness_composed.harness_spec.version
+        model_config["harness_digest"] = harness_composed.harness_spec.sha256
+    if limits_resolved.deadline_raw is not None:
+        model_config["controller_deadline"] = limits_resolved.deadline_raw
     adapter = DeepAgentsAdapter(
-        managed_stream=build_managed_stream(engine, state),
-        model_config={
-            "model": profile.config.model_backend,
-            "runner_execution_definition": engine._definition_digest,
-        },
+        managed_stream=build_managed_stream(
+            engine,
+            state,
+            effective_max_calls=limits_resolved.max_model_calls,
+            deadline_at=limits_resolved.deadline_at,
+        ),
+        model_config=model_config,
         tool_bridge=build_tool_bridge(engine, state),
-        system_prompt=config.system_prompt,
+        system_prompt=harness_composed.system_prompt,
         limits=ExecutionLimits(
-            max_model_calls=config.max_model_calls,
-            recursion_limit=config.recursion_limit,
-            timeout_seconds=config.timeout_seconds,
+            max_model_calls=limits_resolved.max_model_calls,
+            recursion_limit=limits_resolved.recursion_limit,
+            timeout_seconds=limits_resolved.timeout_seconds,
         ),
         thread_files=config.thread_files,
         compaction=config.compaction,
@@ -604,6 +765,9 @@ def _gateway_policy(engine: Any, state: Any) -> Any:
     async def policy(tool: str, arguments: dict, step_id: str) -> str:  # noqa: ARG001
         from hecate_durable.contracts.tools import ToolSideEffectClass
 
+        if state.task_deadline_at is not None and datetime.now(UTC) >= state.task_deadline_at:
+            state.limit_stop_category = "controller_deadline"
+            raise TaskDeadlineExceededError("controller deadline exceeded")
         if tool in engine._approval_tools:
             return "ask"
         effect = engine._side_effects.get(tool, ToolSideEffectClass.UNKNOWN)

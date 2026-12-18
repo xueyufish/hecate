@@ -307,17 +307,36 @@ class HarnessEntryEngine:
             }
         )
 
-        # M2-T1c: durable interactive governance. When the platform task
-        # and run are correlated AND a durable boundary is available, the
-        # conversation run assembles the SAME durable harness stack as
-        # task dispatch — governed gateway, persistent checkpoints, run
-        # records and a run-scoped binding — under an entry-scoped dispatch
-        # lease, so the stable idempotency key arbitrates cross-instance
-        # resume instead of process memory.
+        # M2-T1c: durable interactive governance. When durable governance is
+        # required (production PostgreSQL backend, explicit durable store, or
+        # require_durable=True), missing storage, missing Task/Run binding,
+        # missing lease, or assembly failure MUST fail closed rather than
+        # silently degrading to the non-durable in-process backend. Dev/test
+        # stub mode keeps the non-durable preview path.
+        durable_required = bool(definitions) and self._is_durable_required(kwargs)
         durable = await self._resolve_durable_boundary(kwargs)
         durable_store = durable["store"] if durable is not None else None
         platform_run_id = kwargs.get("platform_run_id")
         platform_task_id = kwargs.get("platform_task_id")
+        if durable_required:
+            missing: list[str] = []
+            if durable_store is None:
+                missing.append("durable_store")
+            if not platform_task_id:
+                missing.append("platform_task_id")
+            if not platform_run_id:
+                missing.append("platform_run_id")
+            if workspace_id is None:
+                missing.append("workspace_id")
+            if self._db is None:
+                missing.append("db_session")
+            if missing:
+                corr_reason = kwargs.get("correlation_reason")
+                suffix = f" (correlation: {corr_reason})" if corr_reason else ""
+                raise ExecutionStoppedError(
+                    "durable_run_binding_missing",
+                    f"durable harness governance requires {', '.join(missing)}{suffix}",
+                )
         use_durable = (
             bool(definitions)
             and durable is not None
@@ -509,24 +528,61 @@ class HarnessEntryEngine:
             lease=lease,
         )
 
-    async def _resolve_durable_boundary(self, kwargs: dict[str, Any]) -> dict[str, Any] | None:
-        """The durable store for interactive governance, or ``None``.
+    def _is_durable_required(self, kwargs: dict[str, Any]) -> bool:
+        """Whether this interactive harness run MUST execute under durable governance.
 
-        The entry service resolves the application's durable suite on the
-        PostgreSQL binding; tests inject a store explicitly. Any
-        resolution failure falls back to the in-process backend.
+        Durable governance is mandatory whenever the platform is configured
+        for a non-stub durable backend (e.g. ``postgres``), an explicit
+        durable store was injected, the caller opted into ``require_durable``,
+        or the active process-wide durable suite is already bound to
+        ``postgres``. Only explicit stub/preview mode may use the non-durable
+        in-process backend.
+        """
+        if kwargs.get("_harness_durable_store") is not None or kwargs.get("require_durable") is True:
+            return True
+        from hecate.core.composition.durable_platform import POSTGRES_BACKEND, STUB_BACKEND, get_durable_suite
+        from hecate.core.config import settings
+
+        configured = getattr(settings, "HECATE_DURABLE_BACKEND", STUB_BACKEND) or STUB_BACKEND
+        if configured != STUB_BACKEND:
+            return True
+        try:
+            suite = get_durable_suite()
+            return suite.backend == POSTGRES_BACKEND
+        except Exception:  # noqa: BLE001 — non-stub errors already returned True above
+            return False
+
+    async def _resolve_durable_boundary(self, kwargs: dict[str, Any]) -> dict[str, Any] | None:
+        """The durable store for interactive governance, or ``None`` in preview mode.
+
+        When durable governance is required (non-stub backend, explicit
+        injected store, or ``require_durable=True``), any resolution failure
+        or missing store raises :class:`ExecutionStoppedError` instead of
+        silently falling back to the non-durable in-process backend.
         """
         injected = kwargs.get("_harness_durable_store")
         if injected is not None:
             return {"store": injected}
+        required = self._is_durable_required(kwargs)
         try:
             from hecate.core.composition.durable_platform import POSTGRES_BACKEND, get_durable_suite
 
             suite = get_durable_suite()
-            if suite.backend == POSTGRES_BACKEND and getattr(suite, "store", None) is not None:
-                return {"store": suite.store}
-        except Exception:  # noqa: BLE001 — a stub binding keeps the in-process path
+        except Exception as exc:  # noqa: BLE001 — fail closed when durable is required
+            if required:
+                logger.error("interactive harness durable boundary resolution failed", exc_info=True)
+                raise ExecutionStoppedError(
+                    "durable_governance_unavailable",
+                    f"durable governance storage is unavailable: {exc}",
+                ) from exc
             return None
+        if suite.backend == POSTGRES_BACKEND and getattr(suite, "store", None) is not None:
+            return {"store": suite.store}
+        if required:
+            raise ExecutionStoppedError(
+                "durable_governance_unavailable",
+                f"durable governance requires a postgres durable store (resolved backend={suite.backend!r})",
+            )
         return None
 
     async def _mint_entry_approval_wait(
@@ -640,199 +696,239 @@ class HarnessEntryEngine:
         from hecate_runtime.tool_access import AccessDecision, ToolAccessPolicy
         from sqlalchemy import select
 
-        from hecate.execution.harness_migration import PlatformHarnessActionGateway, persist_harness_binding
+        from hecate.core.composition.harness import task_has_committed_decisions
+        from hecate.execution.harness_migration import (
+            PlatformHarnessActionGateway,
+            load_harness_binding,
+            persist_harness_binding,
+        )
         from hecate.models.tool import ToolModel
         from hecate.tools.tool.builtin import BUILTIN_TOOL_DEFINITIONS
 
         store = durable["store"]
+        existing_binding = await load_harness_binding(
+            self._db,
+            platform_run_id,
+            workspace_id,
+            registry_session_factory=self._registry_session_factory,
+        )
+        if existing_binding is None and task_has_committed_decisions(store, platform_run_id):
+            raise ExecutionStoppedError(
+                "execution_mechanism_switch_blocked",
+                "cannot switch a run with committed decisions or side effects onto the Deep Agents harness",
+            )
         task_ref = DurableBackendRef(DurableRefKind.TASK, "hecate", platform_task_id)
         run_backend_ref = DurableBackendRef(DurableRefKind.RUN, "hecate", platform_run_id)
         controller_run = RuntimeRunRef(issuer_domain="hecate", run_id=platform_run_id)
         holder = f"entry:{uuid.uuid4()}"
         lease_key = task_dispatch_lease_key("hecate", platform_task_id)
-        lease = store.leases.acquire(lease_key, holder=holder, ttl_seconds=900)
+        try:
+            lease = store.leases.acquire(lease_key, holder=holder, ttl_seconds=900)
+        except Exception as exc:  # noqa: BLE001 — fail closed on lease store error
+            raise ExecutionStoppedError(
+                "durable_lease_unavailable",
+                f"interactive harness could not acquire its entry dispatch lease: {exc}",
+            ) from exc
         if lease is None:
-            raise RuntimeError("interactive harness could not acquire its entry dispatch lease")
-        idempotency_key = f"harness-entry:{workspace_id}:{platform_run_id}"
-        store.submit_task(
-            key=IdempotencyKey(
-                key=idempotency_key,
-                subject=str(user_id) if user_id else f"entry:{session_uuid}",
-                workspace=str(workspace_id),
-                request_digest="0" * 32,
-            ),
-            task_ref=task_ref,
-            run_ref=run_backend_ref,
-            # Full dispatch attribution AND the entry-ownership marker: a
-            # well-formed payload lets the generic dispatcher reconcile the
-            # task from the harness record instead of failing attribution,
-            # and the marker tells it the entry drives execution so the
-            # completed/paused interactive run is never re-executed.
-            input_payload={
-                "messages": messages,
-                "workspace_id": str(workspace_id),
-                "agent_id": str(agent_id) if agent_id is not None else "",
-                "user_id": str(user_id) if user_id is not None else None,
-                "goal": "interactive harness conversation",
-                "harness_entry_owned": True,
-                "harness_idempotency_key": idempotency_key,
-            },
-        )
-        # The entry task starts RUNNING under the entry's lease — the
-        # generic durable worker only reclaims it after this lease dies
-        # (stale-running recovery), at which point the dispatcher
-        # reconciles from the harness record instead of re-executing.
-        store.apply_task_state(
-            task_ref,
-            LifecycleState.RUNNING,
-            expected_revision=0,
-            lease=lease,
-            input_payload={
-                "messages": messages,
-                "workspace_id": str(workspace_id),
-                "agent_id": str(agent_id) if agent_id is not None else "",
-                "user_id": str(user_id) if user_id is not None else None,
-                "goal": "interactive harness conversation",
-                "harness_entry_owned": True,
-                "harness_idempotency_key": idempotency_key,
-            },
-        )
-
-        tool_names = [tool["function"]["name"] for tool in effective_tools]
-        workspace_names = [name for name in tool_names if name not in BUILTIN_TOOL_DEFINITIONS]
-        tool_metadata = {
-            name: BUILTIN_TOOL_DEFINITIONS[name] for name in tool_names if name in BUILTIN_TOOL_DEFINITIONS
-        }
-        if workspace_names:
-            tools = await self._db.scalars(
-                select(ToolModel).where(
-                    ToolModel.workspace_id == workspace_id, ToolModel.name.in_(workspace_names), ~ToolModel.deleted
-                )
+            raise ExecutionStoppedError(
+                "durable_lease_unavailable",
+                "interactive harness could not acquire its entry dispatch lease",
             )
-            for tool_row in tools:
-                tool_metadata[tool_row.name] = {
-                    "risk_level": tool_row.risk_level,
-                    "approval_required": tool_row.approval_required,
-                    "sandbox_enabled": tool_row.sandbox_enabled,
-                }
-
-        policy_engine = self._access_policy or ToolAccessPolicy()
-        rules = list(self._tool_policy_rules or [])
-        approval_callback = self._approval_callback
-        policy_context = {
-            "workspace_id": str(workspace_id),
-            "task_id": platform_task_id,
-            "run_id": platform_run_id,
-            "session_id": str(session_uuid),
-            "user_id": str(user_id) if user_id is not None else None,
-        }
-
-        async def policy(tool: str, arguments: dict[str, Any], action_key: str) -> str:
-            metadata = tool_metadata.get(tool, {})
-            decision = policy_engine.evaluate(
-                {
-                    "name": tool,
-                    "risk_level": str(metadata.get("risk_level") or "low").lower(),
-                    "approval_required": metadata.get("approval_required", False),
-                    "sandbox_enabled": metadata.get("sandbox_enabled", False),
+        try:
+            idempotency_key = f"harness-entry:{workspace_id}:{platform_run_id}"
+            store.submit_task(
+                key=IdempotencyKey(
+                    key=idempotency_key,
+                    subject=str(user_id) if user_id else f"entry:{session_uuid}",
+                    workspace=str(workspace_id),
+                    request_digest="0" * 32,
+                ),
+                task_ref=task_ref,
+                run_ref=run_backend_ref,
+                # Full dispatch attribution AND the entry-ownership marker: a
+                # well-formed payload lets the generic dispatcher reconcile the
+                # task from the harness record instead of failing attribution,
+                # and the marker tells it the entry drives execution so the
+                # completed/paused interactive run is never re-executed.
+                input_payload={
+                    "messages": messages,
+                    "workspace_id": str(workspace_id),
+                    "agent_id": str(agent_id) if agent_id is not None else "",
+                    "user_id": str(user_id) if user_id is not None else None,
+                    "goal": "interactive harness conversation",
+                    "harness_entry_owned": True,
+                    "harness_idempotency_key": idempotency_key,
                 },
-                rules,
-                {**policy_context, "tool_name": tool, "action_key": action_key},
-                arguments,
             )
-            if decision in (AccessDecision.DENY, AccessDecision.EXECUTE_SANDBOX):
-                # The durable gateway uses the normal business port. Refuse
-                # a sandbox-only decision until a sandbox dispatch is wired.
-                return "deny"
-            if decision is AccessDecision.REQUIRE_APPROVAL:
-                return "ask"
-            return "allow"
+            # The entry task starts RUNNING under the entry's lease — the
+            # generic durable worker only reclaims it after this lease dies
+            # (stale-running recovery), at which point the dispatcher
+            # reconciles from the harness record instead of re-executing.
+            store.apply_task_state(
+                task_ref,
+                LifecycleState.RUNNING,
+                expected_revision=0,
+                lease=lease,
+                input_payload={
+                    "messages": messages,
+                    "workspace_id": str(workspace_id),
+                    "agent_id": str(agent_id) if agent_id is not None else "",
+                    "user_id": str(user_id) if user_id is not None else None,
+                    "goal": "interactive harness conversation",
+                    "harness_entry_owned": True,
+                    "harness_idempotency_key": idempotency_key,
+                },
+            )
 
-        pending_facts: dict[str, dict[str, Any]] = {}
-
-        async def _record_entry_wait(wait: dict[str, Any]) -> None:
-            """Journal the gateway's wait payload (the drain reads the run
-            record's own copy; the recorder itself is the pause enabler)."""
-            pending_facts.update({str(wait.get("execution_id") or ""): dict(wait)})
-
-        async def approval_gate(action_view: dict[str, Any]) -> str:
-            if action_view["policy"] == "allow":
-                return "approved"
-            tool = action_view["tool"]
-            if approval_callback is None:
-                return "pending"
-            try:
-                decision = await approval_callback.request_approval(
-                    tool_name=tool,
-                    arguments=action_view["arguments"],
-                    risk_level=str(tool_metadata.get(tool, {}).get("risk_level") or "low").lower(),
-                    context={
-                        **policy_context,
-                        "action_key": action_view["action_key"],
-                        "invocation_id": action_view["execution_id"],
-                    },
+            tool_names = [tool["function"]["name"] for tool in effective_tools]
+            workspace_names = [name for name in tool_names if name not in BUILTIN_TOOL_DEFINITIONS]
+            tool_metadata = {
+                name: BUILTIN_TOOL_DEFINITIONS[name] for name in tool_names if name in BUILTIN_TOOL_DEFINITIONS
+            }
+            if workspace_names:
+                tools = await self._db.scalars(
+                    select(ToolModel).where(
+                        ToolModel.workspace_id == workspace_id, ToolModel.name.in_(workspace_names), ~ToolModel.deleted
+                    )
                 )
-            except ApprovalWaitSignal:
-                # The callback declined a synchronous answer: park the
-                # action PENDING so the gateway pauses the run with its
-                # wait payload — the payload carries the tool and raw
-                # arguments the park needs, and the paused drain turns it
-                # into the platform wait contract.
-                return "pending"
-            # The guardrail bundle can supply a callback that only audits
-            # the absence of a synchronous answerer. Explicit denials and
-            # callback failures still terminate the action.
-            if not decision.approved and decision.reason == "no_answerer_placeholder":
-                return "pending"
-            return "approved" if decision.approved else "denied"
+                for tool_row in tools:
+                    tool_metadata[tool_row.name] = {
+                        "risk_level": tool_row.risk_level,
+                        "approval_required": tool_row.approval_required,
+                        "sandbox_enabled": tool_row.sandbox_enabled,
+                    }
 
-        gateway = PlatformHarnessActionGateway(
-            store=store,
-            task_ref=task_ref,
-            run_ref=controller_run,
-            holder=lease.holder,
-            lease=lease,
-            policy=policy,
-            approval_gate=approval_gate,
-            # The gateway journals every wait payload before pausing; the
-            # paused drain reads the authoritative payload (tool and raw
-            # arguments included) from the run record's detail and turns
-            # it into the platform wait contract.
-            record_wait=_record_entry_wait,
-            business_port=self._port,
-            workspace_id=str(workspace_id),
-        )
-        backend = create_deepagents_backend(
-            durable_mode=True,
-            run_record_store=attach_harness_run_record_store(store),
-            workspace_id=str(workspace_id),
-        )
-        config = assemble_deepagents_config(
-            self._port,
-            model_config={"model": model},
-            tool_bridge=bridge_for(effective_tools, self._port),
-            system_prompt=system_prompt,
-            limits=limits,
-            checkpoint_store=attach_harness_checkpoint_store(store),
-            gateway=gateway,
-            agent_version=f"entry:{agent_version or 0}",
-            lease=lease,
-        )
-        await persist_harness_binding(
-            self._db,
-            platform_run_id,
-            workspace_id,
-            _entry_binding(
-                platform_run_id=platform_run_id,
-                model=model,
+            policy_engine = self._access_policy or ToolAccessPolicy()
+            rules = list(self._tool_policy_rules or [])
+            approval_callback = self._approval_callback
+            policy_context = {
+                "workspace_id": str(workspace_id),
+                "task_id": platform_task_id,
+                "run_id": platform_run_id,
+                "session_id": str(session_uuid),
+                "user_id": str(user_id) if user_id is not None else None,
+            }
+
+            async def policy(tool: str, arguments: dict[str, Any], action_key: str) -> str:
+                metadata = tool_metadata.get(tool, {})
+                decision = policy_engine.evaluate(
+                    {
+                        "name": tool,
+                        "risk_level": str(metadata.get("risk_level") or "low").lower(),
+                        "approval_required": metadata.get("approval_required", False),
+                        "sandbox_enabled": metadata.get("sandbox_enabled", False),
+                    },
+                    rules,
+                    {**policy_context, "tool_name": tool, "action_key": action_key},
+                    arguments,
+                )
+                if decision in (AccessDecision.DENY, AccessDecision.EXECUTE_SANDBOX):
+                    # The durable gateway uses the normal business port. Refuse
+                    # a sandbox-only decision until a sandbox dispatch is wired.
+                    return "deny"
+                if decision is AccessDecision.REQUIRE_APPROVAL:
+                    return "ask"
+                return "allow"
+
+            pending_facts: dict[str, dict[str, Any]] = {}
+
+            async def _record_entry_wait(wait: dict[str, Any]) -> None:
+                """Journal the gateway's wait payload (the drain reads the run
+                record's own copy; the recorder itself is the pause enabler)."""
+                pending_facts.update({str(wait.get("execution_id") or ""): dict(wait)})
+
+            async def approval_gate(action_view: dict[str, Any]) -> str:
+                if action_view["policy"] == "allow":
+                    return "approved"
+                tool = action_view["tool"]
+                if approval_callback is None:
+                    return "pending"
+                try:
+                    decision = await approval_callback.request_approval(
+                        tool_name=tool,
+                        arguments=action_view["arguments"],
+                        risk_level=str(tool_metadata.get(tool, {}).get("risk_level") or "low").lower(),
+                        context={
+                            **policy_context,
+                            "action_key": action_view["action_key"],
+                            "invocation_id": action_view["execution_id"],
+                        },
+                    )
+                except ApprovalWaitSignal:
+                    # The callback declined a synchronous answer: park the
+                    # action PENDING so the gateway pauses the run with its
+                    # wait payload — the payload carries the tool and raw
+                    # arguments the park needs, and the paused drain turns it
+                    # into the platform wait contract.
+                    return "pending"
+                # The guardrail bundle can supply a callback that only audits
+                # the absence of a synchronous answerer. Explicit denials and
+                # callback failures still terminate the action.
+                if not decision.approved and decision.reason == "no_answerer_placeholder":
+                    return "pending"
+                return "approved" if decision.approved else "denied"
+
+            gateway = PlatformHarnessActionGateway(
+                store=store,
+                task_ref=task_ref,
+                run_ref=controller_run,
+                holder=lease.holder,
+                lease=lease,
+                policy=policy,
+                approval_gate=approval_gate,
+                # The gateway journals every wait payload before pausing; the
+                # paused drain reads the authoritative payload (tool and raw
+                # arguments included) from the run record's detail and turns
+                # it into the platform wait contract.
+                record_wait=_record_entry_wait,
+                business_port=self._port,
+                workspace_id=str(workspace_id),
+            )
+            backend = create_deepagents_backend(
+                durable_mode=True,
+                run_record_store=attach_harness_run_record_store(store),
+                workspace_id=str(workspace_id),
+            )
+            config = assemble_deepagents_config(
+                self._port,
+                model_config={"model": model},
+                tool_bridge=bridge_for(effective_tools, self._port),
                 system_prompt=system_prompt,
-                tool_names=tool_names,
-                agent_version=f"entry:{agent_version or 0}",
                 limits=limits,
-            ),
-            registry_session_factory=self._registry_session_factory,
-        )
-        return backend, config
+                checkpoint_store=attach_harness_checkpoint_store(store),
+                gateway=gateway,
+                agent_version=f"entry:{agent_version or 0}",
+                lease=lease,
+            )
+            await persist_harness_binding(
+                self._db,
+                platform_run_id,
+                workspace_id,
+                _entry_binding(
+                    platform_run_id=platform_run_id,
+                    model=model,
+                    system_prompt=system_prompt,
+                    tool_names=tool_names,
+                    agent_version=f"entry:{agent_version or 0}",
+                    limits=limits,
+                ),
+                registry_session_factory=self._registry_session_factory,
+            )
+            return backend, config
+        except BaseException as exc:
+            with CancelScope(shield=True), contextlib.suppress(Exception):
+                await asyncio.to_thread(
+                    store.leases.release,
+                    lease.lease_key,
+                    lease.holder,
+                    fencing_token=lease.fencing_token,
+                )
+            if isinstance(exc, (ExecutionStoppedError, asyncio.CancelledError)):
+                raise
+            raise ExecutionStoppedError(
+                "durable_assembly_failed",
+                f"interactive durable harness assembly failed: {exc}",
+            ) from exc
 
     async def _drain(
         self,
