@@ -1561,7 +1561,10 @@ async def test_deepagents_harness_requires_controller_loop(tmp_path: Path) -> No
 
 
 async def test_deepagents_expired_deadline_blocks_reasoning_and_dispatch(deepagents_profile: Path) -> None:
-    """P1-1: an already-expired controller.deadline blocks model calls and tool dispatch."""
+    """P1-1: an already-expired controller.deadline blocks model calls and tool
+    dispatch AND persists failed terminal state and harness run record."""
+    from hecate_durable.storage.harness_checkpoints import attach_harness_run_record_store
+
     api = _BusinessApi()
     model = _ScriptedModelServer(
         "query_inventory",
@@ -1591,6 +1594,13 @@ async def test_deepagents_expired_deadline_blocks_reasoning_and_dispatch(deepage
         assert final.result["error_category"] == "controller_deadline"
         assert model.requests == []
         assert api.calls == []
+        # Durable task state and harness run record must both persist failed.
+        task_record = harness.durable.store.get_task_state(state.task_ref)
+        assert task_record is not None
+        assert task_record.lifecycle_state is TaskLifecycleState.FAILED
+        run_record = attach_harness_run_record_store(harness.durable.store).load_by_run_id_sync(run_id)
+        assert run_record is not None
+        assert run_record["state"] == "failed"
         await engine.close()
     finally:
         await model.stop()
@@ -2062,5 +2072,234 @@ async def test_deepagents_approval_resume_releases_lease_on_park_and_waits_for_s
         ]
         await restarted.engine.close()
         restarted.durable.store.dispose()
+    finally:
+        await model.stop()
+
+
+async def test_deepagents_cancel_while_waiting_for_stale_lease_converges_and_blocks_restart_write(
+    deepagents_profile: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round-2 review P1-2: cancelling while waiting for a stale lease persists
+    the cancel command, converges to durable CANCELLED/APPLIED once the lease
+    expires, and even if the waiting worker shuts down before lease expiry, a
+    restarted runner consumes the durable cancel command with ZERO writes."""
+    from hecate_durable.contracts.durable import CommandState
+    from hecate_durable.storage.harness_checkpoints import attach_harness_run_record_store
+    from hecate_durable.storage.lease import task_dispatch_lease_key
+    from hecate_runner import engine as engine_module
+
+    monkeypatch.setattr(engine_module, "_DISPATCH_LEASE_TTL_SECONDS", 0.6)
+    profile_dir = write_profile(
+        deepagents_profile.parent / "cancel-stale-lease",
+        allowlist=["query_inventory", "submit_ticket"],
+        durable={
+            "database_url": f"sqlite:///{deepagents_profile.parent / 'cancel-stale-lease.db'}",
+            "workspace": "ws-a",
+        },
+        with_approval_tool=True,
+        controller_loop=True,
+        harness="deepagents",
+    )
+    api = _BusinessApi()
+    model = _ScriptedModelServer(
+        "submit_ticket",
+        {"ticket": "T-CANCEL-LEASE", "domain": "domain_a"},
+        "should never finish",
+    )
+    await model.start()
+    try:
+        path = profile_dir / "runner.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config["model"] = {"backend": "endpoint", "endpoint": model.url}
+        path.write_text(json.dumps(config), encoding="utf-8")
+
+        # --- Case A: cancel while waiting for stale lease; same worker converges once lease expires. ---
+        harness_a = _Harness(profile_dir, api)
+        run_a_id, state_a = await harness_a.engine.submit("app-reader", {"prompt": "file ticket A"}, ("domain_a",))
+        assert state_a is not None
+        parked_a = await harness_a.engine.wait_for(run_a_id)
+        assert parked_a.status == "waiting_approval"
+        assert api.calls == []
+        task_a = parked_a.task_ref
+        lease_key_a = task_dispatch_lease_key(task_a.issuer_domain, task_a.id)
+        assert harness_a.durable.store.leases.acquire(lease_key_a, "dead-worker-a", 0.6) is not None
+        rec_a = harness_a.durable.store.get_task_state(task_a)
+        receipt_a, reason_a = harness_a.durable.apply_wake(
+            command_id=f"wake-{uuid.uuid4()}",
+            kind="resume",
+            issuer="app-reader",
+            task_ref=task_a,
+            wait_token=rec_a.extra["wait"]["wait_token"],
+            approval_ref="approval-cancel-a",
+            keep_run_linkage=True,
+        )
+        assert reason_a is None and receipt_a.state.value == "applied"
+        await harness_a.engine.close()
+        harness_a.durable.store.dispose()
+
+        worker_a = _Harness(profile_dir, api)
+        assert worker_a.engine.resume(task_a, parked_a.run_ref, {}) is not None
+        for _ in range(100):
+            if worker_a.engine.get_state(run_a_id) is not None:
+                break
+            await asyncio.sleep(0.01)
+        cmd_a = f"cancel-wait-{uuid.uuid4()}"
+        worker_a.durable.record_cancel(command_id=cmd_a, issuer="app-reader", task_ref=task_a, run_ref=parked_a.run_ref)
+        assert worker_a.engine.request_cancel(run_a_id, command_id=cmd_a) is True
+        final_a = await _wait_terminal(worker_a.engine, run_a_id)
+        assert final_a.status == "cancelled", final_a.error
+        assert api.calls == []
+        assert len(model.requests) == 1
+        assert worker_a.durable.store.get_task_state(task_a).lifecycle_state is TaskLifecycleState.CANCELLED
+        assert worker_a.durable.store.get(cmd_a).state is CommandState.APPLIED
+        rec_run_a = attach_harness_run_record_store(worker_a.durable.store).load_by_run_id_sync(run_a_id)
+        assert rec_run_a is not None and rec_run_a["state"] == "cancelled"
+        await worker_a.engine.close()
+        worker_a.durable.store.dispose()
+
+        # --- Case B: cancel while waiting, close worker BEFORE stale lease expires, then restart. ---
+        model.requests.clear()
+        harness_b = _Harness(profile_dir, api)
+        run_b_id, state_b = await harness_b.engine.submit("app-reader", {"prompt": "file ticket B"}, ("domain_a",))
+        assert state_b is not None
+        parked_b = await harness_b.engine.wait_for(run_b_id)
+        assert parked_b.status == "waiting_approval"
+        task_b = parked_b.task_ref
+        lease_key_b = task_dispatch_lease_key(task_b.issuer_domain, task_b.id)
+        assert harness_b.durable.store.leases.acquire(lease_key_b, "dead-worker-b", 0.7) is not None
+        rec_b = harness_b.durable.store.get_task_state(task_b)
+        receipt_b, reason_b = harness_b.durable.apply_wake(
+            command_id=f"wake-{uuid.uuid4()}",
+            kind="resume",
+            issuer="app-reader",
+            task_ref=task_b,
+            wait_token=rec_b.extra["wait"]["wait_token"],
+            approval_ref="approval-cancel-b",
+            keep_run_linkage=True,
+        )
+        assert reason_b is None and receipt_b.state.value == "applied"
+        await harness_b.engine.close()
+        harness_b.durable.store.dispose()
+
+        worker_b = _Harness(profile_dir, api)
+        assert worker_b.engine.resume(task_b, parked_b.run_ref, {}) is not None
+        for _ in range(100):
+            if worker_b.engine.get_state(run_b_id) is not None:
+                break
+            await asyncio.sleep(0.01)
+        cmd_b = f"cancel-restart-{uuid.uuid4()}"
+        worker_b.durable.record_cancel(command_id=cmd_b, issuer="app-reader", task_ref=task_b, run_ref=parked_b.run_ref)
+        assert worker_b.engine.request_cancel(run_b_id, command_id=cmd_b) is True
+        # Shut down Worker B BEFORE the 0.7s stale lease expires.
+        await worker_b.engine.close()
+        # Strict lease ownership: Worker B did NOT overwrite TaskStateRow while dead-worker-b held the lease.
+        assert worker_b.durable.store.get_task_state(task_b).lifecycle_state is TaskLifecycleState.QUEUED
+        assert worker_b.durable.store.get(cmd_b).state is CommandState.REQUESTED
+        worker_b.durable.store.dispose()
+
+        # Wait for the stale lease to expire, then restart a fresh Runner (Worker C).
+        await asyncio.sleep(0.8)
+        worker_c = _Harness(profile_dir, api)
+        assert worker_c.engine.resume(task_b, parked_b.run_ref, {}) is not None
+        final_b = await _wait_terminal(worker_c.engine, run_b_id)
+        assert final_b.status == "cancelled", final_b.error
+        # Business write count stays ZERO even after restart!
+        assert api.calls == []
+        assert len(model.requests) == 1
+        assert worker_c.durable.store.get_task_state(task_b).lifecycle_state is TaskLifecycleState.CANCELLED
+        assert worker_c.durable.store.get(cmd_b).state is CommandState.APPLIED
+        rec_run_b = attach_harness_run_record_store(worker_c.durable.store).load_by_run_id_sync(run_b_id)
+        assert rec_run_b is not None and rec_run_b["state"] == "cancelled"
+        await worker_c.engine.close()
+        worker_c.durable.store.dispose()
+    finally:
+        await model.stop()
+
+
+async def test_deepagents_lease_wait_timeout_preserves_state_and_recovers_safely(
+    deepagents_profile: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round-2 review: when a competing lease stays held past the wait window,
+    the waiting worker refuses to overwrite durable task state (strict lease
+    ownership), reports a diagnosable unavailable status, and a subsequent
+    resume after lease expiry recovers and completes the approved action once."""
+    from hecate_durable.storage.lease import task_dispatch_lease_key
+    from hecate_runner import engine as engine_module
+
+    monkeypatch.setattr(engine_module, "_DISPATCH_LEASE_TTL_SECONDS", 0.25)
+    monkeypatch.setattr(engine_module, "_DISPATCH_LEASE_WAIT_GRACE_SECONDS", 0.0)
+    profile_dir = write_profile(
+        deepagents_profile.parent / "lease-timeout-recover",
+        allowlist=["query_inventory", "submit_ticket"],
+        durable={
+            "database_url": f"sqlite:///{deepagents_profile.parent / 'lease-timeout-recover.db'}",
+            "workspace": "ws-a",
+        },
+        with_approval_tool=True,
+        controller_loop=True,
+        harness="deepagents",
+    )
+    api = _BusinessApi()
+    model = _ScriptedModelServer(
+        "submit_ticket",
+        {"ticket": "T-TIMEOUT-RECOVER", "domain": "domain_a"},
+        "recovered after timeout",
+    )
+    await model.start()
+    try:
+        path = profile_dir / "runner.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config["model"] = {"backend": "endpoint", "endpoint": model.url}
+        path.write_text(json.dumps(config), encoding="utf-8")
+
+        harness = _Harness(profile_dir, api)
+        run_id, state = await harness.engine.submit("app-reader", {"prompt": "file ticket"}, ("domain_a",))
+        assert state is not None
+        parked = await harness.engine.wait_for(run_id)
+        assert parked.status == "waiting_approval"
+        task_ref = parked.task_ref
+        lease_key = task_dispatch_lease_key(task_ref.issuer_domain, task_ref.id)
+        # Competing worker holds a lease longer than our 0.25s wait window.
+        assert harness.durable.store.leases.acquire(lease_key, "competing-worker", 0.9) is not None
+        rec = harness.durable.store.get_task_state(task_ref)
+        receipt, reason = harness.durable.apply_wake(
+            command_id=f"wake-{uuid.uuid4()}",
+            kind="resume",
+            issuer="app-reader",
+            task_ref=task_ref,
+            wait_token=rec.extra["wait"]["wait_token"],
+            approval_ref="approval-timeout-1",
+            keep_run_linkage=True,
+        )
+        assert reason is None and receipt.state.value == "applied"
+        await harness.engine.close()
+        harness.durable.store.dispose()
+
+        # First recovery attempt times out waiting for the competing lease.
+        worker = _Harness(profile_dir, api)
+        assert worker.engine.resume(task_ref, parked.run_ref, {}) is not None
+        timed_out = await _wait_terminal(worker.engine, run_id)
+        assert timed_out.status == "unknown"
+        assert timed_out.result is not None
+        assert timed_out.result["error_category"] == "dispatch_lease_unavailable"
+        assert api.calls == []
+        # Durable task state was NOT overwritten by the worker without a lease.
+        assert worker.durable.store.get_task_state(task_ref).lifecycle_state is TaskLifecycleState.QUEUED
+
+        # Once the competing lease expires, retry recovers cleanly and dispatches once.
+        await asyncio.sleep(0.8)
+        assert worker.engine.resume(task_ref, parked.run_ref, {}) is not None
+        recovered = await _wait_terminal(worker.engine, run_id)
+        assert recovered.status == "succeeded", recovered.error
+        assert api.calls == [
+            {
+                "tool": "submit_ticket",
+                "arguments": {"ticket": "T-TIMEOUT-RECOVER", "domain": "domain_a"},
+                "principal": "app-reader",
+            }
+        ]
+        assert worker.durable.store.get_task_state(task_ref).lifecycle_state is TaskLifecycleState.SUCCEEDED
+        await worker.engine.close()
+        worker.durable.store.dispose()
     finally:
         await model.stop()

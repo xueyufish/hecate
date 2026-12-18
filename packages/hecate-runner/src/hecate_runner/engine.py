@@ -1372,6 +1372,7 @@ class ExecutionEngine:
 
         try:
             self._resuming = True
+            self._runs[state.run_id] = state
             task = asyncio.create_task(_runner())
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
@@ -1386,6 +1387,24 @@ class ExecutionEngine:
         if state is None or state.status != "running":
             return False
         self._evidence.append("cancel", state.principal, run_id, "requested")
+        if self._durable is not None and state.task_ref is not None and state.run_ref is not None:
+            resolved_id = command_id or state.cancel_command_id
+            if resolved_id is None:
+                resolved_id = f"cancel-local:{uuid.uuid4()}"
+                self._durable.record_cancel(
+                    command_id=resolved_id,
+                    issuer=state.principal,
+                    task_ref=state.task_ref,
+                    run_ref=state.run_ref,
+                )
+            elif self._durable.store.get(resolved_id) is None:
+                self._durable.record_cancel(
+                    command_id=resolved_id,
+                    issuer=state.principal,
+                    task_ref=state.task_ref,
+                    run_ref=state.run_ref,
+                )
+            command_id = resolved_id
         state.cancel_requested = True
         state.cancel_command_id = command_id
         if state.cancel_event is not None:
@@ -1519,9 +1538,16 @@ class ExecutionEngine:
 
     async def _execute(self, run_id: str, state: RunState, run_input: dict, *, resume: bool = False) -> None:
         try:
-            if self._durable is not None and state.task_ref is not None:
+            if (
+                self._durable is not None
+                and state.task_ref is not None
+                and not (self._controller_loop and self._profile.config.harness == "deepagents")
+            ):
                 # RUNNING→RUNNING on resume is an absorbing no-op; a fresh
                 # submission moves QUEUED→RUNNING here, never inside submit.
+                # The Deep Agents harness acquires its dispatch lease first
+                # and transitions QUEUED→RUNNING under that fence so a worker
+                # without a lease never mutates another worker's task state.
                 self._durable.begin_run(state.task_ref)
             # The recovery session is stable within one attempt; each new
             # attempt has its own session, so the action ledger's receipts
@@ -1616,6 +1642,9 @@ class ExecutionEngine:
                     try:
                         if state.status in {"succeeded", "failed"}:
                             self._durable.cancel_rejected(state.cancel_command_id)
+                        elif state.status == "cancelled":
+                            for pending_cmd in self._durable.pending_cancel_commands(state.task_ref):
+                                self._durable.cancel_applied(pending_cmd.command_id)
                     except Exception:
                         logger.exception("Could not converge cancel command %s", state.cancel_command_id)
             try:
@@ -2233,25 +2262,20 @@ class ExecutionEngine:
         state: RunState,
         lease_key: str,
         holder: str,
-        *,
-        deadline_at: Any | None = None,
     ) -> LeaseHandle | None:
-        """Acquire the task dispatch lease, waiting for a dead worker's lease to expire.
+        """Acquire the task dispatch lease, waiting for a stale lease to expire.
 
-        After an abrupt process kill (e.g. SIGKILL right before lease release),
-        the previous worker's lease may still be unexpired when the new worker
-        resumes the task. Waiting until it expires avoids stranding the task in
-        ``running`` while still respecting shutdown, cancellation and task
-        deadlines.
+        After an abrupt process kill, the previous worker's lease may still be
+        unexpired when the new worker resumes the task. Waiting until it
+        expires (even if a deadline expired or cancel was requested while
+        waiting) ensures this worker holds a valid lease before persisting any
+        terminal state, and never overwrites another worker's active execution.
+        Only process shutdown (``self._closing``) exits early.
         """
-        from datetime import UTC, datetime
-
         ttl = _DISPATCH_LEASE_TTL_SECONDS
-        max_wait = max(float(ttl) + float(_DISPATCH_LEASE_WAIT_GRACE_SECONDS), 1.0)
+        max_wait = max(float(ttl) + float(_DISPATCH_LEASE_WAIT_GRACE_SECONDS), 0.2)
         wait_until = time.monotonic() + max_wait
-        while not self._closing and not state.cancel_requested:
-            if deadline_at is not None and datetime.now(UTC) >= deadline_at:
-                return None
+        while not self._closing:
             handle = await asyncio.to_thread(self._durable.store.leases.acquire, lease_key, holder, ttl)
             if handle is not None:
                 return handle
@@ -2314,6 +2338,7 @@ class ExecutionEngine:
         import uuid as _uuid
         from datetime import UTC, datetime
 
+        from hecate_durable.contracts.durable import TaskLifecycleState
         from hecate_durable.storage.harness_checkpoints import (
             attach_harness_checkpoint_store,
             attach_harness_run_record_store,
@@ -2331,6 +2356,76 @@ class ExecutionEngine:
 
         persisted_input = self._durable.store.get_task_input(state.task_ref) or {}
         run_input = {key: value for key, value in persisted_input.items() if not key.startswith("_")}
+        state.limit_stop_category = None
+        state.cancel_event = _asyncio.Event()
+        if state.cancel_requested:
+            state.cancel_event.set()
+        durable_run = self._durable.store.run_for_task(state.task_ref)
+        controller_run = RunRef(
+            issuer_domain=durable_run.issuer_domain if durable_run else "hecate-runner",
+            run_id=durable_run.id if durable_run else run_id,
+        )
+        # Acquire the dispatch lease BEFORE mutating any durable task state or
+        # persisting terminal outcomes so a worker without a valid fence can
+        # never overwrite another worker's execution state.
+        lease_key = task_dispatch_lease_key(state.task_ref.issuer_domain, state.task_ref.id)
+        holder = f"runner-deepagents:{_uuid.uuid4().hex}"
+        handle = await self._acquire_dispatch_lease(state, lease_key, holder)
+        if handle is None:
+            latest = await _asyncio.to_thread(self._durable.store.get_task_state, state.task_ref)
+            if latest is not None and latest.lifecycle_state in {
+                TaskLifecycleState.SUCCEEDED,
+                TaskLifecycleState.FAILED,
+                TaskLifecycleState.CANCELLED,
+                TaskLifecycleState.RECONCILIATION_REQUIRED,
+            }:
+                state.status = latest.lifecycle_state.value
+                state.needs_reconciliation = latest.lifecycle_state is TaskLifecycleState.RECONCILIATION_REQUIRED
+                return
+            state.status = "unknown"
+            state.needs_reconciliation = True
+            state.error = "deepagents dispatch lease unavailable after wait window"
+            state.result = {
+                "status": "unknown",
+                "error_category": "dispatch_lease_unavailable",
+                "error": state.error,
+            }
+            return
+        state.controller_lease = handle
+
+        # Re-read authoritative task state under the acquired lease: if a
+        # competing worker already finalized the task before its lease expired,
+        # mirror that terminal state without re-writing or dispatching.
+        current_task = await _asyncio.to_thread(self._durable.store.get_task_state, state.task_ref)
+        if current_task is not None and current_task.lifecycle_state in {
+            TaskLifecycleState.SUCCEEDED,
+            TaskLifecycleState.FAILED,
+            TaskLifecycleState.CANCELLED,
+            TaskLifecycleState.RECONCILIATION_REQUIRED,
+        }:
+            state.status = current_task.lifecycle_state.value
+            state.needs_reconciliation = current_task.lifecycle_state is TaskLifecycleState.RECONCILIATION_REQUIRED
+            try:
+                await _asyncio.to_thread(
+                    self._durable.store.leases.release,
+                    handle.lease_key,
+                    handle.holder,
+                    fencing_token=handle.fencing_token,
+                )
+            finally:
+                state.controller_lease = None
+            return
+        await _asyncio.to_thread(self._durable.begin_run, state.task_ref, lease=handle)
+
+        # Continue the run's durable event sequence across re-entries.
+        cursor, has_more = 0, True
+        while has_more:
+            page = self._durable.read_execution_events(durable_run, cursor=cursor, limit=100) if durable_run else None
+            if page is None:
+                break
+            cursor, has_more = page.next_cursor, page.has_more
+        state.event_seq = cursor
+
         controller_options = run_input.get("controller") or {}
         if isinstance(controller_options, dict) and (
             controller_options.get("no_progress") is not None or controller_options.get("continuation") is not None
@@ -2363,50 +2458,6 @@ class ExecutionEngine:
             }
             return
         state.task_deadline_at = resolved_limits.deadline_at
-        state.limit_stop_category = None
-        state.cancel_event = _asyncio.Event()
-        if state.cancel_requested:
-            state.cancel_event.set()
-        durable_run = self._durable.store.run_for_task(state.task_ref)
-        controller_run = RunRef(
-            issuer_domain=durable_run.issuer_domain if durable_run else "hecate-runner",
-            run_id=durable_run.id if durable_run else run_id,
-        )
-        # Continue the run's durable event sequence across re-entries.
-        cursor, has_more = 0, True
-        while has_more:
-            page = self._durable.read_execution_events(durable_run, cursor=cursor, limit=100) if durable_run else None
-            if page is None:
-                break
-            cursor, has_more = page.next_cursor, page.has_more
-        state.event_seq = cursor
-        lease_key = task_dispatch_lease_key(state.task_ref.issuer_domain, state.task_ref.id)
-        holder = f"runner-deepagents:{_uuid.uuid4().hex}"
-        handle = await self._acquire_dispatch_lease(
-            state,
-            lease_key,
-            holder,
-            deadline_at=resolved_limits.deadline_at,
-        )
-        if handle is None:
-            if resolved_limits.deadline_at is not None and datetime.now(UTC) >= resolved_limits.deadline_at:
-                state.limit_stop_category = "controller_deadline"
-                state.status = "failed"
-                state.error = "controller deadline exceeded"
-                state.result = {
-                    "status": "failed",
-                    "error_category": "controller_deadline",
-                    "error": state.error,
-                }
-            elif state.cancel_requested:
-                state.status = "cancelled"
-                state.error = "cancelled while waiting for dispatch lease"
-            else:
-                state.status = "unknown"
-                state.needs_reconciliation = True
-                state.error = "deepagents dispatch lease unavailable"
-            return
-        state.controller_lease = handle
 
         run_records = attach_harness_run_record_store(self._durable.store)
         checkpoint_store = attach_harness_checkpoint_store(self._durable.store)
@@ -2457,25 +2508,41 @@ class ExecutionEngine:
             )
             state.result = {"status": "unknown", "error_category": "harness_binding_conflict", "error": state.error}
             return
-        if resolved_limits.deadline_at is not None and datetime.now(UTC) >= resolved_limits.deadline_at:
-            # Expired absolute deadline blocks reasoning and tool dispatch
-            # immediately (both on fresh start and on resume).
-            state.limit_stop_category = "controller_deadline"
-            state.status = "failed"
-            state.error = "controller deadline exceeded"
-            state.result = {
-                "status": "failed",
-                "error_category": "controller_deadline",
-                "error": state.error,
-            }
-            self._append_event(state, {"type": "run_result", "status": "failed", "error": state.error})
+        pending_cancels = await _asyncio.to_thread(self._durable.pending_cancel_commands, state.task_ref)
+        if state.cancel_requested or pending_cancels:
+            if state.cancel_command_id is None and pending_cancels:
+                state.cancel_command_id = pending_cancels[0].command_id
+            try:
+                has_unsettled_before_cancel = await _asyncio.to_thread(
+                    self._has_unsettled_dispatched_actions,
+                    durable_run,
+                    adopt_original_runs,
+                )
+            except Exception:
+                logger.exception("Could not inspect action ledger outcomes before cancel for %s", run_id)
+                has_unsettled_before_cancel = True
+            if has_unsettled_before_cancel:
+                state.needs_reconciliation = True
+                target_status = "unknown"
+                state.error = "cancellation interrupted an external action with unknown outcome"
+                state.result = {
+                    "status": "unknown",
+                    "error_category": "outcome_unknown",
+                    "error": state.error,
+                }
+                record_state_pre = "stopped"
+            else:
+                target_status = "cancelled"
+                state.error = "cancelled before execution"
+                record_state_pre = "cancelled"
+            self._append_event(state, {"type": "run_result", "status": record_state_pre, "error": state.error})
             try:
                 await _asyncio.to_thread(
                     run_records.save_sync,
                     run_id=run_id,
                     idempotency_key=idempotency_key,
                     workspace_id=self._durable.workspace,
-                    state="failed",
+                    state=record_state_pre,
                     binding_digest=binding.binding_digest,
                     config_digest=binding.config_digest,
                     request_snapshot={
@@ -2483,11 +2550,69 @@ class ExecutionEngine:
                         "run_ref": {"issuer": controller_run.issuer_domain, "run_id": controller_run.run_id},
                         "thread_ref": thread_ref,
                     },
-                    detail={"reason": state.error, "error_category": "controller_deadline"},
+                    detail={"reason": state.error},
+                    lease=handle,
+                )
+            except Exception:  # noqa: BLE001 — the run record mirrors the run
+                logger.warning("Could not persist cancel record for %s", run_id, exc_info=True)
+            # Flip in-memory status only after the last await so _execute's
+            # synchronous finally commits finish_run before observers see it.
+            state.status = target_status
+            return
+        if resolved_limits.deadline_at is not None and datetime.now(UTC) >= resolved_limits.deadline_at:
+            # Expired absolute deadline blocks reasoning and tool dispatch
+            # immediately (both on fresh start and on resume). If an earlier
+            # external action is still unsettled, converge to reconciliation.
+            try:
+                has_unsettled_before_deadline = await _asyncio.to_thread(
+                    self._has_unsettled_dispatched_actions,
+                    durable_run,
+                    adopt_original_runs,
+                )
+            except Exception:
+                logger.exception("Could not inspect action ledger outcomes before deadline for %s", run_id)
+                has_unsettled_before_deadline = True
+            if has_unsettled_before_deadline:
+                state.needs_reconciliation = True
+                target_status_dl = "unknown"
+                state.error = "controller deadline exceeded while an external action outcome is unknown"
+                state.result = {
+                    "status": "unknown",
+                    "error_category": "outcome_unknown",
+                    "error": state.error,
+                }
+                record_state_dl = "stopped"
+            else:
+                state.limit_stop_category = "controller_deadline"
+                target_status_dl = "failed"
+                state.error = "controller deadline exceeded"
+                state.result = {
+                    "status": "failed",
+                    "error_category": "controller_deadline",
+                    "error": state.error,
+                }
+                record_state_dl = "failed"
+            self._append_event(state, {"type": "run_result", "status": record_state_dl, "error": state.error})
+            try:
+                await _asyncio.to_thread(
+                    run_records.save_sync,
+                    run_id=run_id,
+                    idempotency_key=idempotency_key,
+                    workspace_id=self._durable.workspace,
+                    state=record_state_dl,
+                    binding_digest=binding.binding_digest,
+                    config_digest=binding.config_digest,
+                    request_snapshot={
+                        "task_ref": {"issuer_domain": state.task_ref.issuer_domain, "id": state.task_ref.id},
+                        "run_ref": {"issuer": controller_run.issuer_domain, "run_id": controller_run.run_id},
+                        "thread_ref": thread_ref,
+                    },
+                    detail={"reason": state.error, "error_category": state.result["error_category"]},
                     lease=handle,
                 )
             except Exception:  # noqa: BLE001 — the run record mirrors the run
                 logger.warning("Could not persist deadline failure record for %s", run_id, exc_info=True)
+            state.status = target_status_dl
             return
         has_checkpoint = await _asyncio.to_thread(checkpoint_store.load_latest_sync, thread_ref, "") is not None
         if prior_record is not None:

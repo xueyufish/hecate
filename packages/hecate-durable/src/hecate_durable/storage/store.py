@@ -1755,6 +1755,27 @@ class SqlDurableStore(DurableTaskStore, ControlCommandRecorder, ActionLedger):
             )
             return [_command_of(row) for row in rows]
 
+    def pending_cancel_commands(self, task_ref: BackendRef) -> list[ControlCommandRecord]:
+        """Task-scoped ``requested`` cancel receipts, oldest first."""
+
+        require_kind(task_ref, RefKind.TASK)
+        with self._read_session() as session:
+            rows = (
+                session.execute(
+                    select(CommandRow)
+                    .where(
+                        CommandRow.task_issuer == task_ref.issuer_domain,
+                        CommandRow.task_id == task_ref.id,
+                        CommandRow.kind == ControlCommandKind.CANCEL.value,
+                        CommandRow.state == CommandState.REQUESTED.value,
+                    )
+                    .order_by(CommandRow.issued_at.asc(), CommandRow.command_id.asc())
+                )
+                .scalars()
+                .all()
+            )
+            return [_command_of(row) for row in rows]
+
     def list_task_commands(
         self,
         workspace_id: str,
