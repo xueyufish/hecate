@@ -109,10 +109,10 @@
   - 修复后：`RunState.cancel_event` 在 `request_cancel()` 时即时唤醒取消观察者；`DeepAgentsAdapter._execute` 捕获 `asyncio.CancelledError` 并统一收口为 `CANCELLED`；测试通过 `second_turn_entered` 事件确定性等待模型调用进入在途窗口后再发起取消，并校验终态、持久任务状态、Harness 运行记录与取消命令回执一致，移除 `xfail` 标记并通过连续重复执行验证。
 - **复评补充修复 · 写入途中中断对账与审批重启租约竞态**（`packages/hecate-runner/src/hecate_runner/engine.py`、`packages/hecate-runner/tests/test_deepagents_harness.py`）：
   - **在途外部写入中断对账**：`_run_deepagents` 现对所有非暂停终态统一核查当前 Run 及接管原 Run 的动作账本（`_has_unsettled_dispatched_actions`）；一旦存在已声明但结果未知或待对账的外部动作，即使由 Deadline 到期或用户取消触发中断，也统一收敛到 `reconciliation_required`（`needs_reconciliation=True`）并保留原动作身份与对账证据，避免任务终态与动作账本不一致。
-  - **审批等待重启租约竞态与租约获取收敛**：`_persist_wait` 在对外发布 `waiting_approval`/`waiting_input` 状态前立即释放派发租约，消除停靠与释放之间的硬杀窗口；`_run_deepagents` 先经 `_acquire_dispatch_lease` 获取有效派发租约后再在围栏内执行 `begin_run` 与终态持久化（竞争租约超时不覆盖其他 Worker 状态且保留安全重试恢复能力）；取消意图经 `request_cancel` 持久化为 `ControlCommandRecord` 并在获租后通过 `pending_cancel_commands` 消费，保证等待旧租约期间取消或重启恢复均收敛至 `CANCELLED`/`APPLIED` 且零业务写入；已过期 Deadline 在获租后直接持久化 `FAILED` 终态与运行记录。
+  - **审批等待重启租约竞态与并发接管资格校验**：`_persist_wait` 在对外发布 `waiting_approval`/`waiting_input` 状态前立即释放派发租约，消除停靠与释放之间的硬杀窗口；`_run_deepagents` 先经 `_acquire_dispatch_lease` 获取有效派发租约，并在获租后重新读取权威 Task 状态、Run 关联与持久任务输入进行完整资格校验：未消费的 `WAITING_APPROVAL`/`WAITING_INPUT` 等待保持原状态及原令牌不变，已被后继 Run 取代的旧 Worker 安全退出且不干扰后继 Run，已被竞争 Worker 收敛至终态的任务同步将待处理取消命令收敛为 `APPLIED`/`REJECTED`，竞争租约超时不覆盖其他 Worker 状态且保留安全重试恢复能力；取消意图经 `request_cancel` 持久化并在获租后通过 `pending_cancel_commands` 消费，已过期 Deadline 在获租后直接持久化 `FAILED` 终态与运行记录。
 
 ### 回归验证与生产验收待办
 
-- 新增回归测试（`packages/hecate-runner/tests/test_deepagents_harness.py`）：覆盖过期 Deadline 零调用阻断与持久失败终态、`controller.max_turns` 与 Profile 上限裁切、审批唤醒/重启/后继 Run 累计限制与原始 Deadline 保持、`controller.no_progress`/`continuation` 显式拒绝、`harness.sections` 优先级与重启无重复注入、确定性取消稳定性、写入途中 Deadline/取消收敛 `reconciliation_required`、审批停靠释放租约与遗留旧租约过期后自动接管、等待旧租约期间取消及重启零业务写入，以及租约等待超时保护与安全恢复。
+- 新增回归测试（`packages/hecate-runner/tests/test_deepagents_harness.py`）：覆盖过期 Deadline 零调用阻断与持久失败终态、`controller.max_turns` 与 Profile 上限裁切、审批唤醒/重启/后继 Run 累计限制与原始 Deadline 保持、`controller.no_progress`/`continuation` 显式拒绝、`harness.sections` 优先级与重启无重复注入、确定性取消稳定性、写入途中 Deadline/取消收敛 `reconciliation_required`、审批停靠释放租约与遗留旧租约过期后自动接管、等待旧租约期间取消及重启零业务写入、租约等待超时保护与安全恢复、并发 Worker 保留原审批等待令牌、旧 Worker 被后继 Run 取代安全退出，以及竞争 Worker 先完成任务时待处理取消命令收敛 `REJECTED`。
 - 验证结果：Runner/DeepAgents/Durable 检查点套件、SC07 与 SC08 真实子进程场景及共享检查（Ruff lint/format + mypy）全部通过。
 - 仍待真实环境验收：真实 PostgreSQL 持久化与并发门禁、私有化模型端点多轮工具往返、真实 S3/MinIO Offload 与操作系统级断网环境验证。

@@ -1635,18 +1635,7 @@ class ExecutionEngine:
                     logger.exception("Could not persist final task state for %s", run_id)
                     state.status = "unknown"
                     state.result_ref = None
-                if state.cancel_command_id is not None:
-                    # Cancel receipts converge only on actual effect: applied
-                    # when the cooperative boundary took hold, rejected when
-                    # the run had already finished another way.
-                    try:
-                        if state.status in {"succeeded", "failed"}:
-                            self._durable.cancel_rejected(state.cancel_command_id)
-                        elif state.status == "cancelled":
-                            for pending_cmd in self._durable.pending_cancel_commands(state.task_ref):
-                                self._durable.cancel_applied(pending_cmd.command_id)
-                    except Exception:
-                        logger.exception("Could not converge cancel command %s", state.cancel_command_id)
+                self._converge_pending_cancels_for_terminal(state.task_ref, state.status)
             try:
                 if self._durable is not None and state.controller_lease is not None:
                     handle = state.controller_lease
@@ -2257,6 +2246,35 @@ class ExecutionEngine:
             for row in rows
         )
 
+    def _converge_pending_cancels_for_terminal(self, task_ref: BackendRef, terminal_status: str) -> None:
+        """Converge any requested cancel commands once a task is terminal.
+
+        Mirrors ``managed.py`` command-receipt semantics: ``cancelled`` marks
+        all pending cancel commands ``applied``; ``succeeded``, ``failed`` and
+        ``reconciliation_required`` mark them ``rejected``. Concurrent workers
+        racing to settle the same command tolerate an already-settled receipt.
+        """
+        if self._durable is None:
+            return
+        if terminal_status not in {"succeeded", "failed", "cancelled", "reconciliation_required"}:
+            return
+        try:
+            pending = self._durable.pending_cancel_commands(task_ref)
+        except Exception:
+            logger.exception("Could not list pending cancel commands for %s", task_ref.id)
+            return
+        for cmd in pending:
+            try:
+                if terminal_status == "cancelled":
+                    self._durable.cancel_applied(cmd.command_id)
+                else:
+                    self._durable.cancel_rejected(cmd.command_id)
+            except ValueError:
+                # Another worker already settled this command concurrently.
+                continue
+            except Exception:
+                logger.exception("Could not converge cancel command %s", cmd.command_id)
+
     async def _acquire_dispatch_lease(
         self,
         state: RunState,
@@ -2354,33 +2372,49 @@ class ExecutionEngine:
             thread_ref_for,
         )
 
-        persisted_input = self._durable.store.get_task_input(state.task_ref) or {}
-        run_input = {key: value for key, value in persisted_input.items() if not key.startswith("_")}
         state.limit_stop_category = None
         state.cancel_event = _asyncio.Event()
         if state.cancel_requested:
             state.cancel_event.set()
-        durable_run = self._durable.store.run_for_task(state.task_ref)
-        controller_run = RunRef(
-            issuer_domain=durable_run.issuer_domain if durable_run else "hecate-runner",
-            run_id=durable_run.id if durable_run else run_id,
-        )
-        # Acquire the dispatch lease BEFORE mutating any durable task state or
-        # persisting terminal outcomes so a worker without a valid fence can
-        # never overwrite another worker's execution state.
+        # Acquire the dispatch lease BEFORE reading mutable execution facts or
+        # mutating any durable task state so a worker without a valid fence can
+        # never overwrite another worker's state or act on a stale snapshot.
         lease_key = task_dispatch_lease_key(state.task_ref.issuer_domain, state.task_ref.id)
         holder = f"runner-deepagents:{_uuid.uuid4().hex}"
         handle = await self._acquire_dispatch_lease(state, lease_key, holder)
         if handle is None:
             latest = await _asyncio.to_thread(self._durable.store.get_task_state, state.task_ref)
+            authoritative_run = await _asyncio.to_thread(self._durable.store.run_for_task, state.task_ref)
             if latest is not None and latest.lifecycle_state in {
                 TaskLifecycleState.SUCCEEDED,
                 TaskLifecycleState.FAILED,
                 TaskLifecycleState.CANCELLED,
                 TaskLifecycleState.RECONCILIATION_REQUIRED,
             }:
+                await _asyncio.to_thread(
+                    self._converge_pending_cancels_for_terminal,
+                    state.task_ref,
+                    latest.lifecycle_state.value,
+                )
                 state.status = latest.lifecycle_state.value
                 state.needs_reconciliation = latest.lifecycle_state is TaskLifecycleState.RECONCILIATION_REQUIRED
+                return
+            if state.run_ref is not None and authoritative_run is not None and authoritative_run != state.run_ref:
+                state.status = "unknown"
+                state.needs_reconciliation = False
+                state.error = f"superseded by successor run {authoritative_run.id}"
+                state.result = {
+                    "status": "unknown",
+                    "error_category": "run_superseded",
+                    "error": state.error,
+                }
+                return
+            if latest is not None and latest.lifecycle_state in {
+                TaskLifecycleState.WAITING_APPROVAL,
+                TaskLifecycleState.WAITING_INPUT,
+            }:
+                state.wait_token = ((latest.extra or {}).get("wait") or {}).get("wait_token")
+                state.status = latest.lifecycle_state.value
                 return
             state.status = "unknown"
             state.needs_reconciliation = True
@@ -2393,18 +2427,7 @@ class ExecutionEngine:
             return
         state.controller_lease = handle
 
-        # Re-read authoritative task state under the acquired lease: if a
-        # competing worker already finalized the task before its lease expired,
-        # mirror that terminal state without re-writing or dispatching.
-        current_task = await _asyncio.to_thread(self._durable.store.get_task_state, state.task_ref)
-        if current_task is not None and current_task.lifecycle_state in {
-            TaskLifecycleState.SUCCEEDED,
-            TaskLifecycleState.FAILED,
-            TaskLifecycleState.CANCELLED,
-            TaskLifecycleState.RECONCILIATION_REQUIRED,
-        }:
-            state.status = current_task.lifecycle_state.value
-            state.needs_reconciliation = current_task.lifecycle_state is TaskLifecycleState.RECONCILIATION_REQUIRED
+        async def _release_without_mutation() -> None:
             try:
                 await _asyncio.to_thread(
                     self._durable.store.leases.release,
@@ -2414,7 +2437,64 @@ class ExecutionEngine:
                 )
             finally:
                 state.controller_lease = None
+
+        # Post-lease eligibility check: re-read authoritative Task state, Run
+        # linkage and persisted input under the acquired fence before mutating
+        # anything. Terminal tasks, superseded Runs and unconsumed waits must
+        # exit cleanly without disturbing the authoritative state or wait token.
+        current_task = await _asyncio.to_thread(self._durable.store.get_task_state, state.task_ref)
+        authoritative_run = await _asyncio.to_thread(self._durable.store.run_for_task, state.task_ref)
+        if current_task is None:
+            await _release_without_mutation()
+            state.status = "unknown"
+            state.error = "task state is missing after acquiring dispatch lease"
             return
+        if current_task.lifecycle_state in {
+            TaskLifecycleState.SUCCEEDED,
+            TaskLifecycleState.FAILED,
+            TaskLifecycleState.CANCELLED,
+            TaskLifecycleState.RECONCILIATION_REQUIRED,
+        }:
+            await _asyncio.to_thread(
+                self._converge_pending_cancels_for_terminal,
+                state.task_ref,
+                current_task.lifecycle_state.value,
+            )
+            await _release_without_mutation()
+            state.status = current_task.lifecycle_state.value
+            state.needs_reconciliation = current_task.lifecycle_state is TaskLifecycleState.RECONCILIATION_REQUIRED
+            return
+        if state.run_ref is not None and authoritative_run is not None and authoritative_run != state.run_ref:
+            await _release_without_mutation()
+            state.status = "unknown"
+            state.needs_reconciliation = False
+            state.error = f"superseded by successor run {authoritative_run.id}"
+            state.result = {
+                "status": "unknown",
+                "error_category": "run_superseded",
+                "error": state.error,
+            }
+            return
+        if current_task.lifecycle_state in {
+            TaskLifecycleState.WAITING_APPROVAL,
+            TaskLifecycleState.WAITING_INPUT,
+        }:
+            await _release_without_mutation()
+            state.wait_token = ((current_task.extra or {}).get("wait") or {}).get("wait_token")
+            state.status = current_task.lifecycle_state.value
+            return
+        if current_task.lifecycle_state not in {TaskLifecycleState.QUEUED, TaskLifecycleState.RUNNING}:
+            await _release_without_mutation()
+            state.status = current_task.lifecycle_state.value
+            return
+
+        persisted_input = await _asyncio.to_thread(self._durable.store.get_task_input, state.task_ref) or {}
+        run_input = {key: value for key, value in persisted_input.items() if not key.startswith("_")}
+        durable_run = authoritative_run
+        controller_run = RunRef(
+            issuer_domain=durable_run.issuer_domain if durable_run else "hecate-runner",
+            run_id=durable_run.id if durable_run else run_id,
+        )
         await _asyncio.to_thread(self._durable.begin_run, state.task_ref, lease=handle)
 
         # Continue the run's durable event sequence across re-entries.

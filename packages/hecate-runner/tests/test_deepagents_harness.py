@@ -51,6 +51,8 @@ class _ScriptedModelServer:
         final_text: str,
         *,
         extra_calls: list[tuple[str, dict]] | None = None,
+        gate_first_turn: asyncio.Event | None = None,
+        first_turn_entered: asyncio.Event | None = None,
         gate_second_turn: asyncio.Event | None = None,
         second_turn_entered: asyncio.Event | None = None,
         turn_calls: list[list[tuple[str, dict]]] | None = None,
@@ -60,6 +62,8 @@ class _ScriptedModelServer:
         self.tool_arguments = tool_arguments
         self.final_text = final_text
         self.extra_calls = extra_calls or []
+        self.gate_first_turn = gate_first_turn
+        self.first_turn_entered = first_turn_entered
         self.gate_second_turn = gate_second_turn
         self.second_turn_entered = second_turn_entered
         self.turn_calls = turn_calls
@@ -134,6 +138,10 @@ class _ScriptedModelServer:
                         await self.gate_second_turn.wait()
                     answer = {"content": self.final_text}
             elif not tool_messages:
+                if self.gate_first_turn is not None:
+                    if self.first_turn_entered is not None:
+                        self.first_turn_entered.set()
+                    await self.gate_first_turn.wait()
                 calls = [
                     {
                         "id": f"call-{index + 1}",
@@ -2302,4 +2310,273 @@ async def test_deepagents_lease_wait_timeout_preserves_state_and_recovers_safely
         await worker.engine.close()
         worker.durable.store.dispose()
     finally:
+        await model.stop()
+
+
+async def test_deepagents_concurrent_worker_preserves_unconsumed_approval_wait_token(
+    deepagents_profile: Path,
+) -> None:
+    """Round-3 review P1-1: a concurrent worker waiting on the dispatch lease
+    must preserve an unconsumed approval wait and its original wait_token when
+    the first worker parks and releases its lease."""
+    first_entered = asyncio.Event()
+    release_first = asyncio.Event()
+    profile_dir = write_profile(
+        deepagents_profile.parent / "concurrent-wait-token",
+        allowlist=["query_inventory", "submit_ticket"],
+        durable={
+            "database_url": f"sqlite:///{deepagents_profile.parent / 'concurrent-wait-token.db'}",
+            "workspace": "ws-a",
+        },
+        with_approval_tool=True,
+        controller_loop=True,
+        harness="deepagents",
+    )
+    api = _BusinessApi()
+    model = _ScriptedModelServer(
+        "submit_ticket",
+        {"ticket": "T-WAIT-TOKEN", "domain": "domain_a"},
+        "approved with original token",
+        gate_first_turn=release_first,
+        first_turn_entered=first_entered,
+    )
+    await model.start()
+    try:
+        path = profile_dir / "runner.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config["model"] = {"backend": "endpoint", "endpoint": model.url}
+        path.write_text(json.dumps(config), encoding="utf-8")
+
+        worker_a = _Harness(profile_dir, api)
+        worker_b = _Harness(profile_dir, api)
+        run_id, state_a = await worker_a.engine.submit("app-reader", {"prompt": "file ticket"}, ("domain_a",))
+        assert state_a is not None
+        # Wait until Worker A holds the lease and is actively in model turn 1.
+        await asyncio.wait_for(first_entered.wait(), timeout=10.0)
+        task_ref = state_a.task_ref
+        run_ref = state_a.run_ref
+
+        # Worker B starts concurrently and blocks waiting for Worker A's lease.
+        assert worker_b.engine.resume(task_ref, run_ref, {}) is not None
+        await asyncio.sleep(0.1)
+
+        # Release Worker A so it parks into waiting_approval and releases lease.
+        release_first.set()
+        parked_a = await worker_a.engine.wait_for(run_id)
+        assert parked_a.status == "waiting_approval"
+        original_token = parked_a.wait_token
+        assert original_token
+
+        # Worker B acquires the released lease and MUST exit without mutating the wait.
+        settled_b = await worker_b.engine.wait_for(run_id)
+        assert settled_b.status == "waiting_approval"
+        assert settled_b.wait_token == original_token
+        record = worker_a.durable.store.get_task_state(task_ref)
+        assert record is not None
+        assert record.lifecycle_state is TaskLifecycleState.WAITING_APPROVAL
+        assert (record.extra or {})["wait"]["wait_token"] == original_token
+        assert len(model.requests) == 1
+        assert api.calls == []
+
+        # Approving with the ORIGINAL wait token succeeds (never wait token mismatch).
+        receipt, reason = worker_a.durable.apply_wake(
+            command_id=f"wake-{uuid.uuid4()}",
+            kind="resume",
+            issuer="app-reader",
+            task_ref=task_ref,
+            wait_token=original_token,
+            approval_ref="approval-orig-token",
+            keep_run_linkage=True,
+        )
+        assert reason is None and receipt.state.value == "applied"
+        assert worker_a.engine.resume(task_ref, run_ref, {}) is not None
+        final = await _wait_terminal(worker_a.engine, run_id)
+        assert final.status == "succeeded", final.error
+        assert api.calls == [
+            {
+                "tool": "submit_ticket",
+                "arguments": {"ticket": "T-WAIT-TOKEN", "domain": "domain_a"},
+                "principal": "app-reader",
+            }
+        ]
+        await worker_a.engine.close()
+        await worker_b.engine.close()
+        worker_a.durable.store.dispose()
+        worker_b.durable.store.dispose()
+    finally:
+        release_first.set()
+        await model.stop()
+
+
+async def test_deepagents_superseded_worker_exits_safely_without_disrupting_successor_run(
+    deepagents_profile: Path,
+) -> None:
+    """Round-3 review P1-2: a stale worker for Run A that acquires the lease
+    AFTER a wake established successor Run B must exit safely without mutating
+    TaskStateRow or causing reconciliation_required, letting Run B succeed."""
+    first_entered = asyncio.Event()
+    release_first = asyncio.Event()
+    allow_b_acquire = asyncio.Event()
+    b_waiting = asyncio.Event()
+
+    profile_dir = write_profile(
+        deepagents_profile.parent / "superseded-worker-successor",
+        allowlist=["query_inventory", "submit_ticket"],
+        durable={
+            "database_url": f"sqlite:///{deepagents_profile.parent / 'superseded-worker-successor.db'}",
+            "workspace": "ws-a",
+        },
+        with_approval_tool=True,
+        controller_loop=True,
+        harness="deepagents",
+    )
+    api = _BusinessApi()
+    model = _ScriptedModelServer(
+        "submit_ticket",
+        {"ticket": "T-SUCCESSOR-SAFE", "domain": "domain_a"},
+        "successor completed cleanly",
+        gate_first_turn=release_first,
+        first_turn_entered=first_entered,
+    )
+    await model.start()
+    try:
+        path = profile_dir / "runner.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config["model"] = {"backend": "endpoint", "endpoint": model.url}
+        path.write_text(json.dumps(config), encoding="utf-8")
+
+        worker_a = _Harness(profile_dir, api)
+        worker_b = _Harness(profile_dir, api)
+        orig_b_acquire = worker_b.durable.store.leases.acquire
+
+        def _gated_b_acquire(key: str, holder: str, ttl: float):
+            b_waiting.set()
+            if not allow_b_acquire.is_set():
+                return None
+            return orig_b_acquire(key, holder, ttl)
+
+        worker_b.durable.store.leases.acquire = _gated_b_acquire
+
+        run_a_id, state_a = await worker_a.engine.submit("app-reader", {"prompt": "file ticket"}, ("domain_a",))
+        assert state_a is not None
+        await asyncio.wait_for(first_entered.wait(), timeout=10.0)
+        task_ref = state_a.task_ref
+        run_a_ref = state_a.run_ref
+
+        # Worker B starts for Run A while Worker A is running and waits for the lease.
+        assert worker_b.engine.resume(task_ref, run_a_ref, {}) is not None
+        await asyncio.wait_for(b_waiting.wait(), timeout=10.0)
+
+        # Worker A parks into waiting_approval and releases its lease.
+        release_first.set()
+        parked_a = await worker_a.engine.wait_for(run_a_id)
+        assert parked_a.status == "waiting_approval"
+
+        # Approval wake creates successor Run B BEFORE Worker B acquires the lease.
+        rec = worker_a.durable.store.get_task_state(task_ref)
+        receipt, reason = worker_a.durable.apply_wake(
+            command_id=f"wake-{uuid.uuid4()}",
+            kind="resume",
+            issuer="app-reader",
+            task_ref=task_ref,
+            wait_token=(rec.extra or {})["wait"]["wait_token"],
+            approval_ref="approval-successor-safe",
+            keep_run_linkage=False,
+        )
+        assert reason is None and receipt.state.value == "applied"
+        run_b_ref = worker_a.durable.store.run_for_task(task_ref)
+        assert run_b_ref is not None and run_b_ref != run_a_ref
+
+        # Now let stale Worker B (Run A) acquire the lease: it must see Run B
+        # owns the task and exit cleanly without touching TaskStateRow.
+        allow_b_acquire.set()
+        stale_b = await _wait_terminal(worker_b.engine, run_a_id)
+        assert stale_b.status == "unknown"
+        assert stale_b.result is not None
+        assert stale_b.result["error_category"] == "run_superseded"
+        assert api.calls == []
+        state_after_b = worker_a.durable.store.get_task_state(task_ref)
+        assert state_after_b is not None
+        assert state_after_b.lifecycle_state is TaskLifecycleState.QUEUED
+
+        # Worker C drives successor Run B to completion cleanly.
+        worker_c = _Harness(profile_dir, api)
+        assert worker_c.engine.resume(task_ref, run_b_ref, {}) is not None
+        final_c = await _wait_terminal(worker_c.engine, run_b_ref.id)
+        assert final_c.status == "succeeded", final_c.error
+        assert api.calls == [
+            {
+                "tool": "submit_ticket",
+                "arguments": {"ticket": "T-SUCCESSOR-SAFE", "domain": "domain_a"},
+                "principal": "app-reader",
+            }
+        ]
+        assert worker_c.durable.store.get_task_state(task_ref).lifecycle_state is TaskLifecycleState.SUCCEEDED
+        await worker_a.engine.close()
+        await worker_b.engine.close()
+        await worker_c.engine.close()
+        worker_a.durable.store.dispose()
+        worker_b.durable.store.dispose()
+        worker_c.durable.store.dispose()
+    finally:
+        release_first.set()
+        allow_b_acquire.set()
+        await model.stop()
+
+
+async def test_deepagents_competing_worker_completion_rejects_pending_cancel_command(
+    deepagents_profile: Path,
+) -> None:
+    """Round-3 review P2: when a waiting worker accepts a cancel request but
+    the active worker succeeds first, both workers converge to succeeded AND
+    the pending cancel command transitions to REJECTED (never stuck REQUESTED)."""
+    from hecate_durable.contracts.durable import CommandState
+
+    second_entered = asyncio.Event()
+    release_second = asyncio.Event()
+    api = _BusinessApi()
+    model = _ScriptedModelServer(
+        "query_inventory",
+        {"domain": "domain_a", "sku": "SKU-COMPETE"},
+        "worker A finished first",
+        gate_second_turn=release_second,
+        second_turn_entered=second_entered,
+    )
+    await model.start()
+    try:
+        path = deepagents_profile / "runner.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config["model"] = {"backend": "endpoint", "endpoint": model.url}
+        path.write_text(json.dumps(config), encoding="utf-8")
+
+        worker_a = _Harness(deepagents_profile, api)
+        worker_b = _Harness(deepagents_profile, api)
+        run_id, state_a = await worker_a.engine.submit("app-reader", {"prompt": "check stock"}, ("domain_a",))
+        assert state_a is not None
+        await asyncio.wait_for(second_entered.wait(), timeout=10.0)
+        task_ref = state_a.task_ref
+        run_ref = state_a.run_ref
+
+        # Worker B waits for Worker A's lease and accepts a cancel command.
+        assert worker_b.engine.resume(task_ref, run_ref, {}) is not None
+        cmd_id = f"cancel-compete-{uuid.uuid4()}"
+        worker_b.durable.record_cancel(command_id=cmd_id, issuer="app-reader", task_ref=task_ref, run_ref=run_ref)
+        assert worker_b.engine.request_cancel(run_id, command_id=cmd_id) is True
+
+        # Worker A finishes first and commits SUCCEEDED.
+        release_second.set()
+        final_a = await _wait_terminal(worker_a.engine, run_id)
+        final_b = await _wait_terminal(worker_b.engine, run_id)
+        assert final_a.status == "succeeded", final_a.error
+        assert final_b.status == "succeeded", final_b.error
+        assert worker_a.durable.store.get_task_state(task_ref).lifecycle_state is TaskLifecycleState.SUCCEEDED
+        cancel_receipt = worker_a.durable.store.get(cmd_id)
+        assert cancel_receipt is not None
+        assert cancel_receipt.state is CommandState.REJECTED
+        await worker_a.engine.close()
+        await worker_b.engine.close()
+        worker_a.durable.store.dispose()
+        worker_b.durable.store.dispose()
+    finally:
+        release_second.set()
         await model.stop()
