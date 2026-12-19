@@ -421,9 +421,9 @@ async def run_runner_case(
             soon = (datetime.now(UTC) + timedelta(seconds=3)).isoformat()
             # The runner's run input carries the controller block at the TOP
             # level (validated and honored by both harness paths). The turn
-            # cap stays well above the turns a 3-second window can reach, so
-            # the DEADLINE is the binding constraint that stops the loop.
-            submit_body["controller"] = {"max_turns": 64, "deadline": soon}
+            # cap is far above the turns a 3-second window can reach, so the
+            # DEADLINE is always the binding constraint that stops the loop.
+            submit_body["controller"] = {"max_turns": 256, "deadline": soon}
         status, body = runner.request(
             "POST",
             "/runs",

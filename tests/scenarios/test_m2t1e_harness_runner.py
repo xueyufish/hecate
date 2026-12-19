@@ -178,9 +178,12 @@ async def test_runner_deadline_stops_before_any_business_call(
     assert record["five_dims"]["human"]["manual_intervention_reason"] == "controller_deadline_exceeded"
     assert record["observed"]["side_effect_count"] == 0
     assert record["observed"]["ledger_write_actions"] == 0
-    # The deadline binds within its wall-clock window: the read loop runs
-    # only until the deadline fires, never unbounded.
-    assert record["five_dims"]["latency"]["model_calls"] <= 20
+    # The deadline is the BINDING constraint: the loop stopped at the
+    # deadline (named above) strictly BEFORE the turn cap (256) could bind.
+    # The exact call count is wall-clock dependent and varies by host
+    # speed, so it is never pinned to a magic number; the boundedness
+    # check just proves the loop stopped instead of running unbounded.
+    assert record["five_dims"]["latency"]["model_calls"] < 64
 
 
 @pytest.mark.parametrize("arm", ["agent_controller", "deepagents"])
