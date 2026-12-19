@@ -253,40 +253,58 @@ async def _runner_ledger_facts(
 
 
 async def _runner_stop_reason(runner: Any, run_ids: list[str]) -> dict[str, Any]:
-    """The terminal result block read from the runner's durable task state.
+    """The stop reason read from the runner's DURABLE facts.
 
-    The HTTP run view only surfaces ``status``; the stop reason
-    (``error_category`` / ``error``) lives in the durable task record.
+    Sources, in order: the durable task record's result block, the deep
+    agents harness run record's ``detail.reason``, and the run's durable
+    event stream (the deadline path appends a ``run_result`` event naming
+    the deadline even when a later delivery-acceptance reconciliation
+    rewrites the task record — the race the CI run exposed). The HTTP run
+    view only surfaces the reconciled status.
     """
 
     from hecate_durable.contracts.references import BackendRef, RefKind
     from hecate_durable.storage import SqlDurableStore
+    from hecate_durable.storage.harness_checkpoints import attach_harness_run_record_store
 
     config = json.loads((runner.profile_dir / "runner.json").read_text(encoding="utf-8"))
     url = (config.get("durable") or {}).get("database_url")
     store = SqlDurableStore(url)
     try:
-        for run_id in run_ids:
-            task_ref = await asyncio.to_thread(store.task_for_run, BackendRef(RefKind.RUN, RUNNER_RUN_ISSUER, run_id))
-            if task_ref is None:
-                continue
-            record = await asyncio.to_thread(store.get_task_state, task_ref)
-            if record is None:
-                continue
-            result = (record.extra or {}).get("result") or {}
-            if isinstance(result, dict) and (result.get("error_category") or result.get("error")):
-                return {"error_category": result.get("error_category"), "error": result.get("error")}
-        # The deepagents harness run record keeps the stop reason in its
-        # detail (e.g. "controller deadline exceeded") even when a later
-        # reconciliation rewrites the durable task record.
-        from hecate_durable.storage.harness_checkpoints import attach_harness_run_record_store
-
         record_store = attach_harness_run_record_store(store)
         for run_id in run_ids:
+            run_ref = BackendRef(RefKind.RUN, RUNNER_RUN_ISSUER, run_id)
+            task_ref = await asyncio.to_thread(store.task_for_run, run_ref)
+            if task_ref is not None:
+                record = await asyncio.to_thread(store.get_task_state, task_ref)
+                if record is not None:
+                    result = (record.extra or {}).get("result") or {}
+                    if isinstance(result, dict) and (result.get("error_category") or result.get("error")):
+                        return {"error_category": result.get("error_category"), "error": result.get("error")}
             entry = await asyncio.to_thread(record_store.load_by_run_id_sync, run_id)
             reason = ((entry or {}).get("detail") or {}).get("reason")
             if isinstance(reason, str) and reason.strip():
                 return {"error_category": None, "error": reason}
+        for run_id in run_ids:
+            run_ref = BackendRef(RefKind.RUN, RUNNER_RUN_ISSUER, run_id)
+            page = await asyncio.to_thread(store.read_events, run_ref, cursor=0, limit=500)
+            for envelope in page.events:
+                payload = json.dumps(envelope.payload, default=str)
+                if "deadline" in payload.lower():
+                    return {"error_category": None, "error": payload[:200]}
+        # The runner's execution-event log keeps the deadline stop reason
+        # (emitted under the dispatch fence) even when a later
+        # reconciliation rewrites the task record.
+        from hecate_runner.durable import DurableRuntime
+
+        runtime = DurableRuntime(store, workspace="comparison")
+        for run_id in run_ids:
+            run_ref = BackendRef(RefKind.RUN, RUNNER_RUN_ISSUER, run_id)
+            page = await asyncio.to_thread(runtime.read_execution_events, run_ref, cursor=0, limit=500)
+            for envelope in page.events:
+                payload = json.dumps(envelope.payload, default=str)
+                if "deadline" in payload.lower():
+                    return {"error_category": None, "error": payload[:200]}
         return {"error_category": None, "error": None}
     finally:
         store.dispose()
@@ -476,22 +494,23 @@ async def run_runner_case(
             stop_error = ""
             reason_poll_deadline = time.monotonic() + 10.0
             while time.monotonic() < reason_poll_deadline:
+                # The DURABLE facts are authoritative for the stop reason:
+                # the run-level HTTP view may already show a later
+                # reconciliation (delivery acceptance history) that rewrote
+                # the status without naming the constraint stop.
+                durable_reason = await _runner_stop_reason(runner, [run_id])
+                if durable_reason["error_category"] or durable_reason["error"]:
+                    stop_category = durable_reason["error_category"]
+                    stop_error = str(durable_reason["error"])
+                    break
                 result_block = finished.get("result") if isinstance(finished.get("result"), dict) else {}
                 stop_category = result_block.get("error_category")
                 stop_error = str(result_block.get("error") or finished.get("error") or "")
-                if not (stop_category or stop_error):
-                    durable_reason = await _runner_stop_reason(runner, [run_id])
-                    stop_category = durable_reason["error_category"]
-                    stop_error = str(durable_reason["error"] or "")
-                if stop_category or stop_error:
+                if stop_category:
                     break
                 await asyncio.sleep(0.3)
             if recovery_window == "deadline":
-                if not (
-                    stop_category == "controller_deadline"
-                    or "deadline" in stop_error.lower()
-                    or await _runner_event_names_stop(runner, run_id, "deadline")
-                ):
+                if not (stop_category == "controller_deadline" or "deadline" in stop_error.lower()):
                     raise contracts.HarnessComparisonError(
                         f"the deadline stop is not named: category={stop_category!r} error={stop_error[:120]!r}"
                     )
