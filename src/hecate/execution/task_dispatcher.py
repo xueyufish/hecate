@@ -3597,9 +3597,6 @@ class PlatformTaskDispatcher:
         - otherwise the gate must be on (global setting / workspace flag);
         - a task whose stable run already committed accepted decisions
           keeps its original controller chain (历史任务兼容);
-        - controller-only declarations without a harness equivalent
-          (bounded continuation, no-progress policy) keep their original
-          chain;
         - durable harness execution requires the task dispatch lease.
         """
 
@@ -3613,8 +3610,6 @@ class PlatformTaskDispatcher:
         if context.platform_run_id is None:
             return False
         if task_has_committed_decisions(self._store, str(context.platform_run_id)):
-            return False
-        if context.controller_continuation is not None or context.controller_no_progress is not None:
             return False
         return lease is not None
 
@@ -4069,6 +4064,34 @@ class PlatformTaskDispatcher:
             waits = int((state.extra or {}).get("timer_waits") or 0) if state else 0
             allow_timer_wait = waits < context.controller_timer_wait["max_waits"]
 
+        from hecate_durable.harness_continuation import DurableHarnessContinuation
+        from hecate_runtime.agent_controller import ControllerContinuationPolicy, NoProgressPolicy
+        from hecate_runtime.delivery_acceptance import declared_acceptance
+
+        continuation_policy = ControllerContinuationPolicy.from_declaration(context.controller_continuation)
+        acceptance = declared_acceptance(context.acceptance)
+        continuation = None
+        if continuation_policy is not None:
+            if acceptance is None:
+                raise ValueError("controller.continuation requires a declared acceptance block")
+            continuation = DurableHarnessContinuation(
+                store=self._store,
+                task_ref=task_ref,
+                run_ref=controller_run,
+                lease=lease,
+                policy=continuation_policy,
+                acceptance=acceptance,
+                evaluator={
+                    "host": "platform",
+                    "workspace_id": str(context.workspace_id),
+                    "submitted_by": str(context.user_id) if context.user_id else None,
+                },
+                max_model_calls=self._harness_limits(context).max_model_calls,
+                deadline=datetime.fromisoformat(context.controller_deadline) if context.controller_deadline else None,
+            )
+        no_progress = NoProgressPolicy.from_declaration(context.controller_no_progress)
+        if no_progress is not None:
+            no_progress.validate_observations()
         assembled = assemble_platform_harness(
             port=port,
             model_config=model_config,
@@ -4098,12 +4121,17 @@ class PlatformTaskDispatcher:
             deadline=context.controller_deadline,
             allow_timer_wait=allow_timer_wait,
             field_guard=field_guard,
+            no_progress=no_progress,
+            continuation_digest=continuation_policy.sha256 if continuation_policy is not None else None,
+            acceptance_digest=acceptance.sha256 if acceptance is not None else None,
             compaction=self._harness_compaction(config),
             offload=offload_storage,
             offload_source_scopes=offload_source_scopes,
         )
         backend = assembled["backend"]
         config_ns = assembled["config"]
+        if continuation is not None:
+            config_ns["continuation"] = continuation
         binding = assembled["binding"]
         idempotency_key = harness_idempotency_key(context.workspace_id, task_ref, str(context.platform_run_id))
 
@@ -4193,6 +4221,8 @@ class PlatformTaskDispatcher:
                 context,
                 task_ref=task_ref,
                 run_ref=controller_run,
+                final_decision_step_id=(outcome.get("final_decision") or {}).get("decision_step_id"),
+                final_decision_digest=(outcome.get("final_decision") or {}).get("content_digest"),
             )
             if context.workflow_controller_step and evaluated["status"] == "succeeded":
                 evaluated["artifacts"] = self._child_result(evaluated, context)["artifacts"]

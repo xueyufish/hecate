@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import aclosing
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -25,6 +25,7 @@ from deepagents import GeneralPurposeSubagentProfile, HarnessProfile, create_dee
 from deepagents.backends import StateBackend
 from deepagents.middleware.filesystem import FilesystemMiddleware, FsToolName
 from hecate_runtime.harness_checkpoint import HarnessCheckpointStore
+from hecate_runtime.no_progress import NoProgressLimitError
 from langchain.agents.middleware import SummarizationMiddleware, ToolErrorMiddleware
 from langchain.agents.middleware.types import ToolCallRequest
 from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
@@ -112,6 +113,7 @@ class RunResult:
     """Durable wait payload when ``status`` is ``paused`` (host persists it)."""
     binding_digest: str | None = None
     """Frozen run binding digest (durable mode) for resume validation."""
+    no_progress: dict[str, Any] | None = None
 
 
 @dataclass
@@ -127,6 +129,7 @@ class _RunModelRecorder:
     collector: RunEventCollector
     cancel_flag: asyncio.Event
     host_stream: ManagedModelStream
+    observation_check: Callable[[], Awaitable[None]] | None = None
     model_calls: int = 0
     tool_calls_executed: int = 0
     usage_log: list[dict[str, int]] = field(default_factory=list)
@@ -136,6 +139,8 @@ class _RunModelRecorder:
         """Return the wrapped stream callback for the managed model."""
 
         async def stream(messages: list[dict[str, Any]], config: dict[str, Any]) -> AsyncIterator[dict[str, Any]]:
+            if self.observation_check is not None and not self.cancel_flag.is_set():
+                await self.observation_check()
             self.before_call()
             bound = [entry["function"]["name"] for entry in config.get("tools") or []]
             self.bound_tool_names.append(bound)
@@ -312,6 +317,7 @@ class DeepAgentsAdapter:
         lease: Any | None = None,
         offload_sink: Any | None = None,
         synchronous_checkpoints: bool = False,
+        observation_check: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         """Store host-injected capabilities; nothing heavy is built here.
 
@@ -355,6 +361,7 @@ class DeepAgentsAdapter:
         self._agent_name = agent_name
         self._checkpoint_store = checkpoint_store
         self._synchronous_checkpoints = synchronous_checkpoints
+        self._observation_check = observation_check
         self._gateway = gateway
         self._agent_version = agent_version
         self._lease = lease
@@ -439,7 +446,11 @@ class DeepAgentsAdapter:
         resolved_id = run_id or f"dar-{uuid.uuid4()}"
         collector = RunEventCollector()
         recorder = _RunModelRecorder(
-            limits=self._limits, collector=collector, cancel_flag=asyncio.Event(), host_stream=self._managed_stream
+            limits=self._limits,
+            collector=collector,
+            cancel_flag=asyncio.Event(),
+            host_stream=self._managed_stream,
+            observation_check=self._observation_check,
         )
         handle = RunHandle(resolved_id, collector, recorder)
         loop = asyncio.get_running_loop()
@@ -723,6 +734,10 @@ class DeepAgentsAdapter:
             )
         except TimeoutError:
             return self._finalize(handle, FAILED, collector, recorder, error="execution timed out", binding=binding)
+        except NoProgressLimitError as error:
+            return self._finalize(
+                handle, FAILED, collector, recorder, error=str(error), binding=binding, no_progress=error.evidence
+            )
         except (ModelCallLimitError, ManagedModelError, GraphRecursionError) as error:
             return self._finalize(handle, FAILED, collector, recorder, error=str(error), binding=binding)
         except (CheckpointCorruptError, CheckpointBindingConflictError) as error:
@@ -850,6 +865,7 @@ class DeepAgentsAdapter:
         error: str | None = None,
         wait: dict[str, Any] | None = None,
         binding: HarnessBinding | None = None,
+        no_progress: dict[str, Any] | None = None,
     ) -> RunResult:
         collector.emit(
             {
@@ -858,6 +874,7 @@ class DeepAgentsAdapter:
                 "final_text": final_text,
                 "error": error,
                 **({"wait": deepcopy(wait)} if wait is not None else {}),
+                **({"no_progress": deepcopy(no_progress)} if no_progress is not None else {}),
             }
         )
         collector.close()
@@ -872,6 +889,7 @@ class DeepAgentsAdapter:
             events=tuple(collector.events),
             wait=deepcopy(wait),
             binding_digest=binding.binding_digest if binding is not None else None,
+            no_progress=deepcopy(no_progress),
         )
 
 

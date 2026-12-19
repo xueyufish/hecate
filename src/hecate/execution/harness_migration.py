@@ -396,7 +396,8 @@ class HarnessRunController:
                 "status": "failed",
                 "content": "",
                 "error": reason,
-                "error_category": "harness_execution_failed",
+                "error_category": "no_progress_limit" if detail.get("no_progress") else "harness_execution_failed",
+                **({"no_progress": detail["no_progress"]} if detail.get("no_progress") else {}),
             }
         return {
             "status": "succeeded",
@@ -405,6 +406,7 @@ class HarnessRunController:
             "model_calls": detail.get("model_calls") or 0,
             "binding_digest": detail.get("binding_digest"),
             "thread_ref": status.run_ref.id,
+            **({"final_decision": detail["final_decision"]} if detail.get("final_decision") else {}),
         }
 
     def _raise_wait(self, wait: dict[str, Any]) -> None:

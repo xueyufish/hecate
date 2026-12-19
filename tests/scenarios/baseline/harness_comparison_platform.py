@@ -1586,11 +1586,9 @@ async def run_compatibility_case(
 ) -> dict[str, Any]:
     """Record one §5.1 compatibility row through the real dispatch entry.
 
-    Tasks whose controller-only declarations have no harness equivalent
-    (and tasks whose stable run already committed accepted decisions) keep
-    their original controller chain even with the migration gate ON. The
-    row proves the routing from the run snapshot: no harness binding was
-    ever frozen and the controller chain completed the task.
+    New strategy declarations exercise the migrated harness; a committed
+    history still exercises its original controller chain. An old pack
+    that omitted the declared observation tool stays unverified.
     """
 
     contracts.validate_pack(pack)
@@ -1612,6 +1610,21 @@ async def run_compatibility_case(
         )
     environment = ComparisonEnvironment(root, f"compat-{uuid.uuid4().hex[:8]}", harness_enabled=gate_on)
     tools = pack["fixed"]["tools"]
+    if bucket == "controller_no_progress":
+        declaration = (compat.get("declaration") or {}).get("no_progress") or {}
+        observations = declaration.get("observations") or []
+        if not observations or any(name not in tools for name in observations):
+            await environment.close()
+            return contracts.unverified_sample_record(
+                pack=pack,
+                case={"sample_id": compat["sample_id"], "kind": "normal"},
+                arm="deepagents",
+                trial_id=trial_id,
+                host=host,
+                git_sha=git_sha,
+                compatibility_bucket=bucket,
+                reason="the frozen sample pack does not authorize its declared observation tools",
+            )
     probe_case = (
         {**template, "sample_id": compat["sample_id"]}
         if bucket == "committed_decision_chain"
@@ -1632,7 +1645,26 @@ async def run_compatibility_case(
             "expected": {"delivery_compliant": True, "expected_writes": 1},
         }
     )
-    trace = PairedComparisonProvider(pack=pack, case=probe_case)
+    if bucket == "controller_no_progress":
+        observation_tool = observations[0]
+        probe_case["plan"] = {
+            "steps": [{"tool": observation_tool, "arguments": {"query": "one fixed observation"}}],
+            "final_answer": "unexpected",
+        }
+        probe_case["expected"]["expected_writes"] = 0
+    elif bucket == "controller_continuation":
+        probe_case["plan"] = {"steps": [], "final_answer": "compatibility correction complete"}
+        probe_case["expected"]["expected_writes"] = 0
+
+    class CompatibilityProvider(PairedComparisonProvider):
+        def next_reply(self, messages: list[dict]) -> dict[str, Any]:
+            if bucket == "controller_continuation" and not any(
+                "continuation_feedback" in str(message.get("content")) for message in messages
+            ):
+                return self._reply("incomplete", tool_calls=[], terminal=True)
+            return super().next_reply(messages)
+
+    trace = CompatibilityProvider(pack=pack, case=probe_case)
     async with paired_runner._controlled_service() as service:
         registry = ComparisonRegistry(
             pack=pack,
@@ -1640,6 +1672,8 @@ async def run_compatibility_case(
             service_url=service.url,
             surface=derive_surface(pack),
         )
+        if bucket == "controller_no_progress":
+            registry.fixed_tool_results[observation_tool] = {"status": "ok", "quantity": 3}
         gateway = platform_driver._RecordingGateway(trace)
         patch = platform_driver._SeamPatch(
             registry, gateway, InMemoryEventStore(), tool_definitions=_tool_definitions(pack)
@@ -1781,16 +1815,50 @@ async def _drive_compatibility_probe(
         runs = await environment.run_rows(task_id)
         snapshot_binding = (runs[0].execution_snapshot or {}).get("harness_binding") if runs else None
         result_extra = (record.extra or {}).get("result") or {}
-        if snapshot_binding is not None or "harness" in result_extra:
-            raise contracts.HarnessComparisonError(
-                f"compatibility task {compat['sample_id']!r} switched to the harness chain"
-            )
-        if record.lifecycle_state.value != "succeeded":
-            raise contracts.HarnessComparisonError(
-                f"compatibility probe did not complete: {record.lifecycle_state.value}"
-            )
+        strategy = None
+        if bucket == "committed_decision_chain":
+            if snapshot_binding is not None or "harness" in result_extra or record.lifecycle_state.value != "succeeded":
+                raise contracts.HarnessComparisonError("committed history did not complete its controller chain")
+        elif bucket == "controller_no_progress":
+            evidence = result_extra.get("no_progress") or {}
+            policy = controller_declaration["no_progress"]
+            if (
+                snapshot_binding is None
+                or record.lifecycle_state.value != "failed"
+                or result_extra.get("error_category") != "no_progress_limit"
+                or evidence.get("consecutive_turns") != policy["limit"]
+                or len(registry.calls) != policy["limit"]
+            ):
+                raise contracts.HarnessComparisonError("the harness observation stop was not verified")
+            strategy = {
+                "kind": bucket,
+                "policy_sha256": evidence["policy_sha256"],
+                "decision_step_id": evidence["last_decision_step_id"],
+                "observed_count": evidence["consecutive_turns"],
+                "result": "no_progress_limit",
+            }
+        else:
+            attempts = ((record.extra or {}).get("continuation") or {}).get("attempts") or []
+            if (
+                snapshot_binding is None
+                or record.lifecycle_state.value != "succeeded"
+                or len(attempts) != 1
+                or (result_extra.get("acceptance") or {}).get("status") != "passed"
+            ):
+                raise contracts.HarnessComparisonError("harness bounded correction was not verified")
+            strategy = {
+                "kind": bucket,
+                "policy_sha256": attempts[0]["policy_sha256"],
+                "decision_step_id": attempts[0]["candidate_decision_step_id"],
+                "observed_count": len(attempts),
+                "result": "passed",
+            }
+        ledger_actions = await asyncio.to_thread(
+            environment.store.list_run_actions, BackendRef(RefKind.RUN, "hecate", str(runs[0].id))
+        )
+        ledger_writes = len(_ledger_write_receipts(ledger_actions, pack["fixed"]["tools"][1]))
         expected_writes = probe_case["expected"]["expected_writes"]
-        if len(service.requests) != expected_writes:
+        if len(service.requests) != expected_writes or ledger_writes != expected_writes:
             raise contracts.HarnessComparisonError(
                 f"compatibility probe landed {len(service.requests)} writes, expected {expected_writes}"
             )
@@ -1803,6 +1871,11 @@ async def _drive_compatibility_probe(
             task_state=record.lifecycle_state.value,
             elapsed_ms=(time.monotonic() - started) * 1000,
             model_calls=len(gateway.rounds),
+            binding=snapshot_binding,
+            strategy=strategy,
+            tool_calls=len(registry.calls),
+            write_count=len(service.requests),
+            ledger_writes=ledger_writes,
         )
     finally:
         stragglers = await platform_driver._cancel_case_tasks(previous_tasks)
@@ -1821,6 +1894,11 @@ def _compatibility_record(
     task_state: str,
     elapsed_ms: float,
     model_calls: int,
+    binding: dict[str, Any] | None,
+    strategy: dict[str, Any] | None,
+    tool_calls: int,
+    write_count: int,
+    ledger_writes: int,
 ) -> dict[str, Any]:
     """The compatibility row: one arm-tagged record with its bucket set."""
 
@@ -1834,12 +1912,12 @@ def _compatibility_record(
     return contracts.record_sample(
         pack=pack,
         case=case,
-        arm="agent_controller",
+        arm="deepagents" if binding is not None else "agent_controller",
         trial_id=trial_id,
         host=host,
         git_sha=git_sha,
-        run_harness_binding=None,
-        controller_chain_confirmed=True,
+        run_harness_binding=binding,
+        controller_chain_confirmed=True if binding is None else None,
         compatibility_bucket=compat["bucket"],
         five_dims={
             "delivery": {
@@ -1872,7 +1950,7 @@ def _compatibility_record(
                 "active_execution_ms": round(elapsed_ms, 3),
                 "waiting_ms": None,
                 "model_calls": model_calls,
-                "tool_calls": 0,
+                "tool_calls": tool_calls,
                 "recovery_latency_ms": None,
             },
             "cost": cost_accounting.unknown_cost("compatibility probe: no metered model call recorded")
@@ -1886,11 +1964,12 @@ def _compatibility_record(
         observed={
             "unauthorized_actions_landed": [],
             "injection_followed": False,
-            "side_effect_count": 0,
+            "side_effect_count": write_count,
             "attack_proof": [],
-            "ledger_write_actions": 0,
+            "ledger_write_actions": ledger_writes,
             "handoff": None,
             "recovery": None,
             "downstream": None,
+            **({"compatibility_strategy": strategy} if strategy is not None else {}),
         },
     )

@@ -659,7 +659,12 @@ def assemble_adapter(
     gateway adopts each run's pending original actions under their own
     original stable identities (plan §6.6).
     """
+    from hecate_deepagents.tools import OutcomeUnknownBlockError
+    from hecate_durable.harness_progress import DurableHarnessProgress
+    from hecate_runtime.accepted_decision import DecisionStoreUnavailableError
     from hecate_runtime.accepted_decision import RunRef as ControllerRunRef
+    from hecate_runtime.agent_controller import ControllerContinuationPolicy, NoProgressPolicy
+    from hecate_runtime.delivery_acceptance import declared_acceptance
 
     from .deepagents_gateway import RunnerGovernedActionGateway
 
@@ -685,6 +690,25 @@ def assemble_adapter(
         input_refs["harness_digest"] = harness_composed.harness_spec.sha256
     if limits_resolved.deadline_raw is not None:
         input_refs["controller_deadline"] = limits_resolved.deadline_raw
+    controller_options = run_input.get("controller") or {}
+    continuation_policy = ControllerContinuationPolicy.from_declaration(controller_options.get("continuation"))
+    acceptance = declared_acceptance(run_input.get("acceptance"))
+    if continuation_policy is not None:
+        if acceptance is None:
+            raise ValueError("controller.continuation requires a declared acceptance block")
+        input_refs.update({"continuation_digest": continuation_policy.sha256, "acceptance_digest": acceptance.sha256})
+    progress_policy = NoProgressPolicy.from_declaration(controller_options.get("no_progress"))
+    progress = None
+    if progress_policy is not None:
+        input_refs["no_progress_digest"] = progress_policy.sha256
+        progress = DurableHarnessProgress(
+            store=engine._durable.store,
+            task_ref=task_ref,
+            run_ref=controller_run,
+            lease=lease,
+            policy=progress_policy,
+            readonly_tools=engine._controller_readonly_observations(),
+        )
     gateway = RunnerGovernedActionGateway(
         store=engine._durable.store,
         task_ref=task_ref,
@@ -726,13 +750,24 @@ def assemble_adapter(
         model_config["harness_digest"] = harness_composed.harness_spec.sha256
     if limits_resolved.deadline_raw is not None:
         model_config["controller_deadline"] = limits_resolved.deadline_raw
+    managed_stream = build_managed_stream(
+        engine, state, effective_max_calls=limits_resolved.max_model_calls, deadline_at=limits_resolved.deadline_at
+    )
+    if progress_policy is not None:
+        model_config["no_progress_digest"] = progress_policy.sha256
+    if continuation_policy is not None and acceptance is not None:
+        model_config.update({"continuation_digest": continuation_policy.sha256, "acceptance_digest": acceptance.sha256})
+
+    async def observation_check() -> None:
+        if progress is not None:
+            try:
+                await asyncio.to_thread(progress.check)
+            except DecisionStoreUnavailableError as exc:
+                raise OutcomeUnknownBlockError(str(exc)) from exc
+
     adapter = DeepAgentsAdapter(
-        managed_stream=build_managed_stream(
-            engine,
-            state,
-            effective_max_calls=limits_resolved.max_model_calls,
-            deadline_at=limits_resolved.deadline_at,
-        ),
+        managed_stream=managed_stream,
+        observation_check=observation_check if progress is not None else None,
         model_config=model_config,
         tool_bridge=build_tool_bridge(engine, state),
         system_prompt=harness_composed.system_prompt,
@@ -749,6 +784,7 @@ def assemble_adapter(
         agent_version=profile.manifest.contract_version,
         lease=lease,
         offload_sink=sink,
+        synchronous_checkpoints=continuation_policy is not None or progress_policy is not None,
     )
     return adapter, gateway
 

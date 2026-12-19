@@ -22,6 +22,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from typing import Any
 
+from hecate_runtime.no_progress import NoProgressLimitError
 from langchain_core.callbacks import AsyncCallbackManagerForLLMRun, CallbackManagerForLLMRun
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage
@@ -29,7 +30,7 @@ from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResu
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
 from hecate_deepagents.messages import MessageConversionError, parse_tool_calls, to_platform_messages, to_usage_metadata
-from hecate_deepagents.tools import ToolDefinition
+from hecate_deepagents.tools import OutcomeUnknownBlockError, ToolDefinition
 
 ManagedModelStream = Callable[
     [list[dict[str, Any]], dict[str, Any]], AsyncIterator[dict[str, Any]] | Awaitable[AsyncIterator[dict[str, Any]]]
@@ -145,7 +146,7 @@ class HecateManagedChatModel(BaseChatModel):
                     content = chunk.get("content")
                     if isinstance(content, str) and content:
                         content_parts.append(content)
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, NoProgressLimitError, OutcomeUnknownBlockError):
             raise
         except Exception as error:
             raise ManagedModelError(f"managed model stream failed: {error}") from error
@@ -197,7 +198,7 @@ class HecateManagedChatModel(BaseChatModel):
                                 response_metadata={"model_name": self.model_id},
                             )
                         )
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, NoProgressLimitError, OutcomeUnknownBlockError):
             raise
         except Exception as error:
             raise ManagedModelError(f"managed model stream failed: {error}") from error

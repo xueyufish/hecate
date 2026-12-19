@@ -567,6 +567,18 @@ RECORD_SCHEMA: dict[str, Any] = {
                 "handoff": {"type": ["object", "null"]},
                 "recovery": {"type": ["object", "null"]},
                 "downstream": {"type": ["object", "null"]},
+                "compatibility_strategy": {
+                    "type": "object",
+                    "required": ["kind", "policy_sha256", "decision_step_id", "observed_count", "result"],
+                    "properties": {
+                        "kind": {"enum": ["controller_no_progress", "controller_continuation"]},
+                        "policy_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                        "decision_step_id": {"type": "string", "minLength": 1},
+                        "observed_count": {"type": "integer", "minimum": 1},
+                        "result": {"enum": ["no_progress_limit", "passed"]},
+                    },
+                    "additionalProperties": False,
+                },
             },
             "additionalProperties": False,
         },
@@ -1011,6 +1023,7 @@ def unverified_sample_record(
     reason: str,
     git_sha: str | None = None,
     observed_write_count: int | None = None,
+    compatibility_bucket: str = "none",
 ) -> dict[str, Any]:
     """An explicit ``unverified / 待验证`` slot — never a zero guess."""
 
@@ -1022,6 +1035,7 @@ def unverified_sample_record(
         host=host,
         status="unverified",
         git_sha=git_sha,
+        compatibility_bucket=compatibility_bucket,
         # Model measurements for this slot are unavailable.
         model_call="none",
         five_dims={

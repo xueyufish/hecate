@@ -423,6 +423,12 @@ async def test_input_wait_parks_then_resumes_in_order(harness_env, monkeypatch) 
     task_uuid = await _submit(harness_env, worker)
     record = await _wait_terminal(harness_env, task_uuid, waiting_ok=True)
     assert record.lifecycle_state is TaskLifecycleState.WAITING_INPUT
+    from hecate.execution.harness_retirement import controller_retirement_inventory
+
+    async with harness_env["session_factory"]() as db:
+        inventory = await controller_retirement_inventory(db, harness_env["store"], WS)
+    assert inventory["classifications"]["frozen_harness"] == 1
+    assert inventory["unconsumed_waits"]["input"] == 1
     wait = (record.extra or {}).get("wait") or {}
     contract = wait.get("contract_ref") or {}
     # The park contract binds the accepted action's stable identity.
@@ -582,19 +588,64 @@ async def test_gate_off_or_ineligible_keeps_controller(harness_env, monkeypatch)
     assert all("harness_binding" not in (run.execution_snapshot or {}) for run in runs)
 
 
-async def test_ineligible_declaration_keeps_controller(harness_env, monkeypatch) -> None:
-    """A no-progress declaration keeps its original controller chain."""
-    port = ScriptedLoopPort(final_text=json.dumps({"answer": "controller answer"}))
-    worker = await _service_for(harness_env, port=port, monkeypatch=monkeypatch, forbid_controller=False)
+async def test_no_progress_declaration_routes_to_harness(harness_env, monkeypatch) -> None:
+    """The migrated path stops repeated settled observations before another model call."""
+    monkeypatch.setitem(TOOL_DEFINITION["function"], "name", "web_search")
+
+    class RepeatedObservationPort(ScriptedLoopPort):
+        async def llm_invoke_structured(self, messages: list[dict], config: dict):
+            self.model_calls += 1
+            yield {
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": f"model-call-{self.model_calls}",
+                        "type": "function",
+                        "function": {"name": "web_search", "arguments": json.dumps({"sku": "A"})},
+                    }
+                ],
+            }
+
+    port = RepeatedObservationPort(final_text="unused")
+    worker = await _service_for(harness_env, port=port, monkeypatch=monkeypatch)
     task_uuid = await _submit(
         harness_env,
         worker,
-        controller={"max_turns": 4, "no_progress": {"version": 1, "limit": 2, "observations": ["web_search"]}},
+        controller={"max_turns": 2, "no_progress": {"version": 1, "limit": 2, "observations": ["web_search"]}},
     )
     record = await _wait_terminal(harness_env, task_uuid)
-    assert record.lifecycle_state is TaskLifecycleState.SUCCEEDED
+    assert record.lifecycle_state is TaskLifecycleState.FAILED
     result = (record.extra or {}).get("result") or {}
-    assert "harness" not in result
+    assert result["error_category"] == "no_progress_limit", result
+    assert result["no_progress"]["consecutive_turns"] == 2
+    assert port.model_calls == 2
+    assert len(port.tool_calls) == 2
+
+
+async def test_harness_continuation_corrects_same_run(harness_env, monkeypatch) -> None:
+    """The accepted first candidate is corrected on the existing thread."""
+
+    class CorrectionPort(ScriptedLoopPort):
+        async def llm_invoke_structured(self, messages: list[dict], config: dict):
+            self.model_calls += 1
+            feedback = any("continuation_feedback" in str(message.get("content")) for message in messages)
+            yield {"content": "FINAL" if feedback else "incomplete", "tool_calls": None}
+
+    port = CorrectionPort(final_text="unused")
+    worker = await _service_for(harness_env, port=port, monkeypatch=monkeypatch)
+    task_uuid = await _submit(
+        harness_env,
+        worker,
+        controller={"max_turns": 4, "continuation": {"version": 1, "max_continuations": 1}},
+        acceptance={"version": 1, "required_checks": [{"kind": "content_contains", "value": "FINAL"}]},
+    )
+    record = await _wait_terminal(harness_env, task_uuid)
+    assert record.lifecycle_state is TaskLifecycleState.SUCCEEDED, record.extra
+    result = record.extra["result"]
+    assert result["content"] == "FINAL"
+    assert result["acceptance"]["status"] == "passed"
+    assert len(record.extra["continuation"]["attempts"]) == 1
+    assert port.model_calls == 2
 
 
 async def test_harness_uses_task_access_policy_before_tool_dispatch(harness_env, monkeypatch) -> None:

@@ -57,6 +57,8 @@ class _ScriptedModelServer:
         second_turn_entered: asyncio.Event | None = None,
         turn_calls: list[list[tuple[str, dict]]] | None = None,
         request_calls: list[list[tuple[str, dict]]] | None = None,
+        correction_final_text: str | None = None,
+        response_texts: dict[int, str] | None = None,
     ) -> None:
         self.tool_name = tool_name
         self.tool_arguments = tool_arguments
@@ -68,6 +70,8 @@ class _ScriptedModelServer:
         self.second_turn_entered = second_turn_entered
         self.turn_calls = turn_calls
         self.request_calls = request_calls
+        self.correction_final_text = correction_final_text
+        self.response_texts = response_texts or {}
         self.requests: list[dict] = []
         self.answers: list[dict] = []
         self._server: asyncio.AbstractServer | None = None
@@ -165,6 +169,12 @@ class _ScriptedModelServer:
                         self.second_turn_entered.set()
                     await self.gate_second_turn.wait()
                 answer = {"content": self.final_text}
+            if self.correction_final_text is not None and any(
+                "continuation_feedback" in str(message.get("content")) for message in messages
+            ):
+                answer = {"content": self.correction_final_text}
+            if len(self.requests) - 1 in self.response_texts:
+                answer = {"content": self.response_texts[len(self.requests) - 1]}
             self.answers.append(answer)
             payload = json.dumps(answer).encode("utf-8")
             writer.write(
@@ -1785,32 +1795,189 @@ async def test_deepagents_cumulative_limits_and_deadline_survive_wake_and_succes
         await model.stop()
 
 
-async def test_deepagents_unsupported_controller_policies_fail_fast(deepagents_profile: Path) -> None:
-    """P1-1: controller.no_progress and controller.continuation fail fast on deepagents."""
+async def test_deepagents_invalid_controller_policies_fail_fast(deepagents_profile: Path) -> None:
+    """Malformed policies and non-readonly observations cannot execute."""
     harness = _Harness(deepagents_profile, _BusinessApi())
     try:
-        with pytest.raises(ValueError, match="controller.no_progress is unsupported by the deepagents harness"):
+        with pytest.raises(ValueError, match="unknown no-progress declaration fields"):
+            await harness.engine.submit(
+                "app-reader",
+                {"prompt": "check stock", "controller": {"no_progress": {"max_idle_turns": 2}}},
+                ("domain_a",),
+            )
+        with pytest.raises(ValueError, match="confirmed read-only"):
             await harness.engine.submit(
                 "app-reader",
                 {
                     "prompt": "check stock",
-                    "controller": {"no_progress": {"max_idle_turns": 2}},
+                    "controller": {"no_progress": {"limit": 2, "observations": ["submit_ticket"]}},
                 },
                 ("domain_a",),
             )
-        with pytest.raises(ValueError, match="controller.continuation is unsupported by the deepagents harness"):
+        with pytest.raises(ValueError, match="requires a declared acceptance"):
             await harness.engine.submit(
                 "app-reader",
-                {
-                    "prompt": "check stock",
-                    "acceptance": {"checks": [{"type": "non_empty"}]},
-                    "controller": {"continuation": {"max_continuations": 1}},
-                },
+                {"prompt": "check stock", "controller": {"continuation": {"max_continuations": 1}}},
                 ("domain_a",),
             )
     finally:
         await harness.engine.close()
         harness.durable.store.dispose()
+
+
+@pytest.mark.parametrize("observations", [["A", "A"], ["A", "B", "B"]])
+async def test_deepagents_no_progress_repeated_facts_stop(deepagents_profile: Path, observations: list[str]) -> None:
+    """Fresh IDs cannot bypass the bound, but changing real facts starts another observation window."""
+    api = _ScriptedBusinessApi([{"status": "ok", "result": fact} for fact in observations])
+    arguments = {"domain": "domain_a", "sku": "SAME"}
+    model = _ScriptedModelServer(
+        "query_inventory",
+        arguments,
+        "unexpected",
+        request_calls=[[("query_inventory", arguments)] for _ in observations],
+    )
+    await model.start()
+    try:
+        path = deepagents_profile / "runner.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config["model"] = {"backend": "endpoint", "endpoint": model.url}
+        path.write_text(json.dumps(config), encoding="utf-8")
+        harness = _Harness(deepagents_profile, api)
+        try:
+            run_id, _ = await harness.engine.submit(
+                "app-reader",
+                {
+                    "input": {"prompt": "repeat"},
+                    "controller": {"no_progress": {"limit": 2, "observations": ["query_inventory"]}},
+                },
+                ("domain_a",),
+            )
+            final = await _wait_terminal(harness.engine, run_id)
+            assert final.status == "failed", final.error
+            assert final.result is not None, final.error
+            assert final.result["error_category"] == "no_progress_limit", final.result
+            assert final.result["no_progress"]["consecutive_turns"] == 2
+            assert len(api.calls) == len(observations)
+            assert len(model.answers) == len(observations)
+        finally:
+            await harness.engine.close()
+            harness.durable.store.dispose()
+    finally:
+        await model.stop()
+
+
+@pytest.mark.parametrize(
+    "correction, expected_status, expected_attempts, max_turns",
+    [("verified", "succeeded", 1, 6), ("still incomplete", "failed", 2, 6), ("verified", "failed", 0, 1)],
+)
+async def test_deepagents_bounded_continuation(
+    deepagents_profile: Path, correction: str, expected_status: str, expected_attempts: int, max_turns: int
+) -> None:
+    """Correction consumes only the declared budget and remains on the same durable run."""
+    api = _BusinessApi()
+    model = _ScriptedModelServer(
+        "query_inventory", {}, "incomplete", request_calls=[], correction_final_text=correction
+    )
+    await model.start()
+    try:
+        path = deepagents_profile / "runner.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config["model"] = {"backend": "endpoint", "endpoint": model.url}
+        path.write_text(json.dumps(config), encoding="utf-8")
+        harness = _Harness(deepagents_profile, api)
+        try:
+            run_id, _ = await harness.engine.submit(
+                "app-reader",
+                {
+                    "prompt": "verify",
+                    "controller": {"max_turns": max_turns, "continuation": {"max_continuations": 2}},
+                    "acceptance": {"required_checks": [{"kind": "content_contains", "value": "verified"}]},
+                },
+                ("domain_a",),
+            )
+            final = await _wait_terminal(harness.engine, run_id)
+            assert final.status == expected_status, final.error
+            task = harness.durable.store.get_task_state(final.task_ref)
+            assert len((task.extra.get("continuation") or {}).get("attempts", [])) == expected_attempts
+            assert task.extra["harness_model_calls"] == expected_attempts + 1
+            assert len(model.answers) == expected_attempts + 1
+            assert len(api.calls) == 0
+            assert final.result["acceptance"]["status"] == (
+                "passed" if expected_status == "succeeded" else "acceptance_failed"
+            )
+        finally:
+            await harness.engine.close()
+            harness.durable.store.dispose()
+    finally:
+        await model.stop()
+
+
+async def test_deepagents_correction_survives_managed_approval_successor(deepagents_profile: Path) -> None:
+    """A committed correction and approval action survive a real successor linkage."""
+    profile_dir = write_profile(
+        deepagents_profile.parent / "correction-approval-profile",
+        allowlist=["query_inventory", "submit_ticket"],
+        durable={
+            "database_url": f"sqlite:///{deepagents_profile.parent / 'correction-approval.db'}",
+            "workspace": "ws-a",
+        },
+        with_approval_tool=True,
+        controller_loop=True,
+        harness="deepagents",
+    )
+    api = _BusinessApi()
+    write = ("submit_ticket", {"ticket": "T-1", "domain": "domain_a"})
+    model = _ScriptedModelServer(
+        "submit_ticket", write[1], "verified", request_calls=[[], [write], [write]], response_texts={0: "incomplete"}
+    )
+    await model.start()
+    first = second = None
+    try:
+        path = profile_dir / "runner.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config["model"] = {"backend": "endpoint", "endpoint": model.url}
+        path.write_text(json.dumps(config), encoding="utf-8")
+        first = _Harness(profile_dir, api)
+        run_id, _ = await first.engine.submit(
+            "app-reader",
+            {
+                "prompt": "verify",
+                "controller": {"max_turns": 8, "continuation": {"max_continuations": 1}},
+                "acceptance": {"required_checks": [{"kind": "content_contains", "value": "verified"}]},
+            },
+            ("domain_a",),
+        )
+        parked = await first.engine.wait_for(run_id)
+        assert parked.status == "waiting_approval", parked.error
+        task_ref = parked.task_ref
+        old = first.durable.store.get_task_state(task_ref)
+        assert len(old.extra["continuation"]["attempts"]) == 1
+        assert api.calls == []
+        receipt, reason = first.durable.apply_wake(
+            command_id=f"wake-{uuid.uuid4()}",
+            kind="resume",
+            issuer="app-reader",
+            task_ref=task_ref,
+            run_ref=first.durable.store.run_for_task(task_ref),
+            wait_token=old.extra["wait"]["wait_token"],
+            approval_ref="correction-approval",
+        )
+        assert reason is None and receipt.state.value == "applied", reason
+        successor = first.durable.store.run_for_task(task_ref)
+        assert successor.id != parked.run_ref.id
+        second = _Harness(profile_dir, api)
+        assert second.engine.resume(task_ref, successor, {}) is not None
+        final = await _wait_terminal(second.engine, successor.id)
+        assert final.status == "succeeded", final.error
+        assert len(api.calls) == 1
+        assert len(second.durable.store.get_task_state(task_ref).extra["continuation"]["attempts"]) == 1
+        assert final.result["acceptance"]["status"] == "passed"
+    finally:
+        for harness in (first, second):
+            if harness is not None:
+                await harness.engine.close()
+                harness.durable.store.dispose()
+        await model.stop()
 
 
 async def test_deepagents_harness_sections_reach_model_preserve_priority_and_survive_restart(

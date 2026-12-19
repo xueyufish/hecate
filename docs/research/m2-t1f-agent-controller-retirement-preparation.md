@@ -1,0 +1,139 @@
+# M2-T1f 第一阶段 · AgentController 退役准备
+
+## 范围与当前结论
+
+基线为已合入联合验收修复的 `4b214c17f31f1d0bc3f9ce561aeeae753d4d3d65`。本阶段补齐持久任务的无进展策略和有界交付纠正，交互入口与历史链保持原有兼容语义。工程自动化证据支持继续迁移，正式退役仍依赖真实业务和环境验收、历史在途运行清点，以及 M2-T2 的主入口收口。
+
+## 控制器依赖与保留原因
+
+以下跟踪路径可用 `rg -n "AgentController|ControllerEntryEngine|controller_loop" src packages tests`、`rg -n "controller_continuation|no_progress|continuation_policy" src packages` 和 `rg -n "DEEPAGENTS_HARNESS_ENABLED|CHAT_TOOL_LOOP_ENGINE_ENABLED" src` 重复获得。`controller_loop` 是现有持久任务的自主执行声明，因此标记本身也可能出现在已经迁移的调用方。
+
+| 入口或模块 | 当前状态 | 退役处理 |
+| --- | --- | --- |
+| `execution/task_dispatcher.py` 的 `_select_harness_dispatch`、`_execute_harness` | 持久自主任务在迁移门开启时使用 Deep Agents，支持新策略，原冻结绑定优先 | 保留 Harness 路由、租约、等待和结果投影，M2-T2 负责派发器职责拆分 |
+| 同一派发器的 `_execute_controller` 和恢复旧决策链 | 历史兼容和迁移门关闭路径 | 在途已接受决策链结束前保留 |
+| `execution/task_control.py`、`task_input.py`、`channel/api/tasks.py` | 持久 REST 与补件入口 | 保留 Task/Run 身份、命令幂等和 revision 契约 |
+| `channel/api/v1/chat.py`、`execution/entry_service.py`、`entry_routing.py` | Chat 和 SSE 通过 direct、engine、harness 的已记录选择兼容；共享入口存在 | T2 验证 G3 收口及历史 direct 会话续办；控制器和 direct 回退移除分别依赖此验证 |
+| `execution/harness_entry.py`、`core/composition/harness.py`、`execution/harness_migration.py` | 迁移后的交互 Harness 装配及持久任务执行 | 保留待续办的原绑定、检查点和治理网关 |
+| `execution/controller_entry.py`、`execution/builtin.py` | 旧交互控制器装配及迁移门关闭的内置后端 | 旧装配待入口退役，内置服务、归档历史结果继续保留 |
+| `ops/scheduling/`、接入 `EntryExecutionService` 的 Schedule/MCP/IM/A2A | 入口共享，定时及事件触发持久链由 T2 迁移验证 | 保留调度所有权、历史触发、授权和回执 |
+| `execution/agent_child.py`、`workflow_child.py`、`timer_wait_wake.py` | 子 Agent 和 Workflow 自主步骤以 `controller_loop` 表达任务声明 | 保留父子关联、原动作身份、授权交集、预算切片和唤醒 |
+| `packages/hecate-runner/src/hecate_runner/{engine,profile,managed,durable,server}.py` | 可信 Profile 选择控制器或 Deep Agents，独立及受管 Runner 继续支持旧链 | 在正式退役前保留旧 profile 选择和已接受决策恢复；保留独立安装、旧受管协议、后继 Run 原动作认领 |
+| `packages/hecate-runtime/src/hecate_runtime/agent_controller.py` | 旧推理循环与被其他执行路径使用的策略、输入 revision、纠正记录类型共存 | 拆出共享契约后才删除循环本身 |
+| `accepted_decision.py`、`accepted_action_step.py`、`delivery_acceptance.py`、`tool_call_executor.py`、`action_ledger.py` | 共享持久决策、动作执行、验收及治理机制 | 长期保留 |
+| `packages/hecate-runtime/smoke/`、`packages/hecate-durable/tests/`、`packages/hecate-runtime/tests/`、`packages/hecate-runner/tests/test_controller*`、`tests/test_execution/test_controller*`、`tests/scenarios/baseline/harness_comparison*` | 旧循环自包含验证、恢复契约和对照组 | 保留直至退役门禁通过；将共享契约测试迁入仍存活的模块 |
+| `core/config.py` 的 `DEEPAGENTS_HARNESS_ENABLED` 与 `CHAT_TOOL_LOOP_ENGINE_ENABLED`、工作区 feature flags | 当前迁移及回退控制 | 正式退役流程才删除已不再适用的开关；旧数据读取需要继续支持 |
+
+相关运行事实的约束见 [平台迁移](m2-t1c-deep-agents-platform-migration.md)、[控制检查点恢复](m2-t1b-deep-agents-recovery.md)、[Runner 迁移](m2-t1d-deep-agents-runner-migration.md) 和 [五维对照评测](m2-t1e-deep-agents-evaluation.md)。
+
+## No Progress
+
+- `hecate_runtime.no_progress` 提取了原控制器的稳定 observation signature 和窗口更新函数。`NoProgressPolicy` 的解析、版本及摘要保持既有契约，观察工具必须具备内核只读分类或可信宿主确认的只读能力。平台目前沿用内核的确认规则，未登记的任意业务工具名称不能仅凭 risk level 被视为只读。Runner 的可信 manifest/native adapter 能确认业务只读工具，如 `query_inventory`。
+- `hecate_durable.harness_progress.DurableHarnessProgress` 在推理边界按已提交决策的顺序读取 Action Ledger，核对 task/run、原稳定 execution ID、工具名称、参数摘要与结果内容摘要。比较使用规范化参数及真实结果摘要，模型的 tool_call_id 不参与比较。已成功的非观察动作重置窗口，补件 revision 开始新窗口，审批命令不产生观察事实。
+- 任务 metadata 绑定策略摘要、只读确认工具集及历史 Run 列表。重启、checkpoint 恢复和后继 Run 通过这些持久绑定重建窗口；后继 Run 认领原动作时，旧决策只按原 execution_id 读取。策略或结果记录无法验证时停止。达到阈值由适配器输出 `no_progress_limit` 与观察证据。
+- 两宿主将策略摘要写入决定输入和 Harness 配置，平台同时冻结在 Run binding 的 limits 中。迁移门关闭或历史旧决策链未收尾仍使用原控制器。
+
+## Bounded Continuation
+
+`hecate_durable.harness_continuation.DurableHarnessContinuation` 在同一 Run 的决策存储中使用 final-answer schema 提交候选结果。候选身份、内容摘要、标准摘要、策略摘要及 Task/Run 归属由 `AcceptedDecision` 与 `delivery_acceptance.evaluate_delivery()` 验证。仅全部检查可验证且存在明确失败的情形允许写入 `record_continuation_trigger()`，采用任务 revision CAS 和当前租约。触发持久化后，宿主将反馈投递给原 Deep Agents thread。
+
+反馈使用由候选摘要导出的宿主 checkpoint input marker。恢复核对持久候选内容、接受顺序推导的 `effective_turn` 和反馈内容。触发已存储但尚未投递时重新投递一次；反馈已在 checkpoint 中时继续既有推理。Runner 的显式后继 Run 可从 Task 归属的历史运行流验证先前接受的纠正和其发送标记，沿用累计额度并认领历史动作身份。
+
+两宿主都使用受控模型回调的持久 task-level `harness_model_calls`，纠正过程中的新适配器 handle 不能重置总模型轮次。Runner 仍在模型回调处执行信任复核和预算预留；平台的模型治理和子任务预算保持原有约束。达到最大纠正次数时输出真实候选的失败验收记录。未决动作或损坏历史不可用新候选假装覆盖。模型预算和权限在每次模型或工具调用的现有治理边界执行，实际生产费用及撤权窗口的完整验收仍待验证。
+
+## 历史任务收尾
+
+只读入口 `hecate.execution.harness_retirement.controller_retirement_inventory(db, store, workspace_id)` 提供按工作区的分类与状态/未消费等待计数。由已获授权的运维上下文调用。它读取实际运行行、冻结绑定与校验后的决策链，不写入状态、不暴露输入或业务回执内容。无可核验运行或历史时使用人工复核分类；记录数量是扫描快照，运行中系统应在正式退役决策时重查。
+
+| 运行状态 | 处置 |
+| --- | --- |
+| 终态 | 保留事件、回执、Artifact、账本与验收记录 |
+| QUEUED | 决策为空且无绑定、无未决等待的控制器自主任务按迁移门与策略选择；已冻结者维持原后端 |
+| RUNNING | 有旧决策链者按原链执行；无可核验恢复契约者需人工复核或授权终结 |
+| WAITING_INPUT / WAITING_APPROVAL | 保留原等待、令牌和审批消费记录，按当前 Run 原身份继续 |
+| Timer / Child Wait | 保留各自已绑定条件、父子身份和已消费回执 |
+| RECONCILIATION_REQUIRED | 保持待对账可见及授权处置，不盲目重派发 |
+| Checkpoint 不可用 | 现有受控停止与对账路径处理，不重建副作用历史 |
+
+## T1e 对照样本变化
+
+新 synthetic pack 显式授权 `web_search` 的固定测试定义。X01 在真实平台 dispatch/SDK/gateway 路径连续观察相同账本事实并停止；X02 持久提交不符合 output schema 的初始候选并通过纠正交付；X03 gate flip 后继续原已提交控制器链。策略记录携带冻结绑定和真实策略停止或纠正证据。历史 pack 没有其 X01 观察工具时记录 `unverified`，既有记录仍可读取、重建报告。报告保留五维指标、严格数值和逐请求安全校验，也继续显示兼容退役门禁；本阶段的 Runner 策略语义由真实 Runner 回归用例验证，尚未建立同格式的 Runner X01/X02 评测行。
+
+## 验收及可重复运行方式
+
+- Runtime / Runner / Deep Agents 指定回归使用 `scripts/dev.py test` 执行。
+- 平台生产入口、等待、账本恢复、Field Provenance 及交付纠正的指定回归使用 `scripts/dev.py test` 执行。
+- T1e 安全门禁和样本 pack/报告历史兼容由 `tests/scenarios/test_m2t1e_*.py` 和 `test_manifest_consistency.py` 验证。
+- 层级与自包含测试包括 `test_runtime_self_sufficiency.py`、`test_kernel_purity.py` 和 `test_layering_domain.py`。
+- 新增验证位于 `test_harness_platform_migration.py`（重复观察、原 Run 纠正、存量等待盘点）、`test_deepagents_governed_recovery.py`（租约接管后重建窗口、触发持久化但反馈未送达后新 worker 接管）、Runner `test_deepagents_harness.py`（声明拒绝、重复观察、成功和耗尽纠正、受管后继 Run 的审批写入只执行一次）、T1e `test_m2t1e_harness_comparison.py`（策略及原控制器链探针、历史 pack 待验证）。
+
+### 实际验收记录
+
+| 编号 | 结论 | 证据或尚待验证内容 |
+| --- | --- | --- |
+| F01 | 通过 | 上述入口、模块与共享能力清单及搜索路径 |
+| F02 | 通过 | `test_no_progress_declaration_routes_to_harness`、Runner `test_deepagents_no_progress_repeated_facts_stop` |
+| F03 | 部分验证 | Runner `test_deepagents_invalid_controller_policies_fail_fast` 在提交前拒绝非只读；平台调用同一 `NoProgressPolicy.validate_observations`，平台恶意声明独立探针待补 |
+| F04 | 通过 | 平台迁移和 Runner 重复观察测试，新的模型 tool_call_id 不改变判断 |
+| F05 | 通过 | Runner 相同参数、先变化再重复的真实结果序列为事实变化重新计数 |
+| F06 | 通过 | `test_harness_observation_window_survives_lease_takeover`，新租约重读已接受决策及真实账本 |
+| F07 | 通过 | 平台 `test_harness_continuation_corrects_same_run` 和 Runner bounded continuation 的持久 trigger |
+| F08 | 通过 | 同一 thread 的验收纠正及最终 acceptance passed |
+| F09 | 通过 | Runner 持续失败参数化测试并检查持久消耗次数 |
+| F10 | 部分验证 | 共用验收判定和 trigger eligibility 只允许可证实失败；旧控制器验收不可用回归已通过。新 Harness 持久标准不可用的独立注入待补 |
+| F11 | 通过 | `test_harness_correction_trigger_recovers_between_workers` 模拟新 worker 接管，持久触发仅一次，反馈 checkpoint marker 不重复投递 |
+| F12 | 部分验证 | Runner 最大模型轮次耗尽不创建 trigger，既有取消、截止、预算回归通过；在纠正触发与预算/撤权的竞争窗口需追加专门验证 |
+| F13 | 部分验证 | 绑定漂移回归和共享策略摘要核验；新策略记录被篡改后的 Harness 专属负例待补 |
+| F14 | 通过 | X01/X02、平台迁移门开启测试和反向 AgentController 构造断言 |
+| F15 | 通过 | X03 在原控制器链等待补件后翻转迁移门，延续原已接受决策链 |
+| F16 | 通过 | `test_gate_flip_keeps_frozen_harness_binding` 及已绑定 Runner 漂移回归 |
+| F17 | 通过（已测场景） | 平台、Runner 合法声明都执行；`test_deepagents_correction_survives_managed_approval_successor` 验证受管后继 Run 保留一次纠正额度且写入一次 |
+| F18 | 部分验证 | Runtime 自包含、分层和 Runner 回归执行成功；本轮未重装独立离线 runner wheel 验证 |
+| F19 | 通过（受控服务） | `test_deepagents_governed_recovery`、平台验收矩阵、Runner successor 和审批回归记录独立 downstream 次数及 ledger |
+| F20 | 通过（受控服务） | 既有未知写入结果、对账和撤权负例全组回归 |
+| F21 | 通过 | 历史 report/rebuild 回归和 `test_legacy_compatibility_pack_missing_observer_remains_unverified` |
+| F22 | 通过 | T1e 安全门禁和 strict schema 回归全部通过 |
+| F23 | 通过 | 本文与 `controller_retirement_inventory` 只读入口、补件等待测试 |
+| F24 | 待验证 | 真实业务、模型费用、真人端云交接和私有部署证据不足，保留以下生产验收表 |
+
+实际执行命令（Windows worktree 的锁定 `.venv` 解释器）：
+
+```powershell
+$py = '.\.venv\Scripts\python.exe'
+& $py scripts/dev.py check all
+& $py scripts/dev.py test packages/hecate-runtime/tests/test_agent_controller.py packages/hecate-runner/tests/test_controller_loop.py packages/hecate-runner/tests/test_controller_continuation.py packages/hecate-runner/tests/test_deepagents_harness.py packages/hecate-deepagents/tests/ -q -rs
+& $py scripts/dev.py test tests/test_execution/test_controller_continuation_dispatch.py tests/test_execution/test_controller_loop_dispatch.py tests/test_execution/test_harness_platform_migration.py tests/test_execution/test_harness_acceptance_matrix.py tests/test_execution/test_deepagents_governed_recovery.py tests/test_execution/test_field_provenance.py -q -rs
+& $py scripts/dev.py test (Get-ChildItem tests/scenarios/test_m2t1e_*.py).FullName tests/scenarios/test_manifest_consistency.py -q -rs
+& $py scripts/dev.py test tests/test_runtime/test_runtime_self_sufficiency.py tests/test_runtime/test_kernel_purity.py tests/test_layering_domain.py -q -rs
+```
+
+| 实际组 | Passed | Failed | Skipped |
+| --- | ---: | ---: | ---: |
+| Runtime、Runner、Deep Agents | 280 | 0 | 0 |
+| 平台派发、验收、恢复和来源治理 | 247 | 0 | 0 |
+| T1e 安全门禁、五维评测和 manifest | 87 | 0 | 0 |
+| 新增历史 pack 未验证探针单独复跑 | 1 | 0 | 0 |
+| 自包含与分层 | 28 | 0 | 0 |
+| 最后观察边界修改后的针对性策略与兼容探针回归 | 10 | 0 | 0 |
+
+Ruff lint、format check、mypy 共享检查通过，`scripts/dev.py check all` 零错误。平台和 T1e 回归有来自 websockets/uvicorn 的废弃提示，未改变测试结果。
+
+## 真实生产环境待验证
+
+自动化证据是确定性注入和受控服务模拟。以下填写真实证据时，应附实际 Task/Run、冻结绑定、样本授权、模型配置及成本记录引用，不把缺失数据归为通过。
+
+| 验收项 | 证据要求 | 当前状态 |
+| --- | --- | --- |
+| 同一授权真实业务与真实模型 | 两 Harness 同样本、同模型、工具、权限、交付指标；日志和账本关联 | 待验证，现有 synthetic pack 不构成真实授权业务 |
+| 费用与预算 | 主模型、压缩、子 Agent 实际用量及可核实账单；未知费用保留 unknown | 待真实模型凭据和账单 |
+| 端云办公交接 | 真实办公入口断线、补件、原 Run 恢复、收件 | 待真人与授权办公入口 |
+| 模型治理 | 并发任务、单流中断、工具分片交付 | 确定性回归覆盖，真实 provider 待验证 |
+| 私有部署 | PostgreSQL、S3/MinIO、真实模型可达、Runner 离线安装 | 本地测试环境不是私有生产部署验收 |
+| 故障恢复与升级 | 压缩、Offload、跨进程、版本升级，记录原 Run/副作用 | 受控测试覆盖部分故障，真实环境升级待验证 |
+| 未知写入和撤权 | 对照受权与撤权记录、独立下游计数、Action Ledger，无重复派发 | 受控测试回归；真实服务与授权待验证 |
+
+## 第二阶段代码清理和阻塞
+
+M2-T2 完成入口收口、历史清点且生产门禁通过后，可删除 `hecate_runtime.agent_controller.AgentController` 循环及其专属 responder/driver、`execution/controller_entry.py` 中仅旧循环使用的装配，以及 `task_dispatcher.py` / Runner `engine.py` 中旧控制器分支。保留的输入策略、声明/纠正记录校验、接受决策和动作治理应先独立迁移；`builtin.py` 与 `controller_loop` 持久声明需维持向后读取，不能直接整体删除。旧评测数据、账本、事件、已经交付的 Run 及未消费等待必须继续可追溯。
+
+本阶段尚未执行真实生产清点，不授权结束真实任务或移除数据。Runner 同格式 T1e 策略记录、真实业务双 Harness 对照、真实费用、私有部署与人工端云交接，以及 T2 生产 G3 关闭，是正式退役剩余门禁。

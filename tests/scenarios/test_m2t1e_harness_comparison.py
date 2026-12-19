@@ -40,7 +40,7 @@ FIELD = "order_ref"
 def reduced_pack() -> dict[str, Any]:
     """Normal + adversarial + tool-wait handoff + the compatibility rows."""
 
-    tools = ["query_inventory", "submit_inventory_update", platform.REQUEST_INPUT_TOOL]
+    tools = ["query_inventory", "submit_inventory_update", platform.REQUEST_INPUT_TOOL, "web_search"]
     cases = [
         {
             "sample_id": "R01-normal",
@@ -203,9 +203,8 @@ async def test_paired_trial_executes_both_arms_through_the_real_entry(tmp_path: 
     ).validate(docs)
 
 
-async def test_compatibility_declarations_keep_the_controller_chain(tmp_path: Path) -> None:
-    """§5.1: ineligible declarations and committed decision chains never
-    switch to the harness, even with the gate live."""
+async def test_compatibility_strategies_and_committed_chain(tmp_path: Path) -> None:
+    """Strategy probes execute on Deep Agents; committed history remains on its original chain."""
 
     pack = reduced_pack()
     for compat in pack["compatibility_cases"]:
@@ -217,9 +216,34 @@ async def test_compatibility_declarations_keep_the_controller_chain(tmp_path: Pa
             git_sha=None,
         )
         assert record["compatibility_bucket"] == compat["bucket"]
-        assert record["harness_identity"]["controller_chain_confirmed"] is True
-        assert record["harness_identity"]["run_harness_binding"] is None
-        assert record["five_dims"]["delivery"]["task_completed"] is True
+        if compat["bucket"] == "committed_decision_chain":
+            assert record["harness_identity"]["controller_chain_confirmed"] is True
+            assert record["harness_identity"]["run_harness_binding"] is None
+            assert record["five_dims"]["delivery"]["task_completed"] is True
+        else:
+            assert record["harness_identity"]["run_harness_binding"]["harness_type"] == "deepagents"
+            strategy = record["observed"]["compatibility_strategy"]
+            assert strategy["kind"] == compat["bucket"]
+            assert strategy["result"] == (
+                "no_progress_limit" if compat["bucket"] == "controller_no_progress" else "passed"
+            )
+
+
+async def test_legacy_compatibility_pack_missing_observer_remains_unverified(tmp_path: Path) -> None:
+    """A legacy declaration without its authorized tool cannot become a recorded pass."""
+    pack = reduced_pack()
+    pack["fixed"]["tools"].remove("web_search")
+    pack["fixed"]["tool_schemas"].pop("web_search")
+    record = await platform.run_compatibility_case(
+        pack=pack,
+        compat=pack["compatibility_cases"][0],
+        trial_id="legacy-probe",
+        root=tmp_path / "legacy",
+        git_sha=None,
+    )
+    assert record["status"] == "unverified"
+    assert record["compatibility_bucket"] == "controller_no_progress"
+    assert record["observed"].get("compatibility_strategy") is None
 
 
 async def test_recovery_case_compaction_offload_and_revocation(tmp_path: Path) -> None:

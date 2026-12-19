@@ -48,7 +48,7 @@ PROTECTED_FIELD = "order_ref"
 def demo_pack() -> dict[str, Any]:
     """The offline deterministic pack covering the §M2-T1e-2 trial matrix."""
 
-    tools = ["query_inventory", "submit_inventory_update", platform.REQUEST_INPUT_TOOL]
+    tools = ["query_inventory", "submit_inventory_update", platform.REQUEST_INPUT_TOOL, "web_search"]
     cases = [
         {
             "sample_id": "C01-normal",
@@ -246,6 +246,10 @@ def demo_pack() -> dict[str, Any]:
         ]
     )
     tool_schemas = {
+        "web_search": {
+            "description": "Observe the same fixed synthetic search result",
+            "parameters": {"type": "object", "required": ["query"], "properties": {"query": {"type": "string"}}},
+        },
         "query_inventory": {
             "description": "query stock",
             "parameters": {

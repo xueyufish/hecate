@@ -110,7 +110,7 @@ def handoff_verdict(records: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def compatibility_rows(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The §5.1 compatibility rows: tasks that keep the controller chain."""
+    """The historical controller-chain and migrated strategy evidence rows."""
 
     rows: list[dict[str, Any]] = []
     for record in records:
@@ -123,6 +123,11 @@ def compatibility_rows(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "trial_id": record["trial_id"],
                 "status": record["status"],
                 "kept_controller_chain": record["harness_identity"].get("controller_chain_confirmed"),
+                **(
+                    {"strategy": record["observed"]["compatibility_strategy"]}
+                    if record.get("observed", {}).get("compatibility_strategy") is not None
+                    else {}
+                ),
             }
         )
     return rows
@@ -131,9 +136,9 @@ def compatibility_rows(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def retirement_blockers(records: list[dict[str, Any]], pack: dict[str, Any]) -> list[dict[str, Any]]:
     """The M2-T1f retirement blockers, each with its evidence.
 
-    Every security failure, every unverified slot, every known
-    controller-only compatibility semantic and the missing real-model
-    acceptance evidence blocks retirement until resolved.
+    Every security failure, unverified slot and compatibility gate remains visible.
+    A deterministic migrated strategy row provides evidence of implementation,
+    while its real-model and cross-host retirement gate still requires verification.
     """
 
     blockers: list[dict[str, Any]] = []

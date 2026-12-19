@@ -189,6 +189,9 @@ def assemble_platform_harness(
     deadline: str | None = None,
     allow_timer_wait: bool = False,
     field_guard: Any | None = None,
+    no_progress: Any | None = None,
+    continuation_digest: str | None = None,
+    acceptance_digest: str | None = None,
 ) -> dict[str, Any]:
     """Assemble the durable Deep Agents harness for ONE platform run.
 
@@ -241,6 +244,14 @@ def assemble_platform_harness(
 
         tool_side_effects = {definition.name: classify(definition.name).value for definition in definitions}
 
+    strategy_refs = {
+        **({"no_progress_digest": no_progress.sha256} if no_progress is not None else {}),
+        **(
+            {"continuation_digest": continuation_digest, "acceptance_digest": acceptance_digest}
+            if continuation_digest is not None
+            else {}
+        ),
+    }
     gateway = PlatformHarnessActionGateway(
         store=store,
         task_ref=task_ref,
@@ -252,7 +263,7 @@ def assemble_platform_harness(
         record_wait=record_wait,
         tool_side_effects=tool_side_effects,
         tool_schemas=tool_schemas,
-        input_refs=input_refs,
+        input_refs={**(input_refs or {}), **strategy_refs},
         render_result=render_result,
         business_port=port,
         workspace_id=workspace_id,
@@ -294,6 +305,47 @@ def assemble_platform_harness(
         lease=lease,
         offload_sink=offload_sink,
     )
+    if strategy_refs:
+        config["model_config"].update(strategy_refs)
+        config["synchronous_checkpoints"] = True
+        import asyncio
+
+        from hecate_deepagents.adapter import ModelCallLimitError
+        from hecate_deepagents.tools import OutcomeUnknownBlockError
+        from hecate_durable.harness_progress import DurableHarnessProgress
+        from hecate_runtime.accepted_decision import DecisionStoreUnavailableError
+
+        progress = (
+            DurableHarnessProgress(
+                store=store, task_ref=task_ref, run_ref=controller_run, lease=lease, policy=no_progress
+            )
+            if no_progress is not None
+            else None
+        )
+        host_stream = config["managed_stream"]
+
+        async def observation_check() -> None:
+            try:
+                if progress is not None:
+                    await asyncio.to_thread(progress.check)
+            except DecisionStoreUnavailableError as exc:
+                raise OutcomeUnknownBlockError(str(exc)) from exc
+
+        if progress is not None:
+            config["observation_check"] = observation_check
+
+        async def governed_stream(messages: list[dict], call_config: dict) -> Any:
+            task = await asyncio.to_thread(store.get_task_state, task_ref)
+            calls = (task.extra or {}).get("harness_model_calls", 0) if task is not None else 0
+            if type(calls) is not int or calls < 0:
+                raise OutcomeUnknownBlockError("harness cumulative model call history is invalid")
+            if limits is not None and calls >= limits.max_model_calls:
+                raise ModelCallLimitError("controller max_turns model call limit reached")
+            await asyncio.to_thread(store.update_task_extra, task_ref, {"harness_model_calls": calls + 1}, lease=lease)
+            async for chunk in host_stream(messages, call_config):
+                yield chunk
+
+        config["managed_stream"] = governed_stream
     # Protected decisions read the prior step's durable source messages.
     if field_guard is not None:
         config["synchronous_checkpoints"] = True
@@ -312,6 +364,7 @@ def assemble_platform_harness(
             "recursion_limit": getattr(adapter_limits, "recursion_limit", None),
         }
     )
+    limits_facts.update(strategy_refs)
     compaction_facts = (
         {}
         if compaction is None
