@@ -341,11 +341,14 @@ def assemble_platform_harness(
             deadline_at = deadline_at.replace(tzinfo=UTC)
 
         async def check_live_model_admission() -> None:
-            if correction_should_cancel is not None and await correction_should_cancel():
+            # Authorization may await storage. Re-read cancellation synchronously
+            # afterwards so a command arriving during that await cannot pass.
+            authorized = correction_authorized is None or await correction_authorized()
+            if correction_should_cancel is not None and correction_should_cancel():
                 raise CancelRequestedError("cancelled before governed model dispatch")
             if deadline_at is not None and datetime.now(UTC) >= deadline_at:
                 raise CancelRequestedError("controller deadline exceeded")
-            if correction_authorized is not None and not await correction_authorized():
+            if not authorized:
                 raise ModelAdmissionRefusedError("task authorization no longer permits correction")
 
         async def observation_check() -> None:
@@ -360,13 +363,27 @@ def assemble_platform_harness(
 
         async def governed_stream(messages: list[dict], call_config: dict) -> Any:
             await check_live_model_admission()
-            calls, _, _ = await asyncio.to_thread(metrics.snapshot)
+            snapshot = await asyncio.to_thread(metrics.snapshot)
+            calls, _, _ = snapshot
             if limits is not None and (calls or 0) >= limits.max_model_calls:
                 raise ModelCallLimitError("controller max_turns model call limit reached")
 
             async def admitted() -> None:
                 await check_live_model_admission()
-                await asyncio.to_thread(metrics.begin, messages, lease)
+                accounting = asyncio.create_task(asyncio.to_thread(metrics.begin, messages, lease, snapshot))
+                try:
+                    try:
+                        await asyncio.shield(accounting)
+                    except asyncio.CancelledError:
+                        await accounting
+                        raise
+                    # Metrics are provisional until the final host/provider
+                    # admission check has returned. No await follows this
+                    # check in the RuntimePort before calling its provider.
+                    await check_live_model_admission()
+                except BaseException:
+                    await asyncio.to_thread(metrics.rollback_unissued, snapshot, lease)
+                    raise
 
             if config["budget_preview"] is not None:
                 call_config = {**call_config, "_hecate_model_admitted": admitted}

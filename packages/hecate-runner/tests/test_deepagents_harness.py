@@ -2000,6 +2000,118 @@ async def test_deepagents_correction_admission_boundaries(deepagents_profile: Pa
         await model.stop()
 
 
+@pytest.mark.parametrize("blocker", ["durable_cancel", "deadline", "trust"])
+async def test_deepagents_final_provider_gate_after_accounting(
+    deepagents_profile: Path, blocker: str, monkeypatch
+) -> None:
+    """A request refused after provisional durable accounting retains no extra provider call or budget hold."""
+    from datetime import UTC, datetime, timedelta
+
+    from hecate_durable.contracts.durable import CommandState
+    from hecate_durable.harness_metrics import DurableHarnessMetrics
+    from hecate_governance.usage import BudgetGate
+    from hecate_runner import deepagents as deepagents_module
+    from hecate_runner.budget import DurableBudgetLedger
+    from hecate_runner.runtime_trust import RevocationRefusal, RuntimeTrustRevokedError
+
+    model = _ScriptedModelServer(
+        "query_inventory",
+        {},
+        "incomplete",
+        request_calls=[],
+        correction_final_text="verified",
+        usage={"prompt_tokens": 90, "completion_tokens": 10, "total_tokens": 100},
+    )
+    await model.start()
+    try:
+        path = deepagents_profile / "runner.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config["model"] = {"backend": "endpoint", "endpoint": model.url}
+        path.write_text(json.dumps(config), encoding="utf-8")
+        harness = _Harness(deepagents_profile, _BusinessApi())
+        other = DurableRuntime(
+            _open_durable_store(harness.profile.config.durable.database_url), workspace=harness.durable.workspace
+        )
+        ledger = DurableBudgetLedger(harness.durable.store.session_factory, limit=8192)
+        harness.engine._budget_gate = BudgetGate(ledger)
+        begin = DurableHarnessMetrics.begin
+        require = harness.engine._require_model_trust
+        blocked = False
+        cancel_id = f"cross-worker-{uuid.uuid4()}"
+        deadline = datetime.now(UTC) + timedelta(minutes=5)
+
+        class FinalClock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return (
+                    (deadline + timedelta(seconds=1)).astimezone(tz)
+                    if blocked and blocker == "deadline"
+                    else datetime.now(tz)
+                )
+
+        if blocker == "deadline":
+            monkeypatch.setattr(deepagents_module, "datetime", FinalClock)
+
+        def trust_at_provider(state, call_site):
+            if blocked and blocker == "trust":
+                raise RuntimeTrustRevokedError(
+                    RevocationRefusal("revoked at provider", "publisher", "key", "a" * 64, "artifact")
+                )
+            return require(state, call_site)
+
+        monkeypatch.setattr(harness.engine, "_require_model_trust", trust_at_provider)
+
+        def block_after_begin(metrics, *args, **kwargs):
+            nonlocal blocked
+            begin(metrics, *args, **kwargs)
+            if metrics.snapshot()[0] == 2 and not blocked:
+                blocked = True
+                if blocker == "durable_cancel":
+                    run = other.store.run_for_task(metrics.task_ref)
+                    cmd = other.record_cancel(
+                        command_id=cancel_id, issuer="app-reader", task_ref=metrics.task_ref, run_ref=run
+                    )
+                    assert cmd.state is CommandState.REQUESTED
+                    assert not harness.engine.get_state(run.id).cancel_requested
+
+        monkeypatch.setattr(DurableHarnessMetrics, "begin", block_after_begin)
+        try:
+            controller = {"max_turns": 6, "continuation": {"max_continuations": 2}, "deadline": deadline.isoformat()}
+            run_id, _ = await harness.engine.submit(
+                "app-reader",
+                {
+                    "prompt": "verify",
+                    "controller": controller,
+                    "acceptance": {"required_checks": [{"kind": "content_contains", "value": "verified"}]},
+                },
+                ("domain_a",),
+            )
+            final = await _wait_terminal(harness.engine, run_id)
+            assert blocked
+            assert len(model.requests) == 1
+            task = harness.durable.store.get_task_state(final.task_ref)
+            assert task.extra["harness_model_calls"] == 1
+            assert task.extra["harness_model_usage"]["total_tokens"] == 100
+            assert len(task.extra["continuation"]["attempts"]) == 1
+            assert await ledger.remaining() == 8092
+            if blocker == "durable_cancel":
+                assert final.status == "cancelled", final.error
+                assert other.store.get(cancel_id).state is CommandState.APPLIED
+            elif blocker == "deadline":
+                assert final.status == "failed", final.error
+                assert final.result["error_category"] == "controller_deadline"
+            else:
+                assert final.status == "failed", final.error
+                assert final.result["content"] == "incomplete"
+                assert final.result["acceptance"]["status"] == "acceptance_failed"
+        finally:
+            await harness.engine.close()
+            harness.durable.store.dispose()
+            other.store.dispose()
+    finally:
+        await model.stop()
+
+
 async def test_deepagents_correction_survives_managed_approval_successor(deepagents_profile: Path) -> None:
     """A committed correction and approval action survive a real successor linkage."""
     profile_dir = write_profile(

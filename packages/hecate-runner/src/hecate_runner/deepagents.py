@@ -33,7 +33,7 @@ import json
 import logging
 import os
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -329,34 +329,78 @@ def build_managed_stream(
         refusal = await engine._reserve_model_budget(state)
         if refusal is not None:
             raise ModelAdmissionRefusedError(str(refusal.error or "model budget reservation refused"))
-        if state.cancel_requested or (
-            correction_enabled and await asyncio.to_thread(engine._durable.pending_cancel_commands, state.task_ref)
-        ):
-            await engine._release_unissued_model_budget(state)
-            state.cancel_requested = True
-            raise CancelRequestedError("cancelled before governed model dispatch")
-        if deadline_at is not None and datetime.now(UTC) >= deadline_at:
-            await engine._release_unissued_model_budget(state)
-            state.limit_stop_category = "controller_deadline"
-            raise TaskDeadlineExceededError("controller deadline exceeded")
-        if correction_enabled:
-            revoked = engine._trust_revocation(state, "model:deepagents")
-            if revoked is not None:
-                await engine._release_unissued_model_budget(state)
-                raise ModelAdmissionRefusedError(str(revoked)) from revoked
-        if metrics is not None:
-            try:
-                await asyncio.to_thread(metrics.begin, messages, state.controller_lease, metrics_snapshot)
-            except BaseException:
-                await engine._release_unissued_model_budget(state)
-                raise
-        engine._renew_dispatch_lease(state)
+        provider_entered = False
+        metrics_started = False
         key = state.model_invocation_id
         gate = engine._budget_gate if key else None
         usage: dict | None = None
         output_size = 0
+
+        def before_provider() -> None:
+            nonlocal provider_entered
+            # This runs inside the endpoint, after creating the HTTP client,
+            # immediately before its first request. The last durable read is
+            # synchronous, so no intervening await can admit a late cancellation.
+            engine._renew_dispatch_lease(state)
+            revoked = None
+            try:
+                engine._require_model_trust(state, "model:deepagents")
+            except RuntimeTrustRevokedError as exc:
+                revoked = exc
+            pending = engine._durable.pending_cancel_commands(state.task_ref) if engine._durable is not None else []
+            if state.cancel_requested or pending:
+                state.cancel_requested = True
+                if state.cancel_command_id is None and pending:
+                    state.cancel_command_id = pending[0].command_id
+                raise CancelRequestedError("cancelled before governed model dispatch")
+            if deadline_at is not None and datetime.now(UTC) >= deadline_at:
+                state.limit_stop_category = "controller_deadline"
+                raise TaskDeadlineExceededError("controller deadline exceeded")
+            if revoked is not None:
+                raise revoked
+            provider_entered = True
+
+        async def rollback_unissued() -> None:
+            try:
+                if metrics_started and metrics is not None and metrics_snapshot is not None:
+                    await asyncio.to_thread(metrics.rollback_unissued, metrics_snapshot, state.controller_lease)
+            except Exception:
+                state.needs_reconciliation = True
+                raise
+            finally:
+                await engine._release_unissued_model_budget(state)
+
         try:
-            async for chunk in _invoke_endpoint(engine, state, messages, config):
+            # Check before writing provisional accounting. A second check is
+            # still necessary after the write and all other awaits.
+            pending = (
+                await asyncio.to_thread(engine._durable.pending_cancel_commands, state.task_ref)
+                if correction_enabled
+                else []
+            )
+            if state.cancel_requested or pending:
+                state.cancel_requested = True
+                if state.cancel_command_id is None and pending:
+                    state.cancel_command_id = pending[0].command_id
+                raise CancelRequestedError("cancelled before governed model dispatch")
+            if deadline_at is not None and datetime.now(UTC) >= deadline_at:
+                state.limit_stop_category = "controller_deadline"
+                raise TaskDeadlineExceededError("controller deadline exceeded")
+            if correction_enabled:
+                engine._require_model_trust(state, "model:deepagents")
+            if metrics is not None:
+                accounting = asyncio.create_task(
+                    asyncio.to_thread(metrics.begin, messages, state.controller_lease, metrics_snapshot)
+                )
+                metrics_started = True
+                try:
+                    await asyncio.shield(accounting)
+                except asyncio.CancelledError:
+                    # A worker-thread SQL write cannot be cancelled. Let it
+                    # complete before rolling back this known unissued call.
+                    await accounting
+                    raise
+            async for chunk in _invoke_endpoint(engine, messages, config, before_provider=before_provider):
                 if isinstance(chunk.get("usage"), dict):
                     usage = chunk["usage"]
                 output_size += len(json.dumps(chunk, ensure_ascii=False))
@@ -372,11 +416,15 @@ def build_managed_stream(
                 )
                 if settled.status is SettleStatus.CONFLICT:
                     raise RuntimeError("model usage settlement failed")
-        except RuntimeTrustRevokedError:
-            await engine._release_unissued_model_budget(state)
+        except RuntimeTrustRevokedError as exc:
+            if not provider_entered:
+                await rollback_unissued()
+                raise ModelAdmissionRefusedError(str(exc)) from exc
             raise
         except BaseException:
-            if gate is not None:
+            if not provider_entered:
+                await rollback_unissued()
+            elif gate is not None:
                 from hecate_governance.usage import UsageRecord, UsageStatus
 
                 await gate.settle(UsageRecord(key, 0, UsageStatus.UNKNOWN, "deepagents model attempt interrupted"))
@@ -389,7 +437,9 @@ def build_managed_stream(
     return managed_stream
 
 
-async def _invoke_endpoint(engine: Any, state: Any, messages: list[dict], config: dict) -> AsyncIterator[dict]:
+async def _invoke_endpoint(
+    engine: Any, messages: list[dict], config: dict, *, before_provider: Callable[[], None]
+) -> AsyncIterator[dict]:
     """One structured model invocation over the profile's declared backend.
 
     The endpoint backend posts the full conversation and tool schemas and
@@ -405,7 +455,7 @@ async def _invoke_endpoint(engine: Any, state: Any, messages: list[dict], config
         if backend.model_auth_env:
             headers["Authorization"] = f"Bearer {os.environ[backend.model_auth_env]}"
         async with httpx.AsyncClient(timeout=30.0) as client:
-            engine._require_model_trust(state, "model:deepagents")
+            before_provider()
             response = await client.post(
                 backend.model_endpoint,
                 json={"messages": messages, "tools": config.get("tools") or []},
@@ -434,7 +484,7 @@ async def _invoke_endpoint(engine: Any, state: Any, messages: list[dict], config
             **({"usage": usage} if usage is not None else {}),
         }
         return
-    engine._require_model_trust(state, "model:deepagents")
+    before_provider()
     joined = json.dumps(messages[-1], ensure_ascii=False) if messages else ""
     yield {
         "content": f"stub deepagents answer for {joined[:200]}",

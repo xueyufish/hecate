@@ -129,6 +129,12 @@ Ruff lint、format check、mypy 共享检查通过，`scripts/dev.py check all` 
 
 复评修复后完整平台组及 `tests/test_ops/test_budget_reservations.py` 共 264 passed，T1e 完整组 88 passed，自包含及分层 28 passed。新增定向组 11 passed；短租约回归在复评期间一度因附加查询延长执行而失败，优化非纠正路径的读取和实际模型边界续租后，短租约及纠正定向组 6 passed。最终 Runtime/Runner/Deep Agents 完整组 284 passed，所有最终组零失败、零跳过，共享 Ruff/format/mypy 检查零错误。真实生产验收缺口仍保留。
 
+### 最后 provider 边界复评
+
+纠正模型的入场计数现在是 provider 调用前的暂定事实。Runner 在 HTTP client 建立后、调用 `post` 前续租、检查 live artifact trust、同步读取 durable cancel 命令并检查截止时间。平台在真实 `RuntimePort` 预留预算及计数写入后重新查 live grant，随后同步读取取消及期限，再进入模型 provider。若最后闸门拒绝且能够确认请求未发送，同一 task fence/CAS 下回滚当次计数并释放其已预留预算；已发送但结果未知的调用仍按原对账规则持有预算。最终 artifact trust 拒绝由 adapter 映射为 admission refusal，保留原候选的失败验收记录。
+
+新增实际复现 `test_deepagents_final_provider_gate_after_accounting` 在第二次模型 accounting 持久化后、其 await 返回前使用另一 `DurableRuntime` 写入 REQUESTED cancel（原进程 cancel flag 仍为 false），以及同位置期限和最终信任撤销。`test_platform_final_provider_gate_after_accounting` 覆盖实际 `RuntimePort` 同一窗口跨 worker 取消及 live grant 撤回。所有负例独立模型下游仅收到首次请求；累计调用和可用 usage 只含首次，取消命令正常 APPLIED，预算仅结算首次请求。上述新增用例及既有纠正 admission 回归定向执行共 13 passed、零失败、零跳过，Ruff、format、mypy 885 个源文件均通过。
+
 ## 真实生产环境待验证
 
 自动化证据是确定性注入和受控服务模拟。以下填写真实证据时，应附实际 Task/Run、冻结绑定、样本授权、模型配置及成本记录引用，不把缺失数据归为通过。

@@ -4109,8 +4109,8 @@ class PlatformTaskDispatcher:
                 logger.warning("Could not verify live correction authorization for task %s", task_ref.id, exc_info=True)
                 return False
 
-        async def correction_should_cancel() -> bool:
-            return await asyncio.to_thread(self._controller_should_cancel, task_ref, context)
+        def correction_should_cancel() -> bool:
+            return self._controller_should_cancel(task_ref, context)
 
         assembled = assemble_platform_harness(
             port=port,

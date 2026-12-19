@@ -1028,7 +1028,7 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
             if authorized is not None and not await authorized():
                 return False
             should_cancel = cfg.get("correction_should_cancel")
-            if should_cancel is not None and await should_cancel():
+            if should_cancel is not None and should_cancel():
                 return False
             preview = cfg.get("budget_preview")
             if preview is None:
@@ -1046,7 +1046,7 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
             return (
                 has_budget
                 and (authorized is None or await authorized())
-                and (should_cancel is None or not await should_cancel())
+                and (should_cancel is None or not should_cancel())
             )
 
         def cancellation_requested() -> bool:
@@ -1066,7 +1066,7 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
             if entry is None:
                 break
             should_cancel = cfg.get("correction_should_cancel")
-            if cancellation_requested() or should_cancel is not None and await should_cancel():
+            if cancellation_requested() or should_cancel is not None and should_cancel():
                 return replace(result, status="cancelled", error="cancelled before correction"), candidate
             if continuation.deadline is not None and datetime.now(UTC) >= continuation.deadline:
                 return replace(result, status="cancelled", error="controller deadline exceeded"), candidate

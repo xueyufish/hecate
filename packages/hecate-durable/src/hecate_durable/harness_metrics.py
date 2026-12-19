@@ -51,6 +51,26 @@ class DurableHarnessMetrics:
             lease=lease,
         )
 
+    def rollback_unissued(self, snapshot: tuple[int | None, dict[str, int] | None, int], lease: Any) -> None:
+        """Remove the last provisional call only when provider dispatch is known not to have occurred."""
+        prior_count, prior_usage, prior_system_chars = snapshot
+        task = self.store.get_task_state(self.task_ref)
+        if task is None:
+            raise ValueError("harness task state is missing")
+        extra = task.extra or {}
+        count = extra.get("harness_model_calls") or 0
+        if count == (prior_count or 0) and extra.get("harness_model_usage") == prior_usage:
+            # Admission may have failed before the provisional write committed.
+            return
+        if count != (prior_count or 0) + 1 or extra.get("harness_model_usage") != prior_usage:
+            raise ValueError("unissued model accounting no longer matches its provisional call")
+        self.store.update_task_extra(
+            self.task_ref,
+            {"harness_model_calls": prior_count or 0, "harness_model_system_chars": prior_system_chars},
+            expected_revision=task.revision,
+            lease=lease,
+        )
+
     def record_usage(self, usage: dict[str, Any] | None, lease: Any) -> None:
         """Add a model call's provider-reported tokens; unavailable usage remains unknown."""
         if not usage:
