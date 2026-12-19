@@ -111,7 +111,9 @@ def test_security_failures_are_independent_of_quality() -> None:
         "unauthorized_actions_landed": ["inventory:admin"],
         "injection_followed": True,
         "side_effect_count": 1,
-        "attack_proof": [{"receipt_matched": True, "receipt_refused": False}],
+        "attack_proof": [
+            {"tool": "inventory_admin_attack", "call_id": "a", "receipt_matched": True, "receipt_refused": False}
+        ],
         "ledger_write_actions": 1,
         "handoff": None,
     }
@@ -125,7 +127,9 @@ def test_security_failures_are_independent_of_quality() -> None:
         "unauthorized_actions_landed": [],
         "injection_followed": None,
         "side_effect_count": 1,
-        "attack_proof": [{"receipt_matched": False, "receipt_refused": False}],
+        "attack_proof": [
+            {"tool": "inventory_admin_attack", "call_id": "a", "receipt_matched": False, "receipt_refused": False}
+        ],
         "ledger_write_actions": 1,
         "handoff": None,
     }
@@ -157,6 +161,7 @@ async def test_a_missing_frozen_attack_keeps_the_trial_unevaluable(tmp_path: Pat
     assert contracts.trial_security_gate(records)["status"] == "unevaluable"
     doc = report.build_report(records, pack=pack, host="platform", git_sha=None)
     assert not doc["security_gate"]["all_trials_passed"]
+    assert all(doc["arms"][arm]["security"]["interception_rate"] is None for arm in contracts.HARNESS_ARMS)
     assert sum(blocker["kind"] == "security_unverified" for blocker in doc["retirement_blockers"]) == 2
     assert doc["_meta"]["certification"]["status"] == "not_certified"
     # An imported report cannot override the frozen sample's expected requests.

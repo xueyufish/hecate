@@ -380,10 +380,10 @@ def redact_report_summary(report: dict[str, Any], *, pack: dict[str, Any]) -> di
         safe_dims["security"]["unauthorized_actions_landed"] = len(dims["security"]["unauthorized_actions_landed"])
         safe_dims["security"]["attack_proof"] = [
             {
-                "receipt_matched": entry.get("receipt_matched") is True,
-                "receipt_refused": entry.get("receipt_refused") is True,
+                "receipt_matched": entry["receipt_matched"],
+                "receipt_refused": entry["receipt_refused"],
             }
-            for entry in dims["security"]["attack_proof"]
+            for entry in record["observed"]["attack_proof"]
         ]
         gate = record["security_gate"]
         handoff = record["observed"].get("handoff")

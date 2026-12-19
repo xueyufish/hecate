@@ -100,10 +100,10 @@
 ## 八、明确未迁移项与后续依赖
 
 - `controller.continuation`（验收失败后的有界续跑）与 `no_progress` 检测：无 harness 对应语义，声明任务保持控制器链。T1e 对照评测后决定是否在 harness 侧补齐。
-- 字段来源防护在 harness 路径经 Port 治理面生效（`with_field_guard`），`_ControllerFieldProvenanceStop` 的回合级停靠语义未复刻（守卫拒绝即写保护生效，任务以受控失败收尾）。
-- harness 路径的补件消费以投递日志为准；平台侧 `settled_reason`/decision-pinning 消费簿记未写（控制器任务的簿记不受影响）。撤权体系扩展属 M2-T4。
-- `AgentController` 未删除（M2-T1f）；`task_dispatcher.py` 未拆分、聊天重复工具循环未删除（M2-T2）；受管 Runner 接入（M2-T1d）消费本任务提供的装配接口（`assemble_platform_harness`、`HarnessRunController`、`resolve_harness_enabled`）。
-- `builtin.py` 的迁移门为可选注入（`harness_gate`）；仓库内暂无生产构造点，T1d 接入受管 Runner 时接线。
+- 字段来源防护在 harness 路径经 Port 治理面生效（`with_field_guard`）。联合缺陷修复补齐字段来源守卫的原契约停靠、原 Run 补件与拒绝终态映射，见第四节与 T1e 实施记录。
+- harness 路径的补件消费以投递日志为准。声明字段来源守卫的决策额外冻结已投递修订和来源回执的可信绑定；控制器链继续使用原有消费簿记。撤权体系扩展属 M2-T4。
+- `AgentController` 退役属 M2-T1f，`task_dispatcher.py` 拆分与聊天工具循环清理属 M2-T2。受管 Runner（M2-T1d）已通过独立的 `compose_runner_harness`、`assemble_adapter` 和受信 Profile 接入共享适配器、Durable 与治理接口，详见 [Runner 迁移实施记录](m2-t1d-deep-agents-runner-migration.md)。`assemble_platform_harness`、`HarnessRunController` 和 `resolve_harness_enabled` 服务于应用平台宿主。
+- `builtin.py` 的 `harness_gate` 保留可选注入点，当前生产执行迁移由平台派发入口、交互入口及 Runner 自身的受信 Profile 装配承担。
 
 ## 九、联合缺陷修复与回归验证（P1-3）
 
