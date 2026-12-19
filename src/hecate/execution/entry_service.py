@@ -275,6 +275,8 @@ class EntryExecutionService:
                 execute_kwargs["platform_run_id"] = (
                     correlation_result.run_ref.id if correlation_result.run_ref is not None else None
                 )
+                if correlation_result.reason is not None:
+                    execute_kwargs["correlation_reason"] = correlation_result.reason
                 # The durable attribution rides the correlation's own
                 # identities: the task payload must carry the agent and the
                 # initiating user even when the caller omits them, or the

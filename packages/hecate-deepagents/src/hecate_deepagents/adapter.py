@@ -567,6 +567,10 @@ class DeepAgentsAdapter:
             with tracing_context(enabled=False, parent=False):
                 agent = self._build_agent(recorder, binding)
                 return await self._drive(handle, agent, conversation, binding=binding, resume=resume)
+        except asyncio.CancelledError:
+            return self._finalize(
+                handle, CANCELLED, collector, recorder, error="cancelled by host request", binding=binding
+            )
         except Exception as error:  # noqa: BLE001 - input and configuration failures are terminal outcomes
             return self._finalize(handle, FAILED, collector, recorder, error=str(error), binding=binding)
 

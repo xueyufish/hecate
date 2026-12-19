@@ -252,3 +252,252 @@ async def test_overlapping_streams_keep_session_identity_and_history(
     for (_, conversation), message in zip(saved, ("first question", "second question"), strict=True):
         assert conversation[0] == {"role": "user", "content": message}
         assert sum(m.get("content") == "订单 A-1 已发货。" for m in conversation) == 1
+
+
+async def test_durable_entry_blocks_when_durable_storage_unavailable(
+    db_session, gate_workspace, scripted_port, monkeypatch
+) -> None:
+    """P1-3: when production durable governance is configured (postgres) and
+    storage resolution fails, execution blocks with zero business writes."""
+    from hecate_runtime.errors import ExecutionStoppedError
+
+    from hecate.core.composition import durable_platform
+    from hecate.core.config import settings
+
+    monkeypatch.setattr(settings, "HECATE_DURABLE_BACKEND", "postgres")
+
+    def _broken_suite():
+        raise RuntimeError("postgres durable store unreachable")
+
+    monkeypatch.setattr(durable_platform, "get_durable_suite", _broken_suite)
+    entry = EntryExecutionService(port=scripted_port, entry_name="test-chat", db=db_session)
+    with pytest.raises(ExecutionStoppedError) as exc_info:
+        await entry.execute(
+            correlation=CorrelationInput(workspace_id=gate_workspace),
+            agent_mode="chat",
+            messages=[{"role": "user", "content": "订单 A-1 到哪了？"}],
+            model="test-model",
+            tools=[TOOL_DEFINITION],
+            stream=False,
+            max_iterations=4,
+        )
+    assert exc_info.value.reason_category == "durable_governance_unavailable"
+    assert "postgres durable store unreachable" in exc_info.value.detail
+    assert scripted_port.model_calls == 0
+    assert scripted_port.tool_calls == []
+
+
+async def test_durable_entry_blocks_when_run_binding_missing(
+    db_session, gate_workspace, scripted_port, monkeypatch, tmp_path
+) -> None:
+    """P1-3: when durable governance is required and Task/Run correlation fails,
+    no uncontrolled dispatch occurs and the error is diagnosable."""
+    from hecate_durable.storage import SqlDurableStore
+    from hecate_runtime.errors import ExecutionStoppedError
+
+    from hecate.core.composition import durable_platform
+    from hecate.core.composition.durable_platform import POSTGRES_BACKEND, DurableSuite
+    from hecate.core.config import settings
+    from hecate.execution.entry_service import CORRELATION_MISSING, CorrelationResult
+
+    store = SqlDurableStore(f"sqlite:///{tmp_path / 'entry-missing.db'}")
+    store.create_schema()
+    suite = DurableSuite(store=store, recorder=store, ledger=store, backend=POSTGRES_BACKEND, ledger_source="core")
+    monkeypatch.setattr(settings, "HECATE_DURABLE_BACKEND", POSTGRES_BACKEND)
+    monkeypatch.setattr(durable_platform, "get_durable_suite", lambda: suite)
+    try:
+        entry = EntryExecutionService(port=scripted_port, entry_name="test-chat", db=db_session)
+
+        async def _broken_correlate(*args: Any, **kwargs: Any) -> CorrelationResult:
+            return CorrelationResult(status=CORRELATION_MISSING, reason="registry database timeout")
+
+        monkeypatch.setattr(entry, "_correlate", _broken_correlate)
+        with pytest.raises(ExecutionStoppedError) as exc_info:
+            await entry.execute(
+                correlation=CorrelationInput(workspace_id=gate_workspace),
+                agent_mode="chat",
+                messages=[{"role": "user", "content": "订单 A-1 到哪了？"}],
+                model="test-model",
+                tools=[TOOL_DEFINITION],
+                stream=False,
+                max_iterations=4,
+            )
+        assert exc_info.value.reason_category == "durable_run_binding_missing"
+        assert "registry database timeout" in exc_info.value.detail
+        assert scripted_port.model_calls == 0
+        assert scripted_port.tool_calls == []
+    finally:
+        store.dispose()
+
+
+async def _seed_correlated_agent(db_session, workspace_id: uuid.UUID) -> uuid.UUID:
+    """Seed an agent, principal and default deployment so correlation opens a Run."""
+    from hecate.models.agent import AgentModel
+    from hecate.models.agent_deployment import AccessMode, AgentDeploymentModel, BackendType
+    from hecate.models.agent_principal import AgentPrincipalModel
+    from hecate.models.agent_version import AgentVersionModel
+
+    owner_id = uuid.UUID("00000000-0000-0000-0000-00000000aa99")
+    agent = AgentModel(workspace_id=workspace_id, name="durable-entry-agent")
+    db_session.add(agent)
+    await db_session.flush()
+    version = AgentVersionModel(
+        agent_id=agent.id,
+        workspace_id=workspace_id,
+        version=1,
+        config_snapshot={"model": "test-model"},
+        content_hash="0" * 64,
+    )
+    db_session.add(version)
+    await db_session.flush()
+    db_session.add(
+        AgentPrincipalModel(
+            id=agent.id,
+            agent_id=agent.id,
+            workspace_id=workspace_id,
+            organization_id=workspace_id,
+            owner_user_id=owner_id,
+        )
+    )
+    db_session.add(
+        AgentDeploymentModel(
+            agent_id=agent.id,
+            agent_version_id=version.id,
+            workspace_id=workspace_id,
+            backend_type=BackendType.BUILTIN,
+            access_mode=AccessMode.IN_PROCESS,
+            issuer_domain="hecate",
+            capability_snapshot={},
+            axes_harness="hecate",
+            axes_environment="none",
+            axes_tool_execution="hecate_gateway",
+            is_default=True,
+        )
+    )
+    await db_session.flush()
+    return agent.id
+
+
+async def test_durable_entry_blocks_on_lease_or_binding_failure_and_succeeds_normally(
+    db_session, gate_workspace, scripted_port, monkeypatch, tmp_path
+) -> None:
+    """P1-3: lease/binding failures block with zero business writes and release
+    any acquired lease; normal durable assembly succeeds end to end."""
+    from hecate_durable.storage import SqlDurableStore
+    from hecate_runtime.errors import ExecutionStoppedError
+
+    from hecate.core.composition import durable_platform
+    from hecate.core.composition.durable_platform import POSTGRES_BACKEND, DurableSuite
+    from hecate.core.config import settings
+    from hecate.execution import harness_migration
+
+    agent_id = await _seed_correlated_agent(db_session, gate_workspace)
+    store = SqlDurableStore(f"sqlite:///{tmp_path / 'entry-durable.db'}")
+    store.create_schema()
+    suite = DurableSuite(store=store, recorder=store, ledger=store, backend=POSTGRES_BACKEND, ledger_source="core")
+    monkeypatch.setattr(settings, "HECATE_DURABLE_BACKEND", POSTGRES_BACKEND)
+    monkeypatch.setattr(durable_platform, "get_durable_suite", lambda: suite)
+    try:
+        # 1) Lease unavailable blocks with zero writes.
+        orig_acquire = store.leases.acquire
+        monkeypatch.setattr(store.leases, "acquire", lambda *a, **kw: None)
+        entry = EntryExecutionService(port=scripted_port, entry_name="test-chat", db=db_session)
+        with pytest.raises(ExecutionStoppedError) as exc_info:
+            await entry.execute(
+                correlation=CorrelationInput(workspace_id=gate_workspace, agent_id=agent_id),
+                agent_mode="chat",
+                messages=[{"role": "user", "content": "订单 A-1 到哪了？"}],
+                model="test-model",
+                tools=[TOOL_DEFINITION],
+                stream=False,
+                max_iterations=4,
+            )
+        assert exc_info.value.reason_category == "durable_lease_unavailable"
+        assert scripted_port.model_calls == 0
+        assert scripted_port.tool_calls == []
+
+        # 2) Binding persistence failure blocks with zero writes and releases lease.
+        monkeypatch.setattr(store.leases, "acquire", orig_acquire)
+        released: list[str] = []
+        orig_release = store.leases.release
+
+        def _spy_release(key: str, holder: str, **kw: Any) -> Any:
+            released.append(key)
+            return orig_release(key, holder, **kw)
+
+        monkeypatch.setattr(store.leases, "release", _spy_release)
+
+        async def _fail_persist(*args: Any, **kwargs: Any) -> None:
+            raise RuntimeError("binding write failed")
+
+        monkeypatch.setattr(harness_migration, "persist_harness_binding", _fail_persist)
+        with pytest.raises(ExecutionStoppedError) as exc_info2:
+            await entry.execute(
+                correlation=CorrelationInput(workspace_id=gate_workspace, agent_id=agent_id),
+                agent_mode="chat",
+                messages=[{"role": "user", "content": "订单 A-1 到哪了？"}],
+                model="test-model",
+                tools=[TOOL_DEFINITION],
+                stream=False,
+                max_iterations=4,
+            )
+        assert exc_info2.value.reason_category == "durable_assembly_failed"
+        assert released, "acquired lease must be released when durable assembly fails"
+        assert scripted_port.model_calls == 0
+        assert scripted_port.tool_calls == []
+
+        # 3) Normal durable assembly succeeds end to end.
+        monkeypatch.undo()
+        monkeypatch.setattr(settings, "HECATE_DURABLE_BACKEND", POSTGRES_BACKEND)
+        monkeypatch.setattr(durable_platform, "get_durable_suite", lambda: suite)
+        outcome = await entry.execute(
+            correlation=CorrelationInput(workspace_id=gate_workspace, agent_id=agent_id),
+            agent_mode="chat",
+            messages=[{"role": "user", "content": "订单 A-1 到哪了？"}],
+            model="test-model",
+            tools=[TOOL_DEFINITION],
+            stream=False,
+            max_iterations=4,
+        )
+        assert outcome.result["content"] == "订单 A-1 已发货。"
+        assert scripted_port.tool_calls == [("lookup_order", {"order_id": "A-1"})]
+    finally:
+        store.dispose()
+
+
+async def test_durable_entry_refuses_mechanism_switch_after_committed_decisions(
+    db_session, gate_workspace, scripted_port, monkeypatch, tmp_path
+) -> None:
+    """P1-3: a run that already committed decisions without a harness binding
+    must not auto-switch execution mechanism and re-run on Deep Agents."""
+    from hecate_durable.storage import SqlDurableStore
+    from hecate_runtime.errors import ExecutionStoppedError
+
+    from hecate.core.composition import durable_platform, harness
+    from hecate.core.composition.durable_platform import POSTGRES_BACKEND, DurableSuite
+    from hecate.core.config import settings
+
+    agent_id = await _seed_correlated_agent(db_session, gate_workspace)
+    store = SqlDurableStore(f"sqlite:///{tmp_path / 'entry-switch.db'}")
+    store.create_schema()
+    suite = DurableSuite(store=store, recorder=store, ledger=store, backend=POSTGRES_BACKEND, ledger_source="core")
+    monkeypatch.setattr(settings, "HECATE_DURABLE_BACKEND", POSTGRES_BACKEND)
+    monkeypatch.setattr(durable_platform, "get_durable_suite", lambda: suite)
+    monkeypatch.setattr(harness, "task_has_committed_decisions", lambda _store, _run_id: True)
+    try:
+        entry = EntryExecutionService(port=scripted_port, entry_name="test-chat", db=db_session)
+        with pytest.raises(ExecutionStoppedError) as exc_info:
+            await entry.execute(
+                correlation=CorrelationInput(workspace_id=gate_workspace, agent_id=agent_id),
+                agent_mode="chat",
+                messages=[{"role": "user", "content": "订单 A-1 到哪了？"}],
+                model="test-model",
+                tools=[TOOL_DEFINITION],
+                stream=False,
+                max_iterations=4,
+            )
+        assert exc_info.value.reason_category == "execution_mechanism_switch_blocked"
+        assert scripted_port.model_calls == 0
+        assert scripted_port.tool_calls == []
+    finally:
+        store.dispose()

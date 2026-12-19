@@ -102,3 +102,18 @@
 - harness 路径的补件消费以投递日志为准；平台侧 `settled_reason`/decision-pinning 消费簿记未写（控制器任务的簿记不受影响）。撤权体系扩展属 M2-T4。
 - `AgentController` 未删除（M2-T1f）；`task_dispatcher.py` 未拆分、聊天重复工具循环未删除（M2-T2）；受管 Runner 接入（M2-T1d）消费本任务提供的装配接口（`assemble_platform_harness`、`HarnessRunController`、`resolve_harness_enabled`）。
 - `builtin.py` 的迁移门为可选注入（`harness_gate`）；仓库内暂无生产构造点，T1d 接入受管 Runner 时接线。
+
+## 九、联合缺陷修复与回归验证（P1-3）
+
+### 缺陷根因与修复
+
+- **P1-3 · 平台交互入口持久化降级阻断**（`src/hecate/execution/harness_entry.py`、`src/hecate/execution/entry_service.py`、`src/hecate/core/composition/harness.py`）：
+  - 原 `_resolve_durable_boundary()` 在捕获异常时返回 `None`，且 `EntryExecutionService._correlate()` 失败打开后未传出有效 `platform_task_id`/`platform_run_id`，导致生产配置 `HECATE_DURABLE_BACKEND=postgres` 下若持久存储不可达或关联失败，工具驱动交互入口可能静默降级至非持久化进程内后端，绕过 Accepted Decision、Action Ledger、审批和检查点治理。
+  - 修复后：`HarnessEntryEngine._is_durable_required()` 显式判定持久化治理需求（非 `stub` 后端配置、显式注入持久存储、`require_durable=True` 或当前绑定为 `postgres` 套件）。要求持久化治理时，存储解析失败（`durable_governance_unavailable`）、Task/Run/租户关联缺失（`durable_run_binding_missing`，附带关联失败原因）、派发租约获取失败（`durable_lease_unavailable`）或装配/绑定写入失败（`durable_assembly_failed`，并屏蔽取消释放已获租约）均直接抛出可诊断的 `ExecutionStoppedError`，确保零模型调用、零业务写入；同时保留 `stub` 模式的开发测试与非持久预览路径。
+  - 若同一 Run 在无冻结 `harness_binding` 的情况下已存在已提交决策（`task_has_committed_decisions`），直接以 `execution_mechanism_switch_blocked` 阻断，禁止对已产生副作用的 Run 自动切换执行机制并重跑。
+
+### 回归验证与生产验收待办
+
+- 新增故障注入回归用例（`tests/test_execution/test_harness_entry_migration.py`）：覆盖持久存储不可达、Run 关联缺失、租约获取失败、绑定写入失败（含租约释放）、正常持久装配成功以及已提交决策 Run 禁止切换执行机制。
+- 验证结果：平台执行与聊天回归套件全量通过，共享检查（Ruff lint/format + mypy）零错误。
+- 仍待真实环境验收：真实 PostgreSQL 连接下的生产交互 Chat 入口调用、真实外部通道（MCP/A2A/IM）矩阵、独立进程 Worker 故障切换及真实 S3/MinIO Offload 读写。

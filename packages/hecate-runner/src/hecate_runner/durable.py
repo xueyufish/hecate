@@ -149,8 +149,8 @@ class DurableRuntime:
         replayed = association.run_ref.id != run_id
         return DurableSubmission(association=association, replayed=replayed)
 
-    def begin_run(self, task_ref: BackendRef) -> None:
-        self.store.apply_task_state(task_ref, TaskLifecycleState.RUNNING)
+    def begin_run(self, task_ref: BackendRef, *, lease: LeaseHandle | None = None) -> None:
+        self.store.apply_task_state(task_ref, TaskLifecycleState.RUNNING, lease=lease)
 
     def read_result(self, task_ref: BackendRef, run_ref: BackendRef) -> dict[str, Any] | None:
         """Restore a delivery after checking its decision and standard bindings."""
@@ -640,6 +640,11 @@ class DurableRuntime:
                 run_ref=run_ref,
             )
         )
+
+    def pending_cancel_commands(self, task_ref: BackendRef) -> list[ControlCommandRecord]:
+        """Requested cancel commands for ``task_ref``, oldest first."""
+
+        return self.store.pending_cancel_commands(task_ref)
 
     def cancel_applied(self, command_id: str) -> None:
         self.store.transition(command_id, CommandState.APPLIED)

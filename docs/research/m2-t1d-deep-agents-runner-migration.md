@@ -92,3 +92,27 @@
 
 - T1e 的五维对照评测可直接以 `harness: "deepagents"` 的 Runner Profile 运行真实业务任务。
 - T1f 退役自研控制器时，Runner 侧的 `harness` 选择已是独立开关；Controller 路径与 Deep Agents 路径并存，未提前删除任何控制器代码。
+
+## 联合缺陷修复与回归验证（P1-1 / P1-2 / P2-1）
+
+### 缺陷根因与修复
+
+- **P1-1 · Runner 任务级执行限制映射与累计守恒**（`packages/hecate-runner/src/hecate_runner/deepagents.py`、`packages/hecate-runner/src/hecate_runner/engine.py`）：
+  - 原 `assemble_adapter()` 仅读取 Profile 级 `DeepAgentsHostConfig`，忽略了任务输入中的 `controller.max_turns` 与 `controller.deadline`，且每次重入都会重建 `_RunModelRecorder`，导致过期 Deadline 放行、超额模型调用以及恢复/后继 Run 重置计数。
+  - 修复后：新增 `resolve_task_limits()`，将 `controller.max_turns` 与 Profile 上限取最小值（保持 Profile 限制天花板），将 `controller.deadline` 解析为绝对 UTC 时刻并原样冻结进运行绑定（`model_config["controller_deadline"]` 与 `input_refs`），避免恢复时产生绑定漂移；启动前、模型调用前、工具策略前及并发 Deadline 观察者均强制拦截超时并输出 `controller_deadline` 分类；模型调用前将任务级累计调用数持久化至 `task_state.extra["harness_model_calls"]`（受派发租约围栏保护），防止审批等待、补件、重启或后继 Run 重置上限。
+  - 针对 Deep Agents 尚未实现的 `controller.no_progress` 与 `controller.continuation`，在 `harness == "deepagents"` 的准入校验（`validate_run_input`）与执行入口（`_run_deepagents`）均采取显式失败拒绝，同时完整保留 `harness == "controller"` 路径的既有行为。
+- **P1-2 · Runner 恢复 Harness 指令组合与边界**（`packages/hecate-runner/src/hecate_runner/deepagents.py`、`packages/hecate-runner/src/hecate_runner/engine.py`）：
+  - 原 `assemble_adapter()` 与 `run_messages()` 忽略了任务声明的 `harness.sections` 与 `output_schema`。
+  - 修复后：新增 `compose_runner_harness()`，复用 `HarnessDeclaration`、`HarnessSection` 与 `HarnessSpec.compose_messages()`，保持 Profile 可信 `system_prompt` 优先于声明的 `persona` / `instructions` / `skills` / `memory` / `output_schema`，普通任务输入严格停留在 `user` 角色；将组合后的 `system_prompt` 及 `harness_version`/`harness_digest` 纳入持久配置绑定与恢复校验，重启恢复时仅从检查点续跑而不遗漏或重复注入声明内容。
+- **P2-1 · Runner 取消传播与测试稳定性**（`packages/hecate-runner/src/hecate_runner/engine.py`、`packages/hecate-deepagents/src/hecate_deepagents/adapter.py`、`packages/hecate-runner/tests/test_deepagents_harness.py`）：
+  - 原取消观察者以固定轮询唤醒，且测试在未确认第二轮模型请求进入服务器前即解除门控，同时 `DeepAgentsAdapter._execute` 未在 `_drive` 之前捕获 `asyncio.CancelledError`。
+  - 修复后：`RunState.cancel_event` 在 `request_cancel()` 时即时唤醒取消观察者；`DeepAgentsAdapter._execute` 捕获 `asyncio.CancelledError` 并统一收口为 `CANCELLED`；测试通过 `second_turn_entered` 事件确定性等待模型调用进入在途窗口后再发起取消，并校验终态、持久任务状态、Harness 运行记录与取消命令回执一致，移除 `xfail` 标记并通过连续重复执行验证。
+- **复评补充修复 · 写入途中中断对账与审批重启租约竞态**（`packages/hecate-runner/src/hecate_runner/engine.py`、`packages/hecate-runner/tests/test_deepagents_harness.py`）：
+  - **在途外部写入中断对账**：`_run_deepagents` 现对所有非暂停终态统一核查当前 Run 及接管原 Run 的动作账本（`_has_unsettled_dispatched_actions`）；一旦存在已声明但结果未知或待对账的外部动作，即使由 Deadline 到期或用户取消触发中断，也统一收敛到 `reconciliation_required`（`needs_reconciliation=True`）并保留原动作身份与对账证据，避免任务终态与动作账本不一致。
+  - **审批等待重启租约竞态与并发接管资格校验**：`_persist_wait` 在对外发布 `waiting_approval`/`waiting_input` 状态前立即释放派发租约，消除停靠与释放之间的硬杀窗口；`_run_deepagents` 先经 `_acquire_dispatch_lease` 获取有效派发租约，并在获租后重新读取权威 Task 状态、Run 关联与持久任务输入进行完整资格校验：未消费的 `WAITING_APPROVAL`/`WAITING_INPUT` 等待保持原状态及原令牌不变，已被后继 Run 取代的旧 Worker 安全退出且不干扰后继 Run，已被竞争 Worker 收敛至终态的任务同步将待处理取消命令收敛为 `APPLIED`/`REJECTED`，竞争租约超时不覆盖其他 Worker 状态且保留安全重试恢复能力；取消意图经 `request_cancel` 持久化并在获租后通过 `pending_cancel_commands` 消费，已过期 Deadline 在获租后直接持久化 `FAILED` 终态与运行记录。
+
+### 回归验证与生产验收待办
+
+- 新增回归测试（`packages/hecate-runner/tests/test_deepagents_harness.py`）：覆盖过期 Deadline 零调用阻断与持久失败终态、`controller.max_turns` 与 Profile 上限裁切、审批唤醒/重启/后继 Run 累计限制与原始 Deadline 保持、`controller.no_progress`/`continuation` 显式拒绝、`harness.sections` 优先级与重启无重复注入、确定性取消稳定性、写入途中 Deadline/取消收敛 `reconciliation_required`、审批停靠释放租约与遗留旧租约过期后自动接管、等待旧租约期间取消及重启零业务写入、租约等待超时保护与安全恢复、并发 Worker 保留原审批等待令牌、旧 Worker 被后继 Run 取代安全退出，以及竞争 Worker 先完成任务时待处理取消命令收敛 `REJECTED`。
+- 验证结果：Runner/DeepAgents/Durable 检查点套件、SC07 与 SC08 真实子进程场景及共享检查（Ruff lint/format + mypy）全部通过。
+- 仍待真实环境验收：真实 PostgreSQL 持久化与并发门禁、私有化模型端点多轮工具往返、真实 S3/MinIO Offload 与操作系统级断网环境验证。

@@ -215,6 +215,8 @@ def assemble_platform_harness(
     )
     from hecate.execution.harness_migration import PlatformHarnessActionGateway
 
+    if store is None:
+        raise ValueError("durable harness assembly requires a durable store")
     if lease is None:
         raise ValueError("durable harness assembly requires the task dispatch lease")
     holder = lease.holder
