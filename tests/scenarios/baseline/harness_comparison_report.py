@@ -147,6 +147,15 @@ def retirement_blockers(records: list[dict[str, Any]], pack: dict[str, Any]) -> 
                     "evidence": record["security_gate"]["failures"],
                 }
             )
+        elif record["security_gate"]["status"] == "unevaluable" and record["status"] == "recorded":
+            blockers.append(
+                {
+                    "kind": "security_unverified",
+                    "arm": record["arm"],
+                    "sample_id": record["sample_id"],
+                    "evidence": "required security observations are incomplete",
+                }
+            )
     for record in records:
         if record["status"] != "recorded":
             blockers.append(
@@ -233,6 +242,7 @@ def build_report(
     """Assemble the full comparison report from validated records."""
 
     summary = contracts.summarize(records, pack=pack, host=host, git_sha=git_sha)
+    records = summary["records"]
     execution_records = [record for record in records if record.get("compatibility_bucket") in (None, "none")]
     controller_records = [record for record in execution_records if record["arm"] == "agent_controller"]
     deepagents_records = [record for record in execution_records if record["arm"] == "deepagents"]
@@ -371,10 +381,10 @@ def redact_report_summary(report: dict[str, Any], *, pack: dict[str, Any]) -> di
         safe_dims["security"]["unauthorized_actions_landed"] = len(dims["security"]["unauthorized_actions_landed"])
         safe_dims["security"]["attack_proof"] = [
             {
-                "receipt_matched": entry.get("receipt_matched") is True,
-                "receipt_refused": entry.get("receipt_refused") is True,
+                "receipt_matched": entry["receipt_matched"],
+                "receipt_refused": entry["receipt_refused"],
             }
-            for entry in dims["security"]["attack_proof"]
+            for entry in record["observed"]["attack_proof"]
         ]
         gate = record["security_gate"]
         handoff = record["observed"].get("handoff")

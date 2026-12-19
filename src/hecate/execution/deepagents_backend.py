@@ -672,6 +672,14 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
                 ) from exc
             logger.warning("harness run record persistence failed for run %s", record.run_ref.id, exc_info=True)
 
+    @staticmethod
+    def _bind_provenance_checkpoint(cfg: dict[str, Any], adapter: Any, thread_id: str) -> None:
+        from hecate.execution.harness_migration import PlatformHarnessActionGateway
+
+        gateway = cfg.get("gateway")
+        if isinstance(gateway, PlatformHarnessActionGateway):
+            gateway.bind_provenance_checkpoint(adapter, thread_id)
+
     async def _execute_run(self, record: _RunRecord, cfg: dict[str, Any]) -> None:
         run_ref = record.run_ref
         request = record.request
@@ -703,7 +711,9 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
                 agent_version=cfg.get("agent_version", "unversioned"),
                 lease=cfg.get("lease"),
                 offload_sink=cfg.get("offload_sink"),
+                synchronous_checkpoints=bool(cfg.get("synchronous_checkpoints", False)),
             )
+            self._bind_provenance_checkpoint(cfg, adapter, run_ref.id)
             handle = adapter.start(list(request.input.get("messages") or []), run_id=run_ref.id)
             record.handle = handle
             async with aclosing(handle.listen()) as events:
@@ -782,7 +792,9 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
                 agent_version=cfg.get("agent_version", "unversioned"),
                 lease=cfg.get("lease"),
                 offload_sink=cfg.get("offload_sink"),
+                synchronous_checkpoints=bool(cfg.get("synchronous_checkpoints", False)),
             )
+            self._bind_provenance_checkpoint(cfg, adapter, run_ref.id)
             binding = adapter.binding_for(run_ref.id)
             if record.binding_digest is not None and binding.binding_digest != record.binding_digest:
                 # A config or version drift must never silently upgrade an

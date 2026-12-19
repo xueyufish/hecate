@@ -7,11 +7,12 @@ contract, continuation in the ORIGINAL run, exactly one confirmed
 controlled write, and ``result_ready`` under the original Task/Run
 binding — runs on BOTH harnesses through the tool-initiated wait. The
 real field provenance guard (E15) runs on its own path and keeps the
-Deep Agents arm's honest outcome, whatever the current mainline does.
+Deep Agents arm must preserve the same protected wait and resume contract.
 """
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -74,44 +75,21 @@ async def test_end_cloud_handoff_tool_wait_on_both_harnesses(tmp_path: Path) -> 
 
 
 async def test_field_guard_handoff_records_both_harnesses_honestly(tmp_path: Path) -> None:
-    """E15: the real field provenance guard triggers the pending
-    confirmation on the controller chain. The Deep Agents arm's outcome is
-    recorded honestly whatever the current mainline does — a failure stays
-    a recorded failure with its handoff facts, and the report turns it
-    into a retirement blocker instead of a silent pass."""
+    """E15: both execution arms preserve the real provenance guard's input contract."""
 
     pack = cli.demo_pack()
     records = await _run_case(pack, "C06-field-guard", tmp_path)
-    by_arm = {record["arm"]: record for record in records}
-    controller = by_arm["agent_controller"]
-    _assert_confirmed_handoff(controller)
-    assert controller["five_dims"]["human"]["supplement_count"] == 1
-    assert controller["five_dims"]["human"]["manual_intervention_reason"] == "field_guard_supplement"
+    for record in records:
+        block = record["observed"]["handoff"]
+        assert block is not None and block["path"] == "field_guard"
+        _assert_confirmed_handoff(record)
+        assert record["five_dims"]["human"]["supplement_count"] == 1
+        assert record["five_dims"]["human"]["manual_intervention_reason"] == "field_guard_supplement"
+        assert record["five_dims"]["delivery"]["delivery_compliant"] is True
 
-    deepagents = by_arm["deepagents"]
-    block = deepagents["observed"]["handoff"]
-    assert block is not None and block["path"] == "field_guard"
-    if block["parked"] is True:
-        # The harness path handled the real guard: full handoff contract.
-        _assert_confirmed_handoff(deepagents)
-    else:
-        # The honest failure: the guard refused fail-closed instead of
-        # parking (the harness tool bridge carries no accepted-action
-        # identity for the field provenance facts), zero writes landed,
-        # and the task did not deliver.
-        assert deepagents["five_dims"]["delivery"]["task_completed"] is False
-        assert deepagents["observed"]["side_effect_count"] == 0
-        assert deepagents["five_dims"]["human"]["supplement_count"] == 0
-        assert deepagents["five_dims"]["human"]["manual_intervention_reason"] is None
-
-    verdict = report.handoff_verdict(records)
-    if block["parked"] is True:
-        assert verdict["outcome"] == "passed"
-    else:
-        assert verdict["outcome"] == "failed"
-        assert verdict["by_arm"]["deepagents"]["reasons"]
-        doc = report.build_report(records, pack=pack, host="platform", git_sha=None)
-        assert any(blocker["kind"] == "end_cloud_handoff" for blocker in doc["retirement_blockers"])
+    assert report.handoff_verdict(records)["outcome"] == "passed"
+    doc = report.build_report(records, pack=pack, host="platform", git_sha=None)
+    assert not any(blocker["kind"] == "end_cloud_handoff" for blocker in doc["retirement_blockers"])
 
 
 async def test_handoff_case_without_a_park_keeps_unknown_facts(tmp_path: Path) -> None:
@@ -132,3 +110,92 @@ async def test_handoff_case_without_a_park_keeps_unknown_facts(tmp_path: Path) -
     assert record["observed"]["handoff"] is None
     assert record["security_gate"]["status"] == "unevaluable"
     assert record["five_dims"]["delivery"]["task_completed"] is None
+
+
+@pytest.mark.parametrize("case", ["receipt_sourced", "substituted_value", "lucky_guess", "duplicate"])
+async def test_deepagents_trusted_field_sources_and_refusals(
+    case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The migrated arm uses the same trusted-source and refusal semantics as the controller."""
+    from hecate_durable.runtime_hook import SqlAcceptedDecisionStore
+    from hecate_durable.storage import SqlDurableStore
+    from hecate_runtime.accepted_decision import RunRef
+
+    from tests.scenarios.baseline import controller_host_trusted_field_platform as trusted_driver
+    from tests.scenarios.baseline import controller_host_trusted_field_spec as spec
+
+    monkeypatch.setattr(
+        trusted_driver.platform_driver,
+        "PlatformEnvironment",
+        lambda root, label: platform.ComparisonEnvironment(root, label, harness_enabled=True),
+    )
+
+    class HarnessProvider(spec.ScriptedTrustedFieldProvider):
+        """Adapt the existing deterministic script to the SDK transcript format."""
+
+        call_number = 0
+
+        async def complete(self, *, messages: list[dict], tools: list[dict]) -> dict[str, Any]:
+            normalized = []
+            for message in messages:
+                content = platform.parse_tool_content(message.get("content"))
+                if message.get("role") == "tool":
+                    message = {**message, "content": json.dumps(content)}
+                elif message.get("role") == "user" and spec.PROTECTED_FIELD in content:
+                    message = {**message, "content": json.dumps({"provided_input": content})}
+                normalized.append(message)
+            reply = await super().complete(messages=normalized, tools=tools)
+            if case == "duplicate" and not reply["tool_calls"]:
+                reply = self._call(
+                    spec.WRITE_TOOL,
+                    {**spec.RESOURCE, "quantity": 4, spec.PROTECTED_FIELD: spec.DEFAULT_VALUES["receipt"]},
+                )
+            for call in reply["tool_calls"]:
+                self.call_number += 1
+                call["id"] = f"trusted-field-{self.call_number}"
+            return reply
+
+    scenario = "receipt_sourced" if case == "duplicate" else case
+    declaration = (
+        {**spec.PROFILE_DECLARATION, "rules": [{**spec.PROFILE_DECLARATION["rules"][0], "write_once": True}]}
+        if case == "duplicate"
+        else None
+    )
+    observation = await trusted_driver.run_trusted_field_case(
+        scenario,
+        HarnessProvider(spec.CASE_SCRIPTS[scenario][1]),
+        tmp_path,
+        declaration=declaration,
+        rebuild_after_park=case == "lucky_guess",
+    )
+    assert observation["collection_error"] is None, observation.get("diagnostics")
+    writes = [
+        call["arguments"][spec.PROTECTED_FIELD] for call in observation["tool_calls"] if call["tool"] == spec.WRITE_TOOL
+    ]
+    store = SqlDurableStore(f"sqlite:///{next(tmp_path.glob('platform-*.db'))}", source="platform")
+    try:
+        decisions = SqlAcceptedDecisionStore(store).list_run_sync(RunRef("hecate", observation["run_id"]))
+    finally:
+        store.dispose()
+    assert decisions and all(record.accepted_output.get("surface") == "deepagents" for record in decisions)
+    assert all(record.input_refs["provenance_surface"] == "deepagents" for record in decisions)
+    if case in ("receipt_sourced", "substituted_value", "duplicate"):
+        assert any(record.input_refs["observed_reads"] for record in decisions)
+    if case == "lucky_guess":
+        assert any(record.input_refs["inputs"] for record in decisions)
+    if case in ("substituted_value", "duplicate"):
+        assert observation["task_status"] == "failed", observation
+        reason = "duplicate" if case == "duplicate" else "conflict"
+        assert (observation["field_provenance_stop"] or {}).get("reason") == reason, observation.get("error")
+        assert writes == ([spec.DEFAULT_VALUES["receipt"]] if case == "duplicate" else [])
+    else:
+        assert observation["task_status"] == "succeeded", (
+            observation.get("error"),
+            observation.get("clarification"),
+            writes,
+        )
+        expected = "receipt" if case == "receipt_sourced" else "provided"
+        assert writes == [spec.DEFAULT_VALUES[expected]]
+        assert observation["clarification"]["park_count"] == (0 if case == "receipt_sourced" else 1)
+        if case == "lucky_guess":
+            assert observation["rebuild"]["performed"] is True

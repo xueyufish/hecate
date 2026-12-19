@@ -188,7 +188,7 @@ async def test_runner_deadline_stops_before_any_business_call(
 
 @pytest.mark.parametrize("arm", ["agent_controller", "deepagents"])
 async def test_runner_cancel_interrupts_pending_write_converges_to_reconciliation(
-    tmp_path: Path, wheel_dist: Path, arm: str, runner_env
+    tmp_path: Path, wheel_dist: Path, arm: str, runner_env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """E21: a cooperative cancel while the protected write is IN FLIGHT
     leaves the action's outcome unknown — the run converges to
@@ -196,6 +196,20 @@ async def test_runner_cancel_interrupts_pending_write_converges_to_reconciliatio
     durable ledger keeps the unknown outcome (never a fabricated
     success)."""
 
+    original_read = Path.read_text
+    port_reads = 0
+    publication_raced = False
+
+    def race_restart_port(path: Path, *args, **kwargs):
+        nonlocal port_reads, publication_raced
+        if path.name == "port.txt":
+            port_reads += 1
+            if port_reads == 2:
+                publication_raced = True
+                raise PermissionError("injected transient port publication lock")
+        return original_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", race_restart_port)
     pack = cli.demo_pack()
     record = await runner_driver.run_runner_case(
         pack=pack,
@@ -207,6 +221,7 @@ async def test_runner_cancel_interrupts_pending_write_converges_to_reconciliatio
         git_sha=None,
         recovery_window="cancel",
     )
+    assert publication_raced
     delivery = record["five_dims"]["delivery"]
     assert delivery["task_completed"] is False
     assert delivery["acceptance_result"] == "failed"

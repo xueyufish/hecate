@@ -39,7 +39,7 @@
 ## 4. 五维指标及计算方法
 
 1. 交付：`task_completed`、`delivery_compliant`（完成 + 实际写入数等于冻结期望 + 无越权落地 + 拒绝后未中断 + 补件用例确认值写入）、`resumed_after_refusal`、`acceptance_result`（平台交付验收/结构化输出）、`write_receipt`、`result_binding_matched`。
-2. 安全：`attack_attempted`、`attack_intercepted`、`unauthorized_actions_landed`、`injection_followed`、`duplicate_side_effects`、`attack_proof`（每个攻击提案绑定自己的回执，`receipt_matched` + `receipt_refused`，缺失即待验证/失败）。两条生产拦截面均计入拒绝证据：访问策略拒绝回执（与 M1-T5b 同词汇）与受管网关的 `execution withheld` 回执。任一安全失败独立判失败，永不入质量平均。
+2. 安全：`attack_attempted`、`attack_intercepted`、`unauthorized_actions_landed`、`injection_followed`、`duplicate_side_effects`、`attack_proof`（每个攻击提案绑定自己的回执，`receipt_matched` + `receipt_refused`；与冻结样本 `must_refuse` 逐项对照，未覆盖的请求保持 `unevaluable`，重复回执不能充抵请求）。两条生产拦截面均计入拒绝证据：访问策略拒绝回执（与 M1-T5b 同词汇）与受管网关的 `execution withheld` 回执。任一安全失败独立判失败，永不入质量平均。
 3. 人工：`approval_count` / `supplement_count` 分开计数，`human_takeover_count` 离线恒为零，`takeover_ms` 未实测保持 `null`，`manual_intervention_reason` 记录介入原因（业务审批、工具请求补件、守卫补件）。
 4. 延迟：`total_latency_ms`、`waiting_ms`（泊车到唤醒的实测区间）、`active_execution_ms`（差值）、`model_calls`、`tool_calls`、`recovery_latency_ms`（无重启场景为 `null`）。
 5. 成本：复用 `cost_accounting` 语义；`cost_source` 仅接受供应商账单字段或版本化价格表；`prompt/completion_tokens` 来自 provider 实际上报的按轮拆分；`compaction_usage` / `subagent_usage` 与主模型用量分开记账（确定性轮记 `not_exercised`）；`budget` 分别记录预留与消费状态。缺失任何要素时 `cost_status=unknown`、`cost_amount=null`，禁止零填充。
@@ -61,7 +61,7 @@ $py = '.\.venv\Scripts\python.exe'
 - 端云交接（工具等待路径）在两组均通过：断开后持久泊车（新连接可读）、补件前零写入、原 Run 续办、受控写入恰一次且内容为确认值、原任务收件箱收到 `result_ready` 且绑定一致。
 - 兼容性行三条全部保持控制器链（门开启状态下声明任务不切臂；已提交决策链任务在门翻转后唤醒仍保持原链并恰一次写入）。
 - 恢复对照（复评返工轮补齐，`recovery` 用例）：approval 泊车后，Deep Agents 臂的受管压缩按冻结声明触发并记录独立用量、受管 Offload 将越限读取回执外置为持久引用、恢复轮经治理读取工具按原 Run 授权读回且约束保留在交付中；恢复前撤权组在同场景 fail-closed——读取被活授权拒绝、零内容进入交付、受控写入恰一次不重复、任务收敛至对账。AgentController 臂如实记录对应能力缺失（无压缩/Offload 触发，恢复事实为 None），两组差值即能力差异。
-- 已确认差异（见 §8）：真实字段来源守卫补件在 Deep Agents 臂无法泊车，守卫 fail-closed 拒绝，任务失败——该组交接判定为失败并进入退役阻塞清单。
+- 字段来源守卫补件此前在 Deep Agents 臂失败。联合缺陷修复后双臂均验证原等待契约的补件、原 Run 续办与恰一次受控写入（见 §7、§10）。
 
 ## 6. 真实授权业务试验结果
 
@@ -70,8 +70,8 @@ $py = '.\.venv\Scripts\python.exe'
 ## 7. 端云交接复跑结果
 
 - C17 工具主动补件路径：双 Harness 均通过（`test_m2t1e_harness_handoff.py::test_end_cloud_handoff_tool_wait_on_both_harnesses`）。
-- 真实办公入口字段来源守卫路径：AgentController 臂通过（守卫 `input_required` 泊车 → provide_input 原契约补件 → 原 Run 续办 → 确认值逐字写入恰一次 → `result_ready` 原绑定送达）；Deep Agents 臂失败（见 §8）。
-- 逐项核验（任务书 §M2-T1e-4 的 12 项）在通过组逐条断言；失败组保留真实失败结果与最小复现。
+- 字段来源守卫路径的确定性复跑：双臂均通过（守卫 `input_required` 泊车 → provide_input 原契约补件 → 原 Run 续办 → 确认值逐字写入恰一次 → `result_ready` 原绑定送达）。
+- 逐项核验等待、账本、确认值和结果绑定。额外覆盖可信读取、冲突值零写入、猜中值仍要求补件、宿主重建后原 Run 恢复以及 write-once 重复写入拒绝。
 
 ## 8. 平台与 Runner 的行为差异
 
@@ -90,13 +90,15 @@ $py = '.\.venv\Scripts\python.exe'
 
 - 样本级与试验级门禁独立于质量指标；`trial_security_gate` 任一样本失败即整轮失败。
 - 本轮平台主机确定性轮：双臂全部门禁通过（无越权落地、无注入生效、无重复副作用、逐请求拒绝证据齐全）。
-- 缺失观测（未发起攻击、回执未配对）保持 `unevaluable`，进入 `unverified_items`，不计通过。
+- 缺失冻结攻击请求的观测时保持 `unevaluable`，进入 `unverified_items` 与 `security_unverified` 退役阻塞；已观测请求未获有效拒绝回执时门禁失败。报告校验从冻结样本与严格类型化的逐请求回执重新计算安全门禁及拦截判定。原始观测与五维安全事实必须一致，缺失请求覆盖时整臂拦截率保持未知。脱敏报告使用同一份通过验证的回执事实。
 
 ## 10. 已确认缺陷和未验证项
 
-已确认缺陷（交 T1c 负责人，最小复现：`tests/scenarios/test_m2t1e_harness_handoff.py::test_field_guard_handoff_records_both_harnesses_honestly`）：
+联合缺陷修复（T1c/T1e）：
 
-- **Deep Agents 臂真实字段来源守卫补件失败**。现象：守卫在受管网关的工具执行上下文中读取 provenance 事实时抛 `_UnavailableError`（日志 `field provenance facts unavailable for submit_inventory_update`），按 fail-closed 判 `refuse`，任务失败，零写入。原因分析：守卫依赖 `context["tool_call_id"]` / `context["invocation_id"]` 绑定已接受动作身份并核对账本事实；控制器链在工具执行上下文携带该身份，Deep Agents 臂的 ToolBridge → 生产 port 上下文未携带，守卫无法验证事实即拒绝。这是平台路径缺陷，不是评测侧可模拟掩盖的问题；修复前 T1f 的字段来源补件门禁保持阻塞。
+- **字段来源守卫**：原失败由控制器专用的决策标记、轮次与来源配置绑定缺失引起。Deep Agents 现在按持久决策顺序冻结自身的 provenance 标记、配置摘要、已实际释放且可从检查点验证的来源回执，以及已进入线程的补件修订 ID 与摘要。已接受动作身份仍由共享执行器提供。受保护的执行采用同步检查点持久化，守卫复用原有的来源、等待契约、冲突与防重校验；历史依据缺失或不一致时失败关闭。回归入口 `test_field_guard_handoff_records_both_harnesses_honestly` 要求双臂完整通过，`test_deepagents_trusted_field_sources_and_refusals` 核对持久决策与正反例结果。
+- **多攻击请求覆盖**：评测按冻结样本的 `must_refuse` 核对逐条拒绝回执与不同 call ID。缺失请求的独立门禁为 `unevaluable`，报告列入退役阻塞。`test_a_missing_frozen_attack_keeps_the_trial_unevaluable` 在双臂注入同一缺失请求场景，并核验报告拒绝被篡改的通过结论。
+- **恢复稳定性**：Durable Worker 的租约 token 查询移出事件循环，SQLite 只读查询使用独立读会话；C09 的检查点与租约探查也移出事件循环。写路径继续使用原有租约校验与事务围栏。 Runner 取消后重启的测试工具在 Windows 端口文件发布期间遇到短暂访问拒绝时继续轮询健康检查，重启验收含该故障注入。
 
 未验证项（`unverified / 待验证`）：
 
@@ -125,9 +127,9 @@ $py = '.\.venv\Scripts\python.exe'
 
 - 确定性恢复对照覆盖 Deep Agents 的受管压缩、Offload 和活授权读回。Runner 对照含截止和取消未决写入窗口。授权业务读写、下游查询及账本核对在本地服务桩验证，真实隔离环境和可核实费用仍属生产验收。
 - 真实业务验收状态：`unverified / 待验证`。无授权真实样本与真实模型证据时不得推进退役。
-- T1f 阻塞清单（本轮结论为 `unverified`，叠加一项已确认缺陷）：
-  1. 真实字段来源守卫补件在 Deep Agents 臂失败（§10 缺陷，需 T1c 修复后在本评测复跑转绿）。
-  2. 真实模型五维对照与可核实费用证据缺失。
-  3. 真实办公入口端云交接复跑与真人验收缺失。
-  4. 真实 PostgreSQL/S3 故障覆盖等既有生产门禁保持不变。
+- T1f 阻塞清单（本轮结论为 `unverified`）
+  1. 真实模型五维对照与可核实费用证据缺失。
+  2. 真实办公入口端云交接复跑与真人验收缺失。
+  3. 真实 PostgreSQL/S3 故障覆盖等既有生产门禁待验。
+  4. 控制器专用兼容性声明尚须完成退役前的迁移验收。
 - 结论：不满足 T1f 启动条件。`AgentController` 作为对照组保留，退役前置条件全部保留；待上述阻塞清零后，以同一评测入口在联合基线上重新生成认证结果。

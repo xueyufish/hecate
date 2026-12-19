@@ -65,8 +65,15 @@ def _default_clock() -> datetime:
 class LeaseManager:
     """Acquire/renew/release leases; validate fencing tokens."""
 
-    def __init__(self, session_factory: Callable[[], Session], *, clock: Callable[[], datetime] | None = None) -> None:
+    def __init__(
+        self,
+        session_factory: Callable[[], Session],
+        *,
+        read_session_factory: Callable[[], Session] | None = None,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
         self._session_factory = session_factory
+        self._read_session_factory = read_session_factory or session_factory
         self._clock = clock or _default_clock
 
     def acquire(self, lease_key: str, holder: str, ttl_seconds: float) -> LeaseHandle | None:
@@ -176,7 +183,7 @@ class LeaseManager:
     def current_token(self, lease_key: str) -> int | None:
         """Current fencing token for the lease, or ``None`` when never issued."""
 
-        with self._session_factory() as session:
+        with self._read_session_factory() as session:
             row = session.execute(select(LeaseRow).where(LeaseRow.lease_key == lease_key)).scalar_one_or_none()
             return None if row is None else row.fencing_token
 

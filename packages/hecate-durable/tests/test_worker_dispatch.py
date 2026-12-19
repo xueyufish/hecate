@@ -471,3 +471,24 @@ async def test_crash_restart_budget_is_bounded(suite) -> None:
     assert await worker.reconcile() == 0
     assert store.get_task_state(ref).lifecycle_state is TaskLifecycleState.RECONCILIATION_REQUIRED
     assert dispatcher.calls == []
+
+
+async def test_current_lease_token_does_not_wait_for_sqlite_writer(tmp_path) -> None:
+    """A fencing-token read can run while another connection owns the write slot."""
+    from sqlalchemy import event, text
+
+    store = make_store("sqlite", tmp_path, name="lease-read-contention.db")
+    store.create_schema()
+    handle = store.leases.acquire("lease-read", "holder", 60)
+    assert handle is not None
+
+    @event.listens_for(store.engine, "checkout")
+    def short_busy_timeout(connection, _record, _proxy):
+        connection.execute("PRAGMA busy_timeout=100")
+
+    try:
+        with store.session_factory() as db, db.begin():
+            db.execute(text("SELECT 1"))
+            assert await asyncio.to_thread(store.leases.current_token, handle.lease_key) == handle.fencing_token
+    finally:
+        store.dispose()

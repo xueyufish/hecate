@@ -1,6 +1,6 @@
 # M2-T1c · 平台自主执行入口迁移至 Deep Agents — 实施记录
 
-状态为验收口径已定（第九轮），待批准。已有：确定性端到端覆盖（平台身份锚定、绑定冻结、治理网关、重建实例读取原 Run）；Offload 读取为可信 sidecar 绑定；Worker 领取 QUEUED 入口任务按运行记录对账（有终态镜像/无记录待对账，均零重执行）；持久事件绝对游标与截断 gap 报告。本轮新增：**交互入口的平台契约接管链**——审批暂停以 PENDING 权威绑定 + contract_ref/wait_token 泊车（失败关闭）；入口审批门把 durable-wait 回调转成网关 pending 判定（run 暂停、零派发）；平台判定消费等待后，Worker 按冻结交互绑定重建同一持久装配接管恢复原 Run：approve 恰好派发一次、reject 零派发、事件按绝对游标可续读；恢复装配按冻结事实镜像（含 offload sink 显式开关）；同用户交错场景扩展取消隔离与按 Run 的事件身份隔离。生产交互入口（PostgreSQL 连接下的真实 Chat 调用）、真实外部通道矩阵和授权后真实 S3/MinIO 读取保留生产验收。durable 装配能把通道回调报告的无同步应答转换为平台审批等待。Chat 现有 JSON 和 SSE 停止响应携带等待类别和关联标识。验收用例验证活租约、未消费等待、同进程 Worker 重建，以及从原 Run 授权读取 Offload。本轮第八轮：入口任务运行中失去所有者后按幸存 SDK 检查点续办原 Run（复用现行派发租约和严格代际校验。SDK 检查点缺失时进入待对账），确定性注入用例验证零重复派发与客户端游标续读；C20 验收改用派发器实际注册的读取工具并补恢复轮撤权分支（实时 scope 解析拒绝读取、受控失败收敛待对账、内容不达模型）。验收口径（用户 2026-12-16 拍板）：C09 以同进程确定性覆盖为准（独立子进程故障注入留生产验收）；C05 以 controller 链子任务回归为基础证据（harness 链端到端随 xproc 入口角色基建补齐）；C18 以 MCP/A2A 协议回归为准，迁移门开启的 MCP/A2A/IM 专项用例和外部通道验证保留为后续工作。C20 已验证恢复轮的受管压缩计量，真实长对话效果随 M2-T1e 验证。
+平台迁移主体已合入主线（#442），联合迁移回归修复已合入（#443）。已有：确定性端到端覆盖（平台身份锚定、绑定冻结、治理网关、重建实例读取原 Run）；Offload 读取为可信 sidecar 绑定；Worker 领取 QUEUED 入口任务按运行记录对账（有终态镜像/无记录待对账，均零重执行）；持久事件绝对游标与截断 gap 报告。本轮新增：**交互入口的平台契约接管链**——审批暂停以 PENDING 权威绑定 + contract_ref/wait_token 泊车（失败关闭）；入口审批门把 durable-wait 回调转成网关 pending 判定（run 暂停、零派发）；平台判定消费等待后，Worker 按冻结交互绑定重建同一持久装配接管恢复原 Run：approve 恰好派发一次、reject 零派发、事件按绝对游标可续读；恢复装配按冻结事实镜像（含 offload sink 显式开关）；同用户交错场景扩展取消隔离与按 Run 的事件身份隔离。生产交互入口（PostgreSQL 连接下的真实 Chat 调用）、真实外部通道矩阵和授权后真实 S3/MinIO 读取保留生产验收。durable 装配能把通道回调报告的无同步应答转换为平台审批等待。Chat 现有 JSON 和 SSE 停止响应携带等待类别和关联标识。验收用例验证活租约、未消费等待、同进程 Worker 重建，以及从原 Run 授权读取 Offload。本轮第八轮：入口任务运行中失去所有者后按幸存 SDK 检查点续办原 Run（复用现行派发租约和严格代际校验。SDK 检查点缺失时进入待对账），确定性注入用例验证零重复派发与客户端游标续读；C20 验收改用派发器实际注册的读取工具并补恢复轮撤权分支（实时 scope 解析拒绝读取、受控失败收敛待对账、内容不达模型）。验收口径（用户 2026-12-16 拍板）：C09 以同进程确定性覆盖为准（独立子进程故障注入留生产验收）；C05 以 controller 链子任务回归为基础证据（harness 链端到端随 xproc 入口角色基建补齐）；C18 以 MCP/A2A 协议回归为准，迁移门开启的 MCP/A2A/IM 专项用例和外部通道验证保留为后续工作。C20 已验证恢复轮的受管压缩计量，真实长对话效果随 M2-T1e 验证。
 
 ## 一、实际迁移的入口及调用链
 
@@ -56,6 +56,8 @@
 - **子任务等待**：委派工具提交子任务并返回验收回执 → 暂停 → `AgentChildWaitSignalError` → 既有 `_park_agent_child`/`AgentChildRunReconciler` 不变。
 - **取消**：任务取消/父任务终止经由既有 `_requested_cancel`；harness 轮询间检查并以 `request_cancel` 协作取消，终态 CANCELLED。
 - 已确认等待（`_input_wait_acknowledgements`）抑制重放重复停靠：续办重放已结算信封渲染为普通工具结果，不重复泊车。
+- **字段来源守卫**：T1c/T1e 联合缺陷修复为受保护的 Deep Agents 决策冻结独立的决策顺序、来源配置、已释放来源回执和已投递补件修订，沿用共享执行器的已接受动作身份。来源证据要求先有账本回执和首个治理投影，再从同线程检查点校验回执内容；补件校验原等待命令及修订内容。冲突、防重与不可验证的事实保持原 fail-closed 语义。
+- **C09 恢复稳定性**：Worker 租约 token 查询和故障注入中的租约、检查点探查移出事件循环。SQLite 支持独立只读会话，写入事务继续校验活租约。故障注入仍分别覆盖幸存检查点和缺失检查点。
 
 ## 五、动作幂等与未知结果
 
@@ -98,10 +100,10 @@
 ## 八、明确未迁移项与后续依赖
 
 - `controller.continuation`（验收失败后的有界续跑）与 `no_progress` 检测：无 harness 对应语义，声明任务保持控制器链。T1e 对照评测后决定是否在 harness 侧补齐。
-- 字段来源防护在 harness 路径经 Port 治理面生效（`with_field_guard`），`_ControllerFieldProvenanceStop` 的回合级停靠语义未复刻（守卫拒绝即写保护生效，任务以受控失败收尾）。
-- harness 路径的补件消费以投递日志为准；平台侧 `settled_reason`/decision-pinning 消费簿记未写（控制器任务的簿记不受影响）。撤权体系扩展属 M2-T4。
-- `AgentController` 未删除（M2-T1f）；`task_dispatcher.py` 未拆分、聊天重复工具循环未删除（M2-T2）；受管 Runner 接入（M2-T1d）消费本任务提供的装配接口（`assemble_platform_harness`、`HarnessRunController`、`resolve_harness_enabled`）。
-- `builtin.py` 的迁移门为可选注入（`harness_gate`）；仓库内暂无生产构造点，T1d 接入受管 Runner 时接线。
+- 字段来源防护在 harness 路径经 Port 治理面生效（`with_field_guard`）。联合缺陷修复补齐字段来源守卫的原契约停靠、原 Run 补件与拒绝终态映射，见第四节与 T1e 实施记录。
+- harness 路径的补件消费以投递日志为准。声明字段来源守卫的决策额外冻结已投递修订和来源回执的可信绑定；控制器链继续使用原有消费簿记。撤权体系扩展属 M2-T4。
+- `AgentController` 退役属 M2-T1f，`task_dispatcher.py` 拆分与聊天工具循环清理属 M2-T2。受管 Runner（M2-T1d）已通过独立的 `compose_runner_harness`、`assemble_adapter` 和受信 Profile 接入共享适配器、Durable 与治理接口，详见 [Runner 迁移实施记录](m2-t1d-deep-agents-runner-migration.md)。`assemble_platform_harness`、`HarnessRunController` 和 `resolve_harness_enabled` 服务于应用平台宿主。
+- `builtin.py` 的 `harness_gate` 保留可选注入点，当前生产执行迁移由平台派发入口、交互入口及 Runner 自身的受信 Profile 装配承担。
 
 ## 九、联合缺陷修复与回归验证（P1-3）
 

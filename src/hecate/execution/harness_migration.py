@@ -134,11 +134,72 @@ class PlatformHarnessActionGateway(DurableGovernedActionGateway):
         *args: Any,
         acknowledged_execution_ids: frozenset[str] | None = None,
         allow_timer_wait: bool = False,
+        field_guard: Any | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
         self._acknowledged_execution_ids = frozenset(acknowledged_execution_ids or ())
         self._allow_timer_wait = allow_timer_wait
+        self._field_guard = field_guard
+        self._provenance_adapter: Any | None = None
+        self._provenance_thread_id: str | None = None
+        self.provenance_refusal: dict[str, Any] | None = None
+
+    def bind_provenance_checkpoint(self, adapter: Any, thread_id: str) -> None:
+        """Bind the host-owned checkpoint reader for this dispatch's protected decisions."""
+        self._provenance_adapter = adapter
+        self._provenance_thread_id = thread_id
+
+    async def _decision_input_refs(self, step_id: str) -> dict[str, Any]:
+        refs = await super()._decision_input_refs(step_id)
+        if self._field_guard is None:
+            return refs
+        from hecate_deepagents.tools import OutcomeUnknownBlockError
+
+        if self._provenance_adapter is None or self._provenance_thread_id is None:
+            raise OutcomeUnknownBlockError("protected decision checkpoint is unavailable")
+        try:
+            return await self._field_guard.harness_decision_refs(
+                step_id, refs, self._provenance_adapter, self._provenance_thread_id
+            )
+        except Exception as exc:
+            logger.warning("harness provenance pins unavailable (%s)", type(exc).__name__)
+            raise OutcomeUnknownBlockError("protected decision provenance cannot be verified") from exc
+
+    async def execute(self, ref: Any) -> Any:
+        """Execute the accepted action and record its governed source exposure."""
+        result = await super().execute(ref)
+        if self._field_guard is not None:
+            from hecate_runtime.accepted_action_step import tool_call_id_for_action
+
+            action = next(
+                item for item in self._batch_actions[ref.decision_step_id] if item.action_key == ref.action_key
+            )
+            call_id = tool_call_id_for_action(self._run_ref, ref.decision_step_id, ref.action_key)
+            await self._field_guard.observe_harness_read(
+                ref.execution_id,
+                action.tool,
+                call_id,
+                result.content if result.status == "succeeded" else None,
+            )
+        return result
+
+    @staticmethod
+    def _result_envelope(outcome: Any) -> dict[str, Any] | None:
+        """Decode the settled tool result envelope emitted by the shared executor."""
+        result = outcome.result
+        if (
+            isinstance(result, dict)
+            and "content" in result
+            and set(result) <= {"role", "tool_call_id", "content", "is_error"}
+        ):
+            result = result.get("content")
+        if isinstance(result, str):
+            try:
+                result = json.loads(result)
+            except ValueError:
+                return None
+        return result if isinstance(result, dict) else None
 
     def _platform_wait_payload(self, action: Any, outcome: Any) -> dict[str, Any] | None:
         """The harness pause payload for a settled platform wait, else ``None``."""
@@ -146,34 +207,8 @@ class PlatformHarnessActionGateway(DurableGovernedActionGateway):
             return None
         if outcome.execution_id in self._acknowledged_execution_ids:
             return None
-        result = outcome.result
-        if (
-            isinstance(result, dict)
-            and "content" in result
-            and set(result)
-            <= {
-                "role",
-                "tool_call_id",
-                "content",
-                "is_error",
-            }
-        ):
-            # The shared executor's outcome shape: the tool result text under
-            # "content"; the wait envelope travels inside it.
-            raw = result.get("content")
-            if isinstance(raw, str):
-                try:
-                    result = json.loads(raw)
-                except ValueError:
-                    return None
-            else:
-                result = raw
-        if isinstance(result, str):
-            try:
-                result = json.loads(result)
-            except ValueError:
-                return None
-        if not isinstance(result, dict):
+        result = self._result_envelope(outcome)
+        if result is None:
             return None
         from hecate_runtime.action_ledger import tool_arguments_digest
 
@@ -227,6 +262,22 @@ class PlatformHarnessActionGateway(DurableGovernedActionGateway):
         return None
 
     def _render_outcome(self, action: Any, outcome: Any) -> tuple[str, str]:
+        if self._field_guard is not None and outcome.status == "succeeded":
+            from hecate_deepagents.tools import OutcomeUnknownBlockError
+
+            from hecate.execution.field_provenance import field_provenance_refusal
+
+            refusal = field_provenance_refusal(
+                self._result_envelope(outcome),
+                execution_id=outcome.execution_id,
+                tool=action.tool,
+                profile=self._field_guard.profile,
+            )
+            if refusal is not None:
+                self.provenance_refusal = refusal
+                raise OutcomeUnknownBlockError(
+                    "protected field provenance refused the write", action_ref=outcome.execution_id
+                )
         wait = self._platform_wait_payload(action, outcome)
         if wait is not None:
             from hecate_deepagents.tools import HarnessPauseRequested

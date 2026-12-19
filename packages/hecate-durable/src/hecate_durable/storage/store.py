@@ -230,7 +230,9 @@ class SqlDurableStore(DurableTaskStore, ControlCommandRecorder, ActionLedger):
             actor_id=actor_id,
             clock=self._clock,
         )
-        self.leases = LeaseManager(self._session_factory, clock=lease_clock)
+        self.leases = LeaseManager(
+            self._session_factory, read_session_factory=self._read_session_factory, clock=lease_clock
+        )
 
     @staticmethod
     def _build_engine(url: str, *, begin_immediate: bool = True):
@@ -2437,6 +2439,23 @@ class SqlDurableStore(DurableTaskStore, ControlCommandRecorder, ActionLedger):
                 event_id=event_id,
             )
             return result_digest is not None
+
+    def first_action_projection_matches(
+        self, task_ref: BackendRef, run_ref: BackendRef, action_key: str, result_digest: str
+    ) -> bool:
+        """Verify the immutable first projection receipt without creating one on replay."""
+        with self._read_session() as session:
+            prior = session.execute(
+                select(EventRow.envelope).where(EventRow.event_id == f"first-projection-{action_key}")
+            ).scalar_one_or_none()
+        return bool(
+            prior is not None
+            and prior.get("task_ref") == task_ref.to_dict()
+            and prior.get("run_ref") == run_ref.to_dict()
+            and prior["payload"].get("event_type") == "action_result_projection"
+            and prior["payload"].get("execution_id") == action_key
+            and prior["payload"].get("result_digest") == result_digest
+        )
 
     def submission_received_at(self, run_ref: BackendRef) -> str | None:
         """Return the original receipt time, independent of later Task updates."""
