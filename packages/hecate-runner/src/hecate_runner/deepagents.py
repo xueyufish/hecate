@@ -789,6 +789,8 @@ def assemble_adapter(
             policy=progress_policy,
             readonly_tools=engine._controller_readonly_observations(),
         )
+    tool_side_effects = {name: effect.value for name, effect in engine._side_effects.items()}
+    tool_side_effects.update(dict.fromkeys(engine._controller_readonly_observations(), "readonly"))
     gateway = RunnerGovernedActionGateway(
         store=engine._durable.store,
         task_ref=task_ref,
@@ -800,7 +802,7 @@ def assemble_adapter(
         policy=_gateway_policy(engine, state),
         approval_gate=_gateway_approval_gate(engine, state),
         record_wait=_gateway_wait_recorder(state),
-        tool_side_effects={name: effect.value for name, effect in engine._side_effects.items()},
+        tool_side_effects=tool_side_effects,
         tool_schemas=runner_tool_parameter_schemas(engine),
         input_refs=input_refs,
         render_result=_runner_render,

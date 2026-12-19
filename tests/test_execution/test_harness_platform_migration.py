@@ -622,6 +622,23 @@ async def test_no_progress_declaration_routes_to_harness(harness_env, monkeypatc
     assert len(port.tool_calls) == 2
 
 
+async def test_platform_rejects_nonreadonly_observation_at_admission(harness_env, monkeypatch) -> None:
+    """An explicitly writable observation is refused before model or tool execution."""
+    from hecate.execution.task_control import TaskControlValidationError
+
+    monkeypatch.setitem(TOOL_DEFINITION["function"], "name", "execute_code")
+    port = ScriptedLoopPort(final_text="unused")
+    worker = await _service_for(harness_env, port=port, monkeypatch=monkeypatch)
+    with pytest.raises(TaskControlValidationError, match="confirmed read-only tools"):
+        await _submit(
+            harness_env,
+            worker,
+            controller={"max_turns": 4, "no_progress": {"version": 1, "limit": 2, "observations": ["execute_code"]}},
+        )
+    assert port.model_calls == 0
+    assert port.tool_calls == []
+
+
 async def test_harness_continuation_corrects_same_run(harness_env, monkeypatch) -> None:
     """The accepted first candidate is corrected on the existing thread."""
 

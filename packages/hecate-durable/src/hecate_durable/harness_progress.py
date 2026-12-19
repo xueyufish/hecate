@@ -43,7 +43,7 @@ class DurableHarnessProgress:
         self.policy = policy
         self.readonly_tools = readonly_tools
 
-    def check(self) -> None:
+    def check(self, *, record_run: bool = True) -> None:
         """Refuse another model call once the verified window reaches its bound."""
         task = self.store.get_task_state(self.task_ref)
         if task is None:
@@ -73,6 +73,8 @@ class DurableHarnessProgress:
         ):
             raise DecisionStoreUnavailableError("no-progress run history is not bound to this task")
         if identity not in runs:
+            if not record_run:
+                raise DecisionStoreUnavailableError("no-progress run history is missing")
             runs = [*runs, identity]
             self.store.update_task_extra(
                 self.task_ref,
@@ -129,9 +131,9 @@ class DurableHarnessProgress:
                     ):
                         saw_unobserved = True
                         continue
-                    if action.tool not in self.policy.observations or (
-                        intent.get("side_effect_class") != "readonly" and action.tool not in self.readonly_tools
-                    ):
+                    if action.tool in self.policy.observations and action.side_effect_class != "readonly":
+                        raise DecisionStoreUnavailableError("observation ledger does not attest a read-only action")
+                    if action.tool not in self.policy.observations:
                         saw_unobserved = True
                         continue
                     digest = last.get("result_digest")

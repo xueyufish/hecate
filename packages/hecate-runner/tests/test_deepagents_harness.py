@@ -1863,6 +1863,18 @@ async def test_deepagents_no_progress_repeated_facts_stop(deepagents_profile: Pa
             assert final.result["no_progress"]["consecutive_turns"] == 2
             assert len(api.calls) == len(observations)
             assert len(model.answers) == len(observations)
+            persisted = harness.durable.read_result(final.task_ref, final.run_ref)
+            assert persisted is not None
+            assert persisted["no_progress"] == final.result["no_progress"]
+            actions = harness.durable.store.list_run_actions(final.run_ref)
+            assert all(action["intent"]["side_effect_class"] == "readonly" for action in actions)
+            assert len(actions) == len(observations)
+            # An altered terminal projection cannot override durable
+            # decision and action evidence on an HTTP result read.
+            persisted["no_progress"]["observation_sha256"] = "0" * 64
+            harness.durable.store.update_task_extra(final.task_ref, {"result": persisted})
+            with pytest.raises(ValueError, match="does not match its ledger facts"):
+                harness.durable.read_result(final.task_ref, final.run_ref)
         finally:
             await harness.engine.close()
             harness.durable.store.dispose()

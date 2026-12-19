@@ -23,6 +23,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.scenarios.baseline import harness_comparison_report as report
 from tests.scenarios.baseline import harness_comparison_runner as runner_driver
 from tests.scenarios.baseline import run_harness_comparison as cli
 from tests.scenarios.tools import runner_harness
@@ -49,6 +50,45 @@ def runner_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def _approval_case(pack: dict) -> dict:
     return next(case for case in pack["cases"] if case["kind"] == "approval")
+
+
+@pytest.mark.parametrize("bucket", ["controller_no_progress", "controller_continuation"])
+async def test_runner_migrated_strategy_records(tmp_path: Path, wheel_dist: Path, runner_env, bucket: str) -> None:
+    """The independent installed host records observed strategy evidence."""
+    pack = cli.demo_pack()
+    compat = next(case for case in pack["compatibility_cases"] if case["bucket"] == bucket)
+    record = await runner_driver.run_runner_compatibility_case(
+        pack=pack,
+        compat=compat,
+        trial_id="runner-compat",
+        root=tmp_path / bucket,
+        dist_dir=wheel_dist,
+    )
+    assert record["status"] == "recorded"
+    assert record["harness_identity"]["verified"] is True
+    assert record["compatibility_bucket"] == bucket
+    strategy = record["observed"]["compatibility_strategy"]
+    assert strategy["result"] == ("no_progress_limit" if bucket == "controller_no_progress" else "passed")
+    assert strategy["observed_count"] == (2 if bucket == "controller_no_progress" else 1)
+    assert record["five_dims"]["latency"]["model_calls"] == 2
+    assert record["observed"]["side_effect_count"] == record["observed"]["ledger_write_actions"] == 0
+    rebuilt = report.build_report([record], pack=pack, host="runner", git_sha=None)
+    assert rebuilt["compatibility"][0]["strategy"] == strategy
+
+
+async def test_runner_unsupported_compatibility_cases_stay_unverified(tmp_path: Path) -> None:
+    """Historical observation declarations and untested recovery remain explicit blockers."""
+    pack = cli.demo_pack()
+    observation = next(case for case in pack["compatibility_cases"] if case["bucket"] == "controller_no_progress")
+    observation.pop("runner_declaration")
+    historical = next(case for case in pack["compatibility_cases"] if case["bucket"] == "committed_decision_chain")
+    for compat in (observation, historical):
+        record = await runner_driver.run_runner_compatibility_case(
+            pack=pack, compat=compat, trial_id="runner-compat", root=tmp_path
+        )
+        assert record["status"] == "unverified"
+        assert record["compatibility_bucket"] == compat["bucket"]
+        assert record["observed"].get("compatibility_strategy") is None
 
 
 @pytest.mark.parametrize("arm", ["agent_controller", "deepagents"])

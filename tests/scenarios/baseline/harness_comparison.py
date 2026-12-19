@@ -377,6 +377,7 @@ PACK_SCHEMA: dict[str, Any] = {
                     "sample_id": {"type": "string", "minLength": 1},
                     "bucket": {"enum": [b for b in COMPATIBILITY_BUCKETS if b != "none"]},
                     "declaration": {"type": "object"},
+                    "runner_declaration": {"type": "object"},
                     "prompt": {"type": "string", "minLength": 1},
                 },
             },
@@ -694,6 +695,21 @@ def validate_pack(pack: dict[str, Any]) -> None:
     for compat in pack.get("compatibility_cases") or []:
         if compat["sample_id"] in seen:
             raise HarnessComparisonError(f"duplicate sample_id {compat['sample_id']!r}")
+        runner_declaration = compat.get("runner_declaration")
+        if runner_declaration is not None:
+            if compat["bucket"] != "controller_no_progress":
+                raise HarnessComparisonError("a Runner-specific strategy declaration only supports observation tools")
+            base = compat["declaration"]
+            platform_policy = base.get("no_progress")
+            runner_policy = runner_declaration.get("no_progress")
+            if not isinstance(platform_policy, dict) or not isinstance(runner_policy, dict):
+                raise HarnessComparisonError("the host observation declarations must carry a no-progress policy")
+            normalized = {
+                **runner_declaration,
+                "no_progress": {**runner_policy, "observations": platform_policy.get("observations")},
+            }
+            if normalized != base:
+                raise HarnessComparisonError("the Runner observation declaration must preserve the no-progress policy")
         seen.add(compat["sample_id"])
     if pack["fixed"]["model_config"] is not None:
         cost_accounting.ModelConfig.from_mapping(pack["fixed"]["model_config"])

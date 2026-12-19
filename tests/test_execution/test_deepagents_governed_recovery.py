@@ -324,6 +324,94 @@ async def test_harness_correction_trigger_recovers_between_workers(service: Writ
         second.dispose()
 
 
+async def test_harness_unavailable_acceptance_never_creates_trigger(service: WriteService, durable_url: str) -> None:
+    """A persisted required check unavailable to this checker cannot authorize correction."""
+    from hecate_durable.contracts.durable import TaskLifecycleState
+    from hecate_durable.harness_continuation import DurableHarnessContinuation
+    from hecate_runtime.agent_controller import ControllerContinuationPolicy
+    from hecate_runtime.delivery_acceptance import declared_acceptance
+
+    worker = _Harness(durable_url, holder="worker", service_url=service.url, task_id="unavailable-check", run_id=RUN_ID)
+    worker.submit_task()
+    worker.store.apply_task_state(worker.task_ref, TaskLifecycleState.RUNNING)
+    acceptance = declared_acceptance({"version": 1, "required_checks": [{"kind": "future_check"}]})
+    assert acceptance is not None
+    correction = DurableHarnessContinuation(
+        store=worker.store,
+        task_ref=worker.task_ref,
+        run_ref=worker.run_ref,
+        lease=worker.lease,
+        policy=ControllerContinuationPolicy(max_continuations=2),
+        acceptance=acceptance,
+        evaluator={"host": "test"},
+        max_model_calls=4,
+    )
+    try:
+        model = _scripted_model([[{"content": "candidate", "tool_calls": None}]])
+        adapter = worker.adapter_with_model(model)
+        result = await adapter.run([{"role": "user", "content": "verify"}], run_id=RUN_ID)
+        decision, receipt, trigger = await correction.candidate(result.final_text or "")
+        assert receipt["status"] == "acceptance_unverified"
+        assert receipt["checks"][0]["status"] == "unverified"
+        assert trigger is None
+        assert await correction.pending_feedback(adapter, RUN_ID) is None
+        assert not (worker.store.get_task_state(worker.task_ref).extra or {}).get("continuation")
+        assert SqlAcceptedDecisionStore(worker.store).list_run_sync(worker.run_ref) == [decision]
+        assert len(model.calls) == 1
+        assert not service.requests
+    finally:
+        worker.dispose()
+
+
+@pytest.mark.parametrize("drift", ["policy", "candidate"])
+async def test_harness_continuation_refuses_drifted_record(service: WriteService, durable_url: str, drift: str) -> None:
+    """Persisted policy or candidate drift is rejected before any feedback is restored."""
+    from copy import deepcopy
+
+    from hecate_durable.contracts.durable import TaskLifecycleState
+    from hecate_durable.harness_continuation import DurableHarnessContinuation
+    from hecate_runtime.agent_controller import ControllerContinuationPolicy
+    from hecate_runtime.delivery_acceptance import declared_acceptance
+
+    worker = _Harness(durable_url, holder="worker", service_url=service.url, task_id="drifted-trigger", run_id=RUN_ID)
+    worker.submit_task()
+    worker.store.apply_task_state(worker.task_ref, TaskLifecycleState.RUNNING)
+    acceptance = declared_acceptance({"required_checks": [{"kind": "content_contains", "value": "verified"}]})
+    assert acceptance is not None
+    correction = DurableHarnessContinuation(
+        store=worker.store,
+        task_ref=worker.task_ref,
+        run_ref=worker.run_ref,
+        lease=worker.lease,
+        policy=ControllerContinuationPolicy(max_continuations=2),
+        acceptance=acceptance,
+        evaluator={"host": "test"},
+        max_model_calls=4,
+    )
+    try:
+        model = _scripted_model([[{"content": "incomplete", "tool_calls": None}]])
+        adapter = worker.adapter_with_model(model)
+        result = await adapter.run([{"role": "user", "content": "verify"}], run_id=RUN_ID)
+        decision, _, trigger = await correction.candidate(result.final_text or "")
+        assert trigger is not None
+        block = deepcopy(worker.store.get_task_state(worker.task_ref).extra["continuation"])
+        if drift == "policy":
+            block["policy_sha256"] = "0" * 64
+        else:
+            block["attempts"][0]["candidate_digest"] = "0" * 64
+        worker.store.update_task_extra(worker.task_ref, {"continuation": block}, lease=worker.lease)
+        with pytest.raises(ValueError, match="policy|receipt binding"):
+            await correction.pending_feedback(adapter, RUN_ID)
+        with pytest.raises(ValueError, match="policy|receipt binding"):
+            await correction.candidate("another candidate")
+        assert len(worker.store.get_task_state(worker.task_ref).extra["continuation"]["attempts"]) == 1
+        assert SqlAcceptedDecisionStore(worker.store).list_run_sync(worker.run_ref) == [decision]
+        assert len(model.calls) == 1
+        assert not service.requests
+    finally:
+        worker.dispose()
+
+
 async def test_backend_recovers_withheld_batch_then_persisted_correction(
     service: WriteService, durable_url: str, monkeypatch
 ) -> None:
@@ -515,6 +603,110 @@ async def test_harness_observation_window_survives_lease_takeover(service: Write
         assert len(second.store.list_run_actions(second.run_backend_ref)) == 2
     finally:
         second.dispose()
+
+
+@pytest.mark.parametrize("drift", ["policy", "decision"])
+async def test_harness_observation_rejects_policy_drift(service: WriteService, durable_url: str, drift: str) -> None:
+    """The observation window rejects drift in its task binding or accepted decision."""
+    from hecate_deepagents.tools import ToolProposal
+    from hecate_durable.harness_progress import DurableHarnessProgress
+    from hecate_runtime.accepted_decision import DecisionStoreUnavailableError
+    from hecate_runtime.agent_controller import NoProgressPolicy
+
+    worker = _Harness(durable_url, holder="worker", service_url=service.url, task_id="progress-drift", run_id=RUN_ID)
+    worker.submit_task()
+    policy = NoProgressPolicy(limit=2, observations=("web_search",))
+
+    class ReadPort(StubRuntimePort):
+        async def tool_execute(self, name, args, context=None):
+            return {"result": "unchanged"}
+
+    try:
+        progress = DurableHarnessProgress(
+            store=worker.store, task_ref=worker.task_ref, run_ref=worker.run_ref, lease=worker.lease, policy=policy
+        )
+        progress.check()
+        gateway = DurableGovernedActionGateway(
+            store=worker.store,
+            task_ref=worker.task_ref,
+            run_ref=worker.run_ref,
+            holder=worker.holder,
+            lease=worker.lease,
+            business_port=ReadPort(),
+            tool_side_effects={"web_search": "readonly"},
+            input_refs={"no_progress_digest": "0" * 64 if drift == "decision" else policy.sha256},
+        )
+        await gateway.register_batch([ToolProposal("read", "web_search", {"query": "same"})])
+        action = await gateway.resolve("read")
+        assert action is not None
+        assert (await gateway.execute(action)).status == "succeeded"
+        if drift == "policy":
+            block = worker.store.get_task_state(worker.task_ref).extra["harness_no_progress"]
+            worker.store.update_task_extra(
+                worker.task_ref, {"harness_no_progress": {**block, "policy_sha256": "0" * 64}}, lease=worker.lease
+            )
+        with pytest.raises(DecisionStoreUnavailableError, match="policy binding|different no-progress policy"):
+            progress.check()
+        assert len(worker.store.list_run_actions(worker.run_backend_ref)) == 1
+        assert not service.requests
+    finally:
+        worker.dispose()
+
+
+@pytest.mark.parametrize("historical_class", ["readonly", "unknown"])
+async def test_harness_observation_rejects_historical_unknown_ledger(
+    service: WriteService, durable_url: str, historical_class: str
+) -> None:
+    """A host's read-only registry cannot upgrade an old unknown ledger receipt."""
+    from hecate_deepagents.tools import ToolProposal
+    from hecate_durable.harness_progress import DurableHarnessProgress
+    from hecate_runtime.accepted_decision import DecisionStoreUnavailableError
+    from hecate_runtime.agent_controller import NoProgressPolicy
+
+    worker = _Harness(durable_url, holder="worker", service_url=service.url, task_id="old-intent", run_id=RUN_ID)
+    worker.submit_task()
+    policy = NoProgressPolicy(limit=2, observations=("query_inventory",))
+    readonly = ("query_inventory",)
+    observed: list[dict[str, Any]] = []
+
+    class ReadPort(StubRuntimePort):
+        async def tool_execute(self, name, args, context=None):
+            observed.append(args)
+            return {"result": "unchanged"}
+
+    try:
+        progress = DurableHarnessProgress(
+            store=worker.store,
+            task_ref=worker.task_ref,
+            run_ref=worker.run_ref,
+            lease=worker.lease,
+            policy=policy,
+            readonly_tools=readonly,
+        )
+        progress.check()
+        gateway = DurableGovernedActionGateway(
+            store=worker.store,
+            task_ref=worker.task_ref,
+            run_ref=worker.run_ref,
+            holder=worker.holder,
+            lease=worker.lease,
+            business_port=ReadPort(),
+            tool_side_effects={"query_inventory": historical_class},
+            input_refs={"no_progress_digest": policy.sha256},
+        )
+        await gateway.register_batch([ToolProposal("old-call", "query_inventory", {"sku": "same"})])
+        action = await gateway.resolve("old-call")
+        assert action is not None
+        assert (await gateway.execute(action)).status == "succeeded"
+        with pytest.raises(DecisionStoreUnavailableError, match="ledger identity|read-only action"):
+            progress.check()
+        actions = worker.store.list_run_actions(worker.run_backend_ref)
+        assert len(actions) == 1
+        assert actions[0]["intent"]["side_effect_class"] == "unknown"
+        assert observed == [{"sku": "same"}]
+        assert not service.requests
+    finally:
+        worker.dispose()
 
 
 async def test_approval_wait_releases_and_a_new_worker_resumes_once(service: WriteService, durable_url: str) -> None:

@@ -233,6 +233,7 @@ class ToolCallExecutor:
         middleware_chains: dict | None = None,
         denial_tracker: Any | None = None,
         action_hook: ActionLedgerHook | None = None,
+        tool_side_effects: dict[str, SideEffectClass] | None = None,
     ) -> None:
         self._event_store = event_store
         self._port = port
@@ -257,6 +258,9 @@ class ToolCallExecutor:
         # ledger and its resolution participates in recovery decisions —
         # the durable authority that survives process restarts.
         self._action_hook = action_hook
+        # Only a host-owned registry may supply classifications for tools
+        # outside the kernel's built-in registry.
+        self._tool_side_effects = dict(tool_side_effects or {})
 
     async def _emit_channel_write_rejected(
         self,
@@ -885,7 +889,7 @@ class ToolCallExecutor:
         session_key = (execution_context or {}).get("session_id")
         execution_id = stable_execution_id(session_key, tc_id)
         accepted_arguments = canonical_json(arguments) if accepted is not None else None
-        side_effect_class = classify(name)
+        side_effect_class = self._tool_side_effects.get(name, classify(name))
         if accepted is not None:
             await self._action_hook.validate_accepted_dispatch(
                 run_ref=accepted.run_ref, ownership=accepted.ownership, execution_id=execution_id

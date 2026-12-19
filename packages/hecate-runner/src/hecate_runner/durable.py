@@ -155,7 +155,7 @@ class DurableRuntime:
     def read_result(self, task_ref: BackendRef, run_ref: BackendRef) -> dict[str, Any] | None:
         """Restore a delivery after checking its decision and standard bindings."""
         from hecate_durable.runtime_hook import SqlAcceptedDecisionStore
-        from hecate_runtime.accepted_decision import RunRef
+        from hecate_runtime.accepted_decision import RunRef, canonical_json
         from hecate_runtime.delivery_acceptance import evaluation_declaration, validate_acceptance_record
 
         if self.store.run_for_task(task_ref) != run_ref:
@@ -198,6 +198,40 @@ class DurableRuntime:
             ):
                 raise ValueError("stored artifact trust refusal has invalid bindings")
             return result
+        if result.get("error_category") == "no_progress_limit":
+            from hecate_durable.harness_progress import DurableHarnessProgress
+            from hecate_runtime.agent_controller import NoProgressPolicy
+            from hecate_runtime.no_progress import NoProgressLimitError
+
+            payload = self.store.get_task_input(task_ref) or {}
+            policy = NoProgressPolicy.from_declaration((payload.get("controller") or {}).get("no_progress"))
+            block = (state.extra or {}).get("harness_no_progress") or {}
+            readonly = block.get("readonly_tools") if isinstance(block, dict) else None
+            if (
+                state.lifecycle_state is not TaskLifecycleState.FAILED
+                or result.get("status") != "failed"
+                or result.keys() != {"status", "error_category", "error", "no_progress"}
+                or policy is None
+                or not isinstance(readonly, list)
+            ):
+                raise ValueError("stored harness observation stop is malformed")
+            progress = DurableHarnessProgress(
+                store=self.store,
+                task_ref=task_ref,
+                run_ref=RunRef(run_ref.issuer_domain, run_ref.id),
+                lease=None,
+                policy=policy,
+                readonly_tools=tuple(readonly),
+            )
+            try:
+                progress.check(record_run=False)
+            except NoProgressLimitError as exc:
+                if result.get("error") != str(exc) or canonical_json(result["no_progress"]) != canonical_json(
+                    exc.evidence
+                ):
+                    raise ValueError("stored harness observation stop does not match its ledger facts") from exc
+                return copy.deepcopy(result)
+            raise ValueError("stored harness observation stop is unsupported by its ledger facts")
         if result.get("error_category") == "controller_no_progress_limit":
             from hecate_runtime.agent_controller import NoProgressPolicy, decision_step_id_for_turn
 

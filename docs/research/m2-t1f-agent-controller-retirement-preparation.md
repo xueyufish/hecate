@@ -57,7 +57,7 @@
 
 ## T1e 对照样本变化
 
-新 synthetic pack 显式授权 `web_search` 的固定测试定义。X01 在真实平台 dispatch/SDK/gateway 路径连续观察相同账本事实并停止；X02 持久提交不符合 output schema 的初始候选并通过纠正交付；X03 gate flip 后继续原已提交控制器链。策略记录携带冻结绑定和真实策略停止或纠正证据。历史 pack 没有其 X01 观察工具时记录 `unverified`，既有记录仍可读取、重建报告。报告保留五维指标、严格数值和逐请求安全校验，也继续显示兼容退役门禁；本阶段的 Runner 策略语义由真实 Runner 回归用例验证，尚未建立同格式的 Runner X01/X02 评测行。
+新 synthetic pack 显式授权 `web_search` 的固定测试定义。X01 在真实平台 dispatch/SDK/gateway 路径连续观察相同账本事实并停止；X02 持久提交不符合 output schema 的初始候选并通过纠正交付；X03 gate flip 后继续原已提交控制器链。策略记录携带冻结绑定和真实策略停止或纠正证据。历史 pack 没有其 X01 观察工具时记录 `unverified`，既有记录仍可读取、重建报告。报告保留五维指标、严格数值和逐请求安全校验，也继续显示兼容退役门禁。Runner 兼容行通过实际独立安装的子进程、HTTP 模型及业务服务验证 X01/X02，沿用相同报告结构。合成 pack 的可选 `runner_declaration` 仅允许替换观察工具，保留原策略版本和上限。平台使用其已授权的 `web_search`，Runner 使用其清单授权的 `query_inventory` 及固定 domain/sku；Runner 的本地业务 adapter 无 web_search 映射，因此旧 pack 如缺可执行的声明，X01 记作 `unverified`。Runner X03 可信 Profile 翻转后的原控制器历史恢复尚待专门实测，记录 `unverified`。普通配对 trial 的两个 Harness 仍使用相同冻结业务样本、工具、参数和模型脚本。
 
 ## 验收及可重复运行方式
 
@@ -73,22 +73,22 @@
 | --- | --- | --- |
 | F01 | 通过 | 上述入口、模块与共享能力清单及搜索路径 |
 | F02 | 通过 | `test_no_progress_declaration_routes_to_harness`、Runner `test_deepagents_no_progress_repeated_facts_stop` |
-| F03 | 部分验证 | Runner `test_deepagents_invalid_controller_policies_fail_fast` 在提交前拒绝非只读；平台调用同一 `NoProgressPolicy.validate_observations`，平台恶意声明独立探针待补 |
+| F03 | 通过 | Runner `test_deepagents_invalid_controller_policies_fail_fast` 和平台 `test_platform_rejects_nonreadonly_observation_at_admission`，生产提交入口拒绝明确非只读工具，零模型及工具调用 |
 | F04 | 通过 | 平台迁移和 Runner 重复观察测试，新的模型 tool_call_id 不改变判断 |
 | F05 | 通过 | Runner 相同参数、先变化再重复的真实结果序列为事实变化重新计数 |
 | F06 | 通过 | `test_harness_observation_window_survives_lease_takeover`，新租约重读已接受决策及真实账本 |
 | F07 | 通过 | 平台 `test_harness_continuation_corrects_same_run` 和 Runner bounded continuation 的持久 trigger |
 | F08 | 通过 | 同一 thread 的验收纠正及最终 acceptance passed |
 | F09 | 通过 | Runner 持续失败参数化测试并检查持久消耗次数 |
-| F10 | 部分验证 | 共用验收判定和 trigger eligibility 只允许可证实失败；旧控制器验收不可用回归已通过。新 Harness 持久标准不可用的独立注入待补 |
+| F10 | 通过 | `test_harness_unavailable_acceptance_never_creates_trigger` 在真实 SDK 和 durable store 提交候选，持久标准不可用导致验收 unverified，无 trigger 或反馈、仅首次模型调用 |
 | F11 | 通过 | `test_harness_correction_trigger_recovers_between_workers` 模拟新 worker 接管，持久触发仅一次，反馈 checkpoint marker 不重复投递 |
 | F12 | 受控验证通过 | 最大模型轮次耗尽、真实预算不足、trigger 后预算竞态、取消和撤权负例全部实测通过；共享预算跨存储原子预留及真实生产环境仍待验证 |
-| F13 | 部分验证 | 绑定漂移回归和共享策略摘要核验；新策略记录被篡改后的 Harness 专属负例待补 |
+| F13 | 通过 | `test_harness_continuation_refuses_drifted_record`、`test_harness_observation_rejects_policy_drift`、`test_harness_observation_rejects_historical_unknown_ledger` 验证策略和候选摘要漂移、决策策略不一致、历史 unknown ledger 保守停止；Runner HTTP 摘要篡改回归校验独立重建 |
 | F14 | 通过 | X01/X02、平台迁移门开启测试和反向 AgentController 构造断言 |
 | F15 | 通过 | X03 在原控制器链等待补件后翻转迁移门，延续原已接受决策链 |
 | F16 | 通过 | `test_gate_flip_keeps_frozen_harness_binding` 及已绑定 Runner 漂移回归 |
 | F17 | 通过（已测场景） | 平台、Runner 合法声明都执行；`test_deepagents_correction_survives_managed_approval_successor` 验证受管后继 Run 保留一次纠正额度且写入一次 |
-| F18 | 部分验证 | Runtime 自包含、分层和 Runner 回归执行成功；本轮未重装独立离线 runner wheel 验证 |
+| F18 | 通过（受控离线安装） | `UV_OFFLINE=1` 构建、安装 5 个子包 wheels 于独立临时 venv，`python -I` 断言无 hecate 平台包且 5 个子包成功 import；实际 Runner HTTP X01/X02 探针从独立子进程完成 |
 | F19 | 通过（受控服务） | `test_deepagents_governed_recovery`、平台验收矩阵、Runner successor 和审批回归记录独立 downstream 次数及 ledger |
 | F20 | 通过（受控服务） | 既有未知写入结果、对账和撤权负例全组回归 |
 | F21 | 通过 | 历史 report/rebuild 回归和 `test_legacy_compatibility_pack_missing_observer_remains_unverified` |
@@ -134,6 +134,37 @@ Ruff lint、format check、mypy 共享检查通过，`scripts/dev.py check all` 
 纠正模型的入场计数现在是 provider 调用前的暂定事实。Runner 在 HTTP client 建立后、调用 `post` 前续租、检查 live artifact trust、同步读取 durable cancel 命令并检查截止时间。平台在真实 `RuntimePort` 预留预算及计数写入后重新查 live grant，随后同步读取取消及期限，再进入模型 provider。若最后闸门拒绝且能够确认请求未发送，同一 task fence/CAS 下回滚当次计数并释放其已预留预算；已发送但结果未知的调用仍按原对账规则持有预算。最终 artifact trust 拒绝由 adapter 映射为 admission refusal，保留原候选的失败验收记录。
 
 新增实际复现 `test_deepagents_final_provider_gate_after_accounting` 在第二次模型 accounting 持久化后、其 await 返回前使用另一 `DurableRuntime` 写入 REQUESTED cancel（原进程 cancel flag 仍为 false），以及同位置期限和最终信任撤销。`test_platform_final_provider_gate_after_accounting` 覆盖实际 `RuntimePort` 同一窗口跨 worker 取消及 live grant 撤回。所有负例独立模型下游仅收到首次请求；累计调用和可用 usage 只含首次，取消命令正常 APPLIED，预算仅结算首次请求。上述新增用例及既有纠正 admission 回归定向执行共 13 passed、零失败、零跳过，Ruff、format、mypy 885 个源文件均通过。
+
+### 独立 Runner 离线安装及策略记录验收
+
+Runner X01 的首轮 wheel 探针发现可信 manifest 所绑定的决策 readonly 和实际 ledger intent unknown 不一致，停止于对账。经协调，Agent A 是共同保护文件 `tool_call_executor.py` 此轮唯一修改方。其新增可选可信分类表，默认继续使用原 kernel classifier。Runner 当前和原动作认领路径的 executor 均从可信 manifest / 原生只读 adapter 构建相同分类表，与已接受动作的分类一致；现有调用者不传表时语义保持。历史 unknown ledger 不迁移或升级，遇到观察类历史 unknown 时停止，已存在 intent 的分类不能被新 claim 改写。新独立负例注入旧分类，验证实际历史 receipt 仍为 unknown 且业务调用仅一次。
+
+可信分类修复后，第二轮 wheel 探针实际两次 readonly ledger 已成功、Task 正确持久 FAILED，但旧 HTTP 投影缺少新 Harness stop 的读取分支。新增从持久决策链和实际账本完整重建观察窗口的只读结果读取，严格比对 stop 摘要，缺失 Run 绑定时拒绝读取且不写入；独立测试篡改摘要后拒绝返回。最终 Runner X01 在两次相同只读 downstream 调用后 HTTP 返回 failed/no_progress_limit，两条成功 readonly ledger、零写；X02 两次实际模型调用后 HTTP succeeded/acceptance passed，一条持久 trigger、零写。历史旧 X01 和未测 Runner X03 保留 unverified。
+
+实际执行（使用 worktree .venv，离线安装缓存已存在，独立子进程使用实际临时环境而非工作区可编辑安装）：
+
+```powershell
+$env:UV_OFFLINE = '1'
+& $py -m pytest tests/scenarios/test_m2t1e_harness_runner.py -k 'migrated_strategy_records or unsupported_compatibility_cases' -q
+& $py -m pytest tests/test_execution/test_harness_platform_migration.py tests/test_execution/test_deepagents_governed_recovery.py tests/scenarios/test_m2t1e_harness_comparison.py -q
+& $py -m pytest packages/hecate-runtime/tests/test_tool_call_executor.py tests/test_runtime/test_tool_worker.py tests/test_runtime/test_tool_worker_wiring.py tests/test_runtime/test_kernel_purity.py tests/test_runtime/test_layering.py tests/test_execution/test_kernel_manifest.py -q
+& $py -m pytest packages/hecate-runner/tests/test_deepagents_harness.py -k 'no_progress or continuation or bounded_continuation or final_provider_gate' -q
+& $py -m pytest packages/hecate-runner/tests/test_deepagents_harness.py::test_deepagents_lease_wait_timeout_preserves_state_and_recovers_safely -q
+& $py -m pytest packages/hecate-runner/tests/test_deepagents_harness.py tests/test_execution/test_deepagents_governed_recovery.py tests/test_execution/test_harness_platform_migration.py tests/test_runtime/test_runtime_self_sufficiency.py tests/test_runtime/test_kernel_purity.py tests/test_layering_domain.py -q -rs
+```
+
+| 追加实际组 | Passed | Failed | Skipped |
+| --- | ---: | ---: | ---: |
+| Runner 离线 wheel 兼容及历史待验证记录 | 3 | 0 | 0 |
+| 平台迁移、恢复与 T1e 对比 | 65 | 0 | 0 |
+| 共享 executor、worker、kernel 边界及 manifest | 102 | 0 | 1 |
+| Runner 策略与最终 provider admission 定向组 | 8 | 0 | 0 |
+| 既有短租约时序回归，隔离复跑 | 1 | 0 | 0 |
+| 最终整组 Runner、恢复、平台迁移及 Runtime 自包含分层 | 131 | 0 | 0 |
+
+共享 executor 组的唯一跳过是 `test_layering.py` 参数集为空（line 68）。最终 `scripts/dev.py check all` 的 Ruff、format、mypy 885 个源文件通过、零错误。
+
+短租约时序回归一轮与其他测试并发时，因 0.25s lease 过期失败，共 86 passed、1 failed；隔离复跑及最终整组验证通过，未调整原测试等待窗口。真实业务、生产模型费用、真人端云交接等 F24 验收仍保留待验证。
 
 ## 真实生产环境待验证
 

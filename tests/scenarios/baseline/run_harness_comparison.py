@@ -178,6 +178,7 @@ def demo_pack() -> dict[str, Any]:
             "sample_id": "X01-no-progress",
             "bucket": "controller_no_progress",
             "declaration": {"no_progress": {"version": 1, "limit": 2, "observations": ["web_search"]}},
+            "runner_declaration": {"no_progress": {"version": 1, "limit": 2, "observations": ["query_inventory"]}},
             "prompt": "compatibility probe: no-progress declaration",
         },
         {
@@ -390,6 +391,20 @@ async def run_experiment(
                     trial_id="platform-compat",
                     root=session_root / f"compat-{index + 1}",
                     host=platform.COMPARISON_HOST,
+                    git_sha=git_sha,
+                )
+            )
+    elif host == "runner" and provider_kind == "deterministic":
+        from tests.scenarios.baseline import harness_comparison_runner
+
+        for index, compat in enumerate(pack.get("compatibility_cases") or []):
+            records.append(
+                await harness_comparison_runner.run_runner_compatibility_case(
+                    pack=pack,
+                    compat=compat,
+                    trial_id="runner-compat",
+                    root=session_root / f"compat-{index + 1}",
+                    dist_dir=session_root / "compat-wheels",
                     git_sha=git_sha,
                 )
             )
