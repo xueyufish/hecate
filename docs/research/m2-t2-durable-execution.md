@@ -91,3 +91,33 @@ M1 首次使用 Sandbox 默认过长 Windows 临时路径时，部分长文件�
 
 新增独立用例合并复跑 `test tests/test_execution/test_attended_edge_wait.py tests/test_execution/test_unified_entry_execution.py tests/test_execution/test_scheduling_migration.py tests/test_execution/test_fixed_process_version_recovery.py tests/test_channel/test_task_control_api.py::test_event_entry_deduplicates_and_rejects_conflicting_or_spoofed_identity tests/test_services/test_scheduling/test_executors.py::test_agent_cron_trigger_deduplicates_across_restarts -q -rs`，13 passed。
 最终兼容微调后，`test tests/test_execution/test_entry_routing.py tests/test_execution/test_attended_edge_wait.py tests/test_channel/test_task_control_api.py tests/test_services/test_scheduling/test_executors.py -q -rs` 51 passed；最后一次代码全检查 Ruff lint/format、mypy 0 错误。
+## 独立复评问题修订及复验
+
+### 身份与历史收据
+
+Agent/Channel 入口的服务端已解析 Agent 是唯一身份来源，URL 对应的 Agent 不再被请求体的 `agent_id` 覆盖。共享入口的模型 Persona、SkillLoader、工具装配、治理主体和工作区使用同一已解析身份。Raw Chat 的 body Agent ID 先进行当前工作区成员授权和同工作区活跃 Agent 查验，系统范围的特权按既有认证上下文处理；Raw Chat 自身仍保留请求指定 model 和客户端工具调用协议，body Agent 仅提供已验证的技能上下文，不因此启用其平台执行工具。非系统、无工作区成员角色和跨租户对象均拒绝。
+
+`legacy_chat_recovery.py` 按收到的完整旧回合查验所有声明的调用，包括自报已完成的 tool role。参数必须是严格 JSON 对象；拒绝畸形参数、重复键、非有限数字、缺失或重复调用 ID、孤立 tool role、与接受回合不匹配及重复的工具结果。每个调用按原逻辑 ID（含回合计数和前序消息摘要）及兼容旧 ID 查询权威 receipt，已确认内容必须与收到的 tool 消息完全一致；不一致、未确认、未知或授权绑定冲突进入 needs_review，不向模型投递伪造结果或派发新动作。Agent 平台工具后续被移除时，已有 direct 会话仍经此次历史核验。此前记录的「客户端完全省略旧调用历史、无法枚举其未决 claim」P1 仍待最终联调处理；新 Controller 过程中产生的调用与旧 direct 账本的迁移标记归属也须在可信历史完成后统一收口。
+
+### Agent cron 准入、旧计划处置及恢复
+
+采用实际注册的 AgentExecutor 的准入方法。新建、更新、显式恢复、调度所有者恢复既有 job 和实际 fire 前，核验计划自身工作区、同租户活跃 Agent、唯一 builtin/in_process 默认 deployment、deployment 自身工作区、活跃的对应版本和执行 principal，以及 postgres durable backend。缺少条件的新计划可以保存管理信息，但立即处于 ERROR/disabled，不注册执行 job；已有 active 计划在 owner reconcile 时同样持久转换为 ERROR/disabled，并撤销旧 job。写入保留字段 `execution_config.durable_dispatch_blocked`，包括具体 reason 和原 next-run cursor。保留原 schedule ID、已持久化触发结果及历史记录，清空 active next_run_at 以避免重复尝试。该标记属于服务器写入事实，外部配置不能伪造。实际运行时的再次准入用于覆盖 owner reconcile 和 callback 之间的条件变化。
+
+恢复方式为先创建或修复对应 Agent 的受信 deployment、版本、principal，并配置 postgres durable backend，然后使用既有 schedule resume 操作重新核验和清除 blocked marker，恢复 enabled/ACTIVE 并计算下一计划触发时间。原 trigger/Task/Run 历史保留，已提交的旧火次仍由 durable trigger identity 去重。历史组织级行若不足以证明工作区归属则停留在可处置 ERROR，需要经可信维护确认并补齐所属 workspace；不猜测归属或将火次回落为直接执行。普通 stub profile 不能提供本任务要求的跨重启保证，所以 Agent cron 明确处于可恢复的 blocked 状态。
+
+已具备准入前置条件的旧计划无需重建。本轮独立测试使用真实 APScheduler 注册旧 `hecate.ops.scheduling.manager:_cron_job` 字符串引用，owner reconcile 保留同一个 job ID、原 func reference 和原 next-run cursor；真实 APScheduler fire 经 listener、Manager、AgentExecutor 与 TaskControlService 入队持久 Task，保留既有成功历史行。同一火次重放没有第二个历史执行记录或第二次 Task 提交。测试隔离真实 durable store，Worker 的模型执行在该用例中按正常持久入队职责留给独立 Worker。
+
+### HTTP 权限负例
+
+Event 和 attended-edge HTTP 请求明确拒绝未定义字段，不能通过 body 的 user_id/subject 自行声明身份。实测无工作区、无角色、VIEWER、系统范围和跨租户访问均拒绝。错误认证回应者的已记录回流命令为 REJECTED，wait revision 和单次令牌保持原值；绑定回应者随后可完成相同等待。Event 跨租户目标不可见，伪造主体拒绝，测试中未创建额外 Task。
+
+### 实测复验
+
+- `test tests/test_execution/test_unified_entry_execution.py tests/test_channel/test_chat_engine_g3_entry.py tests/test_api/test_chat_regression.py tests/test_api/test_channel_publishing.py -q -rs`：60 passed。
+- `test tests/test_execution/test_scheduling_migration.py tests/test_execution/test_attended_edge_wait.py tests/test_api/test_schedule_access_boundary.py -q -rs`：68 passed。
+- `test tests/test_execution/test_scheduling_migration.py -q -rs`：包含真实旧 job fire 用例的版本 5 passed。
+- `test tests/test_services/test_scheduling/ tests/test_api/test_schedule_api.py tests/test_api/test_schedule_access_boundary.py tests/test_execution/test_scheduling_migration.py tests/test_execution/test_attended_edge_wait.py tests/test_channel/test_task_control_api.py tests/test_execution/test_unified_entry_execution.py tests/test_channel/test_chat_engine_g3_entry.py tests/test_api/test_chat_regression.py tests/test_api/test_channel_publishing.py tests/test_execution/test_fixed_process.py tests/test_execution/test_fixed_process_version_recovery.py tests/test_layering_domain.py tests/test_layering_entry_imports.py -q -rs`：241 passed。
+- 最后兼容调整后 `test tests/test_execution/test_scheduling_migration.py tests/test_services/test_scheduling/test_executors.py -q -rs`：27 passed；`test tests/test_channel/test_chat_engine_g3_entry.py tests/test_execution/test_unified_entry_execution.py -q -rs`：40 passed。
+- 临时 PostgreSQL 实例上 `test tests/scenarios/test_fixed_process_pg.py tests/scenarios/test_schedule_ownership_pg.py -q -rs`：15 passed、零跳过。
+
+以上修订保留并行阶段定位，仍未修改实际 Dispatcher 实现或 A 的 Harness/Controller 代码。模型参数、usage、完全省略的历史 direct transcript、D23/D24/D25 联合验收及真实生产场景验证仍需在 T1f 合入后处理。

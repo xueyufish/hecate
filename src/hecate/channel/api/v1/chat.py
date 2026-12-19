@@ -177,6 +177,8 @@ async def create_chat_completion(
     """
     from fastapi import HTTPException
 
+    raw_agent = await _load_raw_chat_agent(db, ctx, request.agent_id)
+    effective_workspace = raw_agent.workspace_id if raw_agent is not None else ctx.workspace_id
     session_id = request.session_id
 
     # 9.10 wiring: resolve the boot-built DLP scanner (main.py lifespan
@@ -200,10 +202,11 @@ async def create_chat_completion(
                     request,
                     db,
                     ctx.user_id,
-                    ctx.workspace_id,
+                    effective_workspace,
                     event_store,
                     session_state_store,
                     dlp_scanner,
+                    raw_agent=raw_agent,
                     cancel_check=_disconnect_check(http_request),
                 )
             except BaseException:
@@ -231,42 +234,34 @@ async def create_chat_completion(
             request,
             db,
             ctx.user_id,
-            ctx.workspace_id,
+            effective_workspace,
             event_store,
             session_state_store,
             dlp_scanner,
+            raw_agent=raw_agent,
             cancel_check=_disconnect_check(http_request),
         )
 
 
-async def _resolve_agent(
-    agent_uuid: uuid.UUID,
-    msg_dicts: list[dict[str, Any]],
-    db: AsyncSession,
-) -> tuple[str, list[dict[str, Any]], AgentModel]:
-    """Load an agent by UUID and prepare the messages-with-persona context.
-
-    Returns:
-        Tuple of ``(effective_model, msg_dicts_with_persona, agent)``.
-        ``effective_model`` comes from the agent's ``model_config.model``;
-        ``msg_dicts_with_persona`` is a copy of the input with the agent's
-        persona injected as the first system message when the caller did
-        not supply one.
-    """
+async def _load_raw_chat_agent(db: AsyncSession, ctx: AuthContext, agent_id: str | None) -> AgentModel | None:
+    """Resolve a raw-request agent within the caller's authorized workspace."""
+    if agent_id is None:
+        return None
     from fastapi import HTTPException
 
-    agent_row = await db.execute(select(AgentModel).where(AgentModel.id == agent_uuid, ~AgentModel.deleted))
-    agent = agent_row.scalar_one_or_none()
+    try:
+        agent_uuid = uuid.UUID(agent_id)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=404, detail="Agent not found") from exc
+    if not ctx.is_system_scope and not ctx.is_workspace_member:
+        raise HTTPException(status_code=404, detail="Agent not found")
+    query = select(AgentModel).where(AgentModel.id == agent_uuid, ~AgentModel.deleted)
+    if not ctx.is_system_scope:
+        query = query.where(AgentModel.workspace_id == ctx.workspace_id)
+    agent = (await db.execute(query)).scalar_one_or_none()
     if agent is None:
-        raise HTTPException(status_code=404, detail=f"Agent not found: {agent_uuid}")
-    agent_cfg = agent.model_config_db or {}
-    resolved_model = agent_cfg.get("model") if isinstance(agent_cfg, dict) else getattr(agent_cfg, "model", None)
-    if not resolved_model:
-        raise HTTPException(status_code=500, detail="Agent has no model_config.model configured")
-    out_msgs = list(msg_dicts)
-    if agent.persona and not any(m.get("role") == "system" for m in out_msgs):
-        out_msgs.insert(0, {"role": "system", "content": agent.persona})
-    return resolved_model, out_msgs, agent
+        raise HTTPException(status_code=404, detail="Agent not found")
+    return agent
 
 
 async def _process_chat(
@@ -279,6 +274,7 @@ async def _process_chat(
     dlp_scanner: Any = None,
     *,
     preloaded_agent: AgentModel | None = None,
+    raw_agent: AgentModel | None = None,
     cancel_check: Any | None = None,
 ) -> dict | StreamingResponse | JSONResponse:
     """Render terminal conditions consistently on both chat execution paths."""
@@ -295,6 +291,7 @@ async def _process_chat(
                 session_state_store,
                 dlp_scanner,
                 preloaded_agent=preloaded_agent,
+                raw_agent=raw_agent,
                 cancel_check=cancel_check,
             )
             if isinstance(result, JSONResponse):
@@ -331,6 +328,7 @@ async def _process_chat(
             session_state_store,
             dlp_scanner,
             preloaded_agent=preloaded_agent,
+            raw_agent=raw_agent,
             cancel_check=cancel_check,
         )
     except (
@@ -353,6 +351,7 @@ async def _process_chat_impl(
     dlp_scanner: Any = None,
     *,
     preloaded_agent: AgentModel | None = None,
+    raw_agent: AgentModel | None = None,
     cancel_check: Any | None = None,
 ) -> dict | StreamingResponse | JSONResponse:
     """Process a chat completion request via WorkflowExecutionService.
@@ -395,21 +394,30 @@ async def _process_chat_impl(
         )
 
     effective_model = request.model
-    agent: AgentModel | None = preloaded_agent
-    agent_uuid: uuid.UUID | None = agent.id if agent is not None else None
+    agent = preloaded_agent if preloaded_agent is not None else raw_agent
     if agent is not None:
-        agent_cfg = agent.model_config_db or {}
+        workspace_id = agent.workspace_id
+    if preloaded_agent is not None:
+        agent_cfg = preloaded_agent.model_config_db or {}
         resolved_model = agent_cfg.get("model") if isinstance(agent_cfg, dict) else getattr(agent_cfg, "model", None)
         if resolved_model:
             effective_model = resolved_model
-        if agent.persona and not any(m.get("role") == "system" for m in msg_dicts):
-            msg_dicts.insert(0, {"role": "system", "content": agent.persona})
+    if (
+        preloaded_agent is not None
+        and preloaded_agent.persona
+        and not any(m.get("role") == "system" for m in msg_dicts)
+    ):
+        msg_dicts.insert(0, {"role": "system", "content": preloaded_agent.persona})
 
     # Load the agent's configured tools (builtin + DB) and merge with any
     # client-supplied tools; client tools take precedence on name conflict.
     agent_tools: list[dict[str, Any]] = []
-    if agent is not None:
-        agent_tools = await _load_agent_tools(db, agent.tools or [], workspace_id=agent.workspace_id)
+    if preloaded_agent is not None:
+        # A raw chat agent_id selects the authorized skill context. Only
+        # the agent/channel entry itself admits its configured platform tools.
+        agent_tools = await _load_agent_tools(
+            db, preloaded_agent.tools or [], workspace_id=preloaded_agent.workspace_id
+        )
     effective_tools: list[dict[str, Any]] = list(agent_tools)
     if request.tools:
         client_names = {
@@ -442,11 +450,7 @@ async def _process_chat_impl(
     if request.kb_ids:
         parsed_kb_ids = request.kb_ids
 
-    parsed_agent_id: str | uuid.UUID | None = None
-    if request.agent_id:
-        parsed_agent_id = request.agent_id
-    elif agent_uuid is not None:
-        parsed_agent_id = str(agent_uuid)
+    parsed_agent_id = agent.id if agent is not None else None
 
     from hecate.core.composition.governance import (
         GovernedModelService,
@@ -501,15 +505,26 @@ async def _process_chat_impl(
         from fastapi import HTTPException
 
         raise HTTPException(status_code=404, detail="Session not found") from exc
+    if session_path == PATH_DIRECT and agent is None:
+        from fastapi import HTTPException
+
+        raise HTTPException(status_code=404, detail="Session not found")
+    legacy_session = session_path == PATH_DIRECT
     resolved_path = await resolve_chat_engine_path(
         db, effective_workspace, session_path=session_path, tool_driven=bool(agent_tools)
     )
     use_engine_loop = bool(agent_tools)
+    if legacy_session and not agent_tools:
+        # Receipt verification still owns previously accepted tool history
+        # after the agent's platform tool surface has been withdrawn.
+        effective_tools = []
     if agent_tools:
         # Record affinity on the session row (best-effort) so continuations
         # never switch path mid-conversation.
         await record_session_path(db, request.session_id, resolved_path)
-    use_enhanced = parsed_kb_ids or request.generate_opening or request.generate_suggestions or use_engine_loop
+    use_enhanced = (
+        parsed_kb_ids or request.generate_opening or request.generate_suggestions or use_engine_loop or legacy_session
+    )
 
     if use_enhanced:
         from hecate.core.composition.runtime_port_adapter import create_runtime_port
@@ -537,9 +552,7 @@ async def _process_chat_impl(
             },
         )
 
-        legacy_registry = (
-            GovernedToolRegistry(tool_registry, governance) if resolved_path == PATH_DIRECT and agent_tools else None
-        )
+        legacy_registry = GovernedToolRegistry(tool_registry, governance) if legacy_session else None
 
         # step5d: the entry service owns assembly + Task/Run correlation;
         # this module keeps protocol adaptation only.

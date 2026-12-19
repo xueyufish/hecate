@@ -52,7 +52,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import Response, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from hecate.contracts.execution.durable import ControlCommandKind
@@ -94,6 +94,8 @@ class TaskSubmitRequest(BaseModel):
 class EventSubmitRequest(BaseModel):
     """An authenticated event and its source-local identity."""
 
+    model_config = ConfigDict(extra="forbid")
+
     source: str = Field(min_length=1, max_length=256)
     event_id: str = Field(min_length=1, max_length=256)
     goal: str = Field(min_length=1, max_length=4096)
@@ -116,6 +118,8 @@ class TaskSubmitResponse(BaseModel):
 
 class AttendedEdgeResultRequest(BaseModel):
     """A result bound to one original request, step, run and wait token."""
+
+    model_config = ConfigDict(extra="forbid")
 
     command_id: str = Field(min_length=1, max_length=256)
     expected_revision: int = Field(ge=0)

@@ -18,6 +18,7 @@ import re
 import uuid
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
@@ -33,6 +34,9 @@ from hecate.core.deps import get_db
 from hecate.core.deps_workspace import get_auth_context
 from hecate.execution.scheduling.service import ScheduledTaskService, ScheduleTargetError
 from hecate.models.agent import AgentModel
+from hecate.models.agent_deployment import AccessMode, AgentDeploymentModel, BackendType
+from hecate.models.agent_principal import AgentPrincipalModel
+from hecate.models.agent_version import AgentVersionModel
 from hecate.models.organization import OrganizationModel
 from hecate.models.scheduled_task import (
     ScheduledTaskExecutionModel,
@@ -192,7 +196,7 @@ def _create_body(**overrides: Any) -> dict[str, Any]:
 
 
 @pytest.fixture
-async def env() -> AsyncGenerator[SimpleNamespace, None]:
+async def env(monkeypatch) -> AsyncGenerator[SimpleNamespace, None]:
     """Two orgs, three workspaces, bindings, schedule rows, executions.
 
     ws_a1/ws_a2 share org_a (same-org different-workspace case); ws_b1
@@ -200,6 +204,12 @@ async def env() -> AsyncGenerator[SimpleNamespace, None]:
     foreign, cross-org, soft-deleted, historical NULL-workspace, dead
     binding, and paused variants every gate needs.
     """
+    from hecate.core.composition import durable_platform
+
+    # This API authorization suite isolates external scheduling; model the
+    # production durable binding while retaining its existing test seams.
+    suite = replace(durable_platform.get_durable_suite(), backend=durable_platform.POSTGRES_BACKEND)
+    monkeypatch.setattr(durable_platform, "get_durable_suite", lambda: suite)
     user = uuid.uuid4()
     org_a = OrganizationModel(id=uuid.uuid4(), name="Org A", slug=f"org-a-{uuid.uuid4().hex[:8]}", owner_id=user)
     org_b = OrganizationModel(id=uuid.uuid4(), name="Org B", slug=f"org-b-{uuid.uuid4().hex[:8]}", owner_id=user)
@@ -272,6 +282,37 @@ async def env() -> AsyncGenerator[SimpleNamespace, None]:
                 exec_foreign,
             ]
         )
+        await session.flush()
+        for agent, workspace in ((agent_a1, ws_a1), (agent_a2, ws_a2)):
+            version = AgentVersionModel(
+                agent_id=agent.id, version=1, config_snapshot={"model": "stub"}, content_hash="a" * 64
+            )
+            session.add(version)
+            await session.flush()
+            session.add(
+                AgentDeploymentModel(
+                    agent_id=agent.id,
+                    agent_version_id=version.id,
+                    workspace_id=workspace.id,
+                    backend_type=BackendType.BUILTIN,
+                    access_mode=AccessMode.IN_PROCESS,
+                    issuer_domain="hecate",
+                    capability_snapshot={},
+                    axes_harness="hecate",
+                    axes_environment="none",
+                    axes_tool_execution="hecate_gateway",
+                    is_default=True,
+                )
+            )
+            session.add(
+                AgentPrincipalModel(
+                    id=agent.id,
+                    agent_id=agent.id,
+                    workspace_id=workspace.id,
+                    organization_id=workspace.org_id,
+                    owner_user_id=user,
+                )
+            )
         await session.commit()
 
     yield SimpleNamespace(

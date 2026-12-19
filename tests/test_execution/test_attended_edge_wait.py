@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -224,3 +225,72 @@ async def test_attended_edge_cancelled_wait_cannot_be_woken(harness, monkeypatch
         assert refused.record.state is CommandState.REJECTED
     assert harness["store"].get_task_state(task_ref).lifecycle_state is TaskLifecycleState.CANCELLED
     assert port.writes == []
+
+
+async def test_event_and_attended_edge_http_access_boundary(harness, monkeypatch, prepared_dispatch):
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+    from sqlalchemy import select
+
+    from hecate.channel.api.tasks import get_task_control_service, router
+    from hecate.core.auth_context import AuthContext
+    from hecate.core.deps_workspace import get_auth_context
+    from hecate.models.task import TaskModel
+    from hecate.models.workspace_member import WorkspaceRole
+    from tests.test_execution.test_fixed_process import ORG
+
+    task_id, task_ref, worker, parked, result, _, _ = await _park_edge(harness, monkeypatch)
+    ctx = AuthContext(
+        user_id=OWNER, org_id=ORG, workspace_id=WS, role=WorkspaceRole.EDITOR, auth_method="jwt", api_key_scope=None
+    )
+    current = [ctx]
+    app = FastAPI()
+    app.include_router(router, prefix="/api")
+    app.dependency_overrides[get_auth_context] = lambda: current[0]
+
+    async def service_override():
+        async with harness["session_factory"]() as db:
+            yield _service(harness, db, worker=worker)
+
+    app.dependency_overrides[get_task_control_service] = service_override
+    edge = {
+        **result,
+        "command_id": "http",
+        "wait_token": parked.extra["wait"]["wait_token"],
+        "expected_revision": parked.revision,
+    }
+    event = {
+        "source": "external",
+        "event_id": "unknown",
+        "goal": "inventory",
+        "agent_id": str(harness["agent_id"]),
+        "input": {"messages": [{"role": "user", "content": "check"}]},
+    }
+    path = f"/api/tasks/{task_id}/attended-edge-result"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        for denied in (
+            replace(ctx, role=WorkspaceRole.VIEWER),
+            replace(ctx, role=None),
+            replace(ctx, workspace_id=None),
+            replace(ctx, api_key_scope="system"),
+        ):
+            current[0] = denied
+            assert (await client.post(path, json=edge)).status_code == 403
+            assert (await client.post("/api/tasks/events", json=event)).status_code == 403
+        current[0] = replace(ctx, workspace_id=uuid.uuid4())
+        assert (await client.post(path, json=edge)).status_code == 404
+        assert (await client.post("/api/tasks/events", json=event)).status_code == 404
+        current[0] = replace(ctx, user_id=uuid.uuid4())
+        assert (await client.post(path, json={**edge, "subject": str(OWNER)})).status_code == 422
+        assert (await client.post("/api/tasks/events", json={**event, "user_id": str(OWNER)})).status_code == 422
+        refused = await client.post(path, json=edge)
+        assert refused.status_code == 201
+        assert refused.json()["state"] == "rejected"
+        assert harness["store"].get_task_state(task_ref).revision == parked.revision
+        current[0] = ctx
+        accepted = await client.post(path, json={**edge, "command_id": "accepted-http"})
+        assert accepted.status_code == 201 and accepted.json()["state"] == "applied"
+    completed = await _wait_for_state(harness, task_ref, "succeeded", "failed", worker=worker)
+    assert completed.lifecycle_state is TaskLifecycleState.SUCCEEDED
+    async with harness["session_factory"]() as db:
+        assert len((await db.scalars(select(TaskModel))).all()) == 1

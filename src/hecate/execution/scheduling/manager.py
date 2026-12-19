@@ -46,6 +46,8 @@ _croniter: object | None = None
 # a loaded host from silently losing a fire.
 _MISFIRE_GRACE_SECONDS = 300
 
+DURABLE_DISPATCH_BLOCKED_KEY = "durable_dispatch_blocked"
+
 # Process-level executor registry: built once, reused by every cron fire.
 _executor_registry: object | None = None
 
@@ -394,6 +396,36 @@ class ScheduleManager:
         cron = croniter_cls(cron_expression, now)
         return cron.get_next(datetime)
 
+    @staticmethod
+    async def agent_admission_error(db: AsyncSession, task: ScheduledTaskModel) -> str | None:
+        """Verify the current bound agent using the scheduled executor's admission gate."""
+        if (
+            task.agent_id is None
+            or task.workflow_id is not None
+            or (task.execution_config or {}).get("handler") is not None
+        ):
+            return None
+        executor = _get_executor_registry().get("agent")
+        admission = getattr(executor, "admission_error", None)
+        if admission is None:
+            # Custom executor registrations own their own admission contract.
+            return None
+        return await admission(db, workspace_id=task.workspace_id, agent_id=task.agent_id)
+
+    @staticmethod
+    def block_agent_schedule(task: ScheduledTaskModel, reason: str) -> None:
+        """Persist a correctable operator-visible state before dispatching any fire."""
+        config = dict(task.execution_config or {})
+        prior = config.get(DURABLE_DISPATCH_BLOCKED_KEY)
+        cursor = prior.get("previous_next_run_at") if isinstance(prior, dict) else None
+        if cursor is None and task.next_run_at is not None:
+            cursor = task.next_run_at.isoformat()
+        config[DURABLE_DISPATCH_BLOCKED_KEY] = {"reason": reason, "previous_next_run_at": cursor}
+        task.execution_config = config
+        task.state = ScheduleState.ERROR.value
+        task.enabled = False
+        task.next_run_at = None
+
     async def reconcile_schedules(self) -> None:
         """Project the shared schedule ROWS into the owned scheduler.
 
@@ -410,8 +442,18 @@ class ScheduleManager:
                 ScheduledTaskModel.enabled.is_(True),
                 ScheduledTaskModel.state == ScheduleState.ACTIVE.value,
             )
-            rows = (await session.scalars(statement)).all()
-        wanted = {str(row.id): row for row in rows if (row.execution_config or {}).get("retired") is None}
+            rows = (await session.scalars(statement.with_for_update())).all()
+            wanted = {}
+            for row in rows:
+                if (row.execution_config or {}).get("retired") is not None:
+                    continue
+                issue = await self.agent_admission_error(session, row)
+                if issue is not None:
+                    self.block_agent_schedule(row, issue)
+                    logger.warning("Agent schedule %s blocked before registration: %s", row.id, issue)
+                    continue
+                wanted[str(row.id)] = row
+            await session.commit()
         scheduler = self._scheduler
         if scheduler is None:
             return
@@ -542,7 +584,9 @@ class ScheduleManager:
                 lock_id = int.from_bytes(hashlib.sha256(task_id.bytes).digest()[:8], "big", signed=True)
                 await session.execute(text("SELECT pg_advisory_xact_lock(:lock_id)"), {"lock_id": lock_id})
             # Load task
-            result = await session.execute(select(ScheduledTaskModel).where(ScheduledTaskModel.id == task_id))
+            result = await session.execute(
+                select(ScheduledTaskModel).where(ScheduledTaskModel.id == task_id).with_for_update()
+            )
             task = result.scalar_one_or_none()
             if task is None or task.deleted or not task.enabled or task.state != ScheduleState.ACTIVE.value:
                 return
@@ -571,6 +615,14 @@ class ScheduleManager:
             if await self._recover_trigger_ledger(session, task, fire_at):
                 logger.info("Task %s fire %s already has its durable Task/Run; not re-dispatching", task_id, fire_at)
                 await session.commit()
+                return
+
+            issue = await self.agent_admission_error(session, task)
+            if issue is not None:
+                self.block_agent_schedule(task, issue)
+                await session.commit()
+                await self.remove_schedule(task_id)
+                logger.warning("Agent schedule %s blocked before dispatch: %s", task_id, issue)
                 return
 
             # Project open executions BEFORE the concurrency count: a
@@ -656,7 +708,10 @@ class ScheduleManager:
                         error = executor_result.get("error") if isinstance(executor_result, dict) else None
                         execution.error_message = str(error or "executor reported a non-success status")
 
-                if isinstance(executor_result, dict) and executor_result.get("retired"):
+                if isinstance(executor_result, dict) and executor_result.get("admission_blocked"):
+                    self.block_agent_schedule(task, str(executor_result["admission_blocked"]))
+                    await self.remove_schedule(task_id)
+                elif isinstance(executor_result, dict) and executor_result.get("retired"):
                     # Graph-era schedule without a handler binding (M1-T2
                     # review P1): persist the stable deactivation ONCE and
                     # never project another run — a retired schedule must

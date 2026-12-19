@@ -62,6 +62,10 @@ class TaskExecutor(ABC):
         """
 
 
+class _AgentScheduleAdmissionError(RuntimeError):
+    """An agent trigger cannot satisfy the current durable binding."""
+
+
 class AgentExecutor(TaskExecutor):
     """Execute a scheduled agent run through the platform entry service.
 
@@ -78,6 +82,18 @@ class AgentExecutor(TaskExecutor):
       executor is called without the row-context ``agent_id`` argument).
     - ``message`` (str): User message to send.
     """
+
+    async def admission_error(self, db: Any, *, workspace_id: uuid.UUID | None, agent_id: uuid.UUID) -> str | None:
+        """Check whether the agent schedule can enter durable dispatch today."""
+        from hecate.core.composition.durable_platform import POSTGRES_BACKEND, get_durable_suite
+        from hecate.execution.fixed_process import confirm_dispatch_identity
+
+        issue = await confirm_dispatch_identity(db, workspace_id, agent_id, require_active_principal=True)
+        if issue is not None:
+            return issue
+        if get_durable_suite().backend != POSTGRES_BACKEND:
+            return "agent_schedule_durable_backend_required: configure the postgres durable backend"
+        return None
 
     async def execute(
         self,
@@ -102,6 +118,8 @@ class AgentExecutor(TaskExecutor):
                 return {"status": "failed", "error": "Scheduled agent trigger has no workspace"}
             try:
                 return await self._submit_trigger(task_id, workspace_id, resolved_agent_id, message, triggered_at)
+            except _AgentScheduleAdmissionError as exc:
+                return {"status": "failed", "error": str(exc), "admission_blocked": str(exc)}
             except Exception as exc:  # noqa: BLE001 — report scheduler failure
                 logger.error("AgentExecutor submission failed for task %s: %s", task_id, exc)
                 return {"status": "failed", "error": str(exc)}
@@ -149,10 +167,16 @@ class AgentExecutor(TaskExecutor):
 
         suite = get_durable_suite()
         if suite.backend != POSTGRES_BACKEND:
-            raise RuntimeError("scheduled agent triggers require HECATE_DURABLE_BACKEND=postgres")
+            raise _AgentScheduleAdmissionError(
+                "agent_schedule_durable_backend_required: configure the postgres durable backend"
+            )
         fire_time = triggered_at.replace(tzinfo=UTC) if triggered_at.tzinfo is None else triggered_at
         fire_at = fire_time.astimezone(UTC).isoformat()
         async with async_session_factory() as db:
+            identity = uuid.UUID(str(agent_id))
+            issue = await self.admission_error(db, workspace_id=workspace_id, agent_id=identity)
+            if issue is not None:
+                raise _AgentScheduleAdmissionError(issue)
             service = TaskControlService(
                 db,
                 store=suite.store,
@@ -166,7 +190,7 @@ class AgentExecutor(TaskExecutor):
                 workspace_id=workspace_id,
                 user_id=None,
                 goal=message[:200] or "scheduled agent run",
-                agent_id=uuid.UUID(str(agent_id)),
+                agent_id=identity,
                 input={
                     "messages": [{"role": "user", "content": message}],
                     "controller_loop": True,

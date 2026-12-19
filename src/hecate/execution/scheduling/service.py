@@ -21,7 +21,7 @@ from datetime import UTC, datetime
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from hecate.execution.scheduling.manager import ScheduleManager
+from hecate.execution.scheduling.manager import DURABLE_DISPATCH_BLOCKED_KEY, ScheduleManager
 from hecate.execution.scheduling.retirement import GRAPH_SCHEDULE_RETIRED
 from hecate.models.agent import AgentModel
 from hecate.models.scheduled_task import (
@@ -40,7 +40,15 @@ logger = logging.getLogger(__name__)
 # caller-supplied JSON must never carry them — the schedule row's own
 # columns are the only target identity for REST-managed schedules.
 RESERVED_EXECUTION_CONFIG_KEYS = frozenset(
-    {"org_id", "workspace_id", "agent_id", "workflow_id", "retired", "migrated_from_graph_schedule"}
+    {
+        "org_id",
+        "workspace_id",
+        "agent_id",
+        "workflow_id",
+        "retired",
+        "migrated_from_graph_schedule",
+        DURABLE_DISPATCH_BLOCKED_KEY,
+    }
 )
 
 TARGET_UNAVAILABLE_MESSAGE = "target binding is not available in this workspace"
@@ -217,10 +225,13 @@ class ScheduledTaskService:
             timezone=timezone,
             next_run_at=next_run,
         )
+        issue = await ScheduleManager.agent_admission_error(self._db, task)
+        if issue is not None:
+            ScheduleManager.block_agent_schedule(task, issue)
         self._db.add(task)
         await self._db.flush()
 
-        if self._scheduler:
+        if self._scheduler and issue is None:
             try:
                 await self._scheduler.add_schedule(task)
             except Exception:
@@ -286,12 +297,24 @@ class ScheduledTaskService:
         if task.workflow_id is not None and execution_config is not None:
             self._assert_workflow_handler_pinned(execution_config)
 
+        blocked = (task.execution_config or {}).get(DURABLE_DISPATCH_BLOCKED_KEY)
         for key, value in kwargs.items():
             if value is not None and hasattr(task, key):
                 setattr(task, key, value)
 
+        issue = await ScheduleManager.agent_admission_error(self._db, task)
+        if issue is not None:
+            ScheduleManager.block_agent_schedule(task, issue)
+        elif blocked is not None:
+            # Configuration edits can repair a target, but the operator must
+            # explicitly resume a schedule that was blocked by admission.
+            task.execution_config = {**(task.execution_config or {}), DURABLE_DISPATCH_BLOCKED_KEY: blocked}
+            task.state = ScheduleState.ERROR.value
+            task.enabled = False
+            task.next_run_at = None
+
         # Recalculate next run if cron changed
-        if "cron_expression" in kwargs and self._scheduler:
+        if "cron_expression" in kwargs and self._scheduler and issue is None and blocked is None:
             try:
                 task.next_run_at = self._scheduler.calculate_next_run(task.cron_expression, task.timezone)
             except Exception:
@@ -357,6 +380,15 @@ class ScheduledTaskService:
             return None
         self._assert_not_retired(task)
         await self._assert_agent_binding_alive(workspace_id=task.workspace_id, agent_id=task.agent_id)
+        issue = await ScheduleManager.agent_admission_error(self._db, task)
+        if issue is not None:
+            raise ScheduleTargetError(issue)
+        config = dict(task.execution_config or {})
+        if config.pop(DURABLE_DISPATCH_BLOCKED_KEY, None) is not None:
+            task.execution_config = config
+            task.enabled = True
+            if self._scheduler:
+                task.next_run_at = self._scheduler.calculate_next_run(task.cron_expression, task.timezone)
         task = await self._apply_state(task, ScheduleState.ACTIVE)
 
         # Re-register with scheduler
@@ -418,6 +450,11 @@ class ScheduledTaskService:
         self._assert_not_retired(task)
         await self._assert_agent_binding_alive(workspace_id=task.workspace_id, agent_id=task.agent_id)
 
+        issue = await ScheduleManager.agent_admission_error(self._db, task)
+        if issue is not None:
+            raise ScheduleTargetError(issue)
+        if (task.execution_config or {}).get(DURABLE_DISPATCH_BLOCKED_KEY) is not None:
+            raise ScheduleTargetError("durable dispatch is blocked; resume the schedule after repairing its binding")
         execution = ScheduledTaskExecutionModel(
             task_id=task_id,
             started_at=datetime.now(UTC),
