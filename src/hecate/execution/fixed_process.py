@@ -109,6 +109,28 @@ class FixedProcessContext:
     execute_tool: Callable[[str, dict[str, Any], str], Awaitable[Any]]
     should_cancel: Callable[[], Awaitable[bool]]
 
+    attended_edge: Callable[..., Awaitable[dict[str, Any]]] | None = None
+
+    async def await_attended_edge(
+        self,
+        *,
+        step_id: str,
+        request_id: str,
+        subject: str,
+        result_schema: dict[str, Any],
+        deadline: str,
+    ) -> dict[str, Any]:
+        """Suspend this handler until its authorized edge request is settled."""
+        if self.attended_edge is None:
+            raise FixedProcessError("fixed process host does not support attended edge waits")
+        return await self.attended_edge(
+            step_id=step_id,
+            request_id=request_id,
+            subject=subject,
+            result_schema=result_schema,
+            deadline=deadline,
+        )
+
 
 def pinned_binding_facts(name: str, version: int, digest: str) -> dict[str, Any]:
     """Record-facing binding facts frozen before the first dispatch."""
@@ -172,12 +194,14 @@ async def execute_fixed_process(
     exception is recorded as a failed run with the stable error detail, and
     a cooperative cancel surfaces as ``cancelled``.
     """
+    from hecate.execution.task_dispatcher import TaskWaitingSignalError
+
     binding = resolve_pinned_binding(registry, recorded)
     try:
         result = binding.func(inputs, context)
         if hasattr(result, "__await__"):
             result = await result
-    except ExecutionStoppedError:
+    except (ExecutionStoppedError, TaskWaitingSignalError):
         # An indeterminate governed write (needs_review /
         # reconciliation_required) stops the run for the platform to record;
         # it must never degrade into a plain handler-failure outcome.

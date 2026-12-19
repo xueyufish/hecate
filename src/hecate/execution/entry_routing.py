@@ -1,14 +1,14 @@
 """Workspace-level routing for the chat engine path (step5d, G3).
 
-Resolution order for one request:
+Resolution order for a tool-driven request:
 
-1. The existing session's recorded execution path.
-2. The Deep Agents rollout for new tool-driven sessions.
-3. The ``chat_tool_loop_engine_enabled`` feature flag with workspace
-   targeting: when the flag row is ``active`` + enabled and carries a
-   non-empty ``tenant_allowlist``, the allowlist is the authoritative
-   rollout surface (workspace in → engine, out → direct).
-4. Otherwise the global ``CHAT_TOOL_LOOP_ENGINE_ENABLED`` setting.
+1. The existing session's recorded execution path (including legacy receipt recovery).
+2. The Deep Agents workspace rollout for new tool-driven sessions.
+3. The retained controller execution engine.
+
+The historical engine flag and workspace targeting remain readable for
+non-tool routing and rollout records; new platform tool calls always use
+the shared execution entry.
 
 Session affinity rides on the session row's metadata: the first tool
 loop of a session records the resolved path, and continuations
@@ -60,6 +60,9 @@ async def resolve_chat_engine_path(
 
         if await resolve_harness_enabled(db, workspace_id):
             return PATH_HARNESS
+        # G3: the retained controller is the compatibility backend for
+        # new tool sessions when the harness migration gate is closed.
+        return PATH_ENGINE
     if db is not None and workspace_id is not None:
         override = await _workspace_override(db, workspace_id)
         if override is not None:
@@ -86,7 +89,17 @@ async def _workspace_override(db: AsyncSession, workspace_id: uuid.UUID) -> bool
     return True
 
 
-async def read_session_path(db: AsyncSession, session_id: uuid.UUID | str | None) -> str | None:
+class SessionPathAccessError(ValueError):
+    """A supplied session cannot be used by the resolved chat principal."""
+
+
+async def read_session_path(
+    db: AsyncSession,
+    session_id: uuid.UUID | str | None,
+    *,
+    workspace_id: uuid.UUID | None = None,
+    agent_id: uuid.UUID | None = None,
+) -> str | None:
     """Read the session's recorded execution path (None when unrecorded)."""
     if db is None or session_id is None:
         return None
@@ -94,8 +107,14 @@ async def read_session_path(db: AsyncSession, session_id: uuid.UUID | str | None
 
     sid = session_id if isinstance(session_id, uuid.UUID) else uuid.UUID(str(session_id))
     session = await db.get(SessionModel, sid)
-    if session is None or session.deleted:
+    if session is None or (session.deleted and workspace_id is None and agent_id is None):
         return None
+    if (
+        session.deleted
+        or (workspace_id is not None and session.workspace_id != workspace_id)
+        or (agent_id is not None and session.agent_id != agent_id)
+    ):
+        raise SessionPathAccessError("session is unavailable in the resolved workspace and agent")
     recorded = (session.metadata_ or {}).get(SESSION_PATH_METADATA_KEY)
     return recorded if recorded in _SESSION_PATHS else None
 

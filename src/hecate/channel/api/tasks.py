@@ -91,6 +91,16 @@ class TaskSubmitRequest(BaseModel):
     result_delivery: Literal["rest_inbox"] | None = None
 
 
+class EventSubmitRequest(BaseModel):
+    """An authenticated event and its source-local identity."""
+
+    source: str = Field(min_length=1, max_length=256)
+    event_id: str = Field(min_length=1, max_length=256)
+    goal: str = Field(min_length=1, max_length=4096)
+    agent_id: uuid.UUID
+    input: dict[str, Any]
+
+
 class TaskSubmitResponse(BaseModel):
     """Persistent references plus the state the platform can attest."""
 
@@ -102,6 +112,21 @@ class TaskSubmitResponse(BaseModel):
     result: dict[str, Any] | None = None
     reason: str | None = None
     result_delivery: str | None = None
+
+
+class AttendedEdgeResultRequest(BaseModel):
+    """A result bound to one original request, step, run and wait token."""
+
+    command_id: str = Field(min_length=1, max_length=256)
+    expected_revision: int = Field(ge=0)
+    wait_token: str = Field(min_length=1, max_length=256)
+    request_id: str = Field(min_length=1, max_length=256)
+    step_id: str = Field(min_length=1, max_length=256)
+    run_ref: dict[str, Any]
+    status: Literal["succeeded", "failed"]
+    result_ref: str = Field(min_length=1, max_length=1024)
+    result: Any
+    result_digest: str = Field(min_length=1, max_length=256)
 
 
 class CommandRequest(BaseModel):
@@ -245,7 +270,10 @@ async def submit_task(
     if body.result_delivery is not None and ctx.auth_method != "jwt":
         raise _error("INVALID_REQUEST", "result inbox requires JWT authentication", 422)
     try:
-        result = await service.submit(
+        from hecate.execution.entry_service import EntryExecutionService
+
+        result = await EntryExecutionService.submit_task(
+            service,
             workspace_id=workspace_id,
             user_id=ctx.user_id,
             goal=body.goal,
@@ -260,6 +288,38 @@ async def submit_task(
         raise _map_service_error(exc) from exc
     if result.replayed:
         # A replay is not a new resource; return the original association.
+        response.status_code = status.HTTP_200_OK
+    return _submit_response(result)
+
+
+@router.post("/events", status_code=status.HTTP_201_CREATED)
+async def submit_event(
+    body: EventSubmitRequest, response: Response, service: ServiceDep, ctx: AuthDep
+) -> dict[str, Any]:
+    """Accept an authenticated event and submit a deduplicated durable task."""
+    from hecate.execution.entry_service import EntryExecutionService
+
+    workspace_id = _workspace_id(ctx)
+    try:
+        ensure_workspace_role(ctx, WorkspaceRole.EDITOR)
+    except WorkspaceRoleRequiredError as exc:
+        raise _error("FORBIDDEN", exc.message, status.HTTP_403_FORBIDDEN) from exc
+    if ctx.user_id is None or ctx.is_system_scope:
+        raise _error("IDENTITY_REQUIRED", "event delivery requires a workspace subject", status.HTTP_403_FORBIDDEN)
+    try:
+        result = await EntryExecutionService.submit_event(
+            service,
+            workspace_id=workspace_id,
+            user_id=ctx.user_id,
+            source=body.source,
+            event_id=body.event_id,
+            goal=body.goal,
+            agent_id=body.agent_id,
+            input=body.input,
+        )
+    except Exception as exc:  # noqa: BLE001 — narrowed by _map_service_error
+        raise _map_service_error(exc) from exc
+    if result.replayed:
         response.status_code = status.HTTP_200_OK
     return _submit_response(result)
 
@@ -503,6 +563,40 @@ async def workflow_callback(
         "state": record.state.value,
         "issued_at": record.issued_at,
         "issuer": record.issuer,
+        "detail": issued.detail,
+    }
+
+
+@router.post("/{task_id}/attended-edge-result", status_code=status.HTTP_201_CREATED)
+async def submit_attended_edge_result(
+    task_id: uuid.UUID, body: AttendedEdgeResultRequest, service: ServiceDep, ctx: AuthDep
+) -> dict[str, Any]:
+    """Accept a result from the bound workspace responder."""
+    workspace_id = _workspace_id(ctx)
+    try:
+        await service.assert_task_visible(workspace_id=workspace_id, task_id=task_id)
+        ensure_workspace_role(ctx, WorkspaceRole.EDITOR)
+    except WorkspaceRoleRequiredError as exc:
+        raise _error("FORBIDDEN", exc.message, status.HTTP_403_FORBIDDEN) from exc
+    except Exception as exc:  # noqa: BLE001 — narrowed by _map_service_error
+        raise _map_service_error(exc) from exc
+    if ctx.user_id is None or ctx.is_system_scope:
+        raise _error("IDENTITY_REQUIRED", "attended edge requires a workspace subject", status.HTTP_403_FORBIDDEN)
+    try:
+        issued = await service.submit_attended_edge_result(
+            workspace_id=workspace_id,
+            task_id=task_id,
+            subject=str(ctx.user_id),
+            command_id=body.command_id,
+            wait_token=body.wait_token,
+            expected_revision=body.expected_revision,
+            payload=body.model_dump(exclude={"command_id", "wait_token", "expected_revision"}),
+        )
+    except Exception as exc:  # noqa: BLE001 — narrowed by _map_service_error
+        raise _map_service_error(exc) from exc
+    return {
+        "command_id": issued.record.command_id,
+        "state": issued.record.state.value,
         "detail": issued.detail,
     }
 

@@ -31,6 +31,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from hecate.core.auth_context import AuthContext
 from hecate.core.deps import get_db
 from hecate.core.deps_workspace import get_auth_context
+from hecate.execution.scheduling.service import ScheduledTaskService, ScheduleTargetError
 from hecate.models.agent import AgentModel
 from hecate.models.organization import OrganizationModel
 from hecate.models.scheduled_task import (
@@ -41,7 +42,6 @@ from hecate.models.scheduled_task import (
 from hecate.models.workspace import WorkspaceModel
 from hecate.models.workspace_member import WorkspaceRole
 from hecate.ops.api.schedules import get_schedule_manager, router
-from hecate.ops.scheduling.service import ScheduledTaskService, ScheduleTargetError
 from tests.conftest import test_session_factory as shared_session_factory
 
 # ---------------------------------------------------------------------

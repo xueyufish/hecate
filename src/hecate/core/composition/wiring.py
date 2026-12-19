@@ -424,7 +424,7 @@ async def start_schedule_runtime(app: FastAPI) -> None:
     owned scheduler, so registrations from any instance take effect.
     """
 
-    from hecate.ops.scheduling.manager import ScheduleOwnership, get_shared_schedule_manager
+    from hecate.execution.scheduling.manager import ScheduleOwnership, get_shared_schedule_manager
 
     manager = get_shared_schedule_manager()
     ownership = ScheduleOwnership(manager)

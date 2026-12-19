@@ -39,7 +39,7 @@ from __future__ import annotations
 
 import logging
 import uuid
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -58,12 +58,11 @@ from hecate.models.scheduled_task import (
     ScheduledTaskReadSchema,
     ScheduledTaskUpdateSchema,
 )
-from hecate.ops.scheduling.manager import ScheduleManager
-from hecate.ops.scheduling.service import (
-    ExecutionConfigError,
-    ScheduledTaskService,
-    ScheduleTargetError,
-)
+
+if TYPE_CHECKING:
+    from hecate.execution.scheduling.manager import ScheduleManager
+    from hecate.execution.scheduling.service import ExecutionConfigError, ScheduleTargetError
+
 
 logger = logging.getLogger(__name__)
 
@@ -78,7 +77,7 @@ def get_schedule_manager() -> ScheduleManager:
     persisted-job recovery and the running scheduler share this instance
     and its configuration.
     """
-    from hecate.ops.scheduling.manager import get_shared_schedule_manager
+    from hecate.execution.scheduling.manager import get_shared_schedule_manager
 
     return get_shared_schedule_manager()
 
@@ -146,7 +145,7 @@ async def create_schedule(
     data: ScheduledTaskCreateSchema,
     db: Annotated[AsyncSession, Depends(get_db)],
     ctx: Annotated[AuthContext, Depends(get_auth_context)],
-    scheduler: Annotated[ScheduleManager, Depends(get_schedule_manager)],
+    scheduler: Annotated[Any, Depends(get_schedule_manager)],
 ) -> dict:
     """Create a new scheduled task bound to the caller's workspace."""
     # Workspace requirement and the editor floor run before any cron or
@@ -155,6 +154,8 @@ async def create_schedule(
     _require_role(ctx, WorkspaceRole.EDITOR)
     if not scheduler.validate_cron(data.cron_expression):
         raise _invalid_cron(data.cron_expression)
+
+    from hecate.execution.scheduling.service import ExecutionConfigError, ScheduledTaskService, ScheduleTargetError
 
     service = ScheduledTaskService(db, scheduler)
     try:
@@ -195,6 +196,8 @@ async def list_schedules(
     # excludes soft-deleted and historical org-level rows.
     workspace_id = _workspace_id(ctx)
     _require_role(ctx, WorkspaceRole.VIEWER)
+    from hecate.execution.scheduling.service import ScheduledTaskService
+
     service = ScheduledTaskService(db)
     items, total = await service.list_tasks(
         workspace_id=workspace_id,
@@ -215,6 +218,8 @@ async def get_schedule(
 ) -> dict:
     """Get a single scheduled task."""
     workspace_id = _workspace_id(ctx)
+    from hecate.execution.scheduling.service import ScheduledTaskService
+
     service = ScheduledTaskService(db)
     if not await service.is_task_visible(task_id, workspace_id=workspace_id):
         raise _schedule_not_found()
@@ -231,10 +236,12 @@ async def update_schedule(
     data: ScheduledTaskUpdateSchema,
     db: Annotated[AsyncSession, Depends(get_db)],
     ctx: Annotated[AuthContext, Depends(get_auth_context)],
-    scheduler: Annotated[ScheduleManager, Depends(get_schedule_manager)],
+    scheduler: Annotated[Any, Depends(get_schedule_manager)],
 ) -> dict:
     """Update a scheduled task."""
     workspace_id = _workspace_id(ctx)
+    from hecate.execution.scheduling.service import ExecutionConfigError, ScheduledTaskService, ScheduleTargetError
+
     service = ScheduledTaskService(db, scheduler)
     if not await service.is_task_visible(task_id, workspace_id=workspace_id):
         raise _schedule_not_found()
@@ -260,10 +267,12 @@ async def delete_schedule(
     task_id: uuid.UUID,
     db: Annotated[AsyncSession, Depends(get_db)],
     ctx: Annotated[AuthContext, Depends(get_auth_context)],
-    scheduler: Annotated[ScheduleManager, Depends(get_schedule_manager)],
+    scheduler: Annotated[Any, Depends(get_schedule_manager)],
 ) -> None:
     """Soft-delete a scheduled task (binding liveness not required)."""
     workspace_id = _workspace_id(ctx)
+    from hecate.execution.scheduling.service import ScheduledTaskService
+
     service = ScheduledTaskService(db, scheduler)
     if not await service.is_task_visible(task_id, workspace_id=workspace_id):
         raise _schedule_not_found()
@@ -282,6 +291,8 @@ async def pause_schedule(
 ) -> dict:
     """Pause a scheduled task (binding liveness not required)."""
     workspace_id = _workspace_id(ctx)
+    from hecate.execution.scheduling.service import ScheduledTaskService
+
     service = ScheduledTaskService(db)
     if not await service.is_task_visible(task_id, workspace_id=workspace_id):
         raise _schedule_not_found()
@@ -301,6 +312,8 @@ async def resume_schedule(
 ) -> dict:
     """Resume a paused scheduled task; the target binding is re-verified."""
     workspace_id = _workspace_id(ctx)
+    from hecate.execution.scheduling.service import ScheduledTaskService, ScheduleTargetError
+
     service = ScheduledTaskService(db)
     if not await service.is_task_visible(task_id, workspace_id=workspace_id):
         raise _schedule_not_found()
@@ -328,6 +341,8 @@ async def trigger_schedule(
     this API).
     """
     workspace_id = _workspace_id(ctx)
+    from hecate.execution.scheduling.service import ScheduledTaskService, ScheduleTargetError
+
     service = ScheduledTaskService(db)
     if not await service.is_task_visible(task_id, workspace_id=workspace_id):
         raise _schedule_not_found()
@@ -353,6 +368,8 @@ async def list_executions(
     """List executions for a scheduled task."""
     # An invisible parent never enters the history query.
     workspace_id = _workspace_id(ctx)
+    from hecate.execution.scheduling.service import ScheduledTaskService
+
     service = ScheduledTaskService(db)
     if not await service.is_task_visible(task_id, workspace_id=workspace_id):
         raise _schedule_not_found()

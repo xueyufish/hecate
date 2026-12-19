@@ -31,14 +31,14 @@ from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+import hecate.execution.scheduling.manager as manager_module
 import hecate.models.scheduled_task  # noqa: F401  (metadata registration)
-import hecate.ops.scheduling.manager as manager_module
 import tests.conftest  # noqa: F401  (registers the full model set)
 from hecate.core.database import Base
+from hecate.execution.scheduling.executors import ExecutorRegistry, TaskExecutor
+from hecate.execution.scheduling.manager import ScheduleManager, ScheduleOwnership, set_executor_registry
 from hecate.models.organization import OrganizationModel
 from hecate.models.scheduled_task import ScheduledTaskModel
-from hecate.ops.scheduling.executors import ExecutorRegistry, TaskExecutor
-from hecate.ops.scheduling.manager import ScheduleManager, ScheduleOwnership, set_executor_registry
 
 PG_URL = os.environ.get("HECATE_STEP6_POSTGRES_URL")
 
@@ -163,7 +163,7 @@ async def test_blue_green_overlap_delivers_once_and_the_follower_takes_over(owne
 
         # A registration through the NON-OWNER instance lands in the shared
         # rows first; the owner's reconcile projects it into its scheduler.
-        from hecate.ops.scheduling.service import ScheduledTaskService
+        from hecate.execution.scheduling.service import ScheduledTaskService
 
         async with stack["factory"]() as db:
             # Workflow targets are historical UUID markers (graph tables gone).

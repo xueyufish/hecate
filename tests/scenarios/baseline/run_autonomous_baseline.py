@@ -386,7 +386,6 @@ async def run_case(path: str, case: str, model_name: str, completion: Any = None
     from hecate_runtime.session_state import InMemorySessionStateStore
 
     from hecate.channel.api.v1.chat import (
-        _chat_with_tools,
         _CheckedModelService,
         _enforce_output_schema,
         _schema_feedback,
@@ -395,6 +394,7 @@ async def run_case(path: str, case: str, model_name: str, completion: Any = None
     from hecate.core.composition.runtime_port_adapter import create_runtime_port
     from hecate.execution.entry_service import EntryExecutionService
     from hecate.tools.policy.governance_adapter import PipelinePolicyProfile
+    from tests.scenarios.baseline.legacy_direct_chat import _chat_with_tools
 
     registry = StubBusinessRegistry(case)
     model = RecordedModelService(model_name, registry, completion)

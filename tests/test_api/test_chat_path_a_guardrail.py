@@ -18,7 +18,7 @@ from hecate_runtime.tool_access import (
     ToolRule,
 )
 
-from hecate.channel.api.v1.chat import _execute_tool_calls
+from tests.scenarios.baseline.legacy_direct_chat import _execute_tool_calls
 
 
 class _StubTool:

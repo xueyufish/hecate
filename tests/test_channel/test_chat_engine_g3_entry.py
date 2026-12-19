@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 import uuid
 from types import SimpleNamespace
 
@@ -553,7 +554,24 @@ async def test_real_http_approval_denial_surfaces(client, db_session, llm, tool_
 # --- G3 6.3: session affinity keeps the established path ---------------------
 
 
-async def test_session_keeps_engine_path_after_override_flip(client, db_session, llm, tool_executor):
+async def test_session_keeps_engine_path_after_override_flip(client, db_session, llm, tool_executor, monkeypatch):
+    # The historical test provider normally answers from any prior receipt.
+    # Here turn two requests new work and uses a distinct provider call ID.
+    def current_turn_has_receipt(messages):
+        for message in reversed(messages):
+            if message.get("role") == "user":
+                return False
+            if message.get("role") == "tool":
+                return True
+        return False
+
+    original_delta = _stream_tool_delta
+    monkeypatch.setattr(llm, "_saw_tool_result", current_turn_has_receipt)
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "_stream_tool_delta",
+        lambda call_id: original_delta(f"{call_id}_{sum(m.get('role') == 'user' for m in llm.stream_calls[-1])}"),
+    )
     agent = await _agent_with_tool(db_session, uuid.UUID(int=0))
     session_id = str(uuid.uuid4())
 
@@ -589,9 +607,7 @@ async def test_session_keeps_engine_path_after_override_flip(client, db_session,
     # Session affinity: the continuation kept the engine path even though
     # the workspace is no longer targeted — the direct loop (which never
     # writes engine events or runs the real tool worker) did not serve it.
-    assert len(tool_executor.calls) == 2, (
-        "turn two must execute its own tool call exactly once (engine path, no replay of turn one's dispatch)"
-    )
+    assert len(tool_executor.calls) == 2, "turn two must execute its own tool call exactly once"
     from hecate.models.session import SessionModel
 
     session = await db_session.get(SessionModel, uuid.UUID(session_id))
@@ -650,14 +666,8 @@ def direct_path(engine_path, monkeypatch: pytest.MonkeyPatch):
     yield
 
 
-async def test_flag_off_real_entry_keeps_direct_loop(client, db_session, llm, tool_executor, direct_path):
-    """Rollback path pin: flag off over the real entry behaves as before.
-
-    The direct loop keeps its pre-migration response semantics on both
-    request shapes and writes nothing to the engine event log — the
-    documented limitation (no engine events, no durable replay) stays
-    observable instead of being silently absorbed by the convergence.
-    """
+async def test_flag_off_real_entry_keeps_controller_compatibility(client, db_session, llm, tool_executor, direct_path):
+    """Both response shapes reach the shared controller when rollout is off."""
     agent = await _agent_with_tool(db_session, uuid.UUID(int=0))
     session_id = str(uuid.uuid4())
 
@@ -692,10 +702,10 @@ async def test_flag_off_real_entry_keeps_direct_loop(client, db_session, llm, to
     assert "".join(d for d in deltas if d) == f"The answer is {TOOL_RESULT}"
     assert any((c.get("choices") or [{}])[0].get("finish_reason") == "stop" for c in chunks)
 
-    # Two requests, two direct-loop tool dispatches, zero engine events.
+    # Two requests, two governed calls and shared engine events.
     assert len(tool_executor.calls) == 2
     all_events = [e for events in app.state.event_store._store.values() for e in events]
-    assert all_events == [], "flag-off direct loop must not write engine events"
+    assert all_events, "flag-off controller must preserve the shared event stream"
 
 
 async def _delayed_set(event: asyncio.Event, delay: float) -> None:
@@ -881,3 +891,51 @@ async def test_engine_deterministic_policy_denial_does_not_terminate(client, db_
     kinds = [e.event_type for e in all_events]
     assert EventType.APPROVAL_ASKED not in kinds
     assert EventType.APPROVAL_DECIDED not in kinds
+
+
+async def test_recorded_direct_session_continues_through_shared_controller(client, db_session, llm, tool_executor):
+    from hecate.models.session import SessionModel
+
+    agent = await _agent_with_tool(db_session, uuid.UUID(int=0))
+    session = SessionModel(
+        agent_id=agent.id,
+        workspace_id=agent.workspace_id,
+        metadata_={"chat_execution_path": "direct"},
+    )
+    db_session.add(session)
+    await db_session.flush()
+    response = await client.post(
+        f"/v1/agents/{agent.id}/chat/completions",
+        json={"messages": [{"role": "user", "content": "calculate"}], "session_id": str(session.id)},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["choices"][0]["message"]["content"] == f"The answer is {TOOL_RESULT}"
+    assert "hecate_correlation" in response.json()
+    assert len(tool_executor.calls) == 1
+    assert any(app.state.event_store._store.values())
+
+
+async def test_recorded_direct_pending_unknown_receipt_never_dispatches(client, db_session, llm, tool_executor):
+    from hecate.models.session import SessionModel
+
+    agent = await _agent_with_tool(db_session, uuid.UUID(int=0))
+    session = SessionModel(
+        agent_id=agent.id,
+        workspace_id=agent.workspace_id,
+        metadata_={"chat_execution_path": "direct"},
+    )
+    db_session.add(session)
+    await db_session.flush()
+    response = await client.post(
+        f"/v1/agents/{agent.id}/chat/completions",
+        json={
+            "messages": [
+                {"role": "user", "content": "calculate"},
+                {"role": "assistant", "content": "", "tool_calls": [_tool_call_delta("historical")]},
+            ],
+            "session_id": str(session.id),
+        },
+    )
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["reason_category"] == "needs_review"
+    assert tool_executor.calls == []

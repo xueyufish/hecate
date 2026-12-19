@@ -14,11 +14,8 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from hecate_governance.claims import OutcomeUnknownError
 
-from hecate.channel.api.v1.chat import (
-    _chat_with_tools,
-    _execute_tool_calls,
-    _LoopStopError,
-)
+from hecate.channel.api.v1.chat import _LoopStopError
+from tests.scenarios.baseline.legacy_direct_chat import _chat_with_tools, _execute_tool_calls
 
 
 def _llm_rounds(rounds: list[list[dict[str, Any]]]):
@@ -500,7 +497,7 @@ async def test_output_repair_never_dispatches_tools():
 
 
 async def test_trimmed_history_never_replays_previous_turn():
-    from hecate.channel.api.v1.chat import _replay_invocation_id
+    from tests.scenarios.baseline.legacy_direct_chat import _replay_invocation_id
 
     receipts = {}
     keys = []
@@ -547,7 +544,7 @@ async def test_legacy_receipt_is_read_before_new_dispatch():
 
 
 async def test_persisted_pending_turn_replays_receipt_before_model_resumes():
-    from hecate.channel.api.v1.chat import _history_ref
+    from tests.scenarios.baseline.legacy_direct_chat import _history_ref
 
     receipts = {}
     executions = []

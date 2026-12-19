@@ -34,6 +34,7 @@ from typing import Any
 from hecate.contracts.execution.durable import InvalidTaskTransitionError, TaskLifecycleState
 from hecate.contracts.execution.references import BackendRef
 from hecate.execution.approval_wait_expiration import converge_workflow_parent, verify_platform_local
+from hecate.execution.attended_edge import ATTENDED_EDGE_WAIT_KIND, parse_edge_wait
 from hecate.execution.task_input import plain_human_input_wait
 
 logger = logging.getLogger(__name__)
@@ -96,7 +97,8 @@ class InputWaitExpirer:
         ):
             return False
         contract = wait.get("contract_ref") or {}
-        if not plain_human_input_wait(contract):
+        edge = isinstance(contract, dict) and contract.get("kind") == ATTENDED_EDGE_WAIT_KIND
+        if not edge and not plain_human_input_wait(contract):
             # Workflow child-result waits settle through their parent's own
             # mechanism; approval waits belong to the approval reconciler.
             return False
@@ -110,32 +112,54 @@ class InputWaitExpirer:
             if deadline is None:
                 return await self._park_for_reconciliation(t_ref, record, "input wait deadline is malformed")
             run_ref = await asyncio.to_thread(self._store.run_for_task, t_ref)
-            anchor = await asyncio.to_thread(
-                self._store.action_receipt_time,
-                contract["execution_id"],
-                task_ref=t_ref,
-                run_ref=run_ref,
-                action_name=contract["tool"],
-                arguments_digest=contract["arguments_digest"],
-            )
-            if _parse(anchor) is None:
-                return await self._park_for_reconciliation(t_ref, record, "input request receipt is unverifiable")
+            if edge:
+                try:
+                    parsed = parse_edge_wait(contract)
+                    if (
+                        run_ref is None
+                        or parsed["run_ref"] != run_ref.to_dict()
+                        or parsed["task_ref"] != t_ref.to_dict()
+                        or parsed["deadline"] != wait.get("wait_expires_at")
+                    ):
+                        raise ValueError("attended edge wait binding changed")
+                except ValueError as exc:
+                    return await self._park_for_reconciliation(t_ref, record, str(exc))
+            else:
+                anchor = await asyncio.to_thread(
+                    self._store.action_receipt_time,
+                    contract["execution_id"],
+                    task_ref=t_ref,
+                    run_ref=run_ref,
+                    action_name=contract["tool"],
+                    arguments_digest=contract["arguments_digest"],
+                )
+                if _parse(anchor) is None:
+                    return await self._park_for_reconciliation(t_ref, record, "input request receipt is unverifiable")
             try:
                 now = self._clock() if self._clock is not None else await asyncio.to_thread(self._store.wait_now)
             except (TypeError, ValueError):
                 return await self._park_for_reconciliation(t_ref, record, "input wait clock cannot be trusted")
             if deadline > now:
                 return False
-            return await self._converge(db, t_ref, record, wait, self._clock)
+            return await self._converge(
+                db,
+                t_ref,
+                record,
+                wait,
+                self._clock,
+                category="attended_edge_wait_expired" if edge else INPUT_WAIT_EXPIRED,
+            )
 
-    async def _converge(self, db: Any, t_ref: BackendRef, record: Any, wait: dict[str, Any], clock: Any | None) -> bool:
+    async def _converge(
+        self, db: Any, t_ref: BackendRef, record: Any, wait: dict[str, Any], clock: Any | None, *, category: str
+    ) -> bool:
         """Fail the waiting task via the shared revision-CAS wait terminal.
 
         ``clock`` threads the reconciler's time source into the commit gate;
         ``None`` lets the store decide with its own clock at the lock.
         """
 
-        outcome = {"status": "failed", "content": "", "error": INPUT_WAIT_EXPIRED, "error_category": INPUT_WAIT_EXPIRED}
+        outcome = {"status": "failed", "content": "", "error": category, "error_category": category}
         run_ref = await asyncio.to_thread(self._store.run_for_task, t_ref)
         try:
             await asyncio.to_thread(
@@ -162,8 +186,8 @@ class InputWaitExpirer:
             # their fact stands and this scan claims nothing.
             logger.info("task %s input wait expiry skipped (moved concurrently)", t_ref.id)
             return False
-        logger.info("task %s converged: %s", t_ref.id, INPUT_WAIT_EXPIRED)
-        await self._finalize_run_projection(db, t_ref, record, INPUT_WAIT_EXPIRED)
+        logger.info("task %s converged: %s", t_ref.id, category)
+        await self._finalize_run_projection(db, t_ref, record, category)
         await converge_workflow_parent(db, self._store, self._session_factory, t_ref, outcome)
         return True
 

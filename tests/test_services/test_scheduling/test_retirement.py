@@ -21,19 +21,19 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+import hecate.execution.scheduling.manager as manager_module
 import hecate.models.scheduled_task  # noqa: F401  (metadata registration)
-import hecate.ops.scheduling.manager as manager_module
 import tests.conftest  # noqa: F401  (registers the full model set)
 from hecate.core.database import Base
+from hecate.execution.scheduling.executors import ExecutorRegistry, TaskExecutor
+from hecate.execution.scheduling.manager import ScheduleManager, set_executor_registry
+from hecate.execution.scheduling.retirement import GRAPH_SCHEDULE_RETIRED, migrate_graph_schedules
+from hecate.execution.scheduling.service import ScheduledTaskService, ScheduleTargetError
 from hecate.models.scheduled_task import (
     ScheduledTaskExecutionModel,
     ScheduledTaskModel,
     ScheduleState,
 )
-from hecate.ops.scheduling.executors import ExecutorRegistry, TaskExecutor
-from hecate.ops.scheduling.manager import ScheduleManager, set_executor_registry
-from hecate.ops.scheduling.retirement import GRAPH_SCHEDULE_RETIRED, migrate_graph_schedules
-from hecate.ops.scheduling.service import ScheduledTaskService, ScheduleTargetError
 
 WS = uuid.UUID("00000000-0000-0000-0000-000000000040")
 ORG = uuid.UUID("00000000-0000-0000-0000-000000000041")
@@ -297,7 +297,7 @@ async def _write_manifest(tmp_path, manifest: dict[str, Any]) -> str:
 async def test_upgrade_entry_migrates_and_deactivates_over_mapping_manifest(dispatch_db, tmp_path):
     """The actual upgrade entry runs the batch disposal over the manifest."""
 
-    from hecate.ops.scheduling.upgrade import main
+    from hecate.execution.scheduling.upgrade import main
 
     mapped_wf = uuid.uuid4()
     agent_id = await _seed_dispatch_agent(dispatch_db)
@@ -326,7 +326,7 @@ async def test_upgrade_entry_migrates_and_deactivates_over_mapping_manifest(disp
 async def test_upgrade_entry_is_restart_and_repeat_safe(dispatch_db, tmp_path):
     """Re-running the entry keeps pinned rows exactly as pinned (idempotent)."""
 
-    from hecate.ops.scheduling.upgrade import main
+    from hecate.execution.scheduling.upgrade import main
 
     mapped_wf = uuid.uuid4()
     agent_id = await _seed_dispatch_agent(dispatch_db)
@@ -353,7 +353,7 @@ async def test_upgrade_entry_is_restart_and_repeat_safe(dispatch_db, tmp_path):
 async def test_upgrade_entry_preserves_history_reads(dispatch_db, tmp_path):
     """Execution history rows survive the upgrade untouched and readable."""
 
-    from hecate.ops.scheduling.upgrade import main
+    from hecate.execution.scheduling.upgrade import main
 
     mapped_wf = uuid.uuid4()
     agent_id = await _seed_dispatch_agent(dispatch_db)
@@ -391,7 +391,7 @@ async def test_upgrade_entry_preserves_history_reads(dispatch_db, tmp_path):
 
 async def test_upgrade_entry_without_equivalents_keeps_first_retirement_date(dispatch_db, tmp_path):
     """An explicit empty mapping retires legacy schedules, preserving the audit timestamp on retry."""
-    from hecate.ops.scheduling.upgrade import main
+    from hecate.execution.scheduling.upgrade import main
 
     task_id = await _seed_legacy_schedule(dispatch_db)
     manifest_path = await _write_manifest(tmp_path, {})
@@ -409,7 +409,7 @@ async def test_upgrade_entry_without_equivalents_keeps_first_retirement_date(dis
 async def test_upgrade_entry_rejects_a_malformed_manifest_without_touching_rows(dispatch_db, tmp_path):
     """A malformed manifest upgrades nothing — validation precedes any write."""
 
-    from hecate.ops.scheduling.upgrade import main
+    from hecate.execution.scheduling.upgrade import main
 
     task_id = await _seed_legacy_schedule(dispatch_db)
     manifest_path = await _write_manifest(tmp_path, {"not-a-uuid": {"handler": {"name": "x"}}})

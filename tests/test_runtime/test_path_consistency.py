@@ -23,7 +23,7 @@ from hecate_runtime.tool_access import (
 )
 from hecate_runtime.tool_worker import ToolWorker
 
-from hecate.channel.api.v1.chat import _execute_tool_calls
+from tests.scenarios.baseline.legacy_direct_chat import _execute_tool_calls
 
 
 def _tc_payload(call_id: str, name: str, args: dict) -> dict:

@@ -22,7 +22,7 @@ import logging
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from anyio import CancelScope
 from hecate_runtime.accepted_decision import DecisionOwnership
@@ -32,6 +32,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from hecate.contracts.execution.identity import IdentityChain, WorkloadIdentity
 from hecate.contracts.execution.references import BackendRef, RefKind, deployment_ref, run_ref
+
+if TYPE_CHECKING:
+    from hecate.execution.task_control import SubmitResult, TaskControlService
 
 logger = logging.getLogger(__name__)
 
@@ -169,6 +172,67 @@ class EntryExecutionService:
             durable_store=durable_store,
         )
 
+    @staticmethod
+    async def submit_task(
+        task_control: TaskControlService,
+        *,
+        workspace_id: uuid.UUID,
+        user_id: uuid.UUID | None,
+        goal: str,
+        agent_id: uuid.UUID,
+        input: dict[str, Any],
+        idempotency_key: str | None = None,
+        wait: bool = False,
+        stream: bool = False,
+        result_delivery: str | None = None,
+        verified_schedule_trigger: bool = False,
+    ) -> SubmitResult:
+        """Submit one durable execution through the shared task control service."""
+        return await task_control.submit(
+            workspace_id=workspace_id,
+            user_id=user_id,
+            goal=goal,
+            agent_id=agent_id,
+            input=input,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            stream=stream,
+            result_delivery=result_delivery,
+            _verified_schedule_trigger=verified_schedule_trigger,
+        )
+
+    @staticmethod
+    async def submit_event(
+        task_control: TaskControlService,
+        *,
+        workspace_id: uuid.UUID,
+        user_id: uuid.UUID,
+        source: str,
+        event_id: str,
+        goal: str,
+        agent_id: uuid.UUID,
+        input: dict[str, Any],
+    ) -> SubmitResult:
+        """Accept an authenticated event once per workspace, subject and source."""
+        from hecate_durable.contracts.durable import canonical_request_digest
+
+        from hecate.execution.task_control import TaskControlValidationError
+
+        if user_id is None or not source.strip() or not event_id.strip():
+            raise TaskControlValidationError("event requires an authenticated subject, source and identity")
+        if "event_trigger" in input:
+            raise TaskControlValidationError("event_trigger is reserved for the event entry")
+        trigger = {"source": source, "event_id": event_id, "subject": str(user_id)}
+        return await task_control.submit(
+            workspace_id=workspace_id,
+            user_id=user_id,
+            goal=goal,
+            agent_id=agent_id,
+            input={**input, "event_trigger": trigger},
+            idempotency_key=f"event:{canonical_request_digest(trigger)}",
+            _verified_event_trigger=True,
+        )
+
     async def _use_harness_engine(self, execute_kwargs: dict[str, Any], workspace_id: uuid.UUID | None) -> bool:
         """Whether THIS entry execution runs on the Deep Agents harness.
 
@@ -207,6 +271,7 @@ class EntryExecutionService:
         *,
         correlation: CorrelationInput | None = None,
         process_result: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
+        legacy_session_registry: Any | None = None,
         **execute_kwargs: Any,
     ) -> ExecutionOutcome:
         """Delegate to the platform adapter and correlate the execution.
@@ -266,6 +331,12 @@ class EntryExecutionService:
                 lease_key=f"entry:{owner_id}", fence_token=1, holder=f"entry:{owner_id}"
             )
         try:
+            if legacy_session_registry is not None:
+                from hecate.execution.legacy_chat_recovery import recover_legacy_tool_turn
+
+                execute_kwargs["messages"] = await recover_legacy_tool_turn(
+                    execute_kwargs.get("messages") or [], legacy_session_registry, str(session_id)
+                )
             if await self._use_harness_engine(execute_kwargs, workspace_id):
                 # Use the registry's identities for the harness binding.
                 execute_kwargs["workspace_id"] = workspace_id
