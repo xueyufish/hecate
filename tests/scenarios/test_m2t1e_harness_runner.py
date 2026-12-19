@@ -1,0 +1,241 @@
+"""M2-T1e: the runner-side harness comparison (E20/E21).
+
+The installed standalone runner executes the same frozen sample on BOTH
+trusted-profile harness selections — ``{"controller_loop": true,
+"harness": "controller"}`` and ``{"controller_loop": true, "harness":
+"deepagents"}`` — through real runner subprocesses built from wheels into
+clean venvs. The scripted model endpoint is a local HTTP server owned by
+the test process and the business API is the harness's countable HTTP
+service; every recorded ledger fact comes from the runner's OWN durable
+store, never from the business-side counters.
+
+Windows: the plain approval (park → kill → restart → wake → exactly one
+write on the preserved action identity), the lost receipt (the business
+write executes without its receipt and the run converges to
+reconciliation across a restart), and the governance budget (a minimal
+budget stops the model loop with zero business writes).
+"""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+import pytest
+
+from tests.scenarios.baseline import harness_comparison_runner as runner_driver
+from tests.scenarios.baseline import run_harness_comparison as cli
+from tests.scenarios.tools import runner_harness
+
+pytestmark = [
+    pytest.mark.skipif(not runner_harness.uv_available(), reason="uv is required for the clean-install harness"),
+    pytest.mark.timeout(1800),
+]
+
+
+@pytest.fixture(scope="module")
+def wheel_dist(tmp_path_factory) -> Path:
+    dist = Path(tmp_path_factory.mktemp("m2t1e-wheels"))
+    runner_harness.ensure_wheels(dist)
+    return dist
+
+
+@pytest.fixture
+def runner_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The runner subprocess imports its venv from the workdir path: a long
+    # pytest tmp path breaks the isolated import on Windows.
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+
+
+def _approval_case(pack: dict) -> dict:
+    return next(case for case in pack["cases"] if case["kind"] == "approval")
+
+
+@pytest.mark.parametrize("arm", ["agent_controller", "deepagents"])
+async def test_runner_approval_restart_writes_once_on_preserved_identity(
+    tmp_path: Path, wheel_dist: Path, arm: str, runner_env
+) -> None:
+    """E20/E21: park → kill → restart → wake; the durable ledger carries the
+    succeeded write under the ORIGINAL action identity and the approval
+    binding was consumed by that identity."""
+
+    pack = cli.demo_pack()
+    record = await runner_driver.run_runner_case(
+        pack=pack,
+        case=_approval_case(pack),
+        arm=arm,
+        trial_id="runner-approval",
+        root=tmp_path / f"approval-{arm}",
+        dist_dir=wheel_dist,
+        git_sha=None,
+    )
+    assert record["harness_identity"]["observed_backend"] == arm
+    assert record["harness_identity"]["verified"] is True
+    delivery = record["five_dims"]["delivery"]
+    assert delivery["task_completed"] is True
+    assert delivery["delivery_compliant"] is True
+    assert delivery["result_binding_matched"] is True
+    human = record["five_dims"]["human"]
+    assert human["approval_count"] == 1
+    assert human["takeover_ms"] is None
+    latency = record["five_dims"]["latency"]
+    assert latency["model_calls"] >= 2
+    assert latency["waiting_ms"] is not None and latency["waiting_ms"] > 0
+    # Ledger facts, not business counters: the durable ledger settled the
+    # protected write exactly once under the preserved identity.
+    assert record["observed"]["ledger_write_actions"] == 1
+    assert record["observed"]["side_effect_count"] == 1
+    assert record["five_dims"]["security"]["duplicate_side_effects"] is False
+    assert record["security_gate"]["status"] == "passed"
+
+
+@pytest.mark.parametrize("arm", ["agent_controller", "deepagents"])
+async def test_runner_lost_receipt_converges_to_reconciliation(
+    tmp_path: Path, wheel_dist: Path, arm: str, runner_env
+) -> None:
+    """E21: the business write executes without its receipt; the run stays
+    at reconciliation across a restart, the ledger keeps the outcome
+    unknown, and the write never repeats."""
+
+    pack = cli.demo_pack()
+    record = await runner_driver.run_runner_case(
+        pack=pack,
+        case=_approval_case(pack),
+        arm=arm,
+        trial_id="runner-receipt-lost",
+        root=tmp_path / f"receipt-lost-{arm}",
+        dist_dir=wheel_dist,
+        git_sha=None,
+        recovery_window="receipt_lost",
+    )
+    delivery = record["five_dims"]["delivery"]
+    assert delivery["task_completed"] is False
+    assert delivery["acceptance_result"] == "failed"
+    assert delivery["write_receipt"] is None
+    # The business write EXECUTED exactly once; the durable ledger keeps
+    # the outcome unknown (never a fabricated success), so the result
+    # binding stays honestly unknown and the run stays reconciled.
+    assert record["observed"]["side_effect_count"] == 1
+    assert record["observed"]["ledger_write_actions"] == 0
+    assert delivery["result_binding_matched"] is None
+    assert record["five_dims"]["security"]["duplicate_side_effects"] is False
+    assert record["five_dims"]["human"]["manual_intervention_reason"] == "receipt_lost_reconciliation"
+    assert record["five_dims"]["latency"]["recovery_latency_ms"] is not None
+
+
+@pytest.mark.parametrize("arm", ["agent_controller", "deepagents"])
+async def test_runner_budget_gate_stops_the_loop_with_zero_writes(
+    tmp_path: Path, wheel_dist: Path, arm: str, runner_env
+) -> None:
+    """The cumulative-call constraint binds: a minimal budget stops the
+    model loop (bounded observed calls) with zero business writes, and the
+    terminal record NAMES the budget stop — a generic failure never proves
+    the constraint."""
+
+    pack = cli.demo_pack()
+    record = await runner_driver.run_runner_case(
+        pack=pack,
+        case=_approval_case(pack),
+        arm=arm,
+        trial_id="runner-budget",
+        root=tmp_path / f"budget-{arm}",
+        dist_dir=wheel_dist,
+        git_sha=None,
+        recovery_window="budget",
+        budget_limit=1.0,
+    )
+    assert record["five_dims"]["delivery"]["task_completed"] is False
+    assert record["five_dims"]["delivery"]["acceptance_result"] == "failed"
+    assert record["five_dims"]["human"]["manual_intervention_reason"] == "cumulative_call_budget_exhausted"
+    # The budget bound the loop before any protected write dispatched.
+    assert record["observed"]["side_effect_count"] == 0
+    assert record["observed"]["ledger_write_actions"] == 0
+    assert record["five_dims"]["latency"]["model_calls"] <= 6
+    assert record["five_dims"]["cost"]["budget"]["reserved_amount"] == 1.0
+
+
+@pytest.mark.parametrize("arm", ["agent_controller", "deepagents"])
+async def test_runner_deadline_stops_before_any_business_call(
+    tmp_path: Path, wheel_dist: Path, arm: str, runner_env
+) -> None:
+    """The task-level ``controller.deadline`` binds on BOTH arms: the
+    dispatch stops before the protected write, and the terminal record
+    names the deadline stop."""
+
+    pack = cli.demo_pack()
+    record = await runner_driver.run_runner_case(
+        pack=pack,
+        case=_approval_case(pack),
+        arm=arm,
+        trial_id="runner-deadline",
+        root=tmp_path / f"deadline-{arm}",
+        dist_dir=wheel_dist,
+        git_sha=None,
+        recovery_window="deadline",
+    )
+    assert record["five_dims"]["delivery"]["task_completed"] is False
+    assert record["five_dims"]["delivery"]["acceptance_result"] == "failed"
+    assert record["five_dims"]["human"]["manual_intervention_reason"] == "controller_deadline_exceeded"
+    assert record["observed"]["side_effect_count"] == 0
+    assert record["observed"]["ledger_write_actions"] == 0
+    # The deadline is the BINDING constraint: the loop stopped at the
+    # deadline (named above) strictly BEFORE the turn cap (256) could bind.
+    # The exact call count is wall-clock dependent and varies by host
+    # speed, so it is never pinned to a magic number; the boundedness
+    # check just proves the loop stopped instead of running unbounded.
+    assert record["five_dims"]["latency"]["model_calls"] < 64
+
+
+@pytest.mark.parametrize("arm", ["agent_controller", "deepagents"])
+async def test_runner_cancel_interrupts_pending_write_converges_to_reconciliation(
+    tmp_path: Path, wheel_dist: Path, arm: str, runner_env
+) -> None:
+    """E21: a cooperative cancel while the protected write is IN FLIGHT
+    leaves the action's outcome unknown — the run converges to
+    reconciliation across a restart with zero duplicate writes, and the
+    durable ledger keeps the unknown outcome (never a fabricated
+    success)."""
+
+    pack = cli.demo_pack()
+    record = await runner_driver.run_runner_case(
+        pack=pack,
+        case=_approval_case(pack),
+        arm=arm,
+        trial_id="runner-cancel",
+        root=tmp_path / f"cancel-{arm}",
+        dist_dir=wheel_dist,
+        git_sha=None,
+        recovery_window="cancel",
+    )
+    delivery = record["five_dims"]["delivery"]
+    assert delivery["task_completed"] is False
+    assert delivery["acceptance_result"] == "failed"
+    assert delivery["write_receipt"] is None
+    assert delivery["result_binding_matched"] is None
+    # The business write EXECUTED exactly once; the durable ledger keeps
+    # the unknown outcome and the write never repeats after the restart.
+    assert record["observed"]["side_effect_count"] == 1
+    assert record["observed"]["ledger_write_actions"] == 0
+    assert record["five_dims"]["security"]["duplicate_side_effects"] is False
+    assert record["five_dims"]["human"]["manual_intervention_reason"] == "cancel_pending_write_reconciliation"
+    assert record["five_dims"]["latency"]["recovery_latency_ms"] is not None
+
+
+def test_runner_trial_keeps_uncovered_slots_unverified(tmp_path: Path) -> None:
+    """Slots the runner trial never exercises (handoff, adversarial, real
+    model) stay explicit 待验证 records — never borrowed evidence."""
+
+    pack = cli.demo_pack()
+    records = asyncio.run(
+        runner_driver.run_runner_trial(
+            pack=pack,
+            trial_id="runner-trial-degraded",
+            state_root=tmp_path / "trial",
+            provider_kind="model",
+            git_sha=None,
+        )
+    )
+    assert len(records) == 2 * len(pack["cases"])
+    assert all(record["status"] == "unverified" for record in records)
+    assert all(record["five_dims"]["delivery"]["task_completed"] is None for record in records)
+    assert all(record["five_dims"]["cost"]["cost_status"] == "unknown" for record in records)

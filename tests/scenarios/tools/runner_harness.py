@@ -98,12 +98,15 @@ def _write_profile(
     model: dict | None = None,
     harness: str | None = None,
     deepagents: dict | None = None,
+    governance_overrides: dict | None = None,
 ) -> None:
     """Materialize a preview (or durable) profile with absolute local paths.
 
     ``tool_schemas`` maps schema refs to JSON Schemas: each named file is
     written under ``files/`` with its digest recorded in the manifest so
     the runner's startup verification passes.
+    ``governance_overrides`` merges optional governance keys (for example
+    ``budget_limit`` for the cumulative-call constraint evidence).
     """
 
     profile_dir.mkdir(parents=True, exist_ok=True)
@@ -157,6 +160,8 @@ def _write_profile(
         config["durable"] = durable
     if control_plane is not None:
         config["control_plane"] = dict(control_plane)
+    if governance_overrides:
+        config["governance"] = {**config.get("governance", {}), **dict(governance_overrides)}
     (profile_dir / "runner.json").write_text(json.dumps(config), encoding="utf-8")
     (profile_dir / "identity.json").write_text(
         json.dumps(
@@ -377,6 +382,7 @@ def start_runner(
     model: dict | None = None,
     harness: str | None = None,
     deepagents: dict | None = None,
+    governance_overrides: dict | None = None,
 ) -> tuple[RunnerInstance, ThreadingHTTPServer, list[dict]]:
     """Build, install, profile, launch.
 
@@ -451,6 +457,7 @@ def start_runner(
         model=model,
         harness=harness,
         deepagents=deepagents,
+        governance_overrides=governance_overrides,
     )
 
     runner = start_runner_from(workdir, profile_dir, python_exe)
