@@ -16,7 +16,7 @@ from hecate_runtime.ports import RuntimePort, SpanContext
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from hecate.core.composition.agent_execution_port import AgentExecutionPort
-from hecate.core.composition.governance import PlatformGovernance
+from hecate.core.composition.governance import BudgetRefusedError, PlatformGovernance
 from hecate.ops.span_adapter import (
     create_otel_span,
     end_otel_span,
@@ -59,6 +59,10 @@ def set_quota_service_factory(factory: Any) -> None:
     """Register the QuotaService factory for cost recording."""
     global _quota_service_factory
     _quota_service_factory = factory
+
+
+class ModelBudgetAdmissionRefusedError(BudgetRefusedError):
+    """The actual budget reservation failed before dispatch; no provider request was issued."""
 
 
 class _ProductionRuntimePort(RuntimePort):
@@ -160,6 +164,19 @@ class _ProductionRuntimePort(RuntimePort):
         finish_reason: str | None = None
         _facts_invocation = f"decision:{uuid.uuid4()}"
         model_invocation = await self._begin_model_budget(messages, config)
+        admitted = config.get("_hecate_model_admitted")
+        if admitted is not None:
+            try:
+                await admitted()
+            except BaseException as exc:
+                if model_invocation is not None and isinstance(self._governance, PlatformGovernance):
+                    from hecate_governance.usage import ReleaseStatus
+
+                    ledger = self._governance._model_budget._ledger
+                    released = await ledger.release(model_invocation)
+                    if released not in (ReleaseStatus.RELEASED, ReleaseStatus.NO_RESERVATION):
+                        raise BudgetRefusedError("unissued model reservation could not be released") from exc
+                raise
 
         try:
             async for chunk in self._llm_service.chat_stream(
@@ -245,14 +262,35 @@ class _ProductionRuntimePort(RuntimePort):
         except Exception:  # noqa: BLE001 — facts are diagnostics, never fatal
             logger.debug("tool facts recording failed", exc_info=True)
 
+    async def can_admit_model(self, messages: list[dict], config: dict) -> bool:
+        """Check current budget headroom for a prospective model call, using the normal reservation estimate."""
+        gov = self._governance if isinstance(self._governance, PlatformGovernance) else None
+        if gov is None or gov._model_budget is None:
+            return True
+        from hecate.ops.budget_reservations import QuotaBudgetLedger
+
+        ledger = gov._model_budget._ledger
+        units = self._model_reservation_units(messages, config)
+        try:
+            if isinstance(ledger, QuotaBudgetLedger):
+                return await ledger.can_reserve_units(units)
+            return await ledger.remaining() >= units
+        except Exception:  # noqa: BLE001 — unreadable budget cannot authorize correction
+            return False
+
+    @staticmethod
+    def _model_reservation_units(messages: list[dict], config: dict) -> int:
+        return _estimate_usage(messages, "")["total_tokens"] + int(config.get("max_tokens") or 4096)
+
     async def _begin_model_budget(self, messages: list[dict], config: dict) -> str | None:
         """Reserve budget for one metered model call (None = unmetered)."""
         gov = self._governance if isinstance(self._governance, PlatformGovernance) else None
         if gov is None or gov._model_budget is None:  # noqa: SLF001
             return None
-        return await gov.begin_model_call(
-            estimated_units=_estimate_usage(messages, "")["total_tokens"] + int(config.get("max_tokens") or 4096)
-        )
+        try:
+            return await gov.begin_model_call(estimated_units=self._model_reservation_units(messages, config))
+        except BudgetRefusedError as exc:
+            raise ModelBudgetAdmissionRefusedError(str(exc)) from exc
 
     async def _settle_model_budget(
         self,

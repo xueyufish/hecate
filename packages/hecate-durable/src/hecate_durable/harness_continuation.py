@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -145,8 +146,21 @@ class DurableHarnessContinuation:
                 raise ValueError("successor correction delivery cannot be verified")
         return None
 
+    async def last_rejected_candidate(self) -> AcceptedDecisionRecord | None:
+        """Read the exact last verified failed candidate for a refused correction."""
+        entries = await asyncio.to_thread(self._history)
+        if not entries:
+            return None
+        entry = entries[-1]
+        source = (entry.acceptance_record or {})["run_ref"]
+        return await self.decisions.lookup(RunRef(source["issuer"], source["id"]), entry.candidate_decision_step_id)
+
     async def candidate(
-        self, text: str, *, allow_continue: bool = True
+        self,
+        text: str,
+        *,
+        allow_continue: bool = True,
+        budget_allows: Callable[[list[dict[str, Any]]], Awaitable[bool]] | None = None,
     ) -> tuple[AcceptedDecisionRecord, dict[str, Any], ControllerContinuation | None]:
         """Commit the candidate, evaluate its delivery and record an eligible trigger."""
         entries = await asyncio.to_thread(self._history)
@@ -217,6 +231,14 @@ class DurableHarnessContinuation:
                 receipt, attempt=len(entries) + 1, max_continuations=self.policy.max_continuations
             ),
         }
+        if budget_allows is not None:
+            _, messages = self.feedback_messages(ControllerContinuation.from_record(attempt))
+            if not await budget_allows(messages):
+                return decision, receipt, None
+        if self.deadline is not None and datetime.now(UTC) >= self.deadline:
+            return decision, receipt, None
+        if await asyncio.to_thread(self.store.pending_cancel_commands, self.task_ref):
+            return decision, receipt, None
         persisted = await asyncio.to_thread(
             self.store.record_continuation_trigger,
             self.task_ref,

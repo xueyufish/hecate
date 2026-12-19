@@ -648,6 +648,125 @@ async def test_harness_continuation_corrects_same_run(harness_env, monkeypatch) 
     assert port.model_calls == 2
 
 
+async def test_harness_continuation_checks_real_model_budget(harness_env, monkeypatch) -> None:
+    """The actual platform model quota estimator rejects unaffordable feedback before a trigger."""
+    from hecate_governance.usage import BudgetGate, MemoryBudgetLedger
+
+    from hecate.core.composition import runtime_port_adapter
+    from hecate.core.composition.governance import build_platform_governance
+
+    class MeteredModel:
+        calls = 0
+
+        async def chat_stream(self, **kwargs):
+            self.calls += 1
+            yield {"content": "incomplete"}
+            yield {"usage": {"prompt_tokens": 64990, "completion_tokens": 10, "total_tokens": 65000}}
+
+    model = MeteredModel()
+    ledger = MemoryBudgetLedger(limit=65536)
+    create = runtime_port_adapter.create_runtime_port
+    worker = await _service_for(harness_env, port=ScriptedLoopPort(final_text="unused"), monkeypatch=monkeypatch)
+
+    def create_metered(db, llm_service, **kwargs):
+        kwargs["governance"] = build_platform_governance(
+            db,
+            workspace_id=WS,
+            agent_id=harness_env["agent_id"],
+            model_budget=BudgetGate(ledger),
+            override_model_budget=True,
+        )
+        return create(db, model, **kwargs)
+
+    monkeypatch.setattr(runtime_port_adapter, "create_runtime_port", create_metered)
+    task_uuid = await _submit(
+        harness_env,
+        worker,
+        controller={"max_turns": 4, "continuation": {"max_continuations": 2}},
+        acceptance={"required_checks": [{"kind": "content_contains", "value": "FINAL"}]},
+    )
+    record = await _wait_terminal(harness_env, task_uuid)
+    assert record.lifecycle_state is TaskLifecycleState.FAILED, record.extra
+    assert model.calls == 1
+    assert await ledger.remaining() == 536
+    assert record.extra["harness_model_calls"] == 1
+    assert not (record.extra.get("continuation") or {}).get("attempts")
+    assert record.extra["result"]["acceptance"]["status"] == "acceptance_failed"
+    assert record.extra["result"]["content"] == "incomplete"
+    assert record.extra["result"]["usage"]["total_tokens"] == 65000
+
+
+@pytest.mark.parametrize("blocker", ["before_trigger_revocation", "after_trigger_revocation", "after_trigger_cancel"])
+async def test_harness_correction_rechecks_live_admission(harness_env, monkeypatch, blocker) -> None:
+    """A live grant or cancellation cannot be bypassed by a newly created correction handle."""
+    from hecate_durable.harness_continuation import DurableHarnessContinuation
+
+    from hecate.contracts.execution.request import TaskAuthorizationSnapshot
+    from hecate.execution.deepagents_backend import DeepAgentsExecutionBackend
+    from hecate.execution.task_authorization import (
+        PrincipalTaskAuthorizationPolicy,
+        TaskAuthorizationGrant,
+        TaskAuthorizationSurface,
+    )
+
+    grant = TaskAuthorizationGrant(
+        TaskAuthorizationSnapshot(("read",), ("read",), {}), TaskAuthorizationSurface({"read": ("query_inventory",)})
+    )
+    revoked = False
+
+    async def derive(self, *args, **kwargs):
+        return None if revoked else grant
+
+    monkeypatch.setattr(PrincipalTaskAuthorizationPolicy, "derive", derive)
+    active = {}
+    original_continue = DeepAgentsExecutionBackend._continue_candidate
+
+    async def capture(self, record, *args, **kwargs):
+        active.update(backend=self, ref=record.run_ref)
+        return await original_continue(self, record, *args, **kwargs)
+
+    monkeypatch.setattr(DeepAgentsExecutionBackend, "_continue_candidate", capture)
+    original_candidate = DurableHarnessContinuation.candidate
+
+    async def after_candidate(self, *args, **kwargs):
+        nonlocal revoked
+        result = await original_candidate(self, *args, **kwargs)
+        if result[2] is not None:
+            if blocker == "after_trigger_revocation":
+                revoked = True
+            elif blocker == "after_trigger_cancel":
+                active["backend"].request_cancel(active["ref"])
+        return result
+
+    monkeypatch.setattr(DurableHarnessContinuation, "candidate", after_candidate)
+
+    class CorrectionPort(ScriptedLoopPort):
+        async def llm_invoke_structured(self, messages, config):
+            nonlocal revoked
+            self.model_calls += 1
+            if blocker == "before_trigger_revocation":
+                revoked = True
+            yield {"content": "incomplete", "tool_calls": None}
+
+    port = CorrectionPort(final_text="unused")
+    worker = await _service_for(harness_env, port=port, monkeypatch=monkeypatch)
+    task_uuid = await _submit(
+        harness_env,
+        worker,
+        controller={"max_turns": 4, "continuation": {"max_continuations": 2}},
+        acceptance={"required_checks": [{"kind": "content_contains", "value": "FINAL"}]},
+    )
+    record = await _wait_terminal(harness_env, task_uuid)
+    assert port.model_calls == 1, record.extra
+    attempts = (record.extra.get("continuation") or {}).get("attempts", [])
+    assert len(attempts) == (0 if blocker == "before_trigger_revocation" else 1)
+    if blocker == "after_trigger_cancel":
+        assert record.lifecycle_state is TaskLifecycleState.CANCELLED
+    else:
+        assert record.lifecycle_state is TaskLifecycleState.FAILED, record.extra
+        assert record.extra["result"]["acceptance"]["status"] == "acceptance_failed"
+
+
 async def test_harness_uses_task_access_policy_before_tool_dispatch(harness_env, monkeypatch) -> None:
     """A refusal from the platform task policy suppresses the business call."""
     from hecate_runtime.tool_access import AccessDecision

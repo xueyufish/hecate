@@ -344,6 +344,37 @@ class DurableGovernedActionGateway:
             return recovered
         return {}
 
+    async def verified_withheld(self, ref: ActionExecutionRef) -> bool:
+        """Verify a committed action completed as an explicit withholding before any ledger claim."""
+        from hecate_durable.contracts.durable import ActionLedgerState
+        from hecate_runtime.action_ledger import tool_arguments_digest
+
+        recovery = await asyncio.to_thread(self._store.recovery, ref.execution_id)
+        if recovery.state is not ActionLedgerState.NEVER_STARTED or recovery.pending_reconciliation:
+            return False
+        task = await asyncio.to_thread(self._store.get_task_state, self._task_ref)
+        entry = ((task.extra or {}).get("harness_pending_actions") or {}).get(ref.execution_id) if task else None
+        if not isinstance(entry, dict) or entry.get("status") != "withheld":
+            return False
+        stored = await asyncio.to_thread(self._decisions.lookup_sync, self._run_ref, ref.decision_step_id)
+        if stored is None:
+            return False
+        action = next((action for action in stored.actions if action.action_key == ref.action_key), None)
+        return action is not None and all(
+            (
+                entry.get("task_ref") == {"issuer": self._task_ref.issuer_domain, "id": self._task_ref.id},
+                entry.get("run_ref") == self._run_ref.to_dict(),
+                entry.get("workspace_id") == self._workspace_id,
+                entry.get("decision_step_id") == ref.decision_step_id,
+                entry.get("action_key") == ref.action_key,
+                entry.get("execution_id") == ref.execution_id,
+                execution_id_for_action(self._run_ref, ref.decision_step_id, ref.action_key) == ref.execution_id,
+                entry.get("tool") == action.tool,
+                entry.get("side_effect_class") == action.side_effect_class,
+                entry.get("arguments_digest") == tool_arguments_digest(action.arguments),
+            )
+        )
+
     async def resolve(self, call_id: str) -> ActionExecutionRef | None:
         """Map a framework tool-call id to its committed action reference."""
         return self._refs.get(call_id)

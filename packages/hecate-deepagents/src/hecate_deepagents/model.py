@@ -46,6 +46,14 @@ def _tool_schema(tool: Any) -> dict[str, Any]:
     return convert_to_openai_tool(tool)
 
 
+class CancelRequestedError(RuntimeError):
+    """The host requested cancellation before a model call."""
+
+
+class ModelAdmissionRefusedError(RuntimeError):
+    """The host refused a model call before provider dispatch."""
+
+
 class ManagedModelError(RuntimeError):
     """A managed model call failed or was misconfigured."""
 
@@ -146,7 +154,13 @@ class HecateManagedChatModel(BaseChatModel):
                     content = chunk.get("content")
                     if isinstance(content, str) and content:
                         content_parts.append(content)
-        except (asyncio.CancelledError, NoProgressLimitError, OutcomeUnknownBlockError):
+        except (
+            asyncio.CancelledError,
+            CancelRequestedError,
+            ModelAdmissionRefusedError,
+            NoProgressLimitError,
+            OutcomeUnknownBlockError,
+        ):
             raise
         except Exception as error:
             raise ManagedModelError(f"managed model stream failed: {error}") from error
@@ -198,7 +212,13 @@ class HecateManagedChatModel(BaseChatModel):
                                 response_metadata={"model_name": self.model_id},
                             )
                         )
-        except (asyncio.CancelledError, NoProgressLimitError, OutcomeUnknownBlockError):
+        except (
+            asyncio.CancelledError,
+            CancelRequestedError,
+            ModelAdmissionRefusedError,
+            NoProgressLimitError,
+            OutcomeUnknownBlockError,
+        ):
             raise
         except Exception as error:
             raise ManagedModelError(f"managed model stream failed: {error}") from error

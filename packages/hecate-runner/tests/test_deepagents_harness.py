@@ -59,6 +59,7 @@ class _ScriptedModelServer:
         request_calls: list[list[tuple[str, dict]]] | None = None,
         correction_final_text: str | None = None,
         response_texts: dict[int, str] | None = None,
+        usage: dict[str, int] | None = None,
     ) -> None:
         self.tool_name = tool_name
         self.tool_arguments = tool_arguments
@@ -72,6 +73,7 @@ class _ScriptedModelServer:
         self.request_calls = request_calls
         self.correction_final_text = correction_final_text
         self.response_texts = response_texts or {}
+        self.usage = usage
         self.requests: list[dict] = []
         self.answers: list[dict] = []
         self._server: asyncio.AbstractServer | None = None
@@ -175,6 +177,8 @@ class _ScriptedModelServer:
                 answer = {"content": self.correction_final_text}
             if len(self.requests) - 1 in self.response_texts:
                 answer = {"content": self.response_texts[len(self.requests) - 1]}
+            if self.usage is not None:
+                answer["usage"] = self.usage
             self.answers.append(answer)
             payload = json.dumps(answer).encode("utf-8")
             writer.write(
@@ -1912,6 +1916,90 @@ async def test_deepagents_bounded_continuation(
         await model.stop()
 
 
+@pytest.mark.parametrize("blocker", ["budget", "budget_race", "cancellation", "authorization"])
+async def test_deepagents_correction_admission_boundaries(deepagents_profile: Path, blocker: str, monkeypatch) -> None:
+    """Known budget exhaustion, cancel and revoked trust cannot issue a correction model request."""
+    from hecate_durable.harness_continuation import DurableHarnessContinuation
+    from hecate_governance.usage import BudgetGate
+    from hecate_runner.budget import DurableBudgetLedger
+
+    model = _ScriptedModelServer(
+        "query_inventory", {}, "incomplete", request_calls=[], correction_final_text="verified"
+    )
+    await model.start()
+    try:
+        path = deepagents_profile / "runner.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config["model"] = {"backend": "endpoint", "endpoint": model.url}
+        path.write_text(json.dumps(config), encoding="utf-8")
+        harness = _Harness(deepagents_profile, _BusinessApi())
+        try:
+            if blocker == "budget":
+                harness.engine._budget_gate = BudgetGate(
+                    DurableBudgetLedger(harness.durable.store.session_factory, limit=4096)
+                )
+            elif blocker == "budget_race":
+                from hecate_governance.usage import ReservationStatus
+
+                gate = BudgetGate(DurableBudgetLedger(harness.durable.store.session_factory, limit=8192))
+                harness.engine._budget_gate = gate
+                candidate = DurableHarnessContinuation.candidate
+
+                async def reserve_after_trigger(self, *args, **kwargs):
+                    result = await candidate(self, *args, **kwargs)
+                    if result[2] is not None:
+                        assert (await gate.ensure_budget("competing-task", 6000)).status is ReservationStatus.RESERVED
+                    return result
+
+                monkeypatch.setattr(DurableHarnessContinuation, "candidate", reserve_after_trigger)
+            elif blocker == "cancellation":
+                candidate = DurableHarnessContinuation.candidate
+
+                async def cancel_after_trigger(self, *args, **kwargs):
+                    result = await candidate(self, *args, **kwargs)
+                    if result[2] is not None:
+                        assert harness.engine.request_cancel(self.run_ref.run_id)
+                    return result
+
+                monkeypatch.setattr(DurableHarnessContinuation, "candidate", cancel_after_trigger)
+            else:
+                candidate = DurableHarnessContinuation.candidate
+
+                async def revoke_after_trigger(self, *args, **kwargs):
+                    result = await candidate(self, *args, **kwargs)
+                    if result[2] is not None:
+                        monkeypatch.setattr(harness.engine, "_trust_revocation", lambda *_: RuntimeError("revoked"))
+                    return result
+
+                monkeypatch.setattr(DurableHarnessContinuation, "candidate", revoke_after_trigger)
+            run_id, _ = await harness.engine.submit(
+                "app-reader",
+                {
+                    "prompt": "verify",
+                    "controller": {"max_turns": 6, "continuation": {"max_continuations": 2}},
+                    "acceptance": {"required_checks": [{"kind": "content_contains", "value": "verified"}]},
+                },
+                ("domain_a",),
+            )
+            final = await _wait_terminal(harness.engine, run_id)
+            task = harness.durable.store.get_task_state(final.task_ref)
+            assert len(model.requests) == 1
+            assert task.extra["harness_model_calls"] == 1
+            attempts = (task.extra.get("continuation") or {}).get("attempts", [])
+            assert len(attempts) == (0 if blocker == "budget" else 1)
+            if blocker == "cancellation":
+                assert final.status == "cancelled"
+            else:
+                assert final.status == "failed", final.error
+                assert final.result["content"] == "incomplete"
+                assert final.result["acceptance"]["status"] == "acceptance_failed"
+        finally:
+            await harness.engine.close()
+            harness.durable.store.dispose()
+    finally:
+        await model.stop()
+
+
 async def test_deepagents_correction_survives_managed_approval_successor(deepagents_profile: Path) -> None:
     """A committed correction and approval action survive a real successor linkage."""
     profile_dir = write_profile(
@@ -1928,7 +2016,12 @@ async def test_deepagents_correction_survives_managed_approval_successor(deepage
     api = _BusinessApi()
     write = ("submit_ticket", {"ticket": "T-1", "domain": "domain_a"})
     model = _ScriptedModelServer(
-        "submit_ticket", write[1], "verified", request_calls=[[], [write], [write]], response_texts={0: "incomplete"}
+        "submit_ticket",
+        write[1],
+        "verified",
+        request_calls=[[], [write], [write]],
+        response_texts={0: "incomplete"},
+        usage={"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
     )
     await model.start()
     first = second = None
@@ -1972,6 +2065,13 @@ async def test_deepagents_correction_survives_managed_approval_successor(deepage
         assert len(api.calls) == 1
         assert len(second.durable.store.get_task_state(task_ref).extra["continuation"]["attempts"]) == 1
         assert final.result["acceptance"]["status"] == "passed"
+        from hecate_durable.storage.harness_checkpoints import attach_harness_run_record_store
+
+        persisted = attach_harness_run_record_store(second.durable.store).load_by_run_id_sync(successor.id)
+        assert persisted is not None
+        detail = persisted["detail"]
+        assert detail["model_calls"] == len(model.requests) == 4
+        assert detail["usage"] == {"prompt_tokens": 40, "completion_tokens": 8, "total_tokens": 48, "model_calls": 4}
     finally:
         for harness in (first, second):
             if harness is not None:

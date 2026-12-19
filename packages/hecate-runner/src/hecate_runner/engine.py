@@ -947,6 +947,18 @@ class ExecutionEngine:
             "detail": f"local policy denied: {decision.reason}",
         }
 
+    def _model_reservation_units(self) -> int:
+        return 4096 if self._profile.config.model_backend == "endpoint" else 1
+
+    async def _can_admit_correction(self, messages: list[dict[str, Any]]) -> bool:  # noqa: ARG002 — fixed host meter
+        if self._budget_gate is None:
+            return True
+        try:
+            remaining = await self._budget_gate._ledger.remaining()
+        except Exception:  # noqa: BLE001 — unreadable budget cannot authorize correction
+            return False
+        return remaining >= self._model_reservation_units()
+
     async def _reserve_model_budget(self, state: RunState) -> WorkerResult | None:
         """Reserve budget for one metered model call; None = proceed.
 
@@ -959,9 +971,7 @@ class ExecutionEngine:
 
         key = f"model:{state.run_id}:{uuid.uuid4()}"
         state.model_invocation_id = key
-        outcome = await self._budget_gate.ensure_budget(
-            key, 4096 if self._profile.config.model_backend == "endpoint" else 1
-        )
+        outcome = await self._budget_gate.ensure_budget(key, self._model_reservation_units())
         if outcome.status is not ReservationStatus.RESERVED:
             try:
                 self._evidence.append(
@@ -2832,6 +2842,15 @@ class ExecutionEngine:
         watcher = _asyncio.get_running_loop().create_task(_cancel_watcher())
         if resolved_limits.deadline_at is not None:
             deadline_watcher = _asyncio.get_running_loop().create_task(_deadline_watcher())
+
+        async def correction_budget_allows(messages: list[dict[str, Any]]) -> bool:
+            if self._trust_revocation(state, "model:deepagents") is not None or state.cancel_requested:
+                return False
+            has_budget = await self._can_admit_correction(messages)
+            return (
+                has_budget and self._trust_revocation(state, "model:deepagents") is None and not state.cancel_requested
+            )
+
         candidate_decision = None
         try:
             result = await adapter_handle.wait()
@@ -2842,15 +2861,38 @@ class ExecutionEngine:
                     result = replace(result, status="cancelled", error="cancelled before correction")
                     break
                 try:
+                    if (
+                        await continuation.pending_feedback(adapter, thread_ref, previous_thread_ref=thread_ref_for)
+                        is not None
+                    ):
+                        raise ValueError("previous correction feedback has not entered the checkpoint")
                     revoked = self._trust_revocation(state, "model:deepagents")
                     candidate_decision, _, entry = await continuation.candidate(
-                        result.final_text or "", allow_continue=revoked is None
+                        result.final_text or "",
+                        allow_continue=revoked is None,
+                        budget_allows=correction_budget_allows,
                     )
                 except Exception as exc:  # noqa: BLE001 — invalid durable history must stop
                     state.needs_reconciliation = True
                     state.error = f"continuation history is unverifiable: {exc}"
                     break
                 if entry is None:
+                    break
+                if state.cancel_requested or await _asyncio.to_thread(
+                    self._durable.pending_cancel_commands, state.task_ref
+                ):
+                    result = replace(result, status="cancelled", error="cancelled before correction")
+                    break
+                if (
+                    _deadline_hit
+                    or resolved_limits.deadline_at is not None
+                    and datetime.now(UTC) >= resolved_limits.deadline_at
+                ):
+                    _deadline_hit = True
+                    state.limit_stop_category = "controller_deadline"
+                    result = replace(result, status="cancelled", error="controller deadline exceeded")
+                    break
+                if self._trust_revocation(state, "model:deepagents") is not None:
                     break
                 revision_id, feedback_messages = continuation.feedback_messages(entry)
                 adapter_handle = adapter.start(
@@ -2882,6 +2924,21 @@ class ExecutionEngine:
                 watcher.cancel()
             if deadline_watcher is not None:
                 deadline_watcher.cancel()
+        if continuation is not None and getattr(result, "admission_refused", False):
+            prior = await continuation.last_rejected_candidate()
+            if prior is not None:
+                candidate_decision = prior
+                result = replace(result, status="succeeded", final_text=prior.accepted_output["text"])
+        from hecate_durable.harness_metrics import DurableHarnessMetrics
+
+        self._renew_dispatch_lease(state)
+        metrics = DurableHarnessMetrics(self._durable.store, state.task_ref)
+        cumulative_calls, cumulative_usage, _ = await _asyncio.to_thread(metrics.snapshot)
+        result = replace(
+            result,
+            model_calls=cumulative_calls if cumulative_calls is not None else result.model_calls,
+            usage=cumulative_usage if cumulative_usage is not None else result.usage,
+        )
         _event_payload = {
             "type": "run_result",
             "status": result.status,
@@ -2939,7 +2996,7 @@ class ExecutionEngine:
                 },
                 evaluator={"host": "runner", "principal": state.principal},
                 task_ref={"issuer": state.task_ref.issuer_domain, "id": state.task_ref.id},
-                run_ref={"issuer": controller_run.issuer_domain, "id": controller_run.run_id},
+                run_ref={"issuer": decision.run_ref.issuer_domain, "id": decision.run_ref.run_id},
             )
             state.result = {"content": text, "acceptance": record}
             if record["status"] not in ("passed", "not_declared"):

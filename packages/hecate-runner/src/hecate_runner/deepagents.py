@@ -277,6 +277,7 @@ def build_managed_stream(
     *,
     effective_max_calls: int | None = None,
     deadline_at: datetime | None = None,
+    correction_enabled: bool = False,
 ) -> Any:
     """The host model callback bound to one run's governance context.
 
@@ -290,6 +291,9 @@ def build_managed_stream(
     is never silently dropped.
     """
 
+    from hecate_deepagents.model import CancelRequestedError, ModelAdmissionRefusedError
+    from hecate_durable.harness_metrics import DurableHarnessMetrics
+
     from .runtime_trust import RuntimeTrustRevokedError
 
     async def managed_stream(messages: list[dict], config: dict) -> AsyncIterator[dict]:
@@ -297,33 +301,56 @@ def build_managed_stream(
         # keeps its dispatch lease, and a superseded worker is refused at
         # its next call boundary instead of issuing new model work.
         engine._renew_dispatch_lease(state)
+        pending_cancels = (
+            await asyncio.to_thread(engine._durable.pending_cancel_commands, state.task_ref)
+            if correction_enabled
+            else []
+        )
+        if state.cancel_requested or pending_cancels:
+            state.cancel_requested = True
+            if state.cancel_command_id is None and pending_cancels:
+                state.cancel_command_id = pending_cancels[0].command_id
+            raise CancelRequestedError("cancelled before governed model dispatch")
         revoked = engine._trust_revocation(state, "model:deepagents")
         if revoked is not None:
-            raise revoked
+            raise ModelAdmissionRefusedError(str(revoked)) from revoked
         if deadline_at is not None and datetime.now(UTC) >= deadline_at:
             state.limit_stop_category = "controller_deadline"
             raise TaskDeadlineExceededError("controller deadline exceeded")
-        prior_calls: int | None = None
+        metrics = None
+        metrics_snapshot = None
         if effective_max_calls is not None and engine._durable is not None and state.task_ref is not None:
-            task_state = await asyncio.to_thread(engine._durable.store.get_task_state, state.task_ref)
-            prior_calls = int(((task_state.extra if task_state else None) or {}).get("harness_model_calls") or 0)
-            if prior_calls >= effective_max_calls:
+            metrics = DurableHarnessMetrics(engine._durable.store, state.task_ref)
+            metrics_snapshot = await asyncio.to_thread(metrics.snapshot)
+            prior_calls, _, _ = metrics_snapshot
+            if (prior_calls or 0) >= effective_max_calls:
                 state.limit_stop_category = "controller_max_turns"
                 raise ModelCallLimitError(f"controller max_turns limit reached: {effective_max_calls} model calls")
         refusal = await engine._reserve_model_budget(state)
         if refusal is not None:
-            raise refusal.error or RuntimeError("model budget reservation refused")
-        if prior_calls is not None:
+            raise ModelAdmissionRefusedError(str(refusal.error or "model budget reservation refused"))
+        if state.cancel_requested or (
+            correction_enabled and await asyncio.to_thread(engine._durable.pending_cancel_commands, state.task_ref)
+        ):
+            await engine._release_unissued_model_budget(state)
+            state.cancel_requested = True
+            raise CancelRequestedError("cancelled before governed model dispatch")
+        if deadline_at is not None and datetime.now(UTC) >= deadline_at:
+            await engine._release_unissued_model_budget(state)
+            state.limit_stop_category = "controller_deadline"
+            raise TaskDeadlineExceededError("controller deadline exceeded")
+        if correction_enabled:
+            revoked = engine._trust_revocation(state, "model:deepagents")
+            if revoked is not None:
+                await engine._release_unissued_model_budget(state)
+                raise ModelAdmissionRefusedError(str(revoked)) from revoked
+        if metrics is not None:
             try:
-                await asyncio.to_thread(
-                    engine._durable.store.update_task_extra,
-                    state.task_ref,
-                    {"harness_model_calls": prior_calls + 1},
-                    lease=state.controller_lease,
-                )
+                await asyncio.to_thread(metrics.begin, messages, state.controller_lease, metrics_snapshot)
             except BaseException:
                 await engine._release_unissued_model_budget(state)
                 raise
+        engine._renew_dispatch_lease(state)
         key = state.model_invocation_id
         gate = engine._budget_gate if key else None
         usage: dict | None = None
@@ -355,6 +382,9 @@ def build_managed_stream(
                 await gate.settle(UsageRecord(key, 0, UsageStatus.UNKNOWN, "deepagents model attempt interrupted"))
                 await gate._ledger.hold_for_reconciliation(key)
             raise
+        engine._renew_dispatch_lease(state)
+        if metrics is not None:
+            await asyncio.to_thread(metrics.record_usage, usage, state.controller_lease)
 
     return managed_stream
 
@@ -751,7 +781,11 @@ def assemble_adapter(
     if limits_resolved.deadline_raw is not None:
         model_config["controller_deadline"] = limits_resolved.deadline_raw
     managed_stream = build_managed_stream(
-        engine, state, effective_max_calls=limits_resolved.max_model_calls, deadline_at=limits_resolved.deadline_at
+        engine,
+        state,
+        effective_max_calls=limits_resolved.max_model_calls,
+        deadline_at=limits_resolved.deadline_at,
+        correction_enabled=continuation_policy is not None,
     )
     if progress_policy is not None:
         model_config["no_progress_digest"] = progress_policy.sha256

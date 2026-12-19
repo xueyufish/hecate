@@ -47,8 +47,15 @@ from hecate_deepagents.events import (
     tool_result_event,
     usage_event,
 )
-from hecate_deepagents.messages import to_langchain_messages, to_usage_metadata
-from hecate_deepagents.model import HecateManagedChatModel, ManagedModelError, ManagedModelStream, open_managed_stream
+from hecate_deepagents.messages import to_langchain_messages, to_platform_messages, to_usage_metadata
+from hecate_deepagents.model import (
+    CancelRequestedError,
+    HecateManagedChatModel,
+    ManagedModelError,
+    ManagedModelStream,
+    ModelAdmissionRefusedError,
+    open_managed_stream,
+)
 from hecate_deepagents.recovery import HarnessBinding, canonical_config_digest, persistable_config_facts
 from hecate_deepagents.tools import (
     ExecutionLeaseLostError,
@@ -72,10 +79,6 @@ _THREAD_FILE_TOOLS: tuple[FsToolName, ...] = ("ls", "read_file", "write_file", "
 
 class ModelCallLimitError(RuntimeError):
     """The run exceeded its host-declared model call budget."""
-
-
-class CancelRequestedError(RuntimeError):
-    """The host requested cancellation before the next model call."""
 
 
 @dataclass(frozen=True)
@@ -114,6 +117,7 @@ class RunResult:
     binding_digest: str | None = None
     """Frozen run binding digest (durable mode) for resume validation."""
     no_progress: dict[str, Any] | None = None
+    admission_refused: bool = False
 
 
 @dataclass
@@ -517,6 +521,26 @@ class DeepAgentsAdapter:
             seen.add(message_id)
         return bool(expected and seen == set(expected))
 
+    async def checkpoint_model_messages(self, run_id: str) -> list[dict[str, Any]]:
+        """Read the latest graph conversation without running or advancing the model."""
+        if self._checkpoint_store is None:
+            raise ValueError("a correction preview requires a durable checkpoint")
+        recorder = _RunModelRecorder(
+            limits=self._limits,
+            collector=RunEventCollector(),
+            cancel_flag=asyncio.Event(),
+            host_stream=self._managed_stream,
+        )
+        agent = self._build_agent(recorder, self.binding_for(run_id))
+        state = await agent.aget_state({"configurable": {"thread_id": run_id}})
+        messages = list((state.values or {}).get("messages") or [])
+        if not messages:
+            raise ValueError("the correction checkpoint has no conversation")
+        return [
+            {"role": "system", "content": self._system_prompt},
+            *to_platform_messages(messages, include_metadata=False),
+        ]
+
     async def checkpoint_tool_results(self, run_id: str) -> dict[tuple[str, str], set[str]]:
         """Return successful, textual tool messages from the durable thread history."""
         results: dict[tuple[str, str], set[str]] = {}
@@ -738,6 +762,10 @@ class DeepAgentsAdapter:
             return self._finalize(
                 handle, FAILED, collector, recorder, error=str(error), binding=binding, no_progress=error.evidence
             )
+        except ModelAdmissionRefusedError as error:
+            return self._finalize(
+                handle, FAILED, collector, recorder, error=str(error), binding=binding, admission_refused=True
+            )
         except (ModelCallLimitError, ManagedModelError, GraphRecursionError) as error:
             return self._finalize(handle, FAILED, collector, recorder, error=str(error), binding=binding)
         except (CheckpointCorruptError, CheckpointBindingConflictError) as error:
@@ -866,6 +894,7 @@ class DeepAgentsAdapter:
         wait: dict[str, Any] | None = None,
         binding: HarnessBinding | None = None,
         no_progress: dict[str, Any] | None = None,
+        admission_refused: bool = False,
     ) -> RunResult:
         collector.emit(
             {
@@ -890,6 +919,7 @@ class DeepAgentsAdapter:
             wait=deepcopy(wait),
             binding_digest=binding.binding_digest if binding is not None else None,
             no_progress=deepcopy(no_progress),
+            admission_refused=admission_refused,
         )
 
 

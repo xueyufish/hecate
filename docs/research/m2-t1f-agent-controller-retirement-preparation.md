@@ -82,7 +82,7 @@
 | F09 | 通过 | Runner 持续失败参数化测试并检查持久消耗次数 |
 | F10 | 部分验证 | 共用验收判定和 trigger eligibility 只允许可证实失败；旧控制器验收不可用回归已通过。新 Harness 持久标准不可用的独立注入待补 |
 | F11 | 通过 | `test_harness_correction_trigger_recovers_between_workers` 模拟新 worker 接管，持久触发仅一次，反馈 checkpoint marker 不重复投递 |
-| F12 | 部分验证 | Runner 最大模型轮次耗尽不创建 trigger，既有取消、截止、预算回归通过；在纠正触发与预算/撤权的竞争窗口需追加专门验证 |
+| F12 | 受控验证通过 | 最大模型轮次耗尽、真实预算不足、trigger 后预算竞态、取消和撤权负例全部实测通过；共享预算跨存储原子预留及真实生产环境仍待验证 |
 | F13 | 部分验证 | 绑定漂移回归和共享策略摘要核验；新策略记录被篡改后的 Harness 专属负例待补 |
 | F14 | 通过 | X01/X02、平台迁移门开启测试和反向 AgentController 构造断言 |
 | F15 | 通过 | X03 在原控制器链等待补件后翻转迁移门，延续原已接受决策链 |
@@ -117,6 +117,17 @@ $py = '.\.venv\Scripts\python.exe'
 | 最后观察边界修改后的针对性策略与兼容探针回归 | 10 | 0 | 0 |
 
 Ruff lint、format check、mypy 共享检查通过，`scripts/dev.py check all` 零错误。平台和 T1e 回归有来自 websockets/uvicorn 的废弃提示，未改变测试结果。
+
+### 独立复评修复
+
+- 纠正 trigger 的前置 admission 通过真实宿主预算门读 headroom。Runner 使用实际固定预留单位；平台使用 checkpoint 对话、即将投递的反馈、已观察到的系统提示长度及实际模型 token 估算函数，并处理 quota 金额与 token 缩放。确认不足或实时授权不再有效时保留候选及其失败验收、不创建 trigger。实际模型预留仍是原子权威。如果其他任务在前置读取和实际预留之间消耗共享额度，已经合法提交的 trigger 保留，实际模型调用拒绝并返回原已验证失败候选，避免形成虚假交付或重耗额度。该跨任务并行窗口尚未采用原子预留与 trigger 的跨存储事务。
+- 触发完成后启动新 handle 前再检查取消、截止、授权；真实模型入口在预留和 provider 请求之间再次验证，若被拒绝会释放确定未发出的请求预留。旧 handle 结束时到下一 handle 启动之间的取消不会产生额外模型请求。
+- `DurableHarnessMetrics` 在当前任务租约下累计已允许运行的模型调用及可取得的 provider token usage，跨 worker、同一 Run 和显式后继 Run 的最终结果读取这些累计事实。没有 provider usage 的调用保持未知 token 数量，使用量记录中的 `model_calls` 表示已取得 token 数据的调用数。
+- 拒绝后的动作若没有 claim，只有已提交动作身份、Task/Run、租户、参数及 `withheld` 状态与 ledger `NEVER_STARTED` 均经过校验才算已明确收尾。持久化 correction feedback 与未决动作的冲突否则进入对账，不重评旧候选。候选评估前再次检查最新一轮反馈确实进入原 checkpoint。
+
+补充确定性回归证据包括 Runner `test_deepagents_correction_admission_boundaries`（真实预算不足、共享预算竞态、trigger 后取消及撤权）、平台 `test_harness_continuation_checks_real_model_budget`、`test_harness_correction_rechecks_live_admission`（真实 `RuntimePort` 预算、trigger 前与 trigger 后撤权和取消）、`test_backend_recovers_withheld_batch_then_persisted_correction`（withheld 后模拟 worker 退出，下一代 worker 投递既有反馈，原 trigger 保留一次，累计实际模型调用 3、usage 36 tokens）、`test_deepagents_correction_survives_managed_approval_successor`（原动作只执行一次、累计实际模型调用 4、usage 48 tokens）及 `test_model_headroom_compares_scaled_reservation_units`。
+
+复评修复后完整平台组及 `tests/test_ops/test_budget_reservations.py` 共 264 passed，T1e 完整组 88 passed，自包含及分层 28 passed。新增定向组 11 passed；短租约回归在复评期间一度因附加查询延长执行而失败，优化非纠正路径的读取和实际模型边界续租后，短租约及纠正定向组 6 passed。最终 Runtime/Runner/Deep Agents 完整组 284 passed，所有最终组零失败、零跳过，共享 Ruff/format/mypy 检查零错误。真实生产验收缺口仍保留。
 
 ## 真实生产环境待验证
 

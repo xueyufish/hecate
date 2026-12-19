@@ -380,7 +380,7 @@ class HarnessRunController:
         if status.state is RunState.PAUSED:
             self._raise_wait(detail.get("wait") or {})
         if status.state is RunState.CANCELLED:
-            if self._deadline_hit:
+            if self._deadline_hit or self._deadline is not None and datetime.now(tz=UTC) >= self._deadline:
                 return self._deadline_outcome()
             return {"status": "cancelled", "content": "", "error": "harness execution cancelled"}
         if status.state is RunState.FAILED:

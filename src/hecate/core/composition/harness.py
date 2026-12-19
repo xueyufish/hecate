@@ -192,6 +192,8 @@ def assemble_platform_harness(
     no_progress: Any | None = None,
     continuation_digest: str | None = None,
     acceptance_digest: str | None = None,
+    correction_authorized: Any | None = None,
+    correction_should_cancel: Any | None = None,
 ) -> dict[str, Any]:
     """Assemble the durable Deep Agents harness for ONE platform run.
 
@@ -311,9 +313,13 @@ def assemble_platform_harness(
         import asyncio
 
         from hecate_deepagents.adapter import ModelCallLimitError
+        from hecate_deepagents.model import CancelRequestedError, ModelAdmissionRefusedError
         from hecate_deepagents.tools import OutcomeUnknownBlockError
+        from hecate_durable.harness_metrics import DurableHarnessMetrics
         from hecate_durable.harness_progress import DurableHarnessProgress
         from hecate_runtime.accepted_decision import DecisionStoreUnavailableError
+
+        from hecate.core.composition.runtime_port_adapter import ModelBudgetAdmissionRefusedError
 
         progress = (
             DurableHarnessProgress(
@@ -323,6 +329,24 @@ def assemble_platform_harness(
             else None
         )
         host_stream = config["managed_stream"]
+        metrics = DurableHarnessMetrics(store, task_ref)
+        config["metrics"] = metrics
+        config["budget_preview"] = getattr(port, "can_admit_model", None)
+        config["correction_authorized"] = correction_authorized
+        config["correction_should_cancel"] = correction_should_cancel
+        from datetime import UTC, datetime
+
+        deadline_at = datetime.fromisoformat(deadline) if deadline else None
+        if deadline_at is not None and deadline_at.tzinfo is None:
+            deadline_at = deadline_at.replace(tzinfo=UTC)
+
+        async def check_live_model_admission() -> None:
+            if correction_should_cancel is not None and await correction_should_cancel():
+                raise CancelRequestedError("cancelled before governed model dispatch")
+            if deadline_at is not None and datetime.now(UTC) >= deadline_at:
+                raise CancelRequestedError("controller deadline exceeded")
+            if correction_authorized is not None and not await correction_authorized():
+                raise ModelAdmissionRefusedError("task authorization no longer permits correction")
 
         async def observation_check() -> None:
             try:
@@ -335,15 +359,28 @@ def assemble_platform_harness(
             config["observation_check"] = observation_check
 
         async def governed_stream(messages: list[dict], call_config: dict) -> Any:
-            task = await asyncio.to_thread(store.get_task_state, task_ref)
-            calls = (task.extra or {}).get("harness_model_calls", 0) if task is not None else 0
-            if type(calls) is not int or calls < 0:
-                raise OutcomeUnknownBlockError("harness cumulative model call history is invalid")
-            if limits is not None and calls >= limits.max_model_calls:
+            await check_live_model_admission()
+            calls, _, _ = await asyncio.to_thread(metrics.snapshot)
+            if limits is not None and (calls or 0) >= limits.max_model_calls:
                 raise ModelCallLimitError("controller max_turns model call limit reached")
-            await asyncio.to_thread(store.update_task_extra, task_ref, {"harness_model_calls": calls + 1}, lease=lease)
-            async for chunk in host_stream(messages, call_config):
-                yield chunk
+
+            async def admitted() -> None:
+                await check_live_model_admission()
+                await asyncio.to_thread(metrics.begin, messages, lease)
+
+            if config["budget_preview"] is not None:
+                call_config = {**call_config, "_hecate_model_admitted": admitted}
+            else:
+                await admitted()
+            usage = None
+            try:
+                async for chunk in host_stream(messages, call_config):
+                    if isinstance(chunk.get("usage"), dict):
+                        usage = chunk["usage"]
+                    yield chunk
+            except ModelBudgetAdmissionRefusedError as exc:
+                raise ModelAdmissionRefusedError(str(exc)) from exc
+            await asyncio.to_thread(metrics.record_usage, usage, lease)
 
         config["managed_stream"] = governed_stream
     # Protected decisions read the prior step's durable source messages.

@@ -4092,6 +4092,26 @@ class PlatformTaskDispatcher:
         no_progress = NoProgressPolicy.from_declaration(context.controller_no_progress)
         if no_progress is not None:
             no_progress.validate_observations()
+
+        async def correction_authorized() -> bool:
+            stored = snapshot.get("authorization_snapshot")
+            if stored is None:
+                return True
+            try:
+                async with self._db() as session:
+                    grant = await self._task_authorization_grant(session, context)
+                return (
+                    grant is not None
+                    and grant.snapshot.to_dict() == stored
+                    and grant.surface.to_dict() == snapshot.get("authorization_surface")
+                )
+            except Exception:
+                logger.warning("Could not verify live correction authorization for task %s", task_ref.id, exc_info=True)
+                return False
+
+        async def correction_should_cancel() -> bool:
+            return await asyncio.to_thread(self._controller_should_cancel, task_ref, context)
+
         assembled = assemble_platform_harness(
             port=port,
             model_config=model_config,
@@ -4124,6 +4144,8 @@ class PlatformTaskDispatcher:
             no_progress=no_progress,
             continuation_digest=continuation_policy.sha256 if continuation_policy is not None else None,
             acceptance_digest=acceptance.sha256 if acceptance is not None else None,
+            correction_authorized=correction_authorized if continuation_policy is not None else None,
+            correction_should_cancel=correction_should_cancel if continuation_policy is not None else None,
             compaction=self._harness_compaction(config),
             offload=offload_storage,
             offload_source_scopes=offload_source_scopes,

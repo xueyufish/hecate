@@ -324,6 +324,146 @@ async def test_harness_correction_trigger_recovers_between_workers(service: Writ
         second.dispose()
 
 
+async def test_backend_recovers_withheld_batch_then_persisted_correction(
+    service: WriteService, durable_url: str, monkeypatch
+) -> None:
+    """A denied accepted action has no claim, yet its completed checkpoint may be corrected once after takeover."""
+    from hecate_durable.contracts.durable import TaskLifecycleState
+    from hecate_durable.harness_continuation import DurableHarnessContinuation
+    from hecate_durable.harness_metrics import DurableHarnessMetrics
+    from hecate_runtime.agent_controller import ControllerContinuationPolicy
+    from hecate_runtime.delivery_acceptance import declared_acceptance
+
+    from hecate.contracts.execution.request import ExecutionRequest
+    from hecate.core.composition.deepagents import assemble_deepagents_config, create_deepagents_backend
+    from hecate.execution.backend import RunState
+    from tests.test_execution.conftest import SAMPLES_DIR, load_sample
+
+    task_id = f"withheld-correction-{uuid.uuid4().hex[:12]}"
+    acceptance = declared_acceptance({"required_checks": [{"kind": "content_contains", "value": "verified"}]})
+    assert acceptance is not None
+    policy = ControllerContinuationPolicy(max_continuations=2)
+
+    async def ask(*args):
+        return "ask"
+
+    def setup(worker, script):
+        metrics = DurableHarnessMetrics(worker.store, worker.task_ref)
+
+        async def model(messages, config):
+            metrics.begin(messages, worker.lease)
+            async for chunk in script(messages, config):
+                yield chunk
+            usage = {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
+            metrics.record_usage(usage, worker.lease)
+            yield {"usage": usage, "content": None, "tool_calls": None}
+
+        class Port:
+            llm_invoke_structured = staticmethod(model)
+
+        config = assemble_deepagents_config(
+            Port(),
+            model_config={"model": "authorized/model"},
+            system_prompt="verify shipment",
+            tool_bridge=_bridge(worker.port),
+            checkpoint_store=worker.checkpoint_store,
+            gateway=worker.gateway,
+            lease=worker.lease,
+        )
+        config["synchronous_checkpoints"] = True
+        config["metrics"] = metrics
+        config["continuation"] = DurableHarnessContinuation(
+            store=worker.store,
+            task_ref=worker.task_ref,
+            run_ref=worker.run_ref,
+            lease=worker.lease,
+            policy=policy,
+            acceptance=acceptance,
+            evaluator={"host": "test"},
+            max_model_calls=8,
+        )
+        backend = create_deepagents_backend(
+            durable_mode=True, run_record_store=attach_harness_run_record_store(worker.store), workspace_id="ws-1"
+        )
+        data = load_sample(SAMPLES_DIR / "requests" / "submit-minimal.json")
+        data.update(
+            idempotency_key=f"idem-{task_id}",
+            task_ref=worker.task_ref.to_dict(),
+            input={"messages": [{"role": "user", "content": "verify"}]},
+            backend_config_ns={"deepagents": config},
+        )
+        return backend, ExecutionRequest.from_dict(data)
+
+    first = _Harness(
+        durable_url,
+        holder="first",
+        service_url=service.url,
+        task_id=task_id,
+        run_id=RUN_ID,
+        approval="denied",
+        policy=ask,
+    )
+    first.submit_task()
+    first.store.apply_task_state(first.task_ref, TaskLifecycleState.RUNNING)
+    crashed = asyncio.Event()
+    start = DeepAgentsAdapter.start
+
+    def crash_before_feedback(self, *args, **kwargs):
+        if (kwargs.get("input_revision_id") or "").startswith("continuation-") and not crashed.is_set():
+            crashed.set()
+            raise asyncio.CancelledError()
+        return start(self, *args, **kwargs)
+
+    monkeypatch.setattr(DeepAgentsAdapter, "start", crash_before_feedback)
+    try:
+        backend, request = setup(
+            first, _scripted_model([_proposal_chunks(), [{"content": "incomplete", "tool_calls": None}]])
+        )
+        receipt = backend.submit(request)
+        await asyncio.wait_for(crashed.wait(), timeout=20)
+        record = first.store.get_task_state(first.task_ref)
+        assert len(record.extra["continuation"]["attempts"]) == 1
+        assert next(iter(record.extra["harness_pending_actions"].values()))["status"] == "withheld"
+        assert not service.requests
+    finally:
+        first.dispose()
+
+    second = _Harness(
+        durable_url,
+        holder="second",
+        service_url=service.url,
+        task_id=task_id,
+        run_id=RUN_ID,
+        approval="denied",
+        policy=ask,
+    )
+    try:
+        script = _scripted_model([[{"content": "verified", "tool_calls": None}]])
+        backend, request = setup(second, script)
+        resumed = backend.submit(request)
+        assert resumed.run_ref == receipt.run_ref
+        for _ in range(400):
+            status = backend.get_run(resumed.run_ref)
+            if status.state in (RunState.SUCCEEDED, RunState.FAILED, RunState.CANCELLED):
+                break
+            await asyncio.sleep(0.05)
+        assert status.state is RunState.SUCCEEDED, status.detail_ns
+        assert status.detail_ns["final_text"] == "verified"
+        assert status.detail_ns["model_calls"] == 3
+        assert status.detail_ns["usage"] == {
+            "prompt_tokens": 30,
+            "completion_tokens": 6,
+            "total_tokens": 36,
+            "model_calls": 3,
+        }
+        assert len(script.calls) == 1
+        assert any("continuation_feedback" in str(m.get("content")) for m in script.calls[0])
+        assert len(second.store.get_task_state(second.task_ref).extra["continuation"]["attempts"]) == 1
+        assert not service.requests
+    finally:
+        second.dispose()
+
+
 async def test_harness_observation_window_survives_lease_takeover(service: WriteService, durable_url: str) -> None:
     """Rebuild the observation window from accepted decisions and durable action receipts."""
     from hecate_deepagents.tools import ToolProposal
