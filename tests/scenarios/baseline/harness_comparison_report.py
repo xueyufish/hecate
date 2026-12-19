@@ -242,6 +242,7 @@ def build_report(
     """Assemble the full comparison report from validated records."""
 
     summary = contracts.summarize(records, pack=pack, host=host, git_sha=git_sha)
+    records = summary["records"]
     execution_records = [record for record in records if record.get("compatibility_bucket") in (None, "none")]
     controller_records = [record for record in execution_records if record["arm"] == "agent_controller"]
     deepagents_records = [record for record in execution_records if record["arm"] == "deepagents"]

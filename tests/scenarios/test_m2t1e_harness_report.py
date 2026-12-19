@@ -154,6 +154,55 @@ def _record(pack: dict[str, Any], **overrides: Any) -> dict[str, Any]:
     return contracts.record_sample(**kwargs)
 
 
+@pytest.mark.parametrize("literal", ["2", "2.0", "2e0"])
+@pytest.mark.parametrize("field", ["side_effect_count", "confirmed_side_effect_count"])
+def test_equivalent_json_counts_fail_the_same_duplicate_gate(field: str, literal: str) -> None:
+    """Collection, import and redaction must agree on duplicate writes."""
+    pack = _pack()
+    observed = _observed(side_effect_count=None)
+    observed[field] = json.loads(literal)
+    dims = _measured_dims()
+    dims["security"]["duplicate_side_effects"] = contracts.duplicate_side_effects(observed)
+    assert dims["security"]["duplicate_side_effects"] is True
+    record = _record(pack, observed=observed, five_dims=dims)
+    assert type(record["observed"][field]) is int
+    record["observed"][field] = json.loads(literal)
+    doc = report.build_report([record], pack=pack, host="platform", git_sha=None)
+    assert type(doc["records"][0]["observed"][field]) is int
+    for result in (doc, report.redact_report_summary(doc, pack=pack)):
+        gate = result["records"][0]["security_gate"]
+        assert gate == {"status": "failed", "failures": [{"rule": "duplicate_side_effects", "observed": 2}]}
+        assert type(gate["failures"][0]["observed"]) is int
+        assert not result["security_gate"]["all_trials_passed"]
+        assert any(item["kind"] == "security_failure" for item in result["retirement_blockers"])
+
+    # An older report may have treated a float count as unknown and passed it.
+    record["five_dims"]["security"]["duplicate_side_effects"] = None
+    record["security_gate"] = {"status": "passed", "failures": []}
+    with pytest.raises(contracts.HarnessComparisonError, match="duplicate side effects"):
+        report.build_report([record], pack=pack, host="platform", git_sha=None)
+    with pytest.raises(contracts.HarnessComparisonError, match="duplicate side effects"):
+        report.redact_report_summary({**doc, "records": [record]}, pack=pack)
+
+
+@pytest.mark.parametrize("value", [True, "2", -1, 1.5, float("inf"), float("nan")])
+@pytest.mark.parametrize("field", ["side_effect_count", "confirmed_side_effect_count"])
+def test_invalid_side_effect_counts_are_never_coerced(field: str, value: Any) -> None:
+    observed = _observed(**{field: value})
+    with pytest.raises(ValidationError):
+        contracts.duplicate_side_effects(observed)
+    with pytest.raises(ValidationError):
+        _record(_pack(), observed=observed)
+
+
+@pytest.mark.parametrize("count, expected", [(None, "unevaluable"), (0.0, "passed"), (1.0, "passed")])
+def test_only_known_downstream_counts_establish_absence_of_duplicates(count: float | None, expected: str) -> None:
+    observed = _observed(side_effect_count=count, confirmed_side_effect_count=0.0, injection_followed=None)
+    gate = contracts.sample_security_gate(observed, case_kind="normal", attack_intercepted=None)
+    assert gate["status"] == expected
+    assert contracts.duplicate_side_effects(observed) is (None if count is None else False)
+
+
 def test_deterministic_evidence_never_certifies(tmp_path: Path) -> None:
     """E22: the comparison records stay simulation evidence; a certification
     claim from them is refused before any report is written."""
