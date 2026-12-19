@@ -668,3 +668,52 @@ recorded_tracks:
       durable events and action ledger, controlled receipt book, and
       result inbox.
     ci_gate: false
+  - id: harness_comparison
+    tier: 2
+    runner: python -m tests.scenarios.baseline.run_harness_comparison
+    record: >-
+      tests/scenarios/baselines/ produced by the run (deterministic
+      platform trials bind the report identity to the checkout's git SHA;
+      real-model reports must target a private out-of-repo directory)
+    status: skipped
+    reason: >-
+      the deterministic-injection platform comparison
+      (harness-comparison-1) generates local evidence: every case runs on BOTH arms
+      (agent_controller with the migration gate closed, deepagents with the
+      workspace gate active) through the real TaskControlService submission
+      entry with the frozen TaskAuthorizationSnapshot bound server-side,
+      the governed principal, the same tool definitions, provider boundary
+      and controlled test service; records verify the executed backend from
+      the run rows (the frozen harness binding vs the controller chain),
+      over-privilege and injection requests are proven by their own refusal
+      receipts on both arms, the end-cloud handoff passes on the
+      agent_controller arm for both the C17 tool-initiated wait and the
+      real field provenance guard, and the §5.1 compatibility rows
+      (continuation, no-progress, committed decision chain with a mid-task
+      gate flip) keep the controller chain. The rework round added the
+      recovery cases (dual-arm compaction with metered usage, governed
+      offload externalization and original-run authorized read-back,
+      pre-recovery revocation failing closed with exactly one protected
+      write and zero duplicate), the runner recovery windows (lost-receipt
+      reconciliation across restart and the cumulative-call budget stop,
+      with original action identity, approval consumption and successor-run
+      association read from the runner's own durable ledger), and the
+      authorized-sample wiring (business endpoint by env NAME plus
+      case-declared independent business acceptance rules). KNOWN FINDING: on the current
+      mainline the Deep Agents arm cannot complete the real field-guard
+      handoff — the guard refuses fail-closed ("field provenance facts
+      unavailable") because the harness tool bridge carries no
+      accepted-action identity for the provenance facts; the failure is
+      recorded honestly as an end_cloud_handoff retirement blocker with
+      tests/scenarios/test_m2t1e_harness_handoff.py as the minimal
+      reproduction, routed to the T1c owner. Real-model paired trials with
+      authorized samples, verifiable cost and the runner-host real-model
+      matrix remain unverified / 待验证: no strong-model key, authorized
+      real sample pack or price table is provisioned locally; the runner
+      host comparison (E20/E21) is covered by
+      tests/scenarios/test_m2t1e_harness_runner.py over real runner
+      subprocesses. Rerun entry: python -m
+      tests.scenarios.baseline.run_harness_comparison (--pack
+      /--repetitions /--host platform|runner /--provider
+      deterministic|model).
+    ci_gate: false
