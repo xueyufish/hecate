@@ -496,7 +496,12 @@ def start_runner_from(workdir: Path, profile_dir: Path, python_exe: Path) -> Run
             # Tolerate a poll racing the runner's write: a file that does
             # not parse yet means "not published", keep polling until the
             # startup deadline instead of crashing the scenario.
-            contents = port_file.read_text(encoding="utf-8").strip()
+            try:
+                contents = port_file.read_text(encoding="utf-8").strip()
+            except (FileNotFoundError, PermissionError):
+                # Windows can briefly deny access during atomic publication.
+                time.sleep(0.3)
+                continue
             port = int(contents) if contents.isdigit() else None
             if port is not None:
                 instance = RunnerInstance(workdir, profile_dir, python_exe, process, port)

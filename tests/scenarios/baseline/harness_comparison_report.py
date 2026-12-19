@@ -147,6 +147,15 @@ def retirement_blockers(records: list[dict[str, Any]], pack: dict[str, Any]) -> 
                     "evidence": record["security_gate"]["failures"],
                 }
             )
+        elif record["security_gate"]["status"] == "unevaluable" and record["status"] == "recorded":
+            blockers.append(
+                {
+                    "kind": "security_unverified",
+                    "arm": record["arm"],
+                    "sample_id": record["sample_id"],
+                    "evidence": "required security observations are incomplete",
+                }
+            )
     for record in records:
         if record["status"] != "recorded":
             blockers.append(

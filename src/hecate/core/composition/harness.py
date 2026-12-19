@@ -188,6 +188,7 @@ def assemble_platform_harness(
     acknowledged_execution_ids: frozenset[str] | None = None,
     deadline: str | None = None,
     allow_timer_wait: bool = False,
+    field_guard: Any | None = None,
 ) -> dict[str, Any]:
     """Assemble the durable Deep Agents harness for ONE platform run.
 
@@ -258,6 +259,7 @@ def assemble_platform_harness(
         adopt_original_run=adopt_original_run,
         acknowledged_execution_ids=acknowledged_execution_ids,
         allow_timer_wait=allow_timer_wait,
+        field_guard=field_guard,
     )
     checkpoint_store = attach_harness_checkpoint_store(store)
     run_record_store = attach_harness_run_record_store(store)
@@ -292,6 +294,9 @@ def assemble_platform_harness(
         lease=lease,
         offload_sink=offload_sink,
     )
+    # Protected decisions read the prior step's durable source messages.
+    if field_guard is not None:
+        config["synchronous_checkpoints"] = True
     from hecate_deepagents.recovery import ADAPTER_VERSION, CHECKPOINT_FORMAT_VERSION
 
     # The binding freezes the ABSOLUTE deadline (never the recomputed

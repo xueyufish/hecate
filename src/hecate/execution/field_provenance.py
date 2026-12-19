@@ -1,4 +1,4 @@
-"""Trusted field provenance for platform-local Controller writes.
+"""Trusted field provenance for platform-local governed writes.
 
 A host-declared, versioned profile names protected fields of write tools
 (for example ``submit_inventory_update.order_ref``) and the only sources
@@ -54,6 +54,7 @@ import hashlib
 import json
 import logging
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -61,6 +62,7 @@ logger = logging.getLogger(__name__)
 
 FIELD_PROVENANCE_VERSION = 1
 FIELD_PROVENANCE_REFUSED = "field_provenance_refused"
+HARNESS_PROVENANCE_SURFACE = "deepagents"
 REFUSAL_REASONS = ("conflict", "unbound", "unavailable", "duplicate")
 PROVIDE_INPUT_SOURCE = "provide_input"
 # Wait-control keys are never business data a supplement could carry.
@@ -463,6 +465,7 @@ def load_provenance_facts(
     tool_call_id: str,
     tool: str,
     arguments: dict[str, Any],
+    harness: bool = False,
 ) -> ProvenanceFacts:
     """Read the durable facts in scope for one protected action (blocking).
 
@@ -483,6 +486,7 @@ def load_provenance_facts(
             tool_call_id=tool_call_id,
             tool=tool,
             arguments=arguments,
+            harness=harness,
         )
     except (_UnboundError, _UnavailableError):
         raise
@@ -501,6 +505,7 @@ def _load(
     tool_call_id: str,
     tool: str,
     arguments: dict[str, Any],
+    harness: bool = False,
 ) -> ProvenanceFacts:
     from hecate_durable.runtime_hook import SqlAcceptedDecisionStore
     from hecate_runtime.accepted_action_step import execution_id_for_action, tool_call_id_for_action
@@ -524,7 +529,9 @@ def _load(
     current = None
     for record in records:
         turn = record.input_refs.get("turn")
-        if record.input_refs.get("controller") != CONTROLLER_LOOP_MARKER or type(turn) is not int or turn < 1:
+        if harness:
+            _verify_harness_decision(record, profile)
+        elif record.input_refs.get("controller") != CONTROLLER_LOOP_MARKER or type(turn) is not int or turn < 1:
             raise _UnavailableError("an accepted decision lacks its controller turn")
         turns[record.decision_step_id] = turn
         for action in record.actions:
@@ -532,6 +539,8 @@ def _load(
                 current = (record, action)
     if len(set(turns.values())) != len(turns):
         raise _UnavailableError("two accepted decisions claim the same turn")
+    if harness and sorted(turns.values()) != list(range(1, len(turns) + 1)):
+        raise _UnavailableError("the harness decision history contains a missing turn")
     if current is None:
         raise _UnboundError("the call is not an action of an accepted decision of this run")
     record, action = current
@@ -545,7 +554,14 @@ def _load(
     # for each receipt, and the current action's identity must survive it.
     current_execution_id = execution_id_for_action(controller_run, record.decision_step_id, action.action_key)
 
-    read_tools = {source.tool for rule in rules for source in rule.read_receipts}
+    read_tools = {source.tool for rule in (profile.rules if harness else rules) for source in rule.read_receipts}
+    pinned_reads = record.input_refs.get("observed_reads") if harness else None
+    if harness and (
+        not isinstance(pinned_reads, list)
+        or not all(isinstance(execution_id, str) and execution_id for execution_id in pinned_reads)
+        or len(pinned_reads) != len(set(pinned_reads))
+    ):
+        raise _UnavailableError("the harness source exposure pins are malformed")
     reads: list[ReadFact] = []
     for earlier in records:
         earlier_turn = turns[earlier.decision_step_id]
@@ -561,7 +577,18 @@ def _load(
                 payload = row.get("result_payload")
                 if isinstance(payload, dict) and payload.get("status") in (None, "ok", "success", "succeeded"):
                     execution_id = execution_id_for_action(controller_run, earlier.decision_step_id, item.action_key)
-                    reads.append(ReadFact(item.tool, dict(item.arguments), payload, earlier_turn, execution_id))
+                    if (
+                        pinned_reads is not None
+                        and execution_id in pinned_reads
+                        and not store.first_action_projection_matches(
+                            task_ref, run_ref, execution_id, row["last_outcome"]["result_digest"]
+                        )
+                    ):
+                        raise _UnavailableError("a pinned source projection does not match its durable receipt")
+                    if pinned_reads is None or execution_id in pinned_reads:
+                        reads.append(ReadFact(item.tool, dict(item.arguments), payload, earlier_turn, execution_id))
+    if pinned_reads is not None and set(pinned_reads) != {read.execution_id for read in reads}:
+        raise _UnavailableError("a pinned harness source receipt is unavailable")
 
     supplements: list[SupplementFact] = []
     pinned = record.input_refs.get("inputs") or []
@@ -806,8 +833,38 @@ def field_provenance_refusal(
     return {"execution_id": execution_id, "tool": tool, "fields": list(fields), "reason": result["reason"]}
 
 
+def _verify_harness_decision(record: Any, profile: FieldProvenanceProfile) -> None:
+    refs = record.input_refs
+    turn = refs.get("turn")
+    if (
+        record.accepted_output.get("surface") != HARNESS_PROVENANCE_SURFACE
+        or refs.get("provenance_surface") != HARNESS_PROVENANCE_SURFACE
+        or refs.get("field_provenance") != profile.pin()
+        or type(turn) is not int
+        or turn < 1
+    ):
+        raise _UnavailableError("the accepted harness decision lacks its provenance binding")
+
+
+def _matches_harness_receipt(content: str, payload: dict[str, Any], tool_call_id: str) -> bool:
+    """Match a model-visible governed ToolMessage to the original receipt."""
+    envelope = _result_object(content)
+    if content == str(payload) or envelope == payload:
+        return True
+    if (
+        envelope is None
+        or envelope.get("role") != "tool"
+        or envelope.get("tool_call_id") != tool_call_id
+        or envelope.get("is_error")
+        or set(envelope) - {"role", "tool_call_id", "content", "is_error"}
+    ):
+        return False
+    content = envelope.get("content")
+    return content == str(payload) or _result_object(content) == payload
+
+
 class ControllerFieldProvenanceGuard:
-    """Judge one controller Run's protected writes at the execution boundary.
+    """Judge one platform Run's protected writes at the execution boundary.
 
     Bound to the trusted Task, ledger Run and decision Run identities of one
     dispatch; the per-call identity is the kernel-assigned accepted action
@@ -822,8 +879,10 @@ class ControllerFieldProvenanceGuard:
         task_ref: Any,
         run_ref: Any,
         controller_run: Any,
+        harness: bool = False,
     ) -> None:
         self._profile = profile
+        self._harness = harness
         self._store = store
         self._task_ref = task_ref
         self._run_ref = run_ref
@@ -835,6 +894,125 @@ class ControllerFieldProvenanceGuard:
     def profile(self) -> FieldProvenanceProfile:
         """The pinned profile this guard enforces."""
         return self._profile
+
+    async def harness_decision_refs(
+        self, step_id: str, base_refs: dict[str, Any], adapter: Any, thread_id: str
+    ) -> dict[str, Any]:
+        """Pin the protected decision to its durable order and exposed source facts.
+
+        The SDK checkpoint history proves which governed results and input
+        revisions actually entered the thread. The platform ledger remains
+        authoritative for their identities, contents, and authorization.
+        """
+        from hecate_durable.runtime_hook import SqlAcceptedDecisionStore
+        from hecate_runtime.accepted_action_step import execution_id_for_action, tool_call_id_for_action
+
+        records = await asyncio.to_thread(SqlAcceptedDecisionStore(self._store).list_run_sync, self._controller_run)
+        for record in records:
+            _verify_harness_decision(record, self._profile)
+        if sorted(record.input_refs["turn"] for record in records) != list(range(1, len(records) + 1)):
+            raise _UnavailableError("the harness decision history is not contiguous")
+        for record in records:
+            if record.decision_step_id == step_id:
+                return dict(record.input_refs)  # replay must preserve the original decision's pins
+
+        turn = len(records) + 1
+        call_counts = Counter(action.origin_call_id for record in records for action in record.actions)
+        source_actions = [
+            (record, action)
+            for record in records
+            for action in record.actions
+            if action.tool in self._read_tools and action.origin_call_id and call_counts[action.origin_call_id] == 1
+        ]
+        projected = await adapter.checkpoint_tool_results(thread_id) if source_actions else {}
+        observed_reads = []
+        for record, action in source_actions:
+            row = await asyncio.to_thread(
+                _ledger_row,
+                self._store,
+                self._task_ref,
+                self._run_ref,
+                self._controller_run,
+                record.decision_step_id,
+                action,
+            )
+            if row is None or not _succeeded(row):
+                continue
+            payload = row.get("result_payload")
+            if not isinstance(payload, dict) or payload.get("status") not in (None, "ok", "success", "succeeded"):
+                continue
+            contents = projected.get((action.origin_call_id, action.tool), set())
+            call_id = tool_call_id_for_action(self._controller_run, record.decision_step_id, action.action_key)
+            execution_id = execution_id_for_action(self._controller_run, record.decision_step_id, action.action_key)
+            if (
+                contents
+                and all(_matches_harness_receipt(content, payload, call_id) for content in contents)
+                and await asyncio.to_thread(
+                    self._store.first_action_projection_matches,
+                    self._task_ref,
+                    self._run_ref,
+                    execution_id,
+                    row["last_outcome"]["result_digest"],
+                )
+            ):
+                observed_reads.append(execution_id)
+
+        revisions = await asyncio.to_thread(self._store.list_input_revisions, self._task_ref, self._run_ref)
+        inputs = []
+        digests = []
+        for revision in revisions:
+            revision_id = revision["revision_id"]
+            if (
+                revision["source"] == PROVIDE_INPUT_SOURCE
+                and revision["effective_turn"] <= turn
+                and await adapter.checkpoint_has_input_revision(
+                    thread_id,
+                    revision_id,
+                    expected_messages=[
+                        {"role": "user", "content": json.dumps(revision["content"], ensure_ascii=False)}
+                    ],
+                )
+            ):
+                inputs.append(revision_id)
+                digests.append(
+                    hashlib.sha256(
+                        _canonical(
+                            {
+                                "id": revision_id,
+                                "content": revision["content"],
+                                "effective_turn": revision["effective_turn"],
+                            }
+                        ).encode("utf-8")
+                    ).hexdigest()
+                )
+        return {
+            **base_refs,
+            "provenance_surface": HARNESS_PROVENANCE_SURFACE,
+            "turn": turn,
+            "field_provenance": self._profile.pin(),
+            "observed_reads": sorted(observed_reads),
+            "inputs": inputs,
+            "input_digests": digests,
+        }
+
+    async def observe_harness_read(self, execution_id: str, tool: str, call_id: str, content: str | None) -> None:
+        """Record whether the governed harness first released this source receipt."""
+        if tool not in self._read_tools:
+            return
+        await asyncio.to_thread(self._confirm_harness_read, execution_id, call_id, content)
+
+    def _confirm_harness_read(self, execution_id: str, call_id: str, content: str | None) -> None:
+        row = self._store.get_run_action(self._run_ref, execution_id)
+        if row is None or not _succeeded(row):
+            return
+        if (row.get("task_issuer"), row.get("task_id")) != (self._task_ref.issuer_domain, self._task_ref.id):
+            raise _UnavailableError("the source receipt belongs to another task")
+        payload = row.get("result_payload")
+        if not isinstance(payload, dict):
+            return
+        released = content is not None and _matches_harness_receipt(content, payload, call_id)
+        digest = row["last_outcome"]["result_digest"] if released else None
+        self._store.confirm_first_action_projection(self._task_ref, self._run_ref, execution_id, digest)
 
     def prepare_business_result(self, result: Any) -> Any:
         """Reserve provenance control markers for host-generated verdicts."""
@@ -905,17 +1083,22 @@ class ControllerFieldProvenanceGuard:
                 tool_call_id=tool_call_id,
                 tool=name,
                 arguments=arguments,
+                harness=self._harness,
             )
             if context.get("invocation_id") != facts.execution_id:
                 raise _UnboundError("the invocation does not match the accepted action")
             # Fresh dictionary results are rendered as text. Durable replay
             # may instead render JSON. Compare the original receipt to what
             # the result guards actually released in either representation.
-            reads = tuple(
-                read
-                for read in facts.reads
-                if (observed := self._observed_reads.get(read.execution_id)) is not None
-                and (observed == str(read.result) or _result_object(observed) == read.result)
+            reads = (
+                facts.reads
+                if self._harness
+                else tuple(
+                    read
+                    for read in facts.reads
+                    if (observed := self._observed_reads.get(read.execution_id)) is not None
+                    and (observed == str(read.result) or _result_object(observed) == read.result)
+                )
             )
             verdict = evaluate_field_provenance(
                 rules,

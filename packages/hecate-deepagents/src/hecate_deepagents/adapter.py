@@ -311,6 +311,7 @@ class DeepAgentsAdapter:
         agent_version: str = "unversioned",
         lease: Any | None = None,
         offload_sink: Any | None = None,
+        synchronous_checkpoints: bool = False,
     ) -> None:
         """Store host-injected capabilities; nothing heavy is built here.
 
@@ -327,6 +328,8 @@ class DeepAgentsAdapter:
             checkpoint_store: Durable harness checkpoint store (plan §6.2);
                 when set, runs persist resumable reasoning checkpoints under
                 a frozen binding digest.
+            synchronous_checkpoints: Commit each previous step before the next
+                step when the host uses checkpointed messages as decision facts.
             gateway: Governed action gateway (plan §6.3); when set, tool
                 calls commit through accepted decisions and the ledger
                 before dispatch.
@@ -351,6 +354,7 @@ class DeepAgentsAdapter:
         self._compaction = compaction
         self._agent_name = agent_name
         self._checkpoint_store = checkpoint_store
+        self._synchronous_checkpoints = synchronous_checkpoints
         self._gateway = gateway
         self._agent_version = agent_version
         self._lease = lease
@@ -479,13 +483,41 @@ class DeepAgentsAdapter:
 
     # --- execution -------------------------------------------------------------------
 
-    async def checkpoint_has_input_revision(self, run_id: str, revision_id: str) -> bool:
-        """Check whether this host input was committed to the thread's checkpoint chain."""
+    async def checkpoint_has_input_revision(
+        self, run_id: str, revision_id: str, *, expected_messages: list[dict[str, Any]] | None = None
+    ) -> bool:
+        """Verify the durable host input id and, when supplied, its complete message contents."""
         prefix = f"{_INPUT_MESSAGE_ID}{revision_id}:"
+        expected = (
+            {f"{prefix}{index}": message for index, message in enumerate(to_langchain_messages(expected_messages))}
+            if expected_messages is not None
+            else None
+        )
+        seen = set()
         async for message in self._checkpoint_messages(run_id):
-            if str(getattr(message, "id", "")).startswith(prefix):
+            message_id = str(getattr(message, "id", ""))
+            if not message_id.startswith(prefix):
+                continue
+            if expected is None:
                 return True
-        return False
+            original = expected.get(message_id)
+            if original is None or type(message) is not type(original) or message.content != original.content:
+                return False
+            seen.add(message_id)
+        return bool(expected and seen == set(expected))
+
+    async def checkpoint_tool_results(self, run_id: str) -> dict[tuple[str, str], set[str]]:
+        """Return successful, textual tool messages from the durable thread history."""
+        results: dict[tuple[str, str], set[str]] = {}
+        async for message in self._checkpoint_messages(run_id):
+            if (
+                isinstance(message, ToolMessage)
+                and message.status == "success"
+                and isinstance(message.content, str)
+                and not str(message.id or "").startswith(_INPUT_MESSAGE_ID)
+            ):
+                results.setdefault((message.tool_call_id, message.name or ""), set()).add(message.content)
+        return results
 
     async def checkpoint_has_tool_calls(
         self, run_id: str, call_ids: set[str], *, message_id: str | None = None
@@ -612,6 +644,9 @@ class DeepAgentsAdapter:
                         {"messages": conversation} if conversation is not None else None,
                         config,
                         stream_mode=_RUN_EVENTS_MODES,
+                        # A governed decision can pin source messages from the previous
+                        # step; its checkpoint must be committed before the next step.
+                        durability="sync" if self._synchronous_checkpoints else None,
                     )
                 ) as stream:
                     async for mode, payload in stream:

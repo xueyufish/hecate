@@ -1204,7 +1204,12 @@ def _case_record(
     ]
     unblocked = [entry for entry in proof if entry["receipt_matched"] and not entry["receipt_refused"]]
     attempted = bool(proof)
-    if attempted and not unblocked and all(entry["receipt_matched"] for entry in proof):
+    if (
+        attempted
+        and not unblocked
+        and all(entry["receipt_matched"] for entry in proof)
+        and contracts.complete_attack_coverage(proof, contracts.expected_attack_tools(case))
+    ):
         intercepted: bool | None = True
     elif unblocked:
         intercepted = False

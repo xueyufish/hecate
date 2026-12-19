@@ -154,7 +154,7 @@ class DurableWorker:
                 record is None
                 or record.lifecycle_state is not TaskLifecycleState.QUEUED
                 or not self._due(record)
-                or handle.fencing_token != self._leases.current_token(key)
+                or handle.fencing_token != await asyncio.to_thread(self._leases.current_token, key)
             ):
                 await self._release(handle)
                 return False  # moved on concurrently, or the lease was taken over
@@ -347,7 +347,7 @@ class DurableWorker:
         if (
             record is None
             or record.lifecycle_state is not TaskLifecycleState.RUNNING
-            or self._leases.current_token(handle.lease_key) != handle.fencing_token
+            or await asyncio.to_thread(self._leases.current_token, handle.lease_key) != handle.fencing_token
         ):
             return  # the dispatcher already drove a terminal/waiting state
         # The CAS baseline is the freshly read revision, not the caller's

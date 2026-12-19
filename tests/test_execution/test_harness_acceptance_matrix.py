@@ -1558,10 +1558,14 @@ async def test_entry_mid_run_death_continues_the_original_run(harness_env, monke
                         runs = (await reader.scalars(select(RunModel).where(RunModel.workspace_id == WS))).all()
                     if runs:
                         lease_key = task_dispatch_lease_key("hecate", str(runs[0].task_id))
-                        with store.session_factory() as s:
-                            lease_row = s.execute(
-                                _select(LeaseRow).where(LeaseRow.lease_key == lease_key)
-                            ).scalar_one_or_none()
+
+                        def read_lease(key):
+                            with store.session_factory() as s:
+                                return s.execute(
+                                    _select(LeaseRow).where(LeaseRow.lease_key == key)
+                                ).scalar_one_or_none()
+
+                        lease_row = await asyncio.to_thread(read_lease, lease_key)
                         if lease_row is not None:
                             break
                     await asyncio.sleep(0.05)
@@ -1625,10 +1629,14 @@ async def test_entry_mid_run_death_continues_the_original_run(harness_env, monke
     # The interruption basis: a surviving SDK checkpoint (any thread of
     # this isolated run store).
     loop_deadline = asyncio.get_running_loop().time() + 20
+
+    def read_checkpoint():
+        with store.session_factory() as s:
+            return s.execute(_select(HarnessCheckpointRow.checkpoint_id).limit(1)).first()
+
     found = None
     while asyncio.get_running_loop().time() < loop_deadline:
-        with store.session_factory() as s:
-            found = s.execute(_select(HarnessCheckpointRow.checkpoint_id).limit(1)).first()
+        found = await asyncio.to_thread(read_checkpoint)
         if found is not None:
             break
         await asyncio.sleep(0.05)

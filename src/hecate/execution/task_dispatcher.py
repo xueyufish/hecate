@@ -3981,6 +3981,7 @@ class PlatformTaskDispatcher:
                 model_budget=slice_budget,
                 override_model_budget=True,
             )
+        field_guard = None
         if field_provenance is not None:
             from hecate.core.composition.governance import build_platform_governance
             from hecate.execution.field_provenance import ControllerFieldProvenanceGuard
@@ -3991,6 +3992,7 @@ class PlatformTaskDispatcher:
                 task_ref=task_ref,
                 run_ref=run_ref,
                 controller_run=controller_run,
+                harness=True,
             )
             if governance_for_port is None:
                 governance_for_port = build_platform_governance(
@@ -4095,6 +4097,7 @@ class PlatformTaskDispatcher:
             acknowledged_execution_ids=acknowledged,
             deadline=context.controller_deadline,
             allow_timer_wait=allow_timer_wait,
+            field_guard=field_guard,
             compaction=self._harness_compaction(config),
             offload=offload_storage,
             offload_source_scopes=offload_source_scopes,
@@ -4180,6 +4183,10 @@ class PlatformTaskDispatcher:
                 state = await asyncio.to_thread(self._store.get_task_state, task_ref)
                 if state is not None:
                     live_revision["value"] = state.revision
+        if field_guard is not None and config_ns["gateway"].provenance_refusal is not None:
+            watch = _ControllerFieldProvenanceStop(field_guard)
+            watch.requested = config_ns["gateway"].provenance_refusal
+            return watch.outcome()
         if outcome.get("status") == "succeeded":
             evaluated = self._evaluate_delivery(
                 outcome.get("content") or "",

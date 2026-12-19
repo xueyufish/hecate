@@ -281,7 +281,7 @@ class DurableGovernedActionGateway:
         record = AcceptedDecisionRecord(
             run_ref=self._run_ref,
             decision_step_id=step_id,
-            input_refs=dict(self._input_refs),
+            input_refs=await self._decision_input_refs(step_id),
             accepted_output={
                 "surface": "deepagents",
                 "turn_proposals": [self._action_view(action) for action in actions],
@@ -311,6 +311,9 @@ class DurableGovernedActionGateway:
                 execution_id=execution_id_for_action(self._run_ref, step_id, action_key),
             )
         return step_id
+
+    async def _decision_input_refs(self, step_id: str) -> dict[str, Any]:
+        return dict(self._input_refs)
 
     async def recover_pending_batch(self) -> dict[str, ActionExecutionRef]:
         """Restore the latest committed batch and persist its original action identities.
