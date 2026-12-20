@@ -6,6 +6,23 @@ from typing import Any
 
 from jsonschema import Draft202012Validator, SchemaError
 
+_SINGLE_SCHEMA = (
+    "additionalProperties",
+    "unevaluatedProperties",
+    "propertyNames",
+    "contains",
+    "not",
+    "if",
+    "then",
+    "else",
+    "items",
+    "additionalItems",
+    "unevaluatedItems",
+    "contentSchema",
+)
+_SCHEMA_MAPS = ("$defs", "definitions", "properties", "patternProperties", "dependentSchemas", "dependencies")
+_SCHEMA_ARRAYS = ("allOf", "anyOf", "oneOf", "prefixItems")
+
 
 def check_output_schema(schema: dict[str, Any]) -> None:
     """Check schema syntax and prohibit network retrieval during validation."""
@@ -14,22 +31,6 @@ def check_output_schema(schema: dict[str, Any]) -> None:
     except SchemaError as exc:
         raise ValueError(f"invalid output_schema: {exc.message}") from exc
     pending: list[Any] = [schema]
-    single_schema = (
-        "additionalProperties",
-        "unevaluatedProperties",
-        "propertyNames",
-        "contains",
-        "not",
-        "if",
-        "then",
-        "else",
-        "items",
-        "additionalItems",
-        "unevaluatedItems",
-        "contentSchema",
-    )
-    schema_maps = ("$defs", "definitions", "properties", "patternProperties", "dependentSchemas", "dependencies")
-    schema_arrays = ("allOf", "anyOf", "oneOf", "prefixItems")
     while pending:
         item = pending.pop()
         if isinstance(item, dict):
@@ -38,17 +39,47 @@ def check_output_schema(schema: dict[str, Any]) -> None:
                 if reference is not None and (not isinstance(reference, str) or not reference.startswith("#")):
                     raise ValueError("output_schema references must be local fragments")
             # Data in const/examples and property names are not schema keywords.
-            pending.extend(item[key] for key in single_schema if key in item)
-            for key in schema_maps:
+            pending.extend(item[key] for key in _SINGLE_SCHEMA if key in item)
+            for key in _SCHEMA_MAPS:
                 children = item.get(key)
                 if isinstance(children, dict):
                     pending.extend(children.values())
-            for key in schema_arrays:
+            for key in _SCHEMA_ARRAYS:
                 children = item.get(key)
                 if isinstance(children, list):
                     pending.extend(children)
         elif isinstance(item, list):
             pending.extend(item)
+
+
+def check_persistable_output_schema(schema: dict[str, Any]) -> None:
+    """Reject credential material in schema literals while preserving property definitions."""
+    from hecate_durable.credential_guard import find_plaintext_credentials
+
+    def reject_credentials(value: Any) -> None:
+        if find_plaintext_credentials(value):
+            raise ValueError("output schema contains credential material and cannot be persisted")
+
+    pending: list[Any] = [schema]
+    while pending:
+        item = pending.pop()
+        if not isinstance(item, dict):
+            reject_credentials(item)
+            continue
+        for key, child in item.items():
+            reject_credentials(key)
+            if key in _SCHEMA_MAPS and isinstance(child, dict):
+                # Map keys identify fields or local schemas, not credential
+                # values. The definitions still have their own literal checks.
+                for name, subschema in child.items():
+                    reject_credentials(name)
+                    pending.append(subschema)
+            elif key in _SINGLE_SCHEMA:
+                pending.append(child)
+            elif key in _SCHEMA_ARRAYS and isinstance(child, list):
+                pending.extend(child)
+            else:
+                reject_credentials({key: child})
 
 
 def output_schema_error(document: Any, schema: dict[str, Any]) -> str | None:

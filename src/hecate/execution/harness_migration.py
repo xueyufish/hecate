@@ -366,7 +366,13 @@ class HarnessRunController:
         deadline = asyncio.get_running_loop().time() + self._timeout
         while True:
             status = self._backend.get_run(run_ref)
-            if status.state in (RunState.SUCCEEDED, RunState.FAILED, RunState.CANCELLED, RunState.PAUSED):
+            if status.state in (
+                RunState.SUCCEEDED,
+                RunState.FAILED,
+                RunState.CANCELLED,
+                RunState.PAUSED,
+                RunState.UNKNOWN,
+            ):
                 return await self._map_terminal(status)
             if self._deadline is not None and not self._deadline_hit and datetime.now(tz=UTC) >= self._deadline:
                 self._deadline_hit = True
@@ -398,13 +404,25 @@ class HarnessRunController:
         }
 
     async def _map_terminal(self, status: Any) -> dict[str, Any]:
+        from hecate.execution.entry_usage import provider_usage
+
         detail = status.detail_ns or {}
+        usage = provider_usage(detail.get("usage"))
+        usage_fields = {"usage": usage} if usage else {}
+        if status.state is RunState.UNKNOWN:
+            return {
+                "status": "awaiting_reconciliation",
+                "content": "",
+                "error": "harness terminal record could not be confirmed",
+                "error_category": "harness_entry_unresolved",
+                **usage_fields,
+            }
         if status.state is RunState.PAUSED:
             self._raise_wait(detail.get("wait") or {})
         if status.state is RunState.CANCELLED:
             if self._deadline_hit or self._deadline is not None and datetime.now(tz=UTC) >= self._deadline:
-                return self._deadline_outcome()
-            return {"status": "cancelled", "content": "", "error": "harness execution cancelled"}
+                return {**self._deadline_outcome(), **usage_fields}
+            return {"status": "cancelled", "content": "", "error": "harness execution cancelled", **usage_fields}
         if status.state is RunState.FAILED:
             return harness_failed_outcome(detail)
         return {

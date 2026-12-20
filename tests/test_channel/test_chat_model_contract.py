@@ -309,3 +309,27 @@ async def test_shared_tool_chat_model_options_and_usage(
     expected_usage = [expected] if not invalid and (not stream or include_usage) else []
     assert (provider.options, received_usage) == ([MODEL_OPTIONS] * rounds, expected_usage)
     assert await ledger.remaining() == 1000 - expected["total_tokens"]
+
+
+def test_structured_schema_persistence_rejects_credential_literals(monkeypatch):
+    """Property definitions remain valid while known or credential-shaped literals are refused."""
+    from hecate_durable import credential_guard
+
+    from hecate.core.output_schema import check_persistable_output_schema
+
+    secret = "test-only-credential-structured-acceptance"
+    monkeypatch.setattr(credential_guard, "_KNOWN_CREDENTIALS", {secret})
+    check_persistable_output_schema(
+        {
+            "type": "object",
+            "properties": {"password": {"type": "string"}, "token": {"type": "string"}},
+        }
+    )
+    for schema in (
+        {"const": secret},
+        {"enum": ["Bearer synthetic-auth-value"]},
+        {"const": {"password": "synthetic-cleartext"}},
+        {"properties": {secret: {"type": "string"}}},
+    ):
+        with pytest.raises(ValueError, match="contains credential material"):
+            check_persistable_output_schema(schema)

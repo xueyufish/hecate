@@ -399,6 +399,19 @@ async def _finish_entry_outcome(
     payload = await asyncio.to_thread(self._store.get_task_input, task_ref) or {}
     structured = payload.get("output_schema") is not None
     summary = str(result["content"]).strip()[:500] or None if structured and status == "succeeded" else None
+
+    async def finalize_projection() -> None:
+        await TaskRunRegistry(db).finalize_run(
+            uuid.UUID(str(latest.id)),
+            context.workspace_id,
+            state=target.value,
+            error_category=result.get("error_category"),
+            summary=summary,
+        )
+        await db.commit()
+
+    if not structured:
+        await finalize_projection()
     # The resumed run's own durable writes (decision commits, pending
     # reference syncs, event tail saves) advanced the task row while it
     # executed; the finish CAS must compare against the CURRENT
@@ -415,14 +428,8 @@ async def _finish_entry_outcome(
         **({"terminal_payload": {**result, "entry_output": True}} if structured else {}),
         **({"lease": lease} if lease is not None else {}),
     )
-    await TaskRunRegistry(db).finalize_run(
-        uuid.UUID(str(latest.id)),
-        context.workspace_id,
-        state=target.value,
-        error_category=result.get("error_category"),
-        summary=summary,
-    )
-    await db.commit()
+    if structured:
+        await finalize_projection()
 
 
 async def _finish_reconciliation(
@@ -502,7 +509,12 @@ async def _reconcile_harness_entry_task(
             else TaskLifecycleState.FAILED
         )
     elif state == "cancelled":
+        from hecate.execution.entry_usage import provider_usage
+
         outcome = {"status": "cancelled", "content": ""}
+        usage = provider_usage(detail.get("usage"))
+        if usage:
+            outcome["usage"] = usage
         target = TaskLifecycleState.CANCELLED
     elif state == "paused":
         wait = durable.get("wait") or {}

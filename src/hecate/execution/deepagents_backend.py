@@ -101,6 +101,7 @@ class _RunRecord:
     cancel_state: CancelRequestState | None = None
     detail: dict[str, Any] = field(default_factory=dict)
     handle: RunHandle | None = None
+    repair_task: asyncio.Task[Any] | None = None
     binding_digest: str | None = None
     wait: dict[str, Any] | None = None
 
@@ -574,8 +575,12 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
                 run_ref,
                 f"run already reached terminal state {record.state.value}",
             )
+        already_requested = record.cancel_state == CancelRequestState.REQUESTED
         record.cancel_state = CancelRequestState.REQUESTED
-        applied = record.handle is not None and record.handle.cancel()
+        if record.repair_task is not None:
+            applied = not already_requested and record.repair_task.cancel()
+        else:
+            applied = record.handle is not None and record.handle.cancel()
         logger.info("cancel requested%s: run %s", " and signalled" if applied else " (not yet running)", run_ref.id)
         return CancelReceipt(
             run_ref=record.run_ref,
@@ -693,6 +698,7 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
             self._persist_run_record(record, record.state.value)
             return
         record.state = RunState.RUNNING
+        started_at = asyncio.get_running_loop().time()
         try:
             from hecate_deepagents import DeepAgentsAdapter, ExecutionLimits
 
@@ -722,7 +728,7 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
                     self._append_adapter_event(record, event)
             result = await handle.wait()
             result, candidate = await self._continue_candidate(record, adapter, result, cfg)
-            result = await self._settle_structured_output(record, adapter, result, cfg)
+            result = await self._settle_structured_output(record, adapter, result, cfg, started_at=started_at)
             result = await self._cumulative_metrics(result, cfg)
             record.detail.update(usage=result.usage, model_calls=result.model_calls)
             if candidate is not None:
@@ -790,6 +796,7 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
         run_ref = record.run_ref
         request = record.request
         record.state = RunState.RUNNING
+        started_at = asyncio.get_running_loop().time()
         try:
             from hecate_deepagents import DeepAgentsAdapter, ExecutionLimits
             from hecate_deepagents.recovery import BindingConflictError
@@ -974,7 +981,7 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
                     delivered_result = await self._deliver_supplement_turns(record, adapter, run_ref, bound_turns)
                     result = delivered_result or result
             result, candidate = await self._continue_candidate(record, adapter, result, cfg)
-            result = await self._settle_structured_output(record, adapter, result, cfg)
+            result = await self._settle_structured_output(record, adapter, result, cfg, started_at=started_at)
             result = await self._cumulative_metrics(result, cfg)
             if candidate is not None:
                 record.detail["final_decision"] = candidate
@@ -1029,10 +1036,12 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
             usage=usage if usage is not None else result.usage,
         )
 
-    async def _settle_structured_output(self, record: _RunRecord, adapter: Any, result: Any, cfg: dict) -> Any:
+    async def _settle_structured_output(
+        self, record: _RunRecord, adapter: Any, result: Any, cfg: dict, *, started_at: float
+    ) -> Any:
         """Accept the final chat answer before exposing a successful backend Run."""
         from hecate_deepagents.adapter import ExecutionLimits, ModelCallLimitError
-        from hecate_deepagents.model import CancelRequestedError, ModelAdmissionRefusedError
+        from hecate_deepagents.model import CancelRequestedError, ModelAdmissionRefusedError, open_managed_stream
         from hecate_runtime.errors import ExecutionStoppedError
 
         from hecate.core.composition.runtime_port_adapter import ModelBudgetAdmissionRefusedError
@@ -1075,6 +1084,11 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
         if cancellation_requested():
             return replace(result, status="cancelled", final_text=None, error="cancelled before output repair")
 
+        deadline = started_at + limits.timeout_seconds if limits.timeout_seconds is not None else None
+        if deadline is not None and asyncio.get_running_loop().time() >= deadline:
+            record.detail["output_error_category"] = "execution_timeout"
+            return replace(result, status="failed", final_text=None, error="execution timed out before output repair")
+
         # A restart can safely recover the completed graph, but an issued
         # repair with no durable result must never dispatch a second model call.
         record.binding_digest = result.binding_digest
@@ -1083,13 +1097,39 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
         content: list[str] = []
         usage = None
         proposed_tools = False
+        record.repair_task = asyncio.current_task()
         try:
-            async for chunk in cfg["managed_stream"](messages, {**(cfg.get("model_config") or {}), "tools": None}):
-                if chunk.get("content"):
-                    content.append(chunk["content"])
-                if chunk.get("usage"):
-                    usage = chunk["usage"]
-                proposed_tools = proposed_tools or bool(chunk.get("tool_calls"))
+            async with asyncio.timeout_at(deadline):
+                async with open_managed_stream(
+                    cfg["managed_stream"], messages, {**(cfg.get("model_config") or {}), "tools": None}
+                ) as stream:
+                    async for chunk in stream:
+                        if chunk.get("content"):
+                            content.append(chunk["content"])
+                        if chunk.get("usage"):
+                            usage = chunk["usage"]
+                        proposed_tools = proposed_tools or bool(chunk.get("tool_calls"))
+        except asyncio.CancelledError:
+            if not cancellation_requested():
+                raise
+            return replace(
+                result,
+                status="cancelled",
+                final_text=None,
+                error="output repair cancelled",
+                usage=accumulate_usage(result.usage or {}, usage) or None,
+                model_calls=result.model_calls + 1,
+            )
+        except TimeoutError:
+            record.detail["output_error_category"] = "execution_timeout"
+            return replace(
+                result,
+                status="failed",
+                final_text=None,
+                error="execution timed out during output repair",
+                usage=accumulate_usage(result.usage or {}, usage) or None,
+                model_calls=result.model_calls + 1,
+            )
         except (ModelAdmissionRefusedError, ModelBudgetAdmissionRefusedError) as exc:
             record.detail["output_error_category"] = "budget_exhausted"
             return replace(result, status="failed", final_text=None, error=str(exc))
@@ -1103,6 +1143,8 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
                 return replace(result, status="cancelled", final_text=None, error=exc.detail)
             record.detail["output_error_category"] = exc.reason_category
             return replace(result, status="failed", final_text=None, error=exc.detail)
+        finally:
+            record.repair_task = None
 
         repaired = "".join(content)
         total_usage = accumulate_usage(result.usage or {}, usage)

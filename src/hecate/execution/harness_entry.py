@@ -448,6 +448,8 @@ class HarnessEntryEngine:
                 settling = True
                 with CancelScope(shield=True):
                     try:
+                        from hecate.execution.entry_usage import provider_usage
+
                         status = backend.get_run(receipt.run_ref)
                         if status.state.value in ("pending", "running"):
                             backend.request_cancel(receipt.run_ref)
@@ -458,16 +460,11 @@ class HarnessEntryEngine:
                                 "error_category": "harness_entry_unresolved",
                             }
                         elif status.state.value == "succeeded":
-                            from hecate.execution.entry_usage import provider_usage
-
                             state = LifecycleState.SUCCEEDED
                             result_payload = {
                                 "status": "succeeded",
                                 "content": status.detail_ns.get("final_text") or "",
                             }
-                            usage = provider_usage(status.detail_ns.get("usage"))
-                            if usage:
-                                result_payload["usage"] = usage
                         elif status.state.value == "failed":
                             from hecate.execution.harness_migration import harness_failed_outcome
 
@@ -487,6 +484,15 @@ class HarnessEntryEngine:
                                 "content": "",
                                 "error_category": "harness_entry_unresolved",
                             }
+                        if state in {
+                            LifecycleState.SUCCEEDED,
+                            LifecycleState.FAILED,
+                            LifecycleState.CANCELLED,
+                            LifecycleState.RECONCILIATION_REQUIRED,
+                        }:
+                            usage = provider_usage(status.detail_ns.get("usage"))
+                            if usage:
+                                result_payload["usage"] = usage
                         extra_update: dict[str, Any] = {"result": result_payload}
                         wait_error = None
                         if state is LifecycleState.WAITING_APPROVAL:
@@ -532,6 +538,10 @@ class HarnessEntryEngine:
                         )
                         if wait_error is not None:
                             raise wait_error
+                        if output_schema is not None and status.state.value in ("pending", "running"):
+                            raise ExecutionStoppedError(
+                                "harness_entry_unresolved", "structured execution cancellation could not be confirmed"
+                            )
                     finally:
                         await asyncio.to_thread(
                             durable_store.leases.release,
@@ -801,6 +811,14 @@ class HarnessEntryEngine:
                 raise ExecutionStoppedError(
                     "harness_binding_drift", "interactive harness configuration differs from its frozen Run binding"
                 )
+            if output_schema is not None:
+                from hecate.core.output_schema import check_persistable_output_schema
+
+                try:
+                    check_persistable_output_schema(output_schema)
+                except ValueError as exc:
+                    raise ExecutionStoppedError("invalid_output_schema", str(exc)) from exc
+
             idempotency_key = f"harness-entry:{workspace_id}:{platform_run_id}"
             store.submit_task(
                 key=IdempotencyKey(
@@ -1063,7 +1081,12 @@ class HarnessEntryEngine:
                     outcome = harness_failed_outcome(status.detail_ns)
                     if outcome["status"] == "awaiting_reconciliation":
                         raise ExecutionStoppedError(outcome["error_category"], outcome["error"])
-                    if outcome["error_category"] in {"invalid_output", "budget_exhausted", "iteration_limit"}:
+                    if outcome["error_category"] in {
+                        "invalid_output",
+                        "budget_exhausted",
+                        "iteration_limit",
+                        "execution_timeout",
+                    }:
                         error = ExecutionStoppedError(outcome["error_category"], outcome["error"])
                         error.engine_events = events
                         raise error
@@ -1150,6 +1173,8 @@ class HarnessEntryEngine:
                     await wrap_up(terminal_state, terminal_result)
                 except Exception as exc:
                     if require_terminal_commit:
+                        if isinstance(exc, ExecutionStoppedError):
+                            raise
                         raise ExecutionStoppedError(
                             "harness_entry_unresolved", "structured output terminal commit could not be confirmed"
                         ) from exc

@@ -1763,8 +1763,17 @@ async def test_entry_mid_run_death_continues_the_original_run(
     assert tail.get("cursor", 0) > 0 and len(tail.get("events") or []) > 0
 
 
-@pytest.mark.parametrize("interrupted", [False, True], ids=["after-acceptance", "during-repair"])
-async def test_structured_entry_takeover_preserves_accepted_result_or_reconciles(harness_env, monkeypatch, interrupted):  # noqa: F811
+@pytest.mark.parametrize(
+    ("interrupted", "cancel_direct"),
+    [(False, False), (True, False), (True, True)],
+    ids=["after-acceptance", "during-repair", "client-cancel"],
+)
+async def test_structured_entry_takeover_preserves_accepted_result_or_reconciles(
+    harness_env,  # noqa: F811
+    monkeypatch,
+    interrupted,
+    cancel_direct,
+):
     """Recover the original task from a durable terminal fact, or stop an uncertain repair."""
     from hecate_durable.storage.harness_checkpoints import attach_harness_run_record_store
     from hecate_durable.storage.models import LeaseRow
@@ -1777,6 +1786,7 @@ async def test_structured_entry_takeover_preserves_accepted_result_or_reconciles
     sessions = harness_env["session_factory"]
     entered = asyncio.Event()
     release = asyncio.Event()
+    closed = asyncio.Event()
     measured = {"prompt_tokens": 7, "completion_tokens": 4, "total_tokens": 11}
     accepted = '{"answer": 5}'
 
@@ -1787,7 +1797,10 @@ async def test_structured_entry_takeover_preserves_accepted_result_or_reconciles
                 assert "violates the required output schema" in messages[-1]["content"]
                 if interrupted:
                     entered.set()
-                    await release.wait()
+                    try:
+                        await release.wait()
+                    finally:
+                        closed.set()
             async for chunk in super().llm_invoke_structured(messages, config):
                 yield chunk
 
@@ -1853,6 +1866,20 @@ async def test_structured_entry_takeover_preserves_accepted_result_or_reconciles
         durable = records.load_by_idempotency_key_sync(key, str(WS))
         assert durable["detail"]["output_repair_started"] is True
         assert durable["state"] == ("running" if interrupted else "succeeded")
+        if cancel_direct:
+            entry_task.cancel()
+            with pytest.raises(ExecutionStoppedError) as stopped:
+                await entry_task
+            assert stopped.value.reason_category == "harness_entry_unresolved"
+            await asyncio.wait_for(closed.wait(), timeout=5)
+            final = store.get_task_state(task_ref)
+            assert final.lifecycle_state is TaskLifecycleState.RECONCILIATION_REQUIRED
+            assert final.extra["result"]["usage"]["total_tokens"] == 22
+            async with sessions() as db:
+                projected_run = await db.get(RunModel, run_row.id)
+                assert projected_run.projection["state"] == TaskLifecycleState.RECONCILIATION_REQUIRED.value
+            assert port.tool_calls == [("query_inventory", {"sku": "S-1"})]
+            return
         if interrupted:
             lease_key = task_dispatch_lease_key("hecate", str(task_uuid))
             with store.session_factory() as db:
