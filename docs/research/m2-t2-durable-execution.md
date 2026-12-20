@@ -127,7 +127,7 @@ Event 和 attended-edge HTTP 请求明确拒绝未定义字段，不能通过 bo
 
 ### P1-03 旧 direct 会话完整性
 
-历史 ActionClaim 的 key 单向散列且旧 Chat API 缺乏可枚举的服务端完整调用清单。即使收到的每条旧调用均有真实完成收据，也无法证明不存在省略的未知副作用。使用现有服务器记录的 `SessionModel.metadata_.chat_execution_path=direct` 作为可信旧会话事实，在 `EntryExecutionService` 实际运行模型之前进入历史完整性检查。首次拒绝时锁定当前会话的数据库行，验证工作区和 Agent 归属，在同一请求事务保存 `chat_legacy_history=needs_review`。原 direct 标记、其他元数据及历史 ActionClaim 不变。后续入口按同一持久事实拒绝，不以客户端 transcript、替换收据或切换 rollout 为准；原路由兼容记录也不得清除 review 标记。无权归属的会话不写标记。没有平台工具时同一旧 direct 会话仍被拒绝，防止通过撤下工具配置绕过检查。新 session ID 和未处置的正常 engine/harness 会话保持原入口行为。
+历史 ActionClaim 的 key 单向散列且旧 Chat API 缺乏可枚举的服务端完整调用清单。即使收到的每条旧调用均有真实完成收据，也无法证明不存在省略的未知副作用。使用现有服务器记录的 `SessionModel.metadata_.chat_execution_path=direct` 作为可信旧会话事实，在 `EntryExecutionService` 实际运行模型之前进入历史完整性检查。首次拒绝时锁定当前会话的数据库行，验证工作区和 Agent 归属，使用既有独立 registry session factory 提交 `chat_legacy_history=needs_review` 后拒绝执行。原 direct 标记、其他元数据及历史 ActionClaim 不变。后续入口按同一持久事实拒绝，不以客户端 transcript、替换收据或切换 rollout 为准；原路由兼容记录也不得清除 review 标记。无权归属的会话不写标记。没有平台工具时同一旧 direct 会话仍被拒绝，防止通过撤下工具配置绕过检查。新 session ID 和未处置的正常 engine/harness 会话保持原入口行为。
 
 已经登记的 direct 会话保持停止直至能从授权运营资料建立可信的完整调用依据。现有受信存储无法支持逐会话枚举旧 claim，未注册 Session 行及未记录 path 的历史匿名或客户端自管 ID 也无法与实际新会话可靠区分。此次保留旧 claim 和已知历史归属。D22 的历史省略重复派发反例已修复，生产历史归因、可信完整历史建立和授权处置仍是后续验收条件。
 
@@ -153,3 +153,17 @@ PostgreSQL 16 实测 `test_entry_contract_pg_e2e.py` 新增一项并发回归。
 | `check all` | Ruff lint/format 及 mypy 891 个源文件无错误 |
 
 上述结果为工程测试和受控服务双重验证。显式正式验收入口的预期失败单独列于 P1-02/P2-02，未计入通过测试，也未据此关闭 G3。真实生产历史任务、下游服务与模型调用费用仍未验收。
+
+### 独立事务持久化复评补充
+
+进一步复评在真实 MCP protocol 上发现，原共享入口将 review 标记 flush 到请求 session 后抛出终止信号；MCP 捕获错误并关闭请求 session、IM adapter 异常退出时都可能回滚该写入。已登记的 direct 路径仍阻断重派发，但 review 状态不能供其他 worker 持久读取。
+
+本次修复在可信请求 session 识别 legacy 路径或 review 状态后，通过既有 `registry_session_factory` 独立读取、加锁、复核当前行的工作区及 Agent 归属并提交标记。marker 事务在 `needs_review` 终止信号抛出和 Task/Run 注册新写入之前完成，后续沿原终态事件与投影路径记录失败。拒绝过程不会提交 caller 的其他数据。显式未配置独立 factory 的兼容/内存执行继续沿用 caller 事务和 direct 保守检查；无法写入 review marker 的真实数据库异常停止执行。正常新 session 和已迁移的路径无需为 review 打开 registry 事务，原有 correlation fail-open 行为保留。
+
+新增真实 MCP protocol 回归，在已持久化 direct 会话的首次 MCP 拒绝及首次 IM 实际 adapter 拒绝之后，使用新的数据库 reader session 查到已提交的 review marker 与保留的原元数据；再次通过 MCP 重试无模型或工具调用。新增 PostgreSQL 反例在 caller transaction 已 flush 其他 Agent 行之后执行 review 拒绝，独立 marker 和 `needs_review` 终态投影仍提交，caller rollback 后那个 Agent 行不可见。另有 registry 故障反例证明新 session 保持 fail-open correlation，旧 direct 则停止且零模型、零工具执行。
+
+| 实测命令 | 结果 |
+| --- | --- |
+| `test tests/test_execution/test_entry_routing.py tests/test_channel/test_chat_engine_g3_entry.py tests/test_execution/test_entry_service.py tests/test_execution/test_entry_registration_durability.py tests/test_mcp/test_agent_chat_entry_parity.py -q -rs` | 69 passed，0 failed，2 skipped（MCP PostgreSQL 专用负例） |
+| `test tests/test_execution/test_entry_contract_pg_e2e.py tests/test_mcp/test_agent_chat_entry_parity.py -q -rs`（隔离 PostgreSQL 16） | 17 passed，0 failed，0 skipped |
+| `check all` | Ruff、format、mypy 检查均通过 |

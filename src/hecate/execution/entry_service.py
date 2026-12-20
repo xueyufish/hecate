@@ -287,7 +287,7 @@ class EntryExecutionService:
         """
         correlation = correlation or CorrelationInput()
         session_id = execute_kwargs.get("session_id")
-        has_existing_session_id = session_id is not None or correlation.session_id is not None
+        has_supplied_session_id = session_id is not None or correlation.session_id is not None
         if session_id is None:
             # Reuse the caller's session when given; mint only when neither
             # side carries one, so the correlation's backend run reference
@@ -301,8 +301,27 @@ class EntryExecutionService:
         execute_kwargs["session_id"] = session_id
         correlation = replace(correlation, session_id=session_id)
 
-        correlation_result = await self._correlate(correlation, session_id=session_id)
         workspace_id = correlation.workspace_id
+        admission_error: Exception | None = None
+        if self._db is not None and has_supplied_session_id and execute_kwargs.get("agent_mode", "chat") == "chat":
+            from hecate.execution.entry_routing import SessionPathAccessError, require_verified_chat_history
+
+            try:
+                await require_verified_chat_history(
+                    self._db,
+                    session_id,
+                    workspace_id=workspace_id,
+                    agent_id=correlation.agent_id,
+                    registry_session_factory=self._registry_session_factory,
+                )
+            except SessionPathAccessError:
+                admission_error = ExecutionStoppedError("needs_review", "session cannot be used by this execution")
+            except Exception as exc:
+                admission_error = exc
+
+        # Record and project a refused admission through the same lifecycle,
+        # after the independent review transaction has committed.
+        correlation_result = await self._correlate(correlation, session_id=session_id)
         # One mapper per execution keeps the run's envelope sequence monotonic
         # across stream events and the terminal envelope.
         mapper = self._mapper(correlation_result)
@@ -332,18 +351,8 @@ class EntryExecutionService:
                 lease_key=f"entry:{owner_id}", fence_token=1, holder=f"entry:{owner_id}"
             )
         try:
-            if self._db is not None and has_existing_session_id and execute_kwargs.get("agent_mode", "chat") == "chat":
-                from hecate.execution.entry_routing import SessionPathAccessError, require_verified_chat_history
-
-                try:
-                    await require_verified_chat_history(
-                        self._db,
-                        session_id,
-                        workspace_id=workspace_id,
-                        agent_id=correlation.agent_id,
-                    )
-                except SessionPathAccessError as exc:
-                    raise ExecutionStoppedError("needs_review", "session cannot be used by this execution") from exc
+            if admission_error is not None:
+                raise admission_error
             if legacy_session_registry is not None:
                 # A receipt registry is not a complete historical call inventory.
                 raise ExecutionStoppedError(

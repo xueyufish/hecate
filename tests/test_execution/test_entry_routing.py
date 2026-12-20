@@ -197,6 +197,56 @@ async def test_shared_entry_cannot_reuse_direct_session_from_another_chat_surfac
     assert session.metadata_[LEGACY_HISTORY_METADATA_KEY] == "needs_review"
 
 
+async def test_registry_outage_blocks_review_but_keeps_new_session_fail_open(db_session) -> None:
+    from hecate.execution.entry_service import CorrelationInput, EntryExecutionService
+    from tests.test_execution.test_harness_entry_migration import TOOL_DEFINITION, ScriptedEntryPort
+
+    session = await _session(db_session, ZERO_WS)
+    assert await record_session_path(db_session, session.id, "direct")
+
+    def unavailable_registry():
+        raise RuntimeError("registry connection unavailable")
+
+    new_port = ScriptedEntryPort()
+    new_entry = EntryExecutionService(
+        port=new_port,
+        entry_name="mcp-chat",
+        db=db_session,
+        harness_enabled=False,
+        registry_session_factory=unavailable_registry,
+    )
+    outcome = await new_entry.execute(
+        correlation=CorrelationInput(workspace_id=ZERO_WS, agent_id=session.agent_id, session_id=uuid.uuid4()),
+        agent_mode="chat",
+        messages=[{"role": "user", "content": "new conversation"}],
+        tools=[TOOL_DEFINITION],
+        model="test-model",
+        stream=False,
+    )
+    assert outcome.correlation.status == "missing"
+    assert new_port.model_calls == 2 and len(new_port.tool_calls) == 1
+
+    legacy_port = ScriptedEntryPort()
+    legacy_entry = EntryExecutionService(
+        port=legacy_port,
+        entry_name="mcp-chat",
+        db=db_session,
+        harness_enabled=False,
+        registry_session_factory=unavailable_registry,
+    )
+    with pytest.raises(RuntimeError, match="registry connection unavailable"):
+        await legacy_entry.execute(
+            correlation=CorrelationInput(workspace_id=ZERO_WS, agent_id=session.agent_id, session_id=session.id),
+            agent_mode="chat",
+            messages=[{"role": "user", "content": "retry"}],
+            tools=[TOOL_DEFINITION],
+            model="test-model",
+            stream=False,
+        )
+    assert legacy_port.model_calls == 0 and legacy_port.tool_calls == []
+    assert session.metadata_ == {SESSION_PATH_METADATA_KEY: "direct"}
+
+
 # --- rollout record ----------------------------------------------------------
 
 

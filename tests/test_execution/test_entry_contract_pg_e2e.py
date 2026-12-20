@@ -612,3 +612,67 @@ async def test_pg_legacy_direct_review_survives_concurrent_requests(
         assert (claim.id, claim.invocation_key, claim.completed, claim.result) == claim_facts
     assert stub_provider.tool_executor.calls == [(write_name, arguments)]
     assert not stub_provider.chat_calls and not stub_provider.stream_calls
+
+
+async def test_pg_legacy_review_commits_without_committing_caller_business_writes(pg_stack, pg_agent):
+    """Independent review and terminal evidence survive rollback of unrelated caller writes."""
+    from hecate_runtime.errors import ExecutionStoppedError
+    from sqlalchemy import select
+
+    from hecate.execution.entry_service import CorrelationInput, EntryExecutionService
+    from hecate.models.agent import AgentModel
+    from hecate.models.session import SessionModel
+    from tests.test_execution.test_harness_entry_migration import TOOL_DEFINITION, ScriptedEntryPort
+
+    session_id = uuid.uuid4()
+    async with pg_stack.factory() as seed:
+        seed.add(
+            SessionModel(
+                id=session_id,
+                workspace_id=_WORKSPACE,
+                agent_id=pg_agent,
+                metadata_={"chat_execution_path": "direct"},
+            )
+        )
+        await seed.commit()
+
+    port = ScriptedEntryPort()
+    async with pg_stack.factory() as caller:
+        caller.add(AgentModel(workspace_id=_WORKSPACE, name="uncommitted-review-caller-agent"))
+        await caller.flush()
+        entry = EntryExecutionService(
+            port=port,
+            entry_name="test-legacy-review",
+            db=caller,
+            event_store=pg_stack.event_store,
+            registry_session_factory=pg_stack.factory,
+            harness_enabled=False,
+        )
+        with pytest.raises(ExecutionStoppedError, match="needs_review") as stopped:
+            await entry.execute(
+                correlation=CorrelationInput(workspace_id=_WORKSPACE, agent_id=pg_agent, session_id=session_id),
+                agent_mode="chat",
+                messages=[{"role": "user", "content": "retry"}],
+                model="test-model",
+                tools=[TOOL_DEFINITION],
+                stream=False,
+            )
+        assert stopped.value.reason_category == "needs_review"
+        correlation = stopped.value.platform_correlation
+        await caller.rollback()
+
+    async with pg_stack.factory() as fresh:
+        session = await fresh.get(SessionModel, session_id)
+        assert session is not None and session.metadata_ == {
+            "chat_execution_path": "direct",
+            "chat_legacy_history": "needs_review",
+        }
+        ghost = (
+            await fresh.scalars(select(AgentModel).where(AgentModel.name == "uncommitted-review-caller-agent"))
+        ).all()
+        assert not ghost
+    run, page = await _fresh_terminal(pg_stack, correlation)
+    assert run.projection["state"] == "failed"
+    assert run.projection["error_category"] == "needs_review"
+    assert page.events[-1].payload["stop_category"] == "needs_review"
+    assert port.model_calls == 0 and port.tool_calls == []

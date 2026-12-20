@@ -131,6 +131,7 @@ async def require_verified_chat_history(
     *,
     workspace_id: uuid.UUID | None,
     agent_id: uuid.UUID | None,
+    registry_session_factory: Any | None = None,
 ) -> None:
     """Refuse execution of a recorded legacy session without authoritative complete history.
 
@@ -139,18 +140,53 @@ async def require_verified_chat_history(
     previous calls are present. The server-owned session path therefore stays
     an unconditional review barrier. Persist the reason on the same session
     for operators, without changing its historical routing or action claims.
+    The entry's registry factory commits this fact before the refusal is
+    raised; closing or rolling back the caller's session cannot erase it.
     """
     from hecate.models.session import SessionModel
 
+    candidate = await db.get(SessionModel, session_id)
+    if candidate is None or not _requires_legacy_chat_review(candidate.metadata_):
+        # New and engine/harness sessions have no review fact to persist;
+        # an unavailable registry must not change their fail-open correlation.
+        return
+
+    blocked = False
+    if registry_session_factory is not None:
+        async with registry_session_factory() as session, session.begin():
+            blocked = await _mark_legacy_chat_history(session, session_id, workspace_id=workspace_id, agent_id=agent_id)
+
+    # Explicit legacy transaction mode, or a caller-local row not yet visible
+    # to the registry. It still blocks execution without committing caller work.
+    if not blocked:
+        blocked = await _mark_legacy_chat_history(db, session_id, workspace_id=workspace_id, agent_id=agent_id)
+    if blocked:
+        raise ExecutionStoppedError(
+            LEGACY_HISTORY_NEEDS_REVIEW,
+            "historical direct session has no verified complete server-side tool history",
+        )
+
+
+def _requires_legacy_chat_review(metadata: dict[str, Any] | None) -> bool:
+    values = metadata or {}
+    return (
+        values.get(SESSION_PATH_METADATA_KEY) == PATH_DIRECT
+        or values.get(LEGACY_HISTORY_METADATA_KEY) == LEGACY_HISTORY_NEEDS_REVIEW
+    )
+
+
+async def _mark_legacy_chat_history(
+    db: AsyncSession,
+    session_id: uuid.UUID,
+    *,
+    workspace_id: uuid.UUID | None,
+    agent_id: uuid.UUID | None,
+) -> bool:
+    from hecate.models.session import SessionModel
+
     session = await db.get(SessionModel, session_id)
-    if session is None:
-        return
-    metadata = session.metadata_ or {}
-    if (
-        metadata.get(SESSION_PATH_METADATA_KEY) != PATH_DIRECT
-        and metadata.get(LEGACY_HISTORY_METADATA_KEY) != LEGACY_HISTORY_NEEDS_REVIEW
-    ):
-        return
+    if session is None or not _requires_legacy_chat_review(session.metadata_):
+        return False
 
     # Serialize the first review write, then recheck scope on the current row.
     # This lock exists only for a stopped legacy request, never for model work.
@@ -161,10 +197,7 @@ async def require_verified_chat_history(
     if metadata.get(LEGACY_HISTORY_METADATA_KEY) != LEGACY_HISTORY_NEEDS_REVIEW:
         session.metadata_ = {**metadata, LEGACY_HISTORY_METADATA_KEY: LEGACY_HISTORY_NEEDS_REVIEW}
         await db.flush()
-    raise ExecutionStoppedError(
-        LEGACY_HISTORY_NEEDS_REVIEW,
-        "historical direct session has no verified complete server-side tool history",
-    )
+    return True
 
 
 async def record_session_path(db: AsyncSession, session_id: uuid.UUID | str | None, path: str) -> bool:
