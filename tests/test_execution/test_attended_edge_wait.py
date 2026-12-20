@@ -80,6 +80,10 @@ async def _park_edge(harness, monkeypatch):
 
 
 async def test_attended_edge_restarts_and_validates_callback_once(harness, monkeypatch, prepared_dispatch):
+    await _exercise_attended_edge_restart(harness, monkeypatch)
+
+
+async def _exercise_attended_edge_restart(harness, monkeypatch):
     task_id, task_ref, worker, parked, result, original_run, port = await _park_edge(harness, monkeypatch)
     wait = parked.extra["wait"]
 
@@ -142,6 +146,10 @@ async def test_attended_edge_restarts_and_validates_callback_once(harness, monke
 
 
 async def test_attended_edge_expiry_consumes_token(harness, monkeypatch, prepared_dispatch):
+    await _exercise_attended_edge_expiry(harness, monkeypatch)
+
+
+async def _exercise_attended_edge_expiry(harness, monkeypatch):
     _, task_ref, _, parked, _, _, _ = await _park_edge(harness, monkeypatch)
     expiry = datetime.fromisoformat(parked.extra["wait"]["wait_expires_at"])
     expirer = InputWaitExpirer(
@@ -156,6 +164,10 @@ async def test_attended_edge_expiry_consumes_token(harness, monkeypatch, prepare
 
 
 async def test_attended_edge_concurrent_results_consume_wait_once(harness, monkeypatch, prepared_dispatch):
+    await _exercise_attended_edge_concurrency(harness, monkeypatch)
+
+
+async def _exercise_attended_edge_concurrency(harness, monkeypatch):
     task_id, task_ref, worker, parked, result, original_run, _ = await _park_edge(harness, monkeypatch)
 
     async def callback(command_id):
@@ -178,6 +190,10 @@ async def test_attended_edge_concurrent_results_consume_wait_once(harness, monke
 
 
 async def test_attended_edge_failure_result_remains_failure(harness, monkeypatch, prepared_dispatch):
+    await _exercise_attended_edge_failure(harness, monkeypatch)
+
+
+async def _exercise_attended_edge_failure(harness, monkeypatch):
     task_id, task_ref, worker, parked, result, _, port = await _park_edge(harness, monkeypatch)
     failed = {"error": "external review refused"}
     payload = {
@@ -203,6 +219,10 @@ async def test_attended_edge_failure_result_remains_failure(harness, monkeypatch
 
 
 async def test_attended_edge_cancelled_wait_cannot_be_woken(harness, monkeypatch, prepared_dispatch):
+    await _exercise_attended_edge_cancellation(harness, monkeypatch)
+
+
+async def _exercise_attended_edge_cancellation(harness, monkeypatch):
     task_id, task_ref, worker, parked, result, _, port = await _park_edge(harness, monkeypatch)
     async with harness["session_factory"]() as db:
         service = _service(harness, db, worker=worker)
@@ -228,6 +248,10 @@ async def test_attended_edge_cancelled_wait_cannot_be_woken(harness, monkeypatch
 
 
 async def test_event_and_attended_edge_http_access_boundary(harness, monkeypatch, prepared_dispatch):
+    await _exercise_attended_edge_http_boundary(harness, monkeypatch)
+
+
+async def _exercise_attended_edge_http_boundary(harness, monkeypatch):
     from fastapi import FastAPI
     from httpx import ASGITransport, AsyncClient
     from sqlalchemy import select

@@ -11,16 +11,20 @@ from __future__ import annotations
 import uuid
 
 import pytest
+from hecate_runtime.errors import ExecutionStoppedError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from hecate.core.config import settings
 from hecate.execution.entry_routing import (
     CHAT_ENGINE_ROLLOUT_ACTION,
+    LEGACY_HISTORY_METADATA_KEY,
     SESSION_PATH_METADATA_KEY,
+    SessionPathAccessError,
     read_session_path,
     record_rollout_change,
     record_session_path,
+    require_verified_chat_history,
     resolve_chat_engine_path,
 )
 from hecate.models.agent import AgentModel
@@ -149,6 +153,48 @@ async def test_harness_rollout_preserves_old_and_new_session_paths(db_session, m
 async def test_record_session_path_without_row_is_noop(db_session) -> None:
     assert not await record_session_path(db_session, uuid.uuid4(), "engine")
     assert not await record_session_path(db_session, None, "engine")
+
+
+async def test_legacy_review_is_scoped_idempotent_and_survives_affinity_changes(db_session) -> None:
+    session = await _session(db_session, ZERO_WS)
+    assert await record_session_path(db_session, session.id, "direct")
+    for workspace_id, agent_id in ((uuid.uuid4(), session.agent_id), (ZERO_WS, uuid.uuid4())):
+        with pytest.raises(SessionPathAccessError):
+            await require_verified_chat_history(db_session, session.id, workspace_id=workspace_id, agent_id=agent_id)
+        assert LEGACY_HISTORY_METADATA_KEY not in session.metadata_
+
+    with pytest.raises(ExecutionStoppedError, match="needs_review"):
+        await require_verified_chat_history(db_session, session.id, workspace_id=ZERO_WS, agent_id=session.agent_id)
+    assert session.metadata_[LEGACY_HISTORY_METADATA_KEY] == "needs_review"
+    # Even a later server-side affinity update cannot implicitly clear review.
+    session.metadata_ = {**session.metadata_, SESSION_PATH_METADATA_KEY: "engine"}
+    await db_session.flush()
+    assert not await record_session_path(db_session, session.id, "harness")
+    assert await read_session_path(db_session, session.id, workspace_id=ZERO_WS, agent_id=session.agent_id) == "direct"
+    with pytest.raises(ExecutionStoppedError, match="needs_review"):
+        await require_verified_chat_history(db_session, session.id, workspace_id=ZERO_WS, agent_id=session.agent_id)
+    assert session.metadata_ == {SESSION_PATH_METADATA_KEY: "engine", LEGACY_HISTORY_METADATA_KEY: "needs_review"}
+
+
+async def test_shared_entry_cannot_reuse_direct_session_from_another_chat_surface(db_session) -> None:
+    from hecate.execution.entry_service import CorrelationInput, EntryExecutionService
+    from tests.test_execution.test_harness_entry_migration import TOOL_DEFINITION, ScriptedEntryPort
+
+    session = await _session(db_session, ZERO_WS)
+    assert await record_session_path(db_session, session.id, "direct")
+    port = ScriptedEntryPort()
+    entry = EntryExecutionService(port=port, entry_name="mcp-chat", db=db_session, harness_enabled=False)
+    with pytest.raises(ExecutionStoppedError, match="needs_review"):
+        await entry.execute(
+            correlation=CorrelationInput(workspace_id=ZERO_WS, agent_id=session.agent_id, session_id=session.id),
+            agent_mode="chat",
+            messages=[{"role": "user", "content": "retry from MCP"}],
+            tools=[TOOL_DEFINITION],
+            model="test-model",
+            stream=False,
+        )
+    assert port.model_calls == 0 and port.tool_calls == []
+    assert session.metadata_[LEGACY_HISTORY_METADATA_KEY] == "needs_review"
 
 
 # --- rollout record ----------------------------------------------------------

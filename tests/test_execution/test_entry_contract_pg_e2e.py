@@ -24,6 +24,7 @@ disconnects belong to the separate G3 gate and are not covered here.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -513,3 +514,101 @@ async def test_pg_policy_rejection_has_persisted_run_evidence(pg_stack, pg_clien
     assert any(
         message.get("role") == "tool" and "den" in str(message.get("content", "")).lower() for message in final_messages
     )
+
+
+async def test_pg_legacy_direct_review_survives_concurrent_requests(
+    pg_stack, pg_client, stub_provider, monkeypatch, test_user_id
+):
+    """Two first requests race on one historical session and a committed unknown claim."""
+    from sqlalchemy import select
+
+    from hecate.channel.api.v1 import chat as chat_module
+    from hecate.core.composition.governance import GovernedToolRegistry, build_platform_governance
+    from hecate.models.approval import ActionClaimModel
+    from hecate.models.session import SessionModel
+    from hecate.tools.tool.builtin import BUILTIN_TOOL_DEFINITIONS
+    from hecate.tools.tool.registry import ToolRegistry
+    from tests.scenarios.baseline.legacy_direct_chat import _execute_tool_calls, _history_ref
+    from tests.test_channel import test_chat_engine_g3_entry as chat_tests
+
+    write_name = "write_file"
+    monkeypatch.setattr(chat_tests, "TOOL_NAME", write_name)
+    monkeypatch.setitem(BUILTIN_TOOL_DEFINITIONS, write_name, BUILTIN_TOOL_DEFINITIONS["stub_calculator"])
+
+    def build_registry(db, skill_ref_manifest=None, *, workspace_id=None):
+        registry = ToolRegistry(db, builtin_executor=stub_provider.tool_executor, workspace_id=workspace_id)
+        registry._builtin_names = {write_name}
+        return registry
+
+    monkeypatch.setattr(chat_module, "_build_tool_registry", build_registry)
+    await _seed_workspace_parents(pg_stack.factory)
+    session_id = uuid.UUID("a0a0a0a0-b0b0-4000-8000-a0a0a0a0a0a0")
+    prefix = [{"role": "user", "content": "perform the write"}]
+    arguments = json.loads(chat_tests.TOOL_ARGS)
+    async with pg_stack.factory() as db:
+        agent = await chat_tests._agent_with_tool(db, _WORKSPACE, with_deployment=True)
+        agent_id = agent.id
+        db.add(
+            SessionModel(
+                id=session_id,
+                agent_id=agent_id,
+                workspace_id=_WORKSPACE,
+                metadata_={"chat_execution_path": "direct", "legacy_label": "keep"},
+            )
+        )
+        await db.commit()
+        governance = build_platform_governance(
+            db,
+            agent_id=agent_id,
+            workspace_id=_WORKSPACE,
+            identity={"actor": str(test_user_id), "agent_principal": str(agent_id)},
+        )
+        registry = GovernedToolRegistry(build_registry(db, workspace_id=_WORKSPACE), governance)
+        stub_provider.tool_executor.lose_response = True
+        with pytest.raises(chat_module._LoopStopError, match="needs_review"):
+            await _execute_tool_calls(
+                registry,
+                [{"id": "historical", "name": write_name, "arguments": arguments}],
+                str(session_id),
+                history_ref=_history_ref(prefix),
+            )
+    stub_provider.tool_executor.lose_response = False
+    async with pg_stack.factory() as fresh:
+        claim = (await fresh.scalars(select(ActionClaimModel))).one()
+        claim_facts = (claim.id, claim.invocation_key, claim.completed, claim.result)
+        assert claim.tool_name == write_name and claim.completed is False and claim.result is None
+        assert (await fresh.get(SessionModel, session_id)).metadata_ == {
+            "chat_execution_path": "direct",
+            "legacy_label": "keep",
+        }
+
+    # The two spellings intentionally use distinct process-local lock keys but
+    # address the same PostgreSQL session UUID, as separate workers would.
+    path = f"/v1/agents/{agent_id}/chat/completions"
+    historical = prefix + [
+        {"role": "assistant", "content": "", "tool_calls": [chat_tests._tool_call_delta("historical")]}
+    ]
+    first, second = await asyncio.gather(
+        pg_client.post(path, json={"session_id": str(session_id), "messages": historical}),
+        pg_client.post(path, json={"session_id": str(session_id).upper(), "messages": prefix, "stream": True}),
+    )
+    assert first.status_code == 409, first.text
+    assert first.json()["error"]["reason_category"] == "needs_review"
+    assert second.status_code == 200, second.text
+    errors = [event["error"] for event in chat_tests._parse_sse(second.text) if "error" in event]
+    assert len(errors) == 1 and errors[0]["reason_category"] == "needs_review"
+    assert "data: [DONE]" in second.text
+
+    # A fresh SQL connection observes the committed review and the unchanged
+    # legacy claim after both request transactions have completed.
+    async with pg_stack.factory() as fresh:
+        session = await fresh.get(SessionModel, session_id)
+        assert session is not None and session.metadata_ == {
+            "chat_execution_path": "direct",
+            "legacy_label": "keep",
+            "chat_legacy_history": "needs_review",
+        }
+        claim = (await fresh.scalars(select(ActionClaimModel))).one()
+        assert (claim.id, claim.invocation_key, claim.completed, claim.result) == claim_facts
+    assert stub_provider.tool_executor.calls == [(write_name, arguments)]
+    assert not stub_provider.chat_calls and not stub_provider.stream_calls

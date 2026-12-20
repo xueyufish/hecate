@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Any
 
 from anyio import CancelScope
 from hecate_runtime.accepted_decision import DecisionOwnership
-from hecate_runtime.errors import ApprovalWaitSignal
+from hecate_runtime.errors import ApprovalWaitSignal, ExecutionStoppedError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -287,6 +287,7 @@ class EntryExecutionService:
         """
         correlation = correlation or CorrelationInput()
         session_id = execute_kwargs.get("session_id")
+        has_existing_session_id = session_id is not None or correlation.session_id is not None
         if session_id is None:
             # Reuse the caller's session when given; mint only when neither
             # side carries one, so the correlation's backend run reference
@@ -331,11 +332,22 @@ class EntryExecutionService:
                 lease_key=f"entry:{owner_id}", fence_token=1, holder=f"entry:{owner_id}"
             )
         try:
-            if legacy_session_registry is not None:
-                from hecate.execution.legacy_chat_recovery import recover_legacy_tool_turn
+            if self._db is not None and has_existing_session_id and execute_kwargs.get("agent_mode", "chat") == "chat":
+                from hecate.execution.entry_routing import SessionPathAccessError, require_verified_chat_history
 
-                execute_kwargs["messages"] = await recover_legacy_tool_turn(
-                    execute_kwargs.get("messages") or [], legacy_session_registry, str(session_id)
+                try:
+                    await require_verified_chat_history(
+                        self._db,
+                        session_id,
+                        workspace_id=workspace_id,
+                        agent_id=correlation.agent_id,
+                    )
+                except SessionPathAccessError as exc:
+                    raise ExecutionStoppedError("needs_review", "session cannot be used by this execution") from exc
+            if legacy_session_registry is not None:
+                # A receipt registry is not a complete historical call inventory.
+                raise ExecutionStoppedError(
+                    "needs_review", "historical direct session has no verified complete server-side tool history"
                 )
             if await self._use_harness_engine(execute_kwargs, workspace_id):
                 # Use the registry's identities for the harness binding.

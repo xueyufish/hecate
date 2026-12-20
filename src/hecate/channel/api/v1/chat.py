@@ -454,7 +454,6 @@ async def _process_chat_impl(
 
     from hecate.core.composition.governance import (
         GovernedModelService,
-        GovernedToolRegistry,
         build_platform_governance,
     )
 
@@ -486,7 +485,7 @@ async def _process_chat_impl(
         )
 
     # New tool requests use the shared entry. Historical direct sessions
-    # retain their receipt namespace while continuing on the controller.
+    # go through its server-side history admission barrier before execution.
     from hecate.execution.entry_routing import (
         PATH_DIRECT,
         PATH_HARNESS,
@@ -515,8 +514,8 @@ async def _process_chat_impl(
     )
     use_engine_loop = bool(agent_tools)
     if legacy_session and not agent_tools:
-        # Receipt verification still owns previously accepted tool history
-        # after the agent's platform tool surface has been withdrawn.
+        # Route to the same admission barrier even after the agent's platform
+        # tool surface has been withdrawn.
         effective_tools = []
     if agent_tools:
         # Record affinity on the session row (best-effort) so continuations
@@ -551,8 +550,6 @@ async def _process_chat_impl(
                 "agent_principal": str(agent.id) if agent is not None else None,
             },
         )
-
-        legacy_registry = GovernedToolRegistry(tool_registry, governance) if legacy_session else None
 
         # step5d: the entry service owns assembly + Task/Run correlation;
         # this module keeps protocol adaptation only.
@@ -600,7 +597,6 @@ async def _process_chat_impl(
                     enable_suggestions=request.generate_suggestions,
                     skill_ref_manifest=getattr(agent, "_resolved_ref_manifest", None),
                     correlation=correlation_input,
-                    legacy_session_registry=legacy_registry,
                 )
                 result_gen = outcome.result
 
@@ -730,7 +726,6 @@ async def _process_chat_impl(
             enable_suggestions=request.generate_suggestions,
             skill_ref_manifest=getattr(agent, "_resolved_ref_manifest", None),
             correlation=correlation_input,
-            legacy_session_registry=legacy_registry,
             process_result=validate_final_result,
         )
         result = outcome.result

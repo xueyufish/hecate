@@ -51,7 +51,11 @@ def _legacy_calls(raw: Any, seen: set[str]) -> list[tuple[str, str, dict[str, An
 async def recover_legacy_tool_turn(
     messages: list[dict[str, Any]], registry: Any, session_id: str
 ) -> list[dict[str, Any]]:
-    """Verify even supplied tool messages; restore only a proven receipt."""
+    """Reconstruct supplied, receipt-verified turns for read-only history inspection.
+
+    This verifies individual claims only. It cannot prove that the client
+    supplied every historical call and must not be used to admit execution.
+    """
     recovered: list[dict[str, Any]] = []
     seen: set[str] = set()
     index, turn = 0, 0

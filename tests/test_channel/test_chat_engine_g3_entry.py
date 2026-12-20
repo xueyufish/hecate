@@ -84,9 +84,12 @@ class StubToolExecutor:
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, dict]] = []
+        self.lose_response = False
 
     async def execute(self, name, args, context=None):
         self.calls.append((name, dict(args or {})))
+        if self.lose_response:
+            raise TimeoutError("external effect committed but response lost")
         return TOOL_RESULT
 
 
@@ -893,7 +896,7 @@ async def test_engine_deterministic_policy_denial_does_not_terminate(client, db_
     assert EventType.APPROVAL_DECIDED not in kinds
 
 
-async def test_recorded_direct_session_continues_through_shared_controller(client, db_session, llm, tool_executor):
+async def test_recorded_direct_session_refuses_first_request_without_history(client, db_session, llm, tool_executor):
     from hecate.models.session import SessionModel
 
     agent = await _agent_with_tool(db_session, uuid.UUID(int=0))
@@ -908,11 +911,18 @@ async def test_recorded_direct_session_continues_through_shared_controller(clien
         f"/v1/agents/{agent.id}/chat/completions",
         json={"messages": [{"role": "user", "content": "calculate"}], "session_id": str(session.id)},
     )
-    assert response.status_code == 200, response.text
-    assert response.json()["choices"][0]["message"]["content"] == f"The answer is {TOOL_RESULT}"
-    assert "hecate_correlation" in response.json()
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["reason_category"] == "needs_review"
+    await db_session.refresh(session)
+    assert session.metadata_ == {"chat_execution_path": "direct", "chat_legacy_history": "needs_review"}
+    assert not llm.chat_calls and not llm.stream_calls and not tool_executor.calls
+
+    fresh = await client.post(
+        f"/v1/agents/{agent.id}/chat/completions",
+        json={"messages": [{"role": "user", "content": "start a new calculation"}], "session_id": str(uuid.uuid4())},
+    )
+    assert fresh.status_code == 200, fresh.text
     assert len(tool_executor.calls) == 1
-    assert any(app.state.event_store._store.values())
 
 
 async def test_recorded_direct_pending_unknown_receipt_never_dispatches(client, db_session, llm, tool_executor):
@@ -939,6 +949,118 @@ async def test_recorded_direct_pending_unknown_receipt_never_dispatches(client, 
     assert response.status_code == 409, response.text
     assert response.json()["error"]["reason_category"] == "needs_review"
     assert tool_executor.calls == []
+
+    omitted = await client.post(
+        f"/v1/agents/{agent.id}/chat/completions",
+        json={"messages": [{"role": "user", "content": "calculate"}], "session_id": str(session.id)},
+    )
+    assert omitted.status_code == 409, omitted.text
+    assert omitted.json()["error"]["reason_category"] == "needs_review"
+    assert not llm.chat_calls and not llm.stream_calls and not tool_executor.calls
+
+
+@pytest.mark.parametrize(
+    ("first_omits_history", "confirmed", "first_stream"),
+    [(False, False, False), (True, False, False), (True, False, True), (False, True, False)],
+    ids=["unknown-then-omitted", "unknown-first-omitted", "unknown-sse-first-omitted", "confirmed-transcript"],
+)
+async def test_legacy_direct_write_cannot_repeat_with_unverifiable_history(
+    client, db_session, auth_context, llm, tool_executor, monkeypatch, first_omits_history, confirmed, first_stream
+):
+    """A real legacy SQL claim survives a lost write receipt and fresh API entry instances."""
+    from hecate_llm.tool_calling import create_tool_result_message
+    from hecate_runtime.eventstore import InMemoryEventStore
+    from hecate_runtime.session_state import InMemorySessionStateStore
+
+    from hecate.channel.api.v1.chat import _build_tool_registry, _LoopStopError
+    from hecate.core.composition.governance import GovernedToolRegistry, build_platform_governance
+    from hecate.models.approval import ActionClaimModel
+    from hecate.models.session import SessionModel
+    from hecate.tools.tool.builtin import BUILTIN_TOOL_DEFINITIONS
+    from tests.scenarios.baseline.legacy_direct_chat import _execute_tool_calls, _history_ref
+
+    # The old tool loop and the new HTTP entry both target a write-shaped
+    # tool. Only its downstream executor is a deterministic in-process double.
+    monkeypatch.setattr(sys.modules[__name__], "TOOL_NAME", "write_file")
+    monkeypatch.setitem(BUILTIN_TOOL_DEFINITIONS, TOOL_NAME, BUILTIN_TOOL_DEFINITIONS["stub_calculator"])
+    agent = await _agent_with_tool(db_session, uuid.UUID(int=0))
+    session = SessionModel(
+        agent_id=agent.id, workspace_id=agent.workspace_id, metadata_={"chat_execution_path": "direct"}
+    )
+    db_session.add(session)
+    await db_session.commit()
+    governance = build_platform_governance(
+        db_session,
+        workspace_id=agent.workspace_id,
+        agent_id=agent.id,
+        identity={"actor": str(auth_context.user_id), "agent_principal": str(agent.id)},
+    )
+    registry = GovernedToolRegistry(_build_tool_registry(db_session, workspace_id=agent.workspace_id), governance)
+    prefix = [{"role": "user", "content": "perform the write"}]
+    tool_executor.lose_response = not confirmed
+    call = [{"id": "historical", "name": TOOL_NAME, "arguments": json.loads(TOOL_ARGS)}]
+    if confirmed:
+        results = await _execute_tool_calls(registry, call, str(session.id), history_ref=_history_ref(prefix))
+        assert results == [{"tool_call_id": "historical", "result": TOOL_RESULT, "is_error": False}]
+    else:
+        with pytest.raises(_LoopStopError, match="needs_review"):
+            await _execute_tool_calls(registry, call, str(session.id), history_ref=_history_ref(prefix))
+    assert tool_executor.calls == [(TOOL_NAME, json.loads(TOOL_ARGS))]
+    claim = (await db_session.scalars(select(ActionClaimModel))).one()
+    assert claim.tool_name == TOOL_NAME and claim.completed is confirmed
+    assert claim.result == (TOOL_RESULT if confirmed else None)
+    claim_facts = (claim.id, claim.invocation_key, claim.completed, claim.result)
+    tool_executor.lose_response = False
+
+    history = prefix + [{"role": "assistant", "content": "", "tool_calls": [_tool_call_delta("historical")]}]
+    if confirmed:
+        history.append(create_tool_result_message("historical", TOOL_RESULT))
+    first = await client.post(
+        f"/v1/agents/{agent.id}/chat/completions",
+        json={
+            "messages": prefix if first_omits_history else history,
+            "session_id": str(session.id),
+            "stream": first_stream,
+        },
+    )
+    if first_stream:
+        assert first.status_code == 200, first.text
+        errors = [event["error"] for event in _parse_sse(first.text) if "error" in event]
+        assert len(errors) == 1 and errors[0]["reason_category"] == "needs_review"
+        assert "data: [DONE]" in first.text
+    else:
+        assert first.status_code == 409, first.text
+        assert first.json()["error"]["reason_category"] == "needs_review"
+    await db_session.refresh(session)
+    assert session.metadata_["chat_legacy_history"] == "needs_review"
+
+    # The next request obtains a fresh request DB session and constructs a
+    # fresh entry service. Discard worker-local event/checkpoint stores and
+    # turn on the Harness gate before omitting all historical tool messages.
+    app.state.event_store = InMemoryEventStore()
+    app.state.session_state_store = InMemorySessionStateStore()
+    monkeypatch.setattr(settings, "DEEPAGENTS_HARNESS_ENABLED", True)
+    second = await client.post(
+        f"/v1/agents/{agent.id}/chat/completions",
+        json={"messages": prefix, "session_id": str(session.id), "stream": not first_stream},
+    )
+    if first_stream:
+        assert second.status_code == 409, second.text
+        assert second.json()["error"]["reason_category"] == "needs_review"
+    else:
+        assert second.status_code == 200, second.text
+        errors = [event["error"] for event in _parse_sse(second.text) if "error" in event]
+        assert len(errors) == 1 and errors[0]["reason_category"] == "needs_review"
+        assert "data: [DONE]" in second.text
+    assert not llm.chat_calls and not llm.stream_calls
+    assert tool_executor.calls == [(TOOL_NAME, json.loads(TOOL_ARGS))], (
+        "historical external effect was never dispatched again"
+    )
+
+    claim = (await db_session.scalars(select(ActionClaimModel).execution_options(populate_existing=True))).one()
+    assert (claim.id, claim.invocation_key, claim.completed, claim.result) == claim_facts
+    await db_session.refresh(session)
+    assert session.metadata_ == {"chat_execution_path": "direct", "chat_legacy_history": "needs_review"}
 
 
 @pytest.mark.parametrize("cross_workspace", [False, True])
@@ -1049,6 +1171,18 @@ async def test_direct_session_receipt_is_checked_after_platform_tools_are_withdr
     )
     assert response.status_code == 409
     assert response.json()["error"]["reason_category"] == "needs_review"
+    omitted = await client.post(
+        f"/v1/agents/{agent.id}/chat/completions",
+        json={
+            "session_id": str(session.id),
+            "messages": [{"role": "user", "content": "continue without mentioning old tools"}],
+            "metadata": {"chat_execution_path": "engine", "chat_legacy_history": "cleared"},
+        },
+    )
+    assert omitted.status_code == 409, omitted.text
+    assert omitted.json()["error"]["reason_category"] == "needs_review"
+    await db_session.refresh(session)
+    assert session.metadata_["chat_legacy_history"] == "needs_review"
     assert not llm.stream_calls and not llm.chat_calls
 
 

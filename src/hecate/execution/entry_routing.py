@@ -2,7 +2,7 @@
 
 Resolution order for a tool-driven request:
 
-1. The existing session's recorded execution path (including legacy receipt recovery).
+1. The existing session's recorded execution path (including direct sessions held for review).
 2. The Deep Agents workspace rollout for new tool-driven sessions.
 3. The retained controller execution engine.
 
@@ -23,6 +23,7 @@ import logging
 import uuid
 from typing import Any
 
+from hecate_runtime.errors import ExecutionStoppedError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -33,6 +34,8 @@ logger = logging.getLogger(__name__)
 CHAT_ENGINE_FLAG_KEY = "chat_tool_loop_engine_enabled"
 CHAT_ENGINE_ROLLOUT_ACTION = "CHAT_ENGINE_ROLLOUT_CHANGED"
 SESSION_PATH_METADATA_KEY = "chat_execution_path"
+LEGACY_HISTORY_METADATA_KEY = "chat_legacy_history"
+LEGACY_HISTORY_NEEDS_REVIEW = "needs_review"
 
 PATH_ENGINE = "engine"
 PATH_DIRECT = "direct"
@@ -115,8 +118,53 @@ async def read_session_path(
         or (agent_id is not None and session.agent_id != agent_id)
     ):
         raise SessionPathAccessError("session is unavailable in the resolved workspace and agent")
-    recorded = (session.metadata_ or {}).get(SESSION_PATH_METADATA_KEY)
+    metadata = session.metadata_ or {}
+    if metadata.get(LEGACY_HISTORY_METADATA_KEY) == LEGACY_HISTORY_NEEDS_REVIEW:
+        return PATH_DIRECT
+    recorded = metadata.get(SESSION_PATH_METADATA_KEY)
     return recorded if recorded in _SESSION_PATHS else None
+
+
+async def require_verified_chat_history(
+    db: AsyncSession,
+    session_id: uuid.UUID,
+    *,
+    workspace_id: uuid.UUID | None,
+    agent_id: uuid.UUID | None,
+) -> None:
+    """Refuse execution of a recorded legacy session without authoritative complete history.
+
+    Legacy action claims only retain hashed, per-invocation keys. Neither
+    a supplied transcript nor matching individual receipts establish that all
+    previous calls are present. The server-owned session path therefore stays
+    an unconditional review barrier. Persist the reason on the same session
+    for operators, without changing its historical routing or action claims.
+    """
+    from hecate.models.session import SessionModel
+
+    session = await db.get(SessionModel, session_id)
+    if session is None:
+        return
+    metadata = session.metadata_ or {}
+    if (
+        metadata.get(SESSION_PATH_METADATA_KEY) != PATH_DIRECT
+        and metadata.get(LEGACY_HISTORY_METADATA_KEY) != LEGACY_HISTORY_NEEDS_REVIEW
+    ):
+        return
+
+    # Serialize the first review write, then recheck scope on the current row.
+    # This lock exists only for a stopped legacy request, never for model work.
+    await db.refresh(session, with_for_update=True)
+    if session.deleted or workspace_id != session.workspace_id or agent_id != session.agent_id:
+        raise SessionPathAccessError("session is unavailable in the resolved workspace and agent")
+    metadata = session.metadata_ or {}
+    if metadata.get(LEGACY_HISTORY_METADATA_KEY) != LEGACY_HISTORY_NEEDS_REVIEW:
+        session.metadata_ = {**metadata, LEGACY_HISTORY_METADATA_KEY: LEGACY_HISTORY_NEEDS_REVIEW}
+        await db.flush()
+    raise ExecutionStoppedError(
+        LEGACY_HISTORY_NEEDS_REVIEW,
+        "historical direct session has no verified complete server-side tool history",
+    )
 
 
 async def record_session_path(db: AsyncSession, session_id: uuid.UUID | str | None, path: str) -> bool:
@@ -136,7 +184,10 @@ async def record_session_path(db: AsyncSession, session_id: uuid.UUID | str | No
         if session is None or session.deleted:
             return False
         metadata = dict(session.metadata_ or {})
-        if metadata.get(SESSION_PATH_METADATA_KEY) in _SESSION_PATHS:
+        if (
+            metadata.get(SESSION_PATH_METADATA_KEY) in _SESSION_PATHS
+            or metadata.get(LEGACY_HISTORY_METADATA_KEY) == LEGACY_HISTORY_NEEDS_REVIEW
+        ):
             return False
         metadata[SESSION_PATH_METADATA_KEY] = path
         session.metadata_ = metadata

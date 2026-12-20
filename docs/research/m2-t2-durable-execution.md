@@ -9,7 +9,7 @@
 - Chat 的 Agent 配置工具统一经 `EntryExecutionService.execute()`，按已记录的会话绑定和 Harness 门选择既有 Controller 或 Deep Agents。新工具会话不再走 Chat API 自有工具循环。普通无平台工具的模型直连保持 OpenAI 兼容。
 - REST Task 和定时触发通过 `EntryExecutionService.submit_task()` 委派给同一个 `TaskControlService.submit()`；没有再次注册 Task/Run 或递归调用入口。
 - `POST /api/tasks/events` 复用该服务，事件源、源内事件标识、认证主体和工作区共同确定幂等身份。相同事件签名的重投递返回原 Task/Run，冲突请求拒绝。普通提交不能占用保留的 `event:` 身份。
-- 历史 direct 会话保持归属标记，未完成工具回合只从原逻辑调用身份及旧版调用身份查询已确认结果。缺失、未知或不完整旧回合进入 needs_review，不执行新动作。确认结果由共享 Controller 继续处理；旧独立循环移至测试对照模块，不在生产 Chat 调用路径。已有 engine/harness 绑定继续沿用。
+- 历史 direct 会话保留服务端归属及原 ActionClaim，无法证明所有历史调用完整性时持续处于 `needs_review`，禁止新的执行。客户端省略历史或提供部分乃至已确认的单次收据均不能解除该状态。旧独立循环移至测试对照模块，已有 engine/harness 绑定和正常新会话继续沿用。
 - 调度经 `execution/scheduling/` 运行，固定处理函数和 Agent cron fire 都使用持久化入口，独立 fire 使用其计划标识及实际触发时间确定幂等身份。不开启持久后台的 cron Agent 执行明确失败。无 fire 标识的历史直接调用保持旧入口兼容。
 
 ## Dispatcher 职责提取
@@ -47,11 +47,12 @@
 | D01 | 新职责模块已准备，生产 Dispatcher 替换待 T1f 合入 |
 | D02–D04 | 原调用入口保留；提取的固定处理函数恢复/终态接线与既有 PG 租约、Worker、尝试测试已通过，联合接线待完成 |
 | D05–D07 | 原补件、审批、Timer Wait 回归覆盖；新 waits 模块原有逻辑接管待完成 |
-| D08–D09 | `test_attended_edge_wait.py` 独立测试装配验证原 Run、权限、过期、并发、失败、取消及重复回流；生产接线待完成 |
+| D08–D09 | `test_attended_edge_wait.py` 独立测试装配验证原 Run、权限、过期、并发、失败、取消及重复回流；`acceptance_attended_edge_production.py` 直接验证正式入口，目前尚不能泊车，生产接线待完成 |
 | D10–D12 | `test_fixed_process_version_recovery.py` 独立模块实测和既有 PG 固定流程矩阵通过 |
 | D13–D15 | 既有 Agent Child PG 矩阵通过，新的 orchestration 生产接线和联合回归待完成 |
 | D16–D18 | 调度迁移、旧 APScheduler 引用、独立火次、重复火次、PG 所有权及配额证据 |
-| D19–D22 | Chat API 独立循环移除，REST 委派、SSE、历史 direct 兼容路径回归 |
+| D19–D21 | Chat API 独立循环移除、REST 委派及 SSE 路径回归；P2-02 两引擎模型参数及 usage 生产验收待最终接线 |
+| D22 | P1-03 已登记历史 direct 会话无可信完整调用清单时持续阻断执行，未知写入零重派发；可恢复历史的可信完整资料及处置仍待运营验收 |
 | D23 | 已完成分入口和部分行为验证；相同业务样本跨六入口的完整对照待联合验证 |
 | D24 | 等待 T1f 合入并接管 Dispatcher 后联合复跑 |
 | D25 | Chat 生产工具循环已收口至共享入口，G3 的完整跨入口验收待 D23/D24 |
@@ -86,7 +87,7 @@ M1 首次使用 Sandbox 默认过长 Windows 临时路径时，部分长文件�
 此外，旧 direct 非流式响应读取 provider 的实际 `LLMResponse.usage`，当前 Controller Entry 的结果对象使用空 usage，兼容响应仍有 OpenAI usage 字段但会按当前已有行为填零。最终接线须验证两种共享后端的已计量 token 到响应 usage 的投影，尤其是新切换的旧 direct 客户端。
 ### P1 · 旧 direct 历史的完整事实边界
 
-旧 direct ActionClaimModel 的 invocation key 已包含工作区、主体指纹、会话及调用事实的散列，但没有可反查的会话字段及原始工具调用上下文。当前历史恢复仅在客户端提供旧回合时按原调用身份读取已确认收据，遇到显式 pending、缺失收据或损坏历史已实测 fail closed；客户端完全省略旧回合时，平台不能仅凭 direct 标记确认该会话没有未决动作。最终接线必须为旧 direct 会话核验可信的完整调用历史，或在完整性无法验证时阻断进一步受控动作，并测试缺失历史情况下的未知外部写入零重复。此项为 D22/G3/最终发布阻塞，当前不宣称旧 direct 生产会话完整迁移验收通过。
+旧 direct ActionClaimModel 的 invocation key 已包含工作区、主体指纹、会话及调用事实的散列，但没有可反查的会话字段及原始工具调用上下文。平台不能仅凭客户端提供的旧回合或单次已确认收据确认该会话没有其他未决动作。新复评确认客户端省略历史后可绕过原检查。已按下述 P1-03 修订在共享入口以持久会话归属阻断此类执行。
 宽范围回归 `test tests/test_execution/ tests/test_api/ -k "child or chat or entry or schedule or wait" --basetemp <short-external-temp> -q -rs` 最终在允许本机 TCP 测试的环境执行（`C:\Users\pc\AppData\Local\Temp\m2b-wide-d6e1ca`），548 passed、28 skipped、2821 deselected、0 failed，耗时约九分钟。跳过项为未设置 PG URL 的 Agent Child、审批决定、Builtin continuation、入口 e2e、workflow child adapter，以及需专用已迁移 Slack 观察数据库的用例。上述任务书指定的 PG 四文件已在单独配置 PG 的矩阵执行，37 passed、0 skipped。首次 sandboxed 矩阵在 real TCP 测试附近未完成，最终完整复跑为准。
 
 新增独立用例合并复跑 `test tests/test_execution/test_attended_edge_wait.py tests/test_execution/test_unified_entry_execution.py tests/test_execution/test_scheduling_migration.py tests/test_execution/test_fixed_process_version_recovery.py tests/test_channel/test_task_control_api.py::test_event_entry_deduplicates_and_rejects_conflicting_or_spoofed_identity tests/test_services/test_scheduling/test_executors.py::test_agent_cron_trigger_deduplicates_across_restarts -q -rs`，13 passed。
@@ -97,7 +98,7 @@ M1 首次使用 Sandbox 默认过长 Windows 临时路径时，部分长文件�
 
 Agent/Channel 入口的服务端已解析 Agent 是唯一身份来源，URL 对应的 Agent 不再被请求体的 `agent_id` 覆盖。共享入口的模型 Persona、SkillLoader、工具装配、治理主体和工作区使用同一已解析身份。Raw Chat 的 body Agent ID 先进行当前工作区成员授权和同工作区活跃 Agent 查验，系统范围的特权按既有认证上下文处理；Raw Chat 自身仍保留请求指定 model 和客户端工具调用协议，body Agent 仅提供已验证的技能上下文，不因此启用其平台执行工具。非系统、无工作区成员角色和跨租户对象均拒绝。
 
-`legacy_chat_recovery.py` 按收到的完整旧回合查验所有声明的调用，包括自报已完成的 tool role。参数必须是严格 JSON 对象；拒绝畸形参数、重复键、非有限数字、缺失或重复调用 ID、孤立 tool role、与接受回合不匹配及重复的工具结果。每个调用按原逻辑 ID（含回合计数和前序消息摘要）及兼容旧 ID 查询权威 receipt，已确认内容必须与收到的 tool 消息完全一致；不一致、未确认、未知或授权绑定冲突进入 needs_review，不向模型投递伪造结果或派发新动作。Agent 平台工具后续被移除时，已有 direct 会话仍经此次历史核验。此前记录的「客户端完全省略旧调用历史、无法枚举其未决 claim」P1 仍待最终联调处理；新 Controller 过程中产生的调用与旧 direct 账本的迁移标记归属也须在可信历史完成后统一收口。
+`legacy_chat_recovery.py` 可按收到的旧回合查验所有声明的调用，包括自报已完成的 tool role。参数必须是严格 JSON 对象；拒绝畸形参数、重复键、非有限数字、缺失或重复调用 ID、孤立 tool role、与接受回合不匹配及重复的工具结果。每个调用按原逻辑 ID（含回合计数和前序消息摘要）及兼容旧 ID 查询权威 receipt，已确认内容必须与收到的 tool 消息完全一致。该方法保留为只读历史核对能力。单次收据的核对不足以证明会话完整性，后续修订已经从执行准入中移除此调用。
 
 ### Agent cron 准入、旧计划处置及恢复
 
@@ -120,4 +121,35 @@ Event 和 attended-edge HTTP 请求明确拒绝未定义字段，不能通过 bo
 - 最后兼容调整后 `test tests/test_execution/test_scheduling_migration.py tests/test_services/test_scheduling/test_executors.py -q -rs`：27 passed；`test tests/test_channel/test_chat_engine_g3_entry.py tests/test_execution/test_unified_entry_execution.py -q -rs`：40 passed。
 - 临时 PostgreSQL 实例上 `test tests/scenarios/test_fixed_process_pg.py tests/scenarios/test_schedule_ownership_pg.py -q -rs`：15 passed、零跳过。
 
-以上修订保留并行阶段定位，仍未修改实际 Dispatcher 实现或 A 的 Harness/Controller 代码。模型参数、usage、完全省略的历史 direct transcript、D23/D24/D25 联合验收及真实生产场景验证仍需在 T1f 合入后处理。
+以上既有修订保留并行阶段定位，仍未修改实际 Dispatcher 实现或 A 的 Harness/Controller 代码。
+
+## 新一轮独立复评修订
+
+### P1-03 旧 direct 会话完整性
+
+历史 ActionClaim 的 key 单向散列且旧 Chat API 缺乏可枚举的服务端完整调用清单。即使收到的每条旧调用均有真实完成收据，也无法证明不存在省略的未知副作用。使用现有服务器记录的 `SessionModel.metadata_.chat_execution_path=direct` 作为可信旧会话事实，在 `EntryExecutionService` 实际运行模型之前进入历史完整性检查。首次拒绝时锁定当前会话的数据库行，验证工作区和 Agent 归属，在同一请求事务保存 `chat_legacy_history=needs_review`。原 direct 标记、其他元数据及历史 ActionClaim 不变。后续入口按同一持久事实拒绝，不以客户端 transcript、替换收据或切换 rollout 为准；原路由兼容记录也不得清除 review 标记。无权归属的会话不写标记。没有平台工具时同一旧 direct 会话仍被拒绝，防止通过撤下工具配置绕过检查。新 session ID 和未处置的正常 engine/harness 会话保持原入口行为。
+
+已经登记的 direct 会话保持停止直至能从授权运营资料建立可信的完整调用依据。现有受信存储无法支持逐会话枚举旧 claim，未注册 Session 行及未记录 path 的历史匿名或客户端自管 ID 也无法与实际新会话可靠区分。此次保留旧 claim 和已知历史归属。D22 的历史省略重复派发反例已修复，生产历史归因、可信完整历史建立和授权处置仍是后续验收条件。
+
+### P1-02、P2-02 正式接线验收准备
+
+- `test_attended_edge_wait.py` 将已有场景提取为同一组可重用断言。准备套件继续装配已提取方法；显式执行 `test tests/test_execution/acceptance_attended_edge_production.py -q -rs` 则使用正常 Worker 与真实 Dispatcher，不替换生产方法，覆盖泊车、原 Run 重启恢复、过期、并发回流、失败、取消及 HTTP 权限。当前分支显式实测 6 failed，全部在初始泊车断言失败，错误为 `fixed process host does not support attended edge waits`。准备套件实测 6 passed。待 T1f 合入后的正式生产接线必须使这 6 个真实入口用例全部转绿，并把生产入口作为常规验收。
+- 显式执行 `test tests/test_channel/acceptance_chat_model_contract.py -q -rs`，实际两种引擎各自的同步及 SSE 请求走真实 Chat API、共享 Entry 和 RuntimePort，模型返回可核实的 7/4/11 token usage，且每次请求两个模型回合、一次工具调用。期望每轮统一传递 `temperature=0.31`、`max_tokens=123`、服务端 provider 配置的 `timeout=13`、`num_retries=2`；请求体中伪造的 timeout/retry 不影响 provider。同步响应聚合为 14/8/22，SSE 请求使用 `stream_options.include_usage` 时在结束前收到同一累计 usage。第五例使用真实本地 SQL DurableStore 运行 Deep Agents，并检查持久 Run binding 的白名单 `model_options`。已逐例实际运行，4 个预览组合均缺失四个模型参数（同步 usage 全零，SSE 无 usage）；持久例实际产生 Harness binding，但缺少冻结的 model_options。这些是 P2-02 的当前未通过证据。最终接线仍须验证接管同一 Run 时原冻结参数保持，以及预算估算与实际 provider usage 的关联。
+
+上述两个 `acceptance_*.py` 文件为正式接管后的显式验收入口，采用专门文件名。使用 `pytest --collect-only -q tests/test_channel tests/test_execution -k 'test_shared_tool_chat_model_options_and_usage or test_attended_edge_production_dispatch'` 实测未收集这两个显式入口（1583 deselected）。它们应在接管后通过并纳入默认测试。目前仍遵循 A 持有 Dispatcher、Controller/Harness 文件及字段来源保护文件的边界。D19–D21、D23–D25 与实际生产接线、联合验收及路线图更新待 T1f 合入。
+
+### P1-03 复验证据
+
+SQLite HTTP 回归使用旧 direct 测试对照调用链、真实 GovernedToolRegistry 和 SQL ActionClaim，受控 `write_file` 下游实际执行一次后丢失响应，权威 claim 留在未完成状态。覆盖首请求已有待确认消息后省略、首请求即省略、首请求为 SSE 时省略和仅有真实已确认收据的历史。非流式拒绝为 HTTP 409 `needs_review`，SSE 发出同类错误及 `[DONE]`。新的请求数据库 session 与重建的 worker 本地 event/checkpoint store 均读取同一持久 `needs_review`。重试前后 claim 的 ID、invocation key、completed 及 result 一致，下游执行总数始终为一次，拒绝阶段模型调用数为零。工具撤下后请求伪造 metadata 也不能解除。共享 MCP-style Entry 和新工作区/Agent 错配负例拒绝历史执行，其中不匹配主体不写 marker。正常新 ID 的工具会话仍完成一次调用。
+
+PostgreSQL 16 实测 `test_entry_contract_pg_e2e.py` 新增一项并发回归。两个 HTTP 请求使用同一个历史 UUID 的不同字符串大小写，绕开同进程内按字符串分配的会话锁，产生独立的请求事务；一个携带未知历史的请求返回 409，另一个首次省略历史的 SSE 请求返回 `needs_review`。从全新数据库连接读取同一会话的 review 标记、原 direct 归属及无关 metadata，并校验跨连接的原 action claim 未改动。整个受控历史写入场景的真实下游计数为一次，两个后续入口模型调用为零。
+
+| 实际执行命令（本 worktree Python 调用 `scripts/dev.py`） | 结果 |
+| --- | --- |
+| `test tests/test_channel/test_chat_engine_g3_entry.py tests/test_execution/test_entry_routing.py tests/test_execution/test_unified_entry_execution.py tests/test_execution/test_entry_service.py tests/test_execution/test_harness_entry_migration.py tests/test_channel/test_loop_stop_semantics.py tests/test_execution/test_attended_edge_wait.py -q -rs` | 116 passed，0 failed，0 skipped |
+| `test tests/test_api/test_chat_session_state_wiring.py tests/test_api/test_chat_regression.py tests/test_api/test_chat_path_a_guardrail.py tests/test_api/test_chat_event_store_wiring.py tests/test_channels/test_channel_entry_points.py tests/test_a2a/test_server/test_executor_entry.py tests/test_mcp/test_agent_chat_entry_parity.py tests/test_services/test_mcp_server.py tests/test_execution/test_entry_contract_closure.py tests/test_execution/test_entry_registration_durability.py tests/test_execution/test_entry_review_regressions.py tests/test_layering_entry_imports.py tests/test_layering_domain.py -q -rs` | 140 passed，0 failed，3 skipped（两项 PostgreSQL MCP 用例见下行单独复跑，系统不允许创建 symlink 一项） |
+| 隔离 PostgreSQL 16 实例设置 `HECATE_STEP6_POSTGRES_URL` 后 `test tests/test_execution/test_entry_contract_pg_e2e.py -q -rs` | 8 passed，0 failed，0 skipped |
+| 同一隔离实例 `test tests/test_mcp/test_agent_chat_entry_parity.py -k protocol_denial -q -rs` | 2 passed，0 failed，0 skipped（4 deselected） |
+| `check all` | Ruff lint/format 及 mypy 891 个源文件无错误 |
+
+上述结果为工程测试和受控服务双重验证。显式正式验收入口的预期失败单独列于 P1-02/P2-02，未计入通过测试，也未据此关闭 G3。真实生产历史任务、下游服务与模型调用费用仍未验收。
