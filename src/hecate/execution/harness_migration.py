@@ -302,6 +302,9 @@ class PlatformHarnessActionGateway(DurableGovernedActionGateway):
 
 def harness_failed_outcome(detail: dict[str, Any]) -> dict[str, Any]:
     """Project a failed harness Run, preserving governed unknown outcomes."""
+    from hecate.execution.entry_usage import provider_usage
+
+    usage = provider_usage(detail.get("usage"))
     reason = detail.get("reason") or "harness execution failed"
     if detail.get("stop_category") == "governed_stop":
         return {
@@ -309,12 +312,15 @@ def harness_failed_outcome(detail: dict[str, Any]) -> dict[str, Any]:
             "content": "",
             "error": reason,
             "error_category": "harness_governed_stop",
+            **({"usage": usage} if usage else {}),
         }
     return {
         "status": "failed",
         "content": "",
         "error": reason,
-        "error_category": "no_progress_limit" if detail.get("no_progress") else "harness_execution_failed",
+        "error_category": detail.get("output_error_category")
+        or ("no_progress_limit" if detail.get("no_progress") else "harness_execution_failed"),
+        **({"usage": usage} if usage else {}),
         **({"no_progress": detail["no_progress"]} if detail.get("no_progress") else {}),
     }
 

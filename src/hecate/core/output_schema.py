@@ -60,3 +60,47 @@ def output_schema_error(document: Any, schema: dict[str, Any]) -> str | None:
         # Unresolvable local references are invalid contracts, not server errors.
         return f"output schema cannot be evaluated: {exc}"
     return error.message if error is not None else None
+
+
+def strip_markdown_fence(content: Any) -> Any:
+    """Strip one wrapping markdown code fence from string content.
+
+    Real models frequently emit ```json fences around otherwise-valid
+    documents; downstream parsers expect the bare document.
+    """
+    if not isinstance(content, str):
+        return content
+    text = content.strip()
+    if text.startswith("```") and text.endswith("```"):
+        first_newline = text.find("\n")
+        body = text[first_newline + 1 : -3] if first_newline != -1 else text[3:-3]
+        return body.strip()
+    return content
+
+
+def validate_output_schema(content: Any, output_schema: dict | None) -> str | None:
+    """First JSON-Schema violation for the final assistant content, if any.
+
+    Content is expected to be a JSON document when a schema is declared;
+    non-JSON content fails with the parse error. A single wrapping markdown
+    code fence is stripped before parsing. Returns None when valid or when
+    no schema is declared.
+    """
+    if output_schema is None:
+        return None
+    import json as _json
+
+    content = strip_markdown_fence(content)
+    if isinstance(content, str):
+        try:
+            document = _json.loads(content)
+        except _json.JSONDecodeError as exc:
+            return f"final answer is not valid JSON: {exc.msg} at position {exc.pos}"
+    else:
+        document = content
+    return output_schema_error(document, output_schema)
+
+
+def schema_feedback(violation: str) -> str:
+    """Provide one model round with the final output validation error."""
+    return f"Your response violates the required output schema: {violation}. Respond again satisfying the schema."

@@ -467,3 +467,62 @@ async def test_offloaded_result_read_uses_run_binding_and_current_source_grant()
     current_scopes.clear()
     with pytest.raises(OffloadAccessDeniedError):
         await reader.execute("read_offloaded_result", {"reference": {"object_ref": reference["object_ref"]}}, {})
+
+
+@pytest.mark.parametrize(
+    ("limit", "repair_tools", "expected_state", "category"),
+    [
+        (1, False, RunState.FAILED, "iteration_limit"),
+        (2, True, RunState.FAILED, "invalid_output"),
+        (2, False, RunState.SUCCEEDED, None),
+    ],
+)
+async def test_structured_output_repair_uses_original_run_budget_and_idempotency(
+    limit, repair_tools, expected_state, category
+):
+    """A replayed structured request has one bounded, tool-free final answer repair."""
+    from dataclasses import replace
+
+    from hecate_deepagents import ExecutionLimits
+
+    model_calls = []
+
+    async def stream(messages, config):
+        model_calls.append(messages)
+        if len(model_calls) == 1:
+            yield {"content": "not JSON", "tool_calls": None}
+        else:
+            assert config["tools"] is None
+            yield {"content": '{"answer": 5}', "tool_calls": None}
+            if repair_tools:
+                yield {"content": None, "tool_calls": [{"id": "new-call", "function": {"name": "write"}}]}
+        yield {"content": None, "usage": {"prompt_tokens": 7, "completion_tokens": 4, "total_tokens": 11}}
+        yield {"content": None, "tool_calls": None, "finish_reason": "stop"}
+
+    backend = _make_backend()
+    request = _make_request(managed_stream=stream)
+    request = replace(
+        request,
+        input={**request.input, "output_schema": {"type": "object", "required": ["answer"]}},
+        backend_config_ns={
+            "deepagents": {**request.backend_config_ns["deepagents"], "limits": ExecutionLimits(max_model_calls=limit)}
+        },
+    )
+    receipt = backend.submit(request)
+    assert backend.submit(request) == receipt
+    assert await _wait_for_terminal(backend, receipt.run_ref) is expected_state
+    assert backend.submit(request) == receipt
+    status = backend.get_run(receipt.run_ref)
+    assert status.detail_ns.get("output_error_category") == category
+    assert status.detail_ns["model_calls"] == len(model_calls) == limit
+    assert status.detail_ns["usage"]["total_tokens"] == limit * 11
+    events = [event.payload for event in backend.read_events(receipt.run_ref).events]
+    terminal = [event for event in events if event["type"] == "run_result"]
+    assert len(terminal) == 1 and terminal[0]["status"] == expected_state.value
+    if expected_state is RunState.SUCCEEDED:
+        assert terminal[0]["final_text"] == status.detail_ns["final_text"] == '{"answer": 5}'
+    else:
+        assert terminal[0]["final_text"] is None
+    with pytest.raises(ExecutionBackendError) as drift:
+        backend.submit(replace(request, input={**request.input, "output_schema": {"type": "string"}}))
+    assert drift.value.error.code is BackendErrorCode.VERSION_CONFLICT

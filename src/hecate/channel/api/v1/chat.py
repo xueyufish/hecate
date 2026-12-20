@@ -35,7 +35,10 @@ from hecate.core.database import get_db
 from hecate.core.deps_event_store import get_event_store
 from hecate.core.deps_state_store import get_session_state_store
 from hecate.core.deps_workspace import get_auth_context
-from hecate.core.output_schema import check_output_schema, output_schema_error
+from hecate.core.output_schema import check_output_schema
+from hecate.core.output_schema import schema_feedback as _schema_feedback
+from hecate.core.output_schema import strip_markdown_fence as _strip_markdown_fence
+from hecate.core.output_schema import validate_output_schema as _validate_output_schema
 from hecate.models.agent import AgentModel
 from hecate.models.model_provider import ModelProviderModel, ModelRegistryModel
 
@@ -320,7 +323,8 @@ async def _process_chat(
                 ],
             )
             yield f"data: {json.dumps(chunk.model_dump())}\n\n"
-            yield _format_done_chunk(result["model"])
+            include_usage = bool(request.stream_options and request.stream_options.include_usage)
+            yield _format_done_chunk(result["model"], result.get("usage") if include_usage else None)
 
         return StreamingResponse(_stop_safe_stream(validated_stream()), media_type="text/event-stream")
     from hecate.execution.controller_entry import RetiredFeatureError
@@ -761,7 +765,8 @@ async def _process_chat_impl(
             enable_suggestions=request.generate_suggestions,
             skill_ref_manifest=getattr(agent, "_resolved_ref_manifest", None),
             correlation=correlation_input,
-            process_result=validate_final_result,
+            process_result=validate_final_result if request.output_schema is not None else None,
+            output_schema=request.output_schema,
         )
         result = outcome.result
         if not isinstance(result, dict):
@@ -823,9 +828,10 @@ async def _process_chat_impl(
     )
 
     if request.output_schema is not None:
+        from hecate.execution.entry_usage import accumulate_usage
 
         async def retry_plain(feedback: str) -> Any:
-            return await call_llm.chat(
+            retry = await call_llm.chat(
                 messages=msg_dicts
                 + [
                     {"role": "assistant", "content": response.content},
@@ -838,6 +844,9 @@ async def _process_chat_impl(
                 timeout=provider_cfg.get("timeout"),
                 num_retries=provider_cfg.get("num_retries"),
             )
+
+            retry.usage = accumulate_usage(response.usage, retry.usage)
+            return retry
 
         response = await _enforce_output_schema(response, request.output_schema, retry_plain)
     return ChatCompletionResponse(
@@ -976,22 +985,6 @@ async def _stream_chat(
     yield _format_done_chunk(model, usage if include_usage else None)
 
 
-def _strip_markdown_fence(content: Any) -> Any:
-    """Strip one wrapping markdown code fence from string content.
-
-    Real models frequently emit ```json fences around otherwise-valid
-    documents; downstream parsers expect the bare document.
-    """
-    if not isinstance(content, str):
-        return content
-    text = content.strip()
-    if text.startswith("```") and text.endswith("```"):
-        first_newline = text.find("\n")
-        body = text[first_newline + 1 : -3] if first_newline != -1 else text[3:-3]
-        return body.strip()
-    return content
-
-
 def _normalized_schema_response(response: Any) -> Any:
     from copy import copy
 
@@ -1005,29 +998,6 @@ def _normalized_schema_response(response: Any) -> Any:
     normalized = copy(response)
     normalized.content = content
     return normalized
-
-
-def _validate_output_schema(content: Any, output_schema: dict | None) -> str | None:
-    """First JSON-Schema violation for the final assistant content, if any.
-
-    Content is expected to be a JSON document when a schema is declared;
-    non-JSON content fails with the parse error. A single wrapping markdown
-    code fence is stripped before parsing. Returns None when valid or when
-    no schema is declared.
-    """
-    if output_schema is None:
-        return None
-    import json as _json
-
-    content = _strip_markdown_fence(content)
-    if isinstance(content, str):
-        try:
-            document = _json.loads(content)
-        except _json.JSONDecodeError as exc:
-            return f"final answer is not valid JSON: {exc.msg} at position {exc.pos}"
-    else:
-        document = content
-    return output_schema_error(document, output_schema)
 
 
 async def _enforce_output_schema(response: Any, output_schema: dict | None, reinvoke) -> Any:
@@ -1138,10 +1108,6 @@ async def _stop_safe_stream(source):
             payload["correlation"] = correlation
         yield f"data: {json.dumps(payload)}\n\n"
         yield "data: [DONE]\n\n"
-
-
-def _schema_feedback(violation: str) -> str:
-    return f"Your response violates the required output schema: {violation}. Respond again satisfying the schema."
 
 
 class _CheckedModelService:

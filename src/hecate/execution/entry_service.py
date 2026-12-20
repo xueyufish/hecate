@@ -271,6 +271,7 @@ class EntryExecutionService:
         *,
         correlation: CorrelationInput | None = None,
         process_result: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
+        output_schema: dict[str, Any] | None = None,
         legacy_session_registry: Any | None = None,
         **execute_kwargs: Any,
     ) -> ExecutionOutcome:
@@ -283,7 +284,8 @@ class EntryExecutionService:
         closure): a failed execution leaves a registered Task/Run whose
         projection this service then finalizes, instead of vanishing.
         ``process_result`` validates or repairs the final synchronous
-        response before the Run can be projected as successful.
+        controller response before the Run can be projected as successful.
+        For a harness run, output_schema is accepted inside its durable terminal boundary.
         """
         correlation = correlation or CorrelationInput()
         session_id = execute_kwargs.get("session_id")
@@ -375,7 +377,9 @@ class EntryExecutionService:
                 # approval decision surface cannot resolve responsibility.
                 execute_kwargs.setdefault("agent_id", correlation.agent_id)
                 execute_kwargs.setdefault("user_id", correlation.user_id)
-                result = await self._harness.execute(**execute_kwargs)
+                result = await self._harness.execute(output_schema=output_schema, **execute_kwargs)
+                if output_schema is not None:
+                    process_result = None  # The harness has already accepted its final output.
             else:
                 result = await self._service.execute(**execute_kwargs)
             if not hasattr(result, "__aiter__"):

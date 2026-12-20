@@ -355,13 +355,13 @@ async def _finish_entry_outcome(
     outcome: dict[str, Any],
 ) -> None:
     """Settle the woken entry task from the resumed run's outcome."""
+    from hecate.execution.entry_usage import provider_usage
+
+    usage = provider_usage(outcome.get("usage"))
     status = str(outcome.get("status") or "")
     if status == "succeeded":
         target = TaskLifecycleState.SUCCEEDED
         result: dict[str, Any] = {"status": "succeeded", "content": outcome.get("content") or ""}
-        usage = outcome.get("usage")
-        if isinstance(usage, dict) and usage:
-            result["usage"] = usage
     elif status == "cancelled":
         target = TaskLifecycleState.CANCELLED
         result = {"status": "cancelled", "content": ""}
@@ -380,6 +380,8 @@ async def _finish_entry_outcome(
             "error": outcome.get("error") or "interactive harness resume did not settle",
             "error_category": outcome.get("error_category") or "harness_entry_unresolved",
         }
+        if usage:
+            result["usage"] = usage
         await self._finish_reconciliation(task_ref, record, lease, result)
         await TaskRunRegistry(db).update_projection(
             latest.id,
@@ -392,6 +394,11 @@ async def _finish_entry_outcome(
         )
         await db.commit()
         return
+    if usage:
+        result["usage"] = usage
+    payload = await asyncio.to_thread(self._store.get_task_input, task_ref) or {}
+    structured = payload.get("output_schema") is not None
+    summary = str(result["content"]).strip()[:500] or None if structured and status == "succeeded" else None
     # The resumed run's own durable writes (decision commits, pending
     # reference syncs, event tail saves) advanced the task row while it
     # executed; the finish CAS must compare against the CURRENT
@@ -399,21 +406,23 @@ async def _finish_entry_outcome(
     # dispatch-start one.
     current = await asyncio.to_thread(self._store.get_task_state, task_ref)
     expected_revision = (current.revision if current else record.revision) or 0
-    await TaskRunRegistry(db).finalize_run(
-        uuid.UUID(str(latest.id)),
-        context.workspace_id,
-        state=target.value,
-        error_category=result.get("error_category"),
-    )
-    await db.commit()
     await asyncio.to_thread(
         self._store.apply_task_state,
         task_ref,
         target,
         expected_revision=expected_revision,
         extra_update={"result": result},
+        **({"terminal_payload": {**result, "entry_output": True}} if structured else {}),
         **({"lease": lease} if lease is not None else {}),
     )
+    await TaskRunRegistry(db).finalize_run(
+        uuid.UUID(str(latest.id)),
+        context.workspace_id,
+        state=target.value,
+        error_category=result.get("error_category"),
+        summary=summary,
+    )
+    await db.commit()
 
 
 async def _finish_reconciliation(
@@ -467,14 +476,20 @@ async def _reconcile_harness_entry_task(
     durable = durable or {}
     state = durable.get("state")
     detail = durable.get("detail") or {}
+    if state == "succeeded" and payload.get("output_schema") is not None and detail.get("output_accepted") is not True:
+        # A terminal graph fact without its output acceptance fact is
+        # insufficient to prove the declared delivery contract.
+        state = None
     if state == "succeeded":
         outcome = {
             "status": "succeeded",
             "content": detail.get("final_text") or "",
             "error_category": None,
         }
-        usage = detail.get("usage")
-        if isinstance(usage, dict) and usage:
+        from hecate.execution.entry_usage import provider_usage
+
+        usage = provider_usage(detail.get("usage"))
+        if usage:
             outcome["usage"] = usage
         target = TaskLifecycleState.SUCCEEDED
     elif state == "failed":
@@ -532,7 +547,30 @@ async def _reconcile_harness_entry_task(
         expected_revision=record.revision + 1,
         extra_update={"result": outcome},
         **({"lease": lease} if lease is not None else {}),
+        **(
+            {"terminal_payload": {**outcome, "entry_output": True}}
+            if payload.get("output_schema") is not None and target is not TaskLifecycleState.RECONCILIATION_REQUIRED
+            else {}
+        ),
     )
+    if (
+        payload.get("output_schema") is not None
+        and target is not TaskLifecycleState.RECONCILIATION_REQUIRED
+        and db is not None
+        and workspace_id is not None
+    ):
+        run_ref = await asyncio.to_thread(self._store.run_for_task, task_ref)
+        if run_ref is not None:
+            try:
+                await TaskRunRegistry(db).converge_terminal_projection(
+                    uuid.UUID(run_ref.id),
+                    uuid.UUID(str(workspace_id)),
+                    state=target.value,
+                    outcome={**outcome, "entry_output": True},
+                )
+                await db.commit()
+            except TaskRunRegistryError:
+                logger.warning("task %s entry terminal projection unavailable", task_ref.id)
     if target is TaskLifecycleState.RECONCILIATION_REQUIRED and db is not None and workspace_id is not None:
         # The previous interactive owner may have died before projecting the
         # stop. The reconciled Task is authoritative for the original Run.
@@ -739,7 +777,10 @@ async def _resume_harness_entry(
         # the resumed content digests identically to the paused run.
         deployment_ref=BackendRef(RefKind.DEPLOYMENT, "hecate-entry", str(context.workspace_id)),
         authorization_ref=BackendRef(RefKind.AUTHORIZATION, "hecate-entry", str(context.task_id)),
-        input={"messages": context.messages or []},
+        input={
+            "messages": context.messages or [],
+            **({"output_schema": payload["output_schema"]} if payload.get("output_schema") is not None else {}),
+        },
         idempotency_key=idempotency_key,
         trace_correlation=TraceCorrelation(trace_id=str(context.task_id)),
         backend_config_ns={"deepagents": assembled["config"]},

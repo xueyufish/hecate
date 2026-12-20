@@ -719,11 +719,12 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
             record.handle = handle
             async with aclosing(handle.listen()) as events:
                 async for event in events:
-                    self._append_event(record, event)
+                    self._append_adapter_event(record, event)
             result = await handle.wait()
             result, candidate = await self._continue_candidate(record, adapter, result, cfg)
+            result = await self._settle_structured_output(record, adapter, result, cfg)
             result = await self._cumulative_metrics(result, cfg)
-            record.detail = {"usage": result.usage, "model_calls": result.model_calls}
+            record.detail.update(usage=result.usage, model_calls=result.model_calls)
             if candidate is not None:
                 record.detail["final_decision"] = candidate
             if result.no_progress is not None:
@@ -753,18 +754,22 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
             else:
                 record.state = RunState.FAILED
                 record.detail["reason"] = result.error or "unknown failure"
-            self._persist_run_record(record, record.state.value)
+            self._commit_terminal_record(record)
         except Exception as exc:  # noqa: BLE001 — harness failure is a run fact, not a crash
             from hecate_deepagents.tools import OutcomeUnknownBlockError
 
             if isinstance(exc, OutcomeUnknownBlockError):
                 self._map_turn_result(record, _DeliveryOutcome(status="stopped", error=exc.detail))
-                self._persist_run_record(record, record.state.value)
+                self._commit_terminal_record(record)
                 return
             logger.warning("deepagents run %s failed: %s", run_ref.id, exc, exc_info=True)
-            record.state = RunState.FAILED
-            record.detail = {"reason": str(exc)}
-            self._persist_run_record(record, record.state.value)
+            if record.request.input.get("output_schema") is not None:
+                self._map_turn_result(record, _DeliveryOutcome(status="stopped", error=str(exc)))
+                self._commit_terminal_record(record)
+            else:
+                record.state = RunState.FAILED
+                record.detail = {"reason": str(exc)}
+                self._persist_run_record(record, record.state.value)
 
     async def _resume_run(self, record: _RunRecord) -> None:
         """Continue a paused or taken-over run from durable facts (§6.4).
@@ -824,6 +829,12 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
             if self._run_records is not None:
                 durable = await asyncio.to_thread(self._run_records.load_by_run_id_sync, run_ref.id)
                 durable_detail = (durable or {}).get("detail") or {}
+            if request.input.get("output_schema") is not None and durable_detail.get("output_repair_started"):
+                metrics = cfg.get("metrics")
+                if metrics is not None:
+                    calls, usage, _ = await asyncio.to_thread(metrics.snapshot)
+                    record.detail.update(model_calls=calls, usage=usage)
+                raise OutcomeUnknownBlockError("structured output repair was interrupted before its terminal commit")
             progress = dict(durable_detail.get("input_delivery") or {})
             delivered: list[str] = list(progress.get("delivered") or [])
             bound_turns: list[dict[str, Any]] = [
@@ -889,7 +900,7 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
                 record.handle = handle
                 async with aclosing(handle.listen()) as events:
                     async for event in events:
-                        self._append_event(record, event)
+                        self._append_adapter_event(record, event)
                 result = await handle.wait()
                 record.detail = {"usage": result.usage, "model_calls": result.model_calls, "input_delivery": progress}
             elif has_checkpoint and undelivered and not pending_unsettled:
@@ -913,7 +924,7 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
                 record.handle = handle
                 async with aclosing(handle.listen()) as events:
                     async for event in events:
-                        self._append_event(record, event)
+                        self._append_adapter_event(record, event)
                 result = await handle.wait()
                 record.detail = {"usage": result.usage, "model_calls": result.model_calls}
                 if result.no_progress is not None:
@@ -963,25 +974,30 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
                     delivered_result = await self._deliver_supplement_turns(record, adapter, run_ref, bound_turns)
                     result = delivered_result or result
             result, candidate = await self._continue_candidate(record, adapter, result, cfg)
+            result = await self._settle_structured_output(record, adapter, result, cfg)
             result = await self._cumulative_metrics(result, cfg)
             if candidate is not None:
                 record.detail["final_decision"] = candidate
             record.detail["usage"] = result.usage
             record.detail["model_calls"] = result.model_calls
             self._map_turn_result(record, result)
-            self._persist_run_record(record, record.state.value)
+            self._commit_terminal_record(record)
         except OutcomeUnknownBlockError as blocked:
             self._map_turn_result(record, _DeliveryOutcome(status="stopped", error=blocked.detail))
-            self._persist_run_record(record, record.state.value)
+            self._commit_terminal_record(record)
         except Exception as exc:  # noqa: BLE001 — resume failure is a run fact
             if cfg.get("continuation") is not None:
                 self._map_turn_result(record, _DeliveryOutcome(status="stopped", error=str(exc)))
                 self._persist_run_record(record, record.state.value)
                 return
             logger.warning("deepagents resume %s failed: %s", run_ref.id, exc, exc_info=True)
-            record.state = RunState.FAILED
-            record.detail["reason"] = str(exc)
-            self._persist_run_record(record, record.state.value)
+            if record.request.input.get("output_schema") is not None:
+                self._map_turn_result(record, _DeliveryOutcome(status="stopped", error=str(exc)))
+                self._commit_terminal_record(record)
+            else:
+                record.state = RunState.FAILED
+                record.detail["reason"] = str(exc)
+                self._persist_run_record(record, record.state.value)
 
     async def _bind_resume_supplements(self, record: _RunRecord, lease: Any) -> list[dict]:
         from hecate_deepagents.tools import OutcomeUnknownBlockError
@@ -1012,6 +1028,130 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
             model_calls=calls if calls is not None else result.model_calls,
             usage=usage if usage is not None else result.usage,
         )
+
+    async def _settle_structured_output(self, record: _RunRecord, adapter: Any, result: Any, cfg: dict) -> Any:
+        """Accept the final chat answer before exposing a successful backend Run."""
+        from hecate_deepagents.adapter import ExecutionLimits, ModelCallLimitError
+        from hecate_deepagents.model import CancelRequestedError, ModelAdmissionRefusedError
+        from hecate_runtime.errors import ExecutionStoppedError
+
+        from hecate.core.composition.runtime_port_adapter import ModelBudgetAdmissionRefusedError
+        from hecate.core.output_schema import schema_feedback, strip_markdown_fence, validate_output_schema
+        from hecate.execution.entry_usage import accumulate_usage
+
+        def cancellation_requested() -> bool:
+            return record.cancel_state == CancelRequestState.REQUESTED
+
+        schema = record.request.input.get("output_schema")
+        if schema is None or result.status != "succeeded":
+            return result
+        if cancellation_requested():
+            return replace(result, status="cancelled", final_text=None, error="cancelled before output acceptance")
+        violation = validate_output_schema(result.final_text, schema)
+        if violation is None:
+            record.detail["output_accepted"] = True
+            return replace(result, final_text=strip_markdown_fence(result.final_text))
+
+        limits = cfg.get("limits") or ExecutionLimits()
+        if result.model_calls >= limits.max_model_calls:
+            record.detail["output_error_category"] = "iteration_limit"
+            return replace(
+                result, status="failed", final_text=None, error="model call limit reached before output repair"
+            )
+
+        if cfg.get("checkpoint_store") is not None:
+            messages = await adapter.checkpoint_model_messages(record.run_ref.id)
+        else:
+            from hecate.execution.harness_entry import _synthesize_exchange
+
+            _, tool_turns = _synthesize_exchange([event.payload for event in record.events], result.final_text or "")
+            messages = [
+                {"role": "system", "content": cfg.get("system_prompt") or ""},
+                *record.request.input["messages"],
+                *tool_turns,
+                {"role": "assistant", "content": result.final_text},
+            ]
+        messages.append({"role": "user", "content": schema_feedback(violation)})
+        if cancellation_requested():
+            return replace(result, status="cancelled", final_text=None, error="cancelled before output repair")
+
+        # A restart can safely recover the completed graph, but an issued
+        # repair with no durable result must never dispatch a second model call.
+        record.binding_digest = result.binding_digest
+        record.detail.update(output_repair_started=True, usage=result.usage, model_calls=result.model_calls)
+        self._persist_run_record(record, "running", required=True)
+        content: list[str] = []
+        usage = None
+        proposed_tools = False
+        try:
+            async for chunk in cfg["managed_stream"](messages, {**(cfg.get("model_config") or {}), "tools": None}):
+                if chunk.get("content"):
+                    content.append(chunk["content"])
+                if chunk.get("usage"):
+                    usage = chunk["usage"]
+                proposed_tools = proposed_tools or bool(chunk.get("tool_calls"))
+        except (ModelAdmissionRefusedError, ModelBudgetAdmissionRefusedError) as exc:
+            record.detail["output_error_category"] = "budget_exhausted"
+            return replace(result, status="failed", final_text=None, error=str(exc))
+        except ModelCallLimitError as exc:
+            record.detail["output_error_category"] = "iteration_limit"
+            return replace(result, status="failed", final_text=None, error=str(exc))
+        except CancelRequestedError:
+            return replace(result, status="cancelled", final_text=None, error="output repair cancelled")
+        except ExecutionStoppedError as exc:
+            if exc.reason_category == "cancelled":
+                return replace(result, status="cancelled", final_text=None, error=exc.detail)
+            record.detail["output_error_category"] = exc.reason_category
+            return replace(result, status="failed", final_text=None, error=exc.detail)
+
+        repaired = "".join(content)
+        total_usage = accumulate_usage(result.usage or {}, usage)
+        result = replace(result, usage=total_usage or None, model_calls=result.model_calls + 1)
+        if usage:
+            self._append_event(record, {"type": "usage", "usage": usage})
+        if cancellation_requested():
+            return replace(result, status="cancelled", final_text=None, error="output repair cancelled")
+        if proposed_tools or validate_output_schema(repaired, schema) is not None:
+            record.detail["output_error_category"] = "invalid_output"
+            return replace(
+                result,
+                status="failed",
+                final_text=None,
+                error="final answer violates the declared output schema after retry",
+            )
+        record.detail["output_accepted"] = True
+        return replace(result, final_text=strip_markdown_fence(repaired))
+
+    def _append_adapter_event(self, record: _RunRecord, event: Any) -> None:
+        """Leave terminal publication to the output acceptance boundary for structured runs."""
+        if record.request.input.get("output_schema") is not None and event.get("type") == "run_result":
+            return
+        self._append_event(record, event)
+
+    def _commit_terminal_record(self, record: _RunRecord) -> None:
+        """Publish the accepted output (or rejection) as one durable terminal fact."""
+        structured = record.request.input.get("output_schema") is not None
+        if structured:
+            self._append_event(
+                record,
+                {
+                    "type": "run_result",
+                    "status": record.state.value,
+                    "final_text": record.detail.get("final_text"),
+                    "error": record.detail.get("reason"),
+                    "usage": record.detail.get("usage"),
+                    **({"wait": record.wait} if record.wait is not None else {}),
+                },
+            )
+        try:
+            self._persist_run_record(record, record.state.value, required=structured)
+        except ExecutionBackendError:
+            # A failed acknowledgement cannot establish success or failure.
+            # Keep the recovery journal authoritative if the write committed.
+            record.events.pop()
+            record.state = RunState.UNKNOWN
+            record.detail.pop("final_text", None)
+            logger.warning("structured terminal record could not be confirmed for run %s", record.run_ref.id)
 
     async def _continue_candidate(
         self, record: _RunRecord, adapter: Any, result: Any, cfg: dict[str, Any]
@@ -1080,7 +1220,7 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
             record.handle = handle
             async with aclosing(handle.listen()) as events:
                 async for event in events:
-                    self._append_event(record, event)
+                    self._append_adapter_event(record, event)
             previous = result
             result = await handle.wait()
             usage = {
@@ -1155,7 +1295,7 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
             record.handle = handle
             async with aclosing(handle.listen()) as events:
                 async for event in events:
-                    self._append_event(record, event)
+                    self._append_adapter_event(record, event)
             last_result = await handle.wait()
             delivered.append(revision_id)
             progress["delivered"] = delivered
