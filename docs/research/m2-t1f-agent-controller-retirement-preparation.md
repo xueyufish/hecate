@@ -91,8 +91,8 @@
 | F18 | 通过（受控离线安装） | `UV_OFFLINE=1` 构建、安装 5 个子包 wheels 于独立临时 venv，`python -I` 断言无 hecate 平台包且 5 个子包成功 import；实际 Runner HTTP X01/X02 探针从独立子进程完成 |
 | F19 | 通过（受控服务） | `test_deepagents_governed_recovery`、平台验收矩阵、Runner successor 和审批回归记录独立 downstream 次数及 ledger；C06 双 Harness 组合各零补件前写入、恢复后实际下游和账本确认恰好一次 |
 | F20 | 通过（受控服务） | 既有未知写入结果、对账和撤权负例全组回归 |
-| F21 | 通过 | 历史 report/rebuild 回归、`test_legacy_compatibility_pack_missing_observer_remains_unverified`；缺策略观察证据或宿主声明绑定的旧行降级 unverified，保留已观察安全事实 |
-| F22 | 通过 | T1e 安全门禁及兼容证据冻结声明、宿主、策略 SHA、阈值、类型/结果错配回归；脱敏仅导出策略 kind、observed_count、result |
+| F21 | 通过 | 历史 report/rebuild 回归、`test_legacy_compatibility_pack_missing_observer_remains_unverified`；记录版本兼容，缺策略观察证据、宿主声明或运行绑定事实的旧行降级 unverified，保留已观察安全事实 |
+| F22 | 通过 | T1e 安全门禁及兼容证据冻结声明、宿主、策略 SHA、阈值、类型/结果错配与平台/Runner 运行绑定篡改回归；脱敏不导出内部 Run 身份或绑定摘要 |
 | F23 | 通过 | 本文与 `controller_retirement_inventory` 只读入口、补件等待测试 |
 | F24 | 待验证 | 真实业务、模型费用、真人端云交接和私有部署证据不足，保留以下生产验收表 |
 
@@ -197,6 +197,34 @@ $env:UV_OFFLINE = '1'
 | Runner 独立离线 wheel 策略与历史兼容 | 3 | 0 | 0 |
 
 各组重叠不累计。历史策略证据缺失且已观测安全失败的负例继续为安全失败。全部实际组零失败、零跳过；Ruff lint/format、mypy 885 个源文件通过。websockets/uvicorn 两条废弃提示未影响结果。F24 真实生产证据、Runner X03、T2 G3 和正式退役门禁仍保留。
+
+### Harness 运行绑定证据复评修复
+
+第二轮独立复评 P2-01-R1 发现，仅包含 `harness_type` 的不完整运行绑定仍可能被旧评测契约采信。采集、报告重建与脱敏现在共用宿主绑定校验。平台绑定须具有有效 Run UUID、SDK / adapter / agent / checkpoint 版本、模型、实际执行限制、工具与执行配置以及已启用的 governed gateway 和 checkpoint store；平台采集还验证快照确属所读取的 Run，真实模型试验将冻结的模型标识写入试验 Run 配置。策略探针的冻结策略摘要与实际平台绑定一致，绑定须包含其声明的观察工具或适用的有效验收摘要。Runner 绑定须从该 Run 自身的持久记录读取有效 SHA-256 `binding_digest`，拒绝平台绑定结构。两个宿主的证据不能互换。
+
+新增 `harness-comparison-record-2` 记录保存 `run_harness_binding_sha256`，重建时检查所保存的绑定内容与摘要一致。该摘要提供记录内一致性校验，后端身份在真实采集时仍以持久 Run 记录为依据。历史 `harness-comparison-record-1` 可继续读取；完整且一致的绑定保留原验收状态，缺失必要事实的历史记录在重建时降级 `unverified`，不修改原始报告文件。独立已确认业务写入和已观测的安全失败仍保留，未验证记录的交付、人工干预、延迟和成本不参与已验证执行统计。脱敏输出仍只保留公开身份判定，不携带 Run UUID、原绑定内容或绑定摘要。
+
+实际 platform X01/X02 反例覆盖仅保留 `harness_type`、缺失 Run 身份、关闭执行能力、Runner 绑定替代平台绑定、缺失版本或模型与限制，以及修改有效模型但未匹配记录摘要。同步重算记录摘要后仍拒绝与实际冻结策略矛盾的证据。实际 Runner 离线 wheel X01/X02 反例覆盖缺失和畸形摘要、空摘要、平台绑定替代 Runner 绑定、修改有效摘要但未匹配记录摘要。普通平台配对记录也进行重建校验。两宿主的历史缺失绑定负例均验证降级、原安全失败保留及脱敏重建，不将不完整证据列为 `recorded`。T2 的生产接线与原生产验收缺口保持待验证。
+
+本轮使用同一 worktree 的锁定 Python 环境及独立短路径临时目录重复执行以下测试。
+
+```powershell
+& $py scripts/dev.py test tests/scenarios/test_m2t1e_harness_comparison.py tests/scenarios/test_m2t1e_harness_report.py tests/scenarios/test_m2t1e_harness_security.py tests/scenarios/test_m2t1e_harness_handoff.py tests/scenarios/test_m2t1e_harness_accounting.py tests/scenarios/test_manifest_consistency.py -q -rs
+$env:UV_OFFLINE = '1'
+& $py scripts/dev.py test tests/scenarios/test_m2t1e_harness_runner.py -q -rs
+& $py scripts/dev.py test tests/scenarios/test_m2t1e_harness_runner.py -k 'runner_migrated_strategy_records or runner_unsupported_compatibility_cases' -q -rs
+& $py scripts/dev.py test tests/scenarios/test_m2t1e_harness_comparison.py tests/scenarios/test_m2t1e_harness_runner.py -k 'compatibility_report_binds or runner_migrated_strategy_records or backend_identity_gate' -q -rs
+& $py scripts/dev.py check all
+```
+
+| 实际验证组 | Passed | Failed | Skipped |
+| --- | ---: | ---: | ---: |
+| 平台 T1e、报告、交接、安全、费用及 manifest 完整回归 | 81 | 0 | 0 |
+| Runner 完整离线 wheel 回归 | 14 | 0 | 0 |
+| 最终 Runner X01/X02 及历史记录专项 | 3 | 0 | 0 |
+| 最终双宿主绑定反例、收集门禁及脱敏 | 5 | 0 | 0 |
+
+各组存在重叠，测试数量不累计。共享 Ruff lint / format 及 mypy 885 个源文件检查均通过。平台回归中的两个第三方 Python 库废弃提示未影响结果。
 
 ## 真实生产环境待验证
 

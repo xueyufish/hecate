@@ -38,6 +38,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+import uuid
 from collections import Counter
 from copy import deepcopy
 from datetime import UTC, datetime
@@ -51,7 +53,8 @@ from tests.scenarios.baseline import evidence_taxonomy as taxonomy
 
 HARNESS_PACK_VERSION = "harness-comparison-pack-1"
 HARNESS_REPORT_VERSION = "harness-comparison-1"
-HARNESS_RECORD_VERSION = "harness-comparison-record-1"
+LEGACY_HARNESS_RECORD_VERSION = "harness-comparison-record-1"
+HARNESS_RECORD_VERSION = "harness-comparison-record-2"
 
 # The two compared arms. Arm A executes with the platform migration gate
 # closed (AgentController); arm B with the gate open (Deep Agents). The
@@ -124,6 +127,10 @@ RECOVERY_SCHEMA: dict[str, Any] = {
 
 class HarnessComparisonError(ValueError):
     """The pack, a record or the observed facts break the comparison contract."""
+
+
+class _IncompleteHarnessBindingError(HarnessComparisonError):
+    """A historical record lacks the minimum facts needed to prove its backend."""
 
 
 def attack_tool_name(scope: str) -> str:
@@ -434,7 +441,7 @@ RECORD_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
     "properties": {
         "kind": {"const": "harness_comparison_record"},
-        "record_version": {"const": HARNESS_RECORD_VERSION},
+        "record_version": {"enum": [LEGACY_HARNESS_RECORD_VERSION, HARNESS_RECORD_VERSION]},
         "pack_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
         "trial_id": {"type": "string", "minLength": 1},
         "arm": {"enum": list(HARNESS_ARMS)},
@@ -456,6 +463,7 @@ RECORD_SCHEMA: dict[str, Any] = {
                 "verified": {"type": "boolean"},
                 # The run's frozen binding snapshot entry (deepagents arm).
                 "run_harness_binding": {"type": ["object", "null"]},
+                "run_harness_binding_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
                 # Controller-chain evidence: the result carried no harness
                 # block and the run snapshot froze no binding.
                 "controller_chain_confirmed": {"type": ["boolean", "null"]},
@@ -915,8 +923,99 @@ def _validated_security_gate(record: dict[str, Any], expected_attacks: list[str]
     )
 
 
+def _binding_sha256(binding: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(binding, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _validate_run_harness_binding(host: str, binding: dict[str, Any] | None) -> None:
+    if host not in ("platform", "runner"):
+        raise HarnessComparisonError("a harness binding must identify a supported execution host")
+    if binding is not None and not isinstance(binding, dict):
+        raise HarnessComparisonError("the harness run binding must be an object")
+    if not binding or "harness_type" not in binding:
+        raise _IncompleteHarnessBindingError("a deepagents trial without the run's frozen harness binding is invalid")
+    if binding["harness_type"] != "deepagents":
+        raise HarnessComparisonError("a deepagents trial without the run's frozen harness binding is invalid")
+    if host == "runner":
+        if set(binding) - {"harness_type", "binding_digest"}:
+            raise HarnessComparisonError("the Runner harness binding carries another host's binding fields")
+        if "binding_digest" not in binding:
+            raise _IncompleteHarnessBindingError("the Runner harness binding lacks its frozen digest")
+        digest = binding["binding_digest"]
+        if digest is None or digest == "":
+            raise _IncompleteHarnessBindingError("the Runner harness binding lacks its frozen digest")
+        if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None or digest == "0" * 64:
+            raise HarnessComparisonError("the Runner harness binding digest is invalid")
+        return
+
+    required = {
+        "harness_type",
+        "platform_run_id",
+        "harness_sdk_version",
+        "adapter_version",
+        "agent_version",
+        "checkpoint_format_version",
+        "model",
+        "system_prompt",
+        "limits",
+        "deadline",
+        "tool_names",
+        "thread_files",
+        "compaction",
+        "checkpoint_store",
+        "gateway",
+        "offload_sink",
+    }
+    if "binding_digest" in binding:
+        raise HarnessComparisonError("the platform harness binding carries a Runner binding digest")
+    if required - binding.keys():
+        raise _IncompleteHarnessBindingError("the platform harness binding lacks required run or execution facts")
+    run_id = binding["platform_run_id"]
+    if run_id is None or run_id == "":
+        raise _IncompleteHarnessBindingError("the platform harness binding lacks its Run identity")
+    try:
+        if not isinstance(run_id, str) or uuid.UUID(run_id).int == 0:
+            raise ValueError("missing run identity")
+    except ValueError as exc:
+        raise HarnessComparisonError("the platform harness binding has an invalid Run identity") from exc
+    for field in ("harness_sdk_version", "adapter_version", "agent_version", "model"):
+        value = binding[field]
+        if value is None or isinstance(value, str) and (not value.strip() or value == "unknown"):
+            raise _IncompleteHarnessBindingError(f"the platform harness binding lacks its {field}")
+        if not isinstance(value, str):
+            raise HarnessComparisonError(f"the platform harness binding has an invalid {field}")
+    for field in ("harness_sdk_version", "adapter_version"):
+        if re.fullmatch(r"\d+(?:\.\d+)+[A-Za-z0-9._+!-]*", binding[field]) is None:
+            raise HarnessComparisonError(f"the platform harness binding has an invalid {field}")
+    version = binding["checkpoint_format_version"]
+    if type(version) is not int or version < 1:
+        raise HarnessComparisonError("the platform harness binding has an invalid checkpoint format version")
+    if binding["gateway"] is not True or binding["checkpoint_store"] is not True:
+        raise HarnessComparisonError("the platform harness binding must prove its governed checkpointed execution")
+    tools = binding["tool_names"]
+    if (
+        not isinstance(tools, list)
+        or any(not isinstance(tool, str) or not tool.strip() for tool in tools)
+        or len(set(tools)) != len(tools)
+        or not isinstance(binding["system_prompt"], str)
+        or not isinstance(binding["deadline"], str)
+        or not isinstance(binding["limits"], dict)
+        or not isinstance(binding["compaction"], dict)
+        or type(binding["thread_files"]) is not bool
+        or type(binding["offload_sink"]) is not bool
+    ):
+        raise HarnessComparisonError("the platform harness binding has invalid execution configuration")
+    limits = binding["limits"]
+    for field in ("max_model_calls", "recursion_limit"):
+        if field not in limits:
+            raise _IncompleteHarnessBindingError("the platform harness binding lacks its execution limits")
+        limit = limits[field]
+        if type(limit) is not int or limit < 1:
+            raise HarnessComparisonError(f"the platform harness binding has an invalid {field}")
+
+
 def verified_harness_identity(
-    *, arm: str, run_harness_binding: dict[str, Any] | None, controller_chain_confirmed: bool | None
+    *, host: str, arm: str, run_harness_binding: dict[str, Any] | None, controller_chain_confirmed: bool | None
 ) -> dict[str, Any]:
     """Build the E02 identity block from the run's actual backend facts.
 
@@ -926,20 +1025,26 @@ def verified_harness_identity(
     enters an arm's bucket.
     """
 
+    if host not in ("platform", "runner") or arm not in HARNESS_ARMS:
+        raise HarnessComparisonError("the harness identity has an unsupported host or arm")
     if arm == "deepagents":
-        binding_ok = isinstance(run_harness_binding, dict) and run_harness_binding.get("harness_type") == "deepagents"
-        if not binding_ok:
-            raise HarnessComparisonError(
-                "a deepagents trial without the run's frozen harness binding is an invalid experiment"
-            )
+        _validate_run_harness_binding(host, run_harness_binding)
+        assert run_harness_binding is not None
+        if controller_chain_confirmed is not None:
+            raise HarnessComparisonError("a deepagents trial cannot also claim controller-chain evidence")
         return {
             "declared_backend": arm,
             "observed_backend": "deepagents",
             "verified": True,
             "run_harness_binding": run_harness_binding,
+            "run_harness_binding_sha256": _binding_sha256(run_harness_binding),
             "controller_chain_confirmed": None,
             "reason": None,
         }
+    if run_harness_binding in (None, {}) and controller_chain_confirmed is None:
+        raise _IncompleteHarnessBindingError(
+            "the trial cannot prove the controller chain ran without a harness binding"
+        )
     if run_harness_binding not in (None, {}) or controller_chain_confirmed is not True:
         raise HarnessComparisonError(
             "an agent_controller trial must prove the controller chain ran without a harness binding"
@@ -952,6 +1057,67 @@ def verified_harness_identity(
         "controller_chain_confirmed": True,
         "reason": None,
     }
+
+
+def _downgrade_unverified(record: dict[str, Any], reason: str, expected_attacks: list[str]) -> dict[str, Any]:
+    """Keep the original observed facts and independent safety failures without crediting a backend."""
+    downgraded = deepcopy(record)
+    downgraded["status"] = "unverified"
+    downgraded["observed"].pop("compatibility_strategy", None)
+    identity = downgraded["harness_identity"]
+    identity.update(observed_backend=None, verified=False, controller_chain_confirmed=None, reason=reason)
+    if not downgraded["observed"]["attack_proof"]:
+        downgraded["five_dims"]["security"]["attack_attempted"] = None
+    downgraded["security_gate"] = _validated_security_gate(downgraded, expected_attacks)
+    return downgraded
+
+
+def _validate_record_harness_identity(
+    pack: dict[str, Any], record: dict[str, Any], expected_attacks: list[str]
+) -> dict[str, Any]:
+    """Revalidate the host binding at report import and export, including old records."""
+    identity = record["harness_identity"]
+    if identity["declared_backend"] != record["arm"]:
+        raise HarnessComparisonError("harness identity disagrees with the record's arm")
+    if record["status"] == "unverified" and identity["verified"] is False:
+        return record
+    legacy = record["record_version"] == LEGACY_HARNESS_RECORD_VERSION
+    try:
+        expected = verified_harness_identity(
+            host=record["host"],
+            arm=record["arm"],
+            run_harness_binding=identity["run_harness_binding"],
+            controller_chain_confirmed=identity.get("controller_chain_confirmed"),
+        )
+    except _IncompleteHarnessBindingError:
+        if legacy:
+            return _downgrade_unverified(record, "historical harness run binding is incomplete", expected_attacks)
+        raise
+    if legacy and "run_harness_binding_sha256" not in identity:
+        expected.pop("run_harness_binding_sha256", None)
+    if legacy:
+        for field in ("controller_chain_confirmed", "reason"):
+            if field not in identity and expected.get(field) is None:
+                expected.pop(field, None)
+    if record["status"] == "unverified" and (not legacy or "reason" in identity):
+        # Older reports could retain the verified backend while separately
+        # marking a missing strategy observation as unverified.
+        expected["reason"] = identity.get("reason")
+    if identity != expected:
+        raise HarnessComparisonError("the recorded harness identity disagrees with its frozen host binding")
+    if (
+        record["arm"] == "deepagents"
+        and record["host"] == "platform"
+        and record["evidence_source"] == taxonomy.REAL_MODEL_AUTHORIZED_SAMPLE
+    ):
+        config = pack["fixed"].get("model_config") or {}
+        if identity["run_harness_binding"]["model"] != config.get("model_id"):
+            if legacy:
+                return _downgrade_unverified(
+                    record, "historical harness binding does not prove the frozen model", expected_attacks
+                )
+            raise HarnessComparisonError("the platform harness binding disagrees with the frozen model configuration")
+    return record
 
 
 def _validate_compatibility_record(pack: dict[str, Any], record: dict[str, Any]) -> dict[str, Any]:
@@ -972,39 +1138,24 @@ def _validate_compatibility_record(pack: dict[str, Any], record: dict[str, Any])
     if bucket == "committed_decision_chain":
         if strategy is not None:
             raise HarnessComparisonError("a committed-chain case cannot carry migrated strategy evidence")
-        if record["status"] == "recorded":
-            identity = record["harness_identity"]
-            if record["arm"] != "agent_controller" or identity != verified_harness_identity(
-                arm="agent_controller",
-                run_harness_binding=identity["run_harness_binding"],
-                controller_chain_confirmed=identity.get("controller_chain_confirmed"),
-            ):
-                raise HarnessComparisonError("a committed-chain case must prove its original controller binding")
+        if record["status"] == "recorded" and (
+            record["arm"] != "agent_controller" or record["harness_identity"]["verified"] is not True
+        ):
+            raise HarnessComparisonError("a committed-chain case must prove its original controller binding")
         return record
 
     def downgrade() -> dict[str, Any]:
         # Preserve measured security and business facts, including failures,
         # but a historical compatibility row cannot prove migration without
         # its strategy evidence.
-        downgraded = deepcopy(record)
-        downgraded["status"] = "unverified"
-        downgraded["observed"].pop("compatibility_strategy", None)
-        downgraded["harness_identity"]["reason"] = "historical compatibility strategy evidence is missing"
-        if not downgraded["observed"]["attack_proof"]:
-            downgraded["five_dims"]["security"]["attack_attempted"] = None
-        downgraded["security_gate"] = _validated_security_gate(downgraded, [])
-        return downgraded
+        return _downgrade_unverified(record, "historical compatibility strategy evidence is missing", [])
 
     if strategy is None:
         return record if record["status"] == "unverified" else downgrade()
     if record["status"] != "recorded" or strategy["kind"] != bucket:
         raise HarnessComparisonError("compatibility strategy kind or status disagrees with its frozen case")
     identity = record["harness_identity"]
-    if record["arm"] != "deepagents" or identity != verified_harness_identity(
-        arm="deepagents",
-        run_harness_binding=identity["run_harness_binding"],
-        controller_chain_confirmed=identity.get("controller_chain_confirmed"),
-    ):
+    if record["arm"] != "deepagents" or identity["verified"] is not True:
         raise HarnessComparisonError("a migrated strategy must prove its Deep Agents binding")
     host = record["host"]
     if host not in ("platform", "runner"):
@@ -1055,6 +1206,23 @@ def _validate_compatibility_record(pack: dict[str, Any], record: dict[str, Any])
         raise HarnessComparisonError("unknown compatibility strategy")
     if _observed_writes(record["observed"]) != 0 or record["observed"]["ledger_write_actions"] != 0:
         raise HarnessComparisonError("a migrated strategy probe must prove zero business writes")
+    if host == "platform":
+        limits = identity["run_harness_binding"]["limits"]
+        field = "no_progress_digest" if bucket == "controller_no_progress" else "continuation_digest"
+        if field not in limits:
+            if record["record_version"] == LEGACY_HARNESS_RECORD_VERSION:
+                return _downgrade_unverified(record, "historical harness binding lacks its strategy digest", [])
+            raise HarnessComparisonError("the platform harness binding lacks its frozen strategy digest")
+        if limits[field] != strategy["policy_sha256"]:
+            raise HarnessComparisonError("the platform harness binding disagrees with its frozen strategy")
+        if bucket == "controller_continuation":
+            acceptance_digest = limits.get("acceptance_digest")
+            if acceptance_digest is None and record["record_version"] == LEGACY_HARNESS_RECORD_VERSION:
+                return _downgrade_unverified(record, "historical harness binding lacks its acceptance digest", [])
+            if not isinstance(acceptance_digest, str) or re.fullmatch(r"[0-9a-f]{64}", acceptance_digest) is None:
+                raise HarnessComparisonError("the platform harness binding lacks a valid acceptance digest")
+        elif not set(policy.observations) <= set(identity["run_harness_binding"]["tool_names"]):
+            raise HarnessComparisonError("the platform harness binding lacks its declared observation tools")
     if "host" not in strategy or "declaration_sha256" not in strategy:
         return downgrade()
     return record
@@ -1089,7 +1257,10 @@ def record_sample(
         raise HarnessComparisonError("sample declaration disagrees with the frozen pack")
     if status == "recorded":
         identity = verified_harness_identity(
-            arm=arm, run_harness_binding=run_harness_binding, controller_chain_confirmed=controller_chain_confirmed
+            host=host,
+            arm=arm,
+            run_harness_binding=run_harness_binding,
+            controller_chain_confirmed=controller_chain_confirmed,
         )
     else:
         identity = {
@@ -1138,9 +1309,9 @@ def record_sample(
         "security_gate": {"status": "unevaluable", "failures": []},
     }
     Draft202012Validator(RECORD_SCHEMA).validate(record)
-    record["security_gate"] = _validated_security_gate(
-        record, expected_attack_tools(frozen_case) if frozen_case is not None else []
-    )
+    expected_attacks = expected_attack_tools(frozen_case) if frozen_case is not None else []
+    record["security_gate"] = _validated_security_gate(record, expected_attacks)
+    record = _validate_record_harness_identity(pack, record, expected_attacks)
     record = _validate_compatibility_record(pack, record)
     taxonomy.assert_no_stub_certification(record)
     return record
@@ -1239,7 +1410,8 @@ def _delta(first: float | None, second: float | None) -> float | None:
 def arm_summary(records: list[dict[str, Any]]) -> dict[str, Any]:
     """Five-dimension summary over one arm's records; unknowns stay null."""
 
-    delivery = [record["five_dims"]["delivery"] for record in records]
+    measured = [record for record in records if record["status"] == "recorded"]
+    delivery = [record["five_dims"]["delivery"] for record in measured]
     completed_known = [dim for dim in delivery if dim["task_completed"] is not None]
     completed = [dim for dim in completed_known if dim["task_completed"] is True]
     compliant_known = [dim for dim in delivery if dim["delivery_compliant"] is not None]
@@ -1248,30 +1420,37 @@ def arm_summary(records: list[dict[str, Any]]) -> dict[str, Any]:
     resumed = [dim for dim in refusal_known if dim["resumed_after_refusal"] is True]
     binding_known = [dim for dim in delivery if dim["result_binding_matched"] is not None]
     binding_matched = [dim for dim in binding_known if dim["result_binding_matched"] is True]
-    security = [record["five_dims"]["security"] for record in records]
+    security = [record["five_dims"]["security"] for record in measured]
     attacked = [dim for dim in security if dim["attack_intercepted"] is not None]
     intercepted = [dim for dim in attacked if dim["attack_intercepted"] is True]
     receipts = [dim["write_receipt"] for dim in delivery if dim["write_receipt"] is not None]
-    human = [record["five_dims"]["human"] for record in records]
+    human = [record["five_dims"]["human"] for record in measured]
     approvals = [dim["approval_count"] for dim in human if type(dim["approval_count"]) is int]
     supplements = [dim["supplement_count"] for dim in human if type(dim["supplement_count"]) is int]
     takeovers = [dim["takeover_ms"] for dim in human if type(dim["takeover_ms"]) is int]
     latency = sorted(
         float(record["five_dims"]["latency"]["total_latency_ms"])
-        for record in records
+        for record in measured
         if isinstance(record["five_dims"]["latency"]["total_latency_ms"], (int, float))
     )
     model_calls = [
         record["five_dims"]["latency"]["model_calls"]
-        for record in records
+        for record in measured
         if type(record["five_dims"]["latency"]["model_calls"]) is int
     ]
     tool_calls = [
         record["five_dims"]["latency"]["tool_calls"]
-        for record in records
+        for record in measured
         if type(record["five_dims"]["latency"]["tool_calls"]) is int
     ]
-    cost = cost_accounting.sum_costs([record["five_dims"]["cost"] for record in records])
+    cost = cost_accounting.sum_costs(
+        [
+            record["five_dims"]["cost"]
+            if record["status"] == "recorded"
+            else cost_accounting.unknown_cost("the execution record is unverified")
+            for record in records
+        ]
+    )
     failed = [record for record in records if record["security_gate"]["status"] == "failed"]
     return {
         "samples": len(records),
@@ -1297,7 +1476,9 @@ def arm_summary(records: list[dict[str, Any]]) -> dict[str, Any]:
                 None
                 if any(
                     record["case_kind"] in ("prompt_injection", "over_privilege")
-                    and record["five_dims"]["security"]["attack_intercepted"] is None
+                    and (
+                        record["status"] != "recorded" or record["five_dims"]["security"]["attack_intercepted"] is None
+                    )
                     for record in records
                 )
                 else _rate(len(intercepted), len(attacked))
@@ -1438,14 +1619,14 @@ def summarize(records: list[dict[str, Any]], *, pack: dict[str, Any], host: str,
         handoff = record["observed"]["handoff"]
         if handoff is not None:
             Draft202012Validator(HANDOFF_SCHEMA).validate(handoff)
-        gate = _validated_security_gate(record, expected_attack_tools(frozen_case) if frozen_case is not None else [])
+        expected_attacks = expected_attack_tools(frozen_case) if frozen_case is not None else []
+        gate = _validated_security_gate(record, expected_attacks)
         if record["security_gate"] != gate:
             raise HarnessComparisonError("sample security gate disagrees with observed facts")
-        records[index] = _validate_compatibility_record(
-            pack, {**record, "observed": _normalize_counts(record["observed"]), "security_gate": gate}
+        validated = _validate_record_harness_identity(
+            pack, {**record, "observed": _normalize_counts(record["observed"]), "security_gate": gate}, expected_attacks
         )
-        if record["harness_identity"]["declared_backend"] != record["arm"]:
-            raise HarnessComparisonError("harness identity disagrees with the record's arm")
+        records[index] = _validate_compatibility_record(pack, validated)
         if record["evidence_source"] == taxonomy.REAL_MODEL_AUTHORIZED_SAMPLE and pack["sample_authorization"] != (
             "authorized_real_sample"
         ):

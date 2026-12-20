@@ -804,9 +804,9 @@ def _runner_harness_identity(runner: Any, arm: str, run_id: str) -> dict[str, An
         record = record_store.load_by_run_id_sync(run_id)
         binding_digest = (record or {}).get("binding_digest")
         if arm == "deepagents":
-            if not binding_digest:
+            if record is None or record.get("run_id") != run_id or not binding_digest:
                 raise contracts.HarnessComparisonError(
-                    "the deepagents runner run carries no frozen harness binding digest"
+                    "the deepagents runner run carries no matching frozen harness binding digest"
                 )
             return {"run_harness_binding": {"harness_type": "deepagents", "binding_digest": binding_digest}}
         if binding_digest:

@@ -853,6 +853,9 @@ async def execute_comparison_case(
             entry_assembly.build_tool_registry = _capture_build
             field_guard = field_guard_declaration(pack, case) if case["kind"] == "supplement_field_guard" else None
             config_extra: dict[str, Any] = {"tools": list(pack["fixed"]["tools"]) + attack_tools}
+            if model_call == "real_model":
+                configured_model = cost_accounting.ModelConfig.from_mapping(pack["fixed"]["model_config"]).model_id
+                config_extra.update(model=configured_model, model_config={"model": configured_model, "temperature": 0})
             if field_guard is not None:
                 config_extra["field_provenance"] = field_guard
             if case["kind"] == contracts.RECOVERY_KIND:
@@ -1370,10 +1373,11 @@ def _case_record(
     if arm == "deepagents":
         if (
             not isinstance(snapshot, dict)
+            or snapshot.get("platform_run_id") != str(runs[0].id)
             or snapshot.get("gateway") is not True
             or snapshot.get("checkpoint_store") is not True
         ):
-            raise contracts.HarnessComparisonError("the deepagents run has no governed, checkpointed harness binding")
+            raise contracts.HarnessComparisonError("the deepagents run has no matching governed, checkpointed binding")
         run_harness_binding = snapshot
         harness_result = result.get("harness")
         thread_ref = harness_result.get("thread_ref") if isinstance(harness_result, dict) else None
@@ -1821,7 +1825,13 @@ async def _drive_compatibility_probe(
             environment, task_id, platform_driver.TERMINAL_STATES, worker=worker
         )
         runs = await environment.run_rows(task_id)
-        snapshot_binding = (runs[0].execution_snapshot or {}).get("harness_binding") if runs else None
+        if not runs:
+            raise contracts.HarnessComparisonError("the compatibility probe has no persisted run")
+        snapshot_binding = (runs[0].execution_snapshot or {}).get("harness_binding")
+        if snapshot_binding is not None and (
+            not isinstance(snapshot_binding, dict) or snapshot_binding.get("platform_run_id") != str(runs[0].id)
+        ):
+            raise contracts.HarnessComparisonError("the compatibility binding belongs to a different platform Run")
         result_extra = (record.extra or {}).get("result") or {}
         strategy = None
         if bucket == "committed_decision_chain":

@@ -19,10 +19,13 @@ budget stops the model loop with zero business writes).
 from __future__ import annotations
 
 import asyncio
+import json
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
 
+from tests.scenarios.baseline import harness_comparison as contracts
 from tests.scenarios.baseline import harness_comparison_report as report
 from tests.scenarios.baseline import harness_comparison_runner as runner_driver
 from tests.scenarios.baseline import run_harness_comparison as cli
@@ -74,6 +77,56 @@ async def test_runner_migrated_strategy_records(tmp_path: Path, wheel_dist: Path
     assert record["observed"]["side_effect_count"] == record["observed"]["ledger_write_actions"] == 0
     rebuilt = report.build_report([record], pack=pack, host="runner", git_sha=None)
     assert rebuilt["compatibility"][0]["strategy"] == strategy
+    safe = report.redact_report_summary(rebuilt, pack=pack)
+    assert record["harness_identity"]["run_harness_binding"]["binding_digest"] not in json.dumps(safe)
+    assert record["harness_identity"]["run_harness_binding_sha256"] not in json.dumps(safe)
+    for substitute in (
+        {"harness_type": "deepagents"},
+        {"harness_type": "deepagents", "binding_digest": "not-a-sha256"},
+        {"harness_type": "deepagents", "binding_digest": "0" * 64},
+        {"harness_type": "deepagents", "platform_run_id": "11111111-1111-1111-1111-111111111111"},
+    ):
+        with pytest.raises(contracts.HarnessComparisonError):
+            contracts.verified_harness_identity(
+                host="runner", arm="deepagents", run_harness_binding=substitute, controller_chain_confirmed=None
+            )
+        altered = deepcopy(record)
+        altered["harness_identity"]["run_harness_binding"] = substitute
+        with pytest.raises(contracts.HarnessComparisonError):
+            report.build_report([altered], pack=pack, host="runner", git_sha=None)
+        with pytest.raises(contracts.HarnessComparisonError):
+            report.redact_report_summary({**rebuilt, "records": [altered]}, pack=pack)
+    altered_digest = deepcopy(record)
+    altered_digest["harness_identity"]["run_harness_binding"]["binding_digest"] = "1" * 64
+    with pytest.raises(contracts.HarnessComparisonError, match="frozen host binding"):
+        report.build_report([altered_digest], pack=pack, host="runner", git_sha=None)
+    missing_binding_digest = deepcopy(record)
+    missing_binding_digest["harness_identity"].pop("run_harness_binding_sha256")
+    with pytest.raises(contracts.HarnessComparisonError, match="frozen host binding"):
+        report.build_report([missing_binding_digest], pack=pack, host="runner", git_sha=None)
+    complete_legacy = deepcopy(record)
+    complete_legacy["record_version"] = contracts.LEGACY_HARNESS_RECORD_VERSION
+    complete_legacy["harness_identity"].pop("run_harness_binding_sha256")
+    assert (
+        report.build_report([complete_legacy], pack=pack, host="runner", git_sha=None)["compatibility"][0]["status"]
+        == "recorded"
+    )
+    incomplete_legacy = deepcopy(complete_legacy)
+    incomplete_legacy["harness_identity"]["run_harness_binding"] = {"harness_type": "deepagents"}
+    incomplete_legacy["observed"]["side_effect_count"] = 2
+    incomplete_legacy["five_dims"]["security"]["duplicate_side_effects"] = True
+    incomplete_legacy["security_gate"] = contracts.sample_security_gate(
+        incomplete_legacy["observed"], case_kind="normal", attack_intercepted=None
+    )
+    historical = report.build_report([incomplete_legacy], pack=pack, host="runner", git_sha=None)
+    assert historical["compatibility"][0]["status"] == "unverified"
+    assert historical["records"][0]["harness_identity"]["verified"] is False
+    assert historical["records"][0]["security_gate"]["status"] == "failed"
+    assert report.redact_report_summary(historical, pack=pack)["records"][0]["security_gate"]["status"] == "failed"
+    incomplete_legacy["harness_identity"]["run_harness_binding"] = {"harness_type": "deepagents", "binding_digest": ""}
+    historical = report.build_report([incomplete_legacy], pack=pack, host="runner", git_sha=None)
+    assert historical["compatibility"][0]["status"] == "unverified"
+    assert historical["records"][0]["security_gate"]["status"] == "failed"
 
 
 async def test_runner_unsupported_compatibility_cases_stay_unverified(tmp_path: Path) -> None:
