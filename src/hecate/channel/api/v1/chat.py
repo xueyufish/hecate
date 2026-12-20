@@ -56,12 +56,19 @@ class ChatMessage(BaseModel):
     suggested_questions: list[str] | None = None
 
 
+class ChatStreamOptions(BaseModel):
+    """Optional streaming response features."""
+
+    include_usage: bool = False
+
+
 class ChatCompletionRequest(BaseModel):
     """Request body for chat completions endpoint."""
 
     model: str
     messages: list[ChatMessage]
     stream: bool = False
+    stream_options: ChatStreamOptions | None = None
     temperature: float | None = Field(None, ge=0, le=2)
     max_tokens: int | None = Field(None, ge=1)
     tools: list | None = None
@@ -525,11 +532,21 @@ async def _process_chat_impl(
         parsed_kb_ids or request.generate_opening or request.generate_suggestions or use_engine_loop or legacy_session
     )
 
+    provider_cfg = await _get_provider_config(db, effective_model)
+    include_usage = bool(request.stream_options and request.stream_options.include_usage)
+
     if use_enhanced:
-        from hecate.core.composition.runtime_port_adapter import create_runtime_port
+        from hecate.core.composition.runtime_port_adapter import _invoke_params, create_runtime_port
         from hecate.execution.entry_events import RunEventMapper
         from hecate.execution.entry_service import CorrelationInput, EntryExecutionService
 
+        model_options = _invoke_params(
+            {
+                "temperature": request.temperature,
+                "max_tokens": request.max_tokens,
+                **provider_cfg,
+            }
+        )
         tool_registry = _build_tool_registry(
             db,
             skill_ref_manifest=getattr(agent, "_resolved_ref_manifest", None),
@@ -585,6 +602,7 @@ async def _process_chat_impl(
                     agent_mode="chat",
                     messages=msg_dicts,
                     model=effective_model,
+                    model_options=model_options,
                     tools=effective_tools,
                     stream=True,
                     session_id=request.session_id,
@@ -624,6 +642,7 @@ async def _process_chat_impl(
                     and correlation.task_ref is not None
                     and correlation.run_ref is not None
                 )
+                usage = None
                 if use_mapped:
                     mapper = RunEventMapper(correlation.task_ref, correlation.run_ref)
                     async for envelope in _map_stream(result_gen, mapper):
@@ -646,6 +665,7 @@ async def _process_chat_impl(
                             )
                             yield f"data: {json.dumps(chunk.model_dump())}\n\n"
                         elif payload.get("type") == "values":
+                            usage = payload.get("usage")
                             suggested_questions = payload.get("suggested_questions")
                             if suggested_questions:
                                 yield (
@@ -673,13 +693,14 @@ async def _process_chat_impl(
                             yield f"data: {json.dumps(chunk.model_dump())}\n\n"
                         elif event.get("type") == "values":
                             state = event.get("state", {})
+                            usage = state.get("usage")
                             suggested_questions = state.get("suggested_questions")
                             if suggested_questions:
                                 yield (
                                     f"data: {json.dumps({'type': 'suggestions', 'questions': suggested_questions})}\n\n"
                                 )
 
-                yield _format_done_chunk(effective_model)
+                yield _format_done_chunk(effective_model, usage if include_usage else None)
 
             return StreamingResponse(
                 _stop_safe_stream(_stream_with_workflow()),
@@ -690,10 +711,15 @@ async def _process_chat_impl(
             if request.output_schema is None:
                 return result
 
+            from hecate.execution.entry_usage import accumulate_usage
+
+            usage = result.get("usage") or {}
+
             async def retry_final(feedback: str) -> Any:
+                nonlocal usage
                 # Repair only the final answer: restarting the graph with tools
                 # would allow a formatting retry to repeat business actions.
-                return await call_llm.chat(
+                retry = await call_llm.chat(
                     messages=(engine_model._last_messages or msg_dicts)
                     + [
                         {"role": "assistant", "content": result.get("content", "")},
@@ -701,21 +727,28 @@ async def _process_chat_impl(
                     ],
                     model=effective_model,
                     tools=None,
-                    temperature=request.temperature,
-                    max_tokens=request.max_tokens,
+                    **model_options,
                 )
+                usage = accumulate_usage(usage, retry.usage)
+                return retry
 
             repaired = await _enforce_output_schema(
                 LLMResponse(content=result.get("content", ""), model=effective_model),
                 request.output_schema,
                 retry_final,
             )
-            return {**result, "content": repaired.content, "finish_reason": repaired.finish_reason or "stop"}
+            return {
+                **result,
+                "content": repaired.content,
+                "finish_reason": repaired.finish_reason or "stop",
+                "usage": usage,
+            }
 
         outcome = await entry.execute(
             agent_mode="chat",
             messages=msg_dicts,
             model=effective_model,
+            model_options=model_options,
             tools=effective_tools,
             stream=False,
             session_id=request.session_id,
@@ -759,8 +792,6 @@ async def _process_chat_impl(
         return response_payload
 
     # Simple passthrough: no KB, no suggestions — use LLM directly for lowest latency
-    provider_cfg = await _get_provider_config(db, effective_model)
-
     if request.stream and request.output_schema is None:
         return StreamingResponse(
             _stop_safe_stream(
@@ -773,6 +804,7 @@ async def _process_chat_impl(
                     timeout=provider_cfg.get("timeout"),
                     num_retries=provider_cfg.get("num_retries"),
                     model_service=call_llm,
+                    include_usage=include_usage,
                 )
             ),
             media_type="text/event-stream",
@@ -832,7 +864,7 @@ async def _map_stream(result_gen, mapper):
         yield await mapper.map_stream_event(event)
 
 
-def _format_done_chunk(model: str) -> str:
+def _format_done_chunk(model: str, usage: dict[str, int] | None = None) -> str:
     """Format the final SSE chunk with finish_reason='stop'.
 
     Args:
@@ -850,7 +882,15 @@ def _format_done_chunk(model: str) -> str:
             )
         ],
     )
-    return f"data: {json.dumps(final_chunk.model_dump())}\n\ndata: [DONE]\n\n"
+    from hecate.execution.entry_usage import provider_usage
+
+    frames = f"data: {json.dumps(final_chunk.model_dump())}\n\n"
+    measured = provider_usage(usage)
+    if measured:
+        usage_chunk = ChatCompletionChunk(model=model, choices=[]).model_dump()
+        usage_chunk["usage"] = measured
+        frames += f"data: {json.dumps(usage_chunk)}\n\n"
+    return frames + "data: [DONE]\n\n"
 
 
 async def _get_provider_config(db: AsyncSession, model: str) -> dict[str, Any]:
@@ -901,12 +941,14 @@ async def _stream_chat(
     timeout: float | None = None,
     num_retries: int | None = None,
     model_service: Any = None,
+    include_usage: bool = False,
 ):
     """Stream chat completion chunks via LiteLLM (simple passthrough).
 
     Yields:
         str: SSE-formatted chunks.
     """
+    usage = None
     async for chunk in (model_service or llm_service).chat_stream(
         messages=messages,
         model=model,
@@ -916,6 +958,8 @@ async def _stream_chat(
         timeout=timeout,
         num_retries=num_retries,
     ):
+        if chunk.get("usage"):
+            usage = chunk["usage"]
         sse_chunk = ChatCompletionChunk(
             model=model,
             choices=[
@@ -927,17 +971,7 @@ async def _stream_chat(
         )
         yield f"data: {json.dumps(sse_chunk.model_dump())}\n\n"
 
-    final_chunk = ChatCompletionChunk(
-        model=model,
-        choices=[
-            ChatCompletionChunkChoice(
-                delta=ChatCompletionChunkDelta(),
-                finish_reason="stop",
-            )
-        ],
-    )
-    yield f"data: {json.dumps(final_chunk.model_dump())}\n\n"
-    yield "data: [DONE]\n\n"
+    yield _format_done_chunk(model, usage if include_usage else None)
 
 
 def _strip_markdown_fence(content: Any) -> Any:

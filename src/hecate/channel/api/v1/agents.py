@@ -32,6 +32,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from hecate.channel.api.v1.chat import (
     ChatCompletionRequest,
     ChatMessage,
+    ChatStreamOptions,
     _disconnect_check,
     _process_chat,
 )
@@ -60,6 +61,7 @@ class AgentChatCompletionRequest(BaseModel):
     )
     messages: list[ChatMessage]
     stream: bool = False
+    stream_options: ChatStreamOptions | None = None
     temperature: float | None = Field(None, ge=0, le=2)
     max_tokens: int | None = Field(None, ge=1)
     tools: list | None = None
@@ -88,6 +90,7 @@ def _request_to_chat_request(req: AgentChatCompletionRequest) -> ChatCompletionR
         model=req.model or "agent-resolved",  # placeholder; preloaded_agent wins
         messages=req.messages,
         stream=req.stream,
+        stream_options=req.stream_options,
         temperature=req.temperature,
         max_tokens=req.max_tokens,
         tools=req.tools,

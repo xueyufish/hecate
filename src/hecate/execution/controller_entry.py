@@ -182,6 +182,7 @@ class _StreamTee(RuntimePort):
         self._queue = stream_queue
         self.last_model_messages: list[dict[str, Any]] | None = None
         self.turn_messages: list[dict[str, Any]] = []
+        self.usage: dict[str, int] = {}
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
@@ -192,12 +193,18 @@ class _StreamTee(RuntimePort):
         view = kwargs.get("messages") if "messages" in kwargs else (args[0] if args else None)
         if isinstance(view, list):
             self.last_model_messages = [dict(m) if isinstance(m, dict) else m for m in view]
+        from hecate.execution.entry_usage import accumulate_usage
+
+        usage = None
         async for chunk in self._inner.llm_invoke_structured(*args, **kwargs):
             if isinstance(chunk, dict):
                 content = chunk.get("content")
+                if chunk.get("usage"):
+                    usage = chunk["usage"]
                 if isinstance(content, str) and content:
                     await self._queue.put(("delta", content))
             yield chunk
+        self.usage = accumulate_usage(self.usage, usage)
 
     def llm_invoke(self, *args: Any, **kwargs: Any):
         return self._inner.llm_invoke(*args, **kwargs)
@@ -342,6 +349,7 @@ class ControllerEntryEngine:
         run_ref: dict[str, str] | None = None,
         ownership: Any = None,
         execution_context: dict[str, Any] | None = None,
+        model_options: dict[str, Any] | None = None,
     ) -> dict[str, Any] | AsyncIterator[dict[str, Any]]:
         """Execute one entry run on the Agent Controller.
 
@@ -378,6 +386,7 @@ class ControllerEntryEngine:
             messages=messages,
             system_prompt=system_prompt,
             model=model,
+            model_options=model_options,
             tools=tools or [],
             max_iterations=max_iterations,
             run_ref=run_ref,
@@ -688,6 +697,7 @@ class ControllerEntryEngine:
         messages: list[dict[str, Any]],
         system_prompt: str,
         model: str,
+        model_options: dict[str, Any] | None = None,
         tools: list[dict[str, Any]],
         max_iterations: int,
         run_ref: dict[str, str] | None,
@@ -738,10 +748,12 @@ class ControllerEntryEngine:
             model=model,
             execution_context=execution_context,
         )
+        from hecate.core.composition.runtime_port_adapter import _invoke_params
+
         source = _EntryTurnSource(
             tee,
             len(base_messages),
-            config={"model": model},
+            config={"model": model, **_invoke_params(model_options or {})},
             tool_definitions=tool_definitions,
             base_refs={"definition": "controller-entry/1", "model": model},
             pipeline=turn_pipeline,
@@ -860,7 +872,7 @@ class ControllerEntryEngine:
             result: dict[str, Any] = {
                 "content": final_text,
                 "model": model,
-                "usage": {},
+                "usage": tee.usage if tee is not None else {},
                 "finish_reason": "stop",
             }
             # Explicit output declarations in this run's new tool results
@@ -929,6 +941,8 @@ class ControllerEntryEngine:
             final_text = outcome.get("final_text") if isinstance(outcome.get("final_text"), str) else ""
             conversation = self._conversation_from(tee, final_text)
             state: dict[str, Any] = {"messages": conversation}
+            if tee is not None and tee.usage:
+                state["usage"] = tee.usage
             # Same candidate hoisting as the non-streaming path: the entry
             # service's stream finalizer harvests it from this terminal
             # values view and resolves workspace ownership.

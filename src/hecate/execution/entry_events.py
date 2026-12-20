@@ -75,9 +75,14 @@ class RunEventMapper:
         payload: dict[str, Any]
         if event.get("type") == "values":
             # The values stream nests client-observable state under
-            # ``state``; only the suggestion list is client-safe there.
+            # ``state``; project only suggestions and provider-reported token counts.
             state = event.get("state") or {}
+            from hecate.execution.entry_usage import provider_usage
+
             payload = {"type": "values"}
+            usage = provider_usage(state.get("usage"))
+            if usage:
+                payload["usage"] = usage
             if state.get("suggested_questions") is not None:
                 payload["suggested_questions"] = state["suggested_questions"]
             payload = {key: value for key, value in payload.items() if value is not None}

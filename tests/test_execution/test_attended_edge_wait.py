@@ -1,4 +1,4 @@
-"""Attended-edge independent lifecycle and callback integration evidence."""
+"""Attended-edge production lifecycle and callback integration evidence."""
 
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ import pytest
 from hecate_durable.contracts.durable import canonical_request_digest
 
 from hecate.contracts.execution.durable import CommandState, ControlCommandKind, TaskLifecycleState
-from hecate.execution import dispatch_lifecycle, dispatch_orchestration, dispatch_waits
 from hecate.execution.input_wait_expiration import InputWaitExpirer
 from hecate.execution.task_control import TaskControlNotFoundError
 from hecate.execution.task_dispatcher import PlatformTaskDispatcher
@@ -25,21 +24,6 @@ from tests.test_execution.test_fixed_process import (
     _wait_for_state,
 )
 from tests.test_execution.test_fixed_process import harness as harness
-
-
-@pytest.fixture
-def prepared_dispatch(monkeypatch):
-    """Exercise the extracted modules on the original worker before production cutover."""
-    for module, methods in (
-        (dispatch_lifecycle, ("_resume_fixed_process", "_finish", "_run_is_terminal", "_engine_session_of")),
-        (dispatch_orchestration, ("_execute_fixed_process",)),
-        (dispatch_waits, ("_park",)),
-    ):
-        for name in methods:
-            function = getattr(module, name)
-            if name in ("_run_is_terminal", "_engine_session_of"):
-                function = staticmethod(function)
-            monkeypatch.setattr(PlatformTaskDispatcher, name, function)
 
 
 async def _park_edge(harness, monkeypatch):
@@ -79,7 +63,7 @@ async def _park_edge(harness, monkeypatch):
     return task_id, task_ref, worker, parked, result, run, port
 
 
-async def test_attended_edge_restarts_and_validates_callback_once(harness, monkeypatch, prepared_dispatch):
+async def test_attended_edge_restarts_and_validates_callback_once(harness, monkeypatch):
     await _exercise_attended_edge_restart(harness, monkeypatch)
 
 
@@ -145,7 +129,7 @@ async def _exercise_attended_edge_restart(harness, monkeypatch):
     assert port.writes == []
 
 
-async def test_attended_edge_expiry_consumes_token(harness, monkeypatch, prepared_dispatch):
+async def test_attended_edge_expiry_consumes_token(harness, monkeypatch):
     await _exercise_attended_edge_expiry(harness, monkeypatch)
 
 
@@ -163,7 +147,7 @@ async def _exercise_attended_edge_expiry(harness, monkeypatch):
     assert await expirer.expire_once() == 0
 
 
-async def test_attended_edge_concurrent_results_consume_wait_once(harness, monkeypatch, prepared_dispatch):
+async def test_attended_edge_concurrent_results_consume_wait_once(harness, monkeypatch):
     await _exercise_attended_edge_concurrency(harness, monkeypatch)
 
 
@@ -189,7 +173,7 @@ async def _exercise_attended_edge_concurrency(harness, monkeypatch):
     assert harness["store"].run_for_task(task_ref) == original_run
 
 
-async def test_attended_edge_failure_result_remains_failure(harness, monkeypatch, prepared_dispatch):
+async def test_attended_edge_failure_result_remains_failure(harness, monkeypatch):
     await _exercise_attended_edge_failure(harness, monkeypatch)
 
 
@@ -218,7 +202,7 @@ async def _exercise_attended_edge_failure(harness, monkeypatch):
     assert port.writes == []
 
 
-async def test_attended_edge_cancelled_wait_cannot_be_woken(harness, monkeypatch, prepared_dispatch):
+async def test_attended_edge_cancelled_wait_cannot_be_woken(harness, monkeypatch):
     await _exercise_attended_edge_cancellation(harness, monkeypatch)
 
 
@@ -247,7 +231,7 @@ async def _exercise_attended_edge_cancellation(harness, monkeypatch):
     assert port.writes == []
 
 
-async def test_event_and_attended_edge_http_access_boundary(harness, monkeypatch, prepared_dispatch):
+async def test_event_and_attended_edge_http_access_boundary(harness, monkeypatch):
     await _exercise_attended_edge_http_boundary(harness, monkeypatch)
 
 
@@ -318,3 +302,88 @@ async def _exercise_attended_edge_http_boundary(harness, monkeypatch):
     assert completed.lifecycle_state is TaskLifecycleState.SUCCEEDED
     async with harness["session_factory"]() as db:
         assert len((await db.scalars(select(TaskModel))).all()) == 1
+
+
+async def test_attended_edge_cancel_during_handler_before_park(harness, monkeypatch) -> None:
+    """A requested cancel wins before the running handler can park."""
+    from hecate.models.run import RunModel
+
+    port = _install_port(monkeypatch)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def handler(inputs, context):
+        entered.set()
+        await release.wait()
+        result = await context.await_attended_edge(
+            step_id="step",
+            request_id="edge",
+            subject=str(OWNER),
+            result_schema={"type": "object"},
+            deadline=(datetime.now(UTC) + timedelta(minutes=5)).isoformat(),
+        )
+        return {"status": result["status"], "content": "reviewed"}
+
+    name = f"edge-cancel-running-{uuid.uuid4().hex}"
+    binding = _register(name, 1, handler)
+    task_id, task_ref, worker = await _submit_fixed(
+        harness, handler={"name": name, "version": 1, "digest": binding.digest}
+    )
+    claim = asyncio.create_task(worker.dispatch_once(task_ref))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        async with harness["session_factory"]() as db:
+            cancel = await _service(harness, db, worker=worker).issue_command(
+                workspace_id=WS, task_id=task_id, kind=ControlCommandKind.CANCEL, issuer=str(OWNER)
+            )
+        assert cancel.record.state is CommandState.REQUESTED
+    finally:
+        release.set()
+        assert await asyncio.wait_for(claim, timeout=10)
+    store = harness["store"]
+    state = store.get_task_state(task_ref)
+    assert state.lifecycle_state is TaskLifecycleState.CANCELLED
+    assert not state.extra.get("wait")
+    assert state.extra["result"]["error_category"] == "cancelled"
+    assert store.get(cancel.record.command_id).state is CommandState.APPLIED
+    assert not await worker.dispatch_once(task_ref)
+    run_ref = store.run_for_task(task_ref)
+    async with harness["session_factory"]() as db:
+        run = await db.get(RunModel, uuid.UUID(run_ref.id))
+        assert run.projection["state"] == TaskLifecycleState.CANCELLED.value
+    assert port.writes == []
+
+
+async def test_attended_edge_deadline_elapsed_before_first_park(harness, monkeypatch) -> None:
+    """An elapsed absolute edge deadline is a terminal failure without retries."""
+    from hecate.models.run import RunModel
+
+    port = _install_port(monkeypatch)
+    expiry = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+
+    async def handler(inputs, context):
+        result = await context.await_attended_edge(
+            step_id="step",
+            request_id="edge",
+            subject=str(OWNER),
+            result_schema={"type": "object"},
+            deadline=expiry,
+        )
+        return {"status": result["status"], "content": "reviewed"}
+
+    name = f"edge-expired-before-park-{uuid.uuid4().hex}"
+    binding = _register(name, 1, handler)
+    _, task_ref, worker = await _submit_fixed(harness, handler={"name": name, "version": 1, "digest": binding.digest})
+    assert await worker.dispatch_once(task_ref)
+    store = harness["store"]
+    state = store.get_task_state(task_ref)
+    assert state.lifecycle_state is TaskLifecycleState.FAILED
+    assert not state.extra.get("wait")
+    assert state.extra["result"]["error_category"] == "attended_edge_wait_expired"
+    assert not await worker.dispatch_once(task_ref)
+    run_ref = store.run_for_task(task_ref)
+    async with harness["session_factory"]() as db:
+        run = await db.get(RunModel, uuid.UUID(run_ref.id))
+        assert run.projection["state"] == TaskLifecycleState.FAILED.value
+        assert run.projection["error_category"] == "attended_edge_wait_expired"
+    assert port.writes == []

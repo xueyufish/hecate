@@ -246,17 +246,14 @@ class PlatformHarnessActionGateway(DurableGovernedActionGateway):
                 "declaration": declaration["declaration"],
                 "reason": "timer wait declared",
             }
-        call = result.get("agent_child_acceptance")
-        if isinstance(call, dict) and call.get("call_id"):
-            from hecate.execution.agent_child import agent_child_acceptance
+        from hecate.execution.agent_child import DELEGATE_AGENT_TOOL_NAME, agent_child_acceptance
 
-            verified = agent_child_acceptance(result)
-            if verified is None:
-                return None
+        call = agent_child_acceptance(result)
+        if action.tool == DELEGATE_AGENT_TOOL_NAME and call is not None and call["call_id"] == outcome.execution_id:
             return {
                 **identity,
                 "wait_kind": HARNESS_CHILD_WAIT_KIND,
-                "call": dict(verified),
+                "call": dict(call),
                 "reason": "waiting for agent child task",
             }
         return None
@@ -301,6 +298,25 @@ class PlatformHarnessActionGateway(DurableGovernedActionGateway):
                 payload["arguments"] = dict(action.arguments)
                 break
         return payload
+
+
+def harness_failed_outcome(detail: dict[str, Any]) -> dict[str, Any]:
+    """Project a failed harness Run, preserving governed unknown outcomes."""
+    reason = detail.get("reason") or "harness execution failed"
+    if detail.get("stop_category") == "governed_stop":
+        return {
+            "status": "awaiting_reconciliation",
+            "content": "",
+            "error": reason,
+            "error_category": "harness_governed_stop",
+        }
+    return {
+        "status": "failed",
+        "content": "",
+        "error": reason,
+        "error_category": "no_progress_limit" if detail.get("no_progress") else "harness_execution_failed",
+        **({"no_progress": detail["no_progress"]} if detail.get("no_progress") else {}),
+    }
 
 
 class HarnessRunController:
@@ -384,21 +400,7 @@ class HarnessRunController:
                 return self._deadline_outcome()
             return {"status": "cancelled", "content": "", "error": "harness execution cancelled"}
         if status.state is RunState.FAILED:
-            reason = detail.get("reason") or "harness execution failed"
-            if detail.get("stop_category") == "governed_stop":
-                return {
-                    "status": "awaiting_reconciliation",
-                    "content": "",
-                    "error": reason,
-                    "error_category": "harness_governed_stop",
-                }
-            return {
-                "status": "failed",
-                "content": "",
-                "error": reason,
-                "error_category": "no_progress_limit" if detail.get("no_progress") else "harness_execution_failed",
-                **({"no_progress": detail["no_progress"]} if detail.get("no_progress") else {}),
-            }
+            return harness_failed_outcome(detail)
         return {
             "status": "succeeded",
             "content": detail.get("final_text") or "",
@@ -456,6 +458,7 @@ class HarnessRunController:
                     "target": call.get("target"),
                     "input_digest": call.get("input_digest"),
                     "arguments_digest": wait.get("arguments_digest"),
+                    "run_id": self._request.run_ref.id,
                     **({"budget_units": call["budget_units"]} if isinstance(call.get("budget_units"), int) else {}),
                 },
             )

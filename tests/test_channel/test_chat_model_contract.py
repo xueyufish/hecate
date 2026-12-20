@@ -1,10 +1,4 @@
-"""Explicit shared Chat model options and usage acceptance for final T2 cutover.
-
-Run this module by path after T1f is integrated and both shared entry engines
-carry the model options contract. The preparation branch is expected to fail
-these behavioral assertions. The real HTTP/router/entry/provider assembly is
-used; only the provider and downstream tool are deterministic doubles.
-"""
+"""Acceptance of shared Chat model options and actual provider usage."""
 
 from __future__ import annotations
 
@@ -12,9 +6,11 @@ import uuid
 
 import pytest
 from hecate_durable.storage import SqlDurableStore
+from hecate_governance.usage import BudgetGate, MemoryBudgetLedger
 
 from hecate.channel.api.v1 import chat as chat_module
-from hecate.core.composition import durable_platform
+from hecate.contracts.execution.references import BackendRef, RefKind
+from hecate.core.composition import durable_platform, governance
 from hecate.core.composition.durable_platform import POSTGRES_BACKEND, DurableSuite
 from hecate.core.config import settings
 from hecate.execution.harness_migration import load_harness_binding
@@ -64,12 +60,28 @@ def durable_store(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("harness_enabled", "stream", "durable"),
-    [(False, False, False), (False, True, False), (True, False, False), (True, True, False), (True, False, True)],
-    ids=["controller-sync", "controller-sse", "deepagents-sync", "deepagents-sse", "deepagents-durable-binding"],
+    ("harness_enabled", "stream", "durable", "include_usage"),
+    [
+        (False, False, False, True),
+        (False, True, False, True),
+        (True, False, False, True),
+        (True, True, False, True),
+        (True, False, True, True),
+        (False, True, False, False),
+        (True, True, False, False),
+    ],
+    ids=[
+        "controller-sync",
+        "controller-sse",
+        "deepagents-sync",
+        "deepagents-sse",
+        "deepagents-durable-binding",
+        "controller-sse-default",
+        "deepagents-sse-default",
+    ],
 )
 async def test_shared_tool_chat_model_options_and_usage(
-    client, db_session, monkeypatch, tool_executor, harness_enabled, stream, durable, durable_store
+    client, db_session, monkeypatch, tool_executor, harness_enabled, stream, durable, include_usage, durable_store
 ):
     """Both model rounds keep resolved parameters and project their summed usage."""
     monkeypatch.setattr(settings, "CHAT_TOOL_LOOP_ENGINE_ENABLED", False)
@@ -85,6 +97,15 @@ async def test_shared_tool_chat_model_options_and_usage(
         )
         monkeypatch.setattr(settings, "HECATE_DURABLE_BACKEND", POSTGRES_BACKEND)
         monkeypatch.setattr(durable_platform, "get_durable_suite", lambda: suite)
+    # Real budget gate/ledger, small enough that dropping max_tokens
+    # (default reserve 4096) would refuse before either provider round.
+    ledger = MemoryBudgetLedger(limit=1000)
+    build_governance = governance.build_platform_governance
+
+    def with_budget(*args, **kwargs):
+        return build_governance(*args, **{**kwargs, "model_budget": BudgetGate(ledger), "override_model_budget": True})
+
+    monkeypatch.setattr(governance, "build_platform_governance", with_budget)
     provider = StubMeasuredProvider()
     monkeypatch.setattr(chat_module, "llm_service", provider)
     agent = await _agent_with_tool(db_session, uuid.UUID(int=0), with_deployment=True)
@@ -113,7 +134,7 @@ async def test_shared_tool_chat_model_options_and_usage(
             "timeout": 99,
             "num_retries": 99,
             "stream": stream,
-            "stream_options": {"include_usage": True},
+            **({"stream_options": {"include_usage": True}} if include_usage else {}),
         },
     )
     assert response.status_code == 200, response.text
@@ -132,4 +153,10 @@ async def test_shared_tool_chat_model_options_and_usage(
         run_id = response.json()["hecate_correlation"]["run_ref"]["id"]
         binding = await load_harness_binding(db_session, run_id, agent.workspace_id)
         assert binding is not None and binding.get("model_options") == MODEL_OPTIONS
-    assert (provider.options, received_usage) == ([MODEL_OPTIONS, MODEL_OPTIONS], [TOTAL_USAGE])
+        task_id = response.json()["hecate_correlation"]["task_ref"]["id"]
+        task = durable_store.get_task_state(BackendRef(RefKind.TASK, "hecate", task_id))
+        assert task is not None and task.extra["result"]["usage"] == TOTAL_USAGE
+        assert task.extra["harness_model_usage"]["model_calls"] == 2
+    expected_usage = [TOTAL_USAGE] if not stream or include_usage else []
+    assert (provider.options, received_usage) == ([MODEL_OPTIONS, MODEL_OPTIONS], expected_usage)
+    assert await ledger.remaining() == 1000 - TOTAL_USAGE["total_tokens"]

@@ -3,8 +3,6 @@
 import uuid
 
 from hecate.contracts.execution.durable import CommandState, ControlCommandKind, TaskLifecycleState
-from hecate.execution import dispatch_lifecycle, dispatch_orchestration, dispatch_waits
-from hecate.execution.task_dispatcher import PlatformTaskDispatcher
 from tests.test_execution.test_fixed_process import (
     OWNER,
     PROTECTED_ARGS,
@@ -20,20 +18,8 @@ from tests.test_execution.test_fixed_process import (
 from tests.test_execution.test_fixed_process import harness as harness
 
 
-async def test_version_recovery_through_prepared_dispatch_modules(harness, monkeypatch):
+async def test_version_recovery_through_production_dispatch_modules(harness, monkeypatch):
     """Publish v2 during v1's approval wait; resume v1 and write once."""
-    for module, names in (
-        (dispatch_lifecycle, ("_resume_fixed_process", "_finish", "_run_is_terminal", "_engine_session_of")),
-        (dispatch_orchestration, ("_execute_fixed_process",)),
-        (dispatch_waits, ("_park", "_park_approval")),
-    ):
-        for name in names:
-            method = getattr(module, name)
-            monkeypatch.setattr(
-                PlatformTaskDispatcher,
-                name,
-                staticmethod(method) if name in ("_run_is_terminal", "_engine_session_of") else method,
-            )
     port = _install_port(monkeypatch)
     name = f"pinned-{uuid.uuid4().hex}"
 

@@ -1,4 +1,4 @@
-"""Durable dispatch waits operations prepared for the shared dispatcher."""
+"""Durable dispatch waits operations for the shared dispatcher."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from hecate.contracts.execution.durable import ControlCommandKind, TaskLifecycleState
 from hecate.contracts.execution.references import BackendRef, RefKind
+from hecate.execution.dispatch_lifecycle import _RUN_PROJECTION_TERMINAL
 from hecate.execution.task_input import plain_human_input_wait
 from hecate.execution.task_run_registry import TaskRunRegistry
 from hecate.execution.timer_wait import (
@@ -20,14 +21,63 @@ from hecate.execution.timer_wait import (
 
 if TYPE_CHECKING:
     from hecate.execution.task_dispatcher import (
-        AgentChildWaitSignalError,
         PlatformTaskDispatcher,
-        TaskWaitingSignalError,
-        TimerWaitSignalError,
         _DispatchContext,
     )
 
 logger = logging.getLogger(__name__)
+
+
+class AgentChildWaitSignalError(Exception):
+    """Raised at a controller turn boundary to park a durable Agent child wait.
+
+    The contract binds the accepting action's stable execution id, the
+    submitted child task, the frozen target facts and the declared
+    acceptance; the child's verified terminal callback is the only wake.
+    """
+
+    def __init__(self, contract_ref: dict[str, Any]) -> None:
+        super().__init__(f"task waits for an agent child call: {contract_ref}")
+        self.contract_ref = dict(contract_ref)
+
+
+class TaskWaitingSignalError(Exception):
+    """Raised by an execution wrapper to park the task in a durable wait.
+
+    ``wake_kind`` names the command that may resume the task
+    (``provide_input`` for input waits, ``resume`` for approval waits —
+    the closed command vocabulary keeps approval decisions on ``resume``;
+    policy belongs to step7). ``contract_ref`` records what the wait is
+    for; it is persisted with the state and surfaced on the task detail.
+    """
+
+    def __init__(
+        self,
+        wake_kind: ControlCommandKind,
+        contract_ref: dict[str, Any],
+        *,
+        expires_in_seconds: float | None = None,
+    ) -> None:
+        if wake_kind not in (ControlCommandKind.PROVIDE_INPUT, ControlCommandKind.RESUME):
+            raise ValueError(f"wake kind must be provide_input or resume, got {wake_kind!r}")
+        super().__init__(f"task waits for {wake_kind.value}: {contract_ref}")
+        self.wake_kind = wake_kind
+        self.contract_ref = dict(contract_ref)
+        self.expires_in_seconds = expires_in_seconds
+
+
+class TimerWaitSignalError(Exception):
+    """Raised at a controller turn boundary to park a durable timer wait.
+
+    The contract names the settled readonly action that declared the wait
+    (tool, execution id, arguments digest), the honored versioned
+    declaration and the declared duration; the park derives the absolute
+    deadline from that action's durable receipt anchor.
+    """
+
+    def __init__(self, contract_ref: dict[str, Any]) -> None:
+        super().__init__(f"task declares a timer wait: {contract_ref}")
+        self.contract_ref = dict(contract_ref)
 
 
 async def _park(
@@ -285,8 +335,6 @@ async def _park_agent_child(
     it again before beginning model work.
     """
 
-    from hecate.execution.task_dispatcher import _RUN_PROJECTION_TERMINAL
-
     contract = wait.contract_ref
     record = await asyncio.to_thread(self._store.get_task_state, task_ref)
     if record is None or record.lifecycle_state is not TaskLifecycleState.RUNNING:
@@ -365,7 +413,6 @@ async def _park_approval(
     """
 
     from hecate.execution.approval_wait import DEFAULT_PARK_TTL_MINUTES, mint_pending_approval_binding
-    from hecate.execution.task_dispatcher import TaskWaitingSignalError
 
     ledger = self._approval_ledger(db)
     if ledger is None:
@@ -411,7 +458,6 @@ async def _wake_finished_child(
 ) -> None:
     # A fast child can finish before its parent commits the wait. Recheck
     # after that commit so the child's skipped early callback is not lost.
-    from hecate.execution.task_dispatcher import _RUN_PROJECTION_TERMINAL
 
     raw = wait.contract_ref.get("await_task_ref")
     if not isinstance(raw, dict):

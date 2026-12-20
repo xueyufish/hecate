@@ -1,4 +1,4 @@
-"""Durable dispatch lifecycle operations prepared for the shared dispatcher."""
+"""Durable dispatch lifecycle operations for the shared dispatcher."""
 
 from __future__ import annotations
 
@@ -7,12 +7,13 @@ import logging
 import uuid
 from typing import TYPE_CHECKING, Any
 
+from hecate_runtime.errors import ApprovalWaitSignal
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from hecate.contracts.execution.durable import TaskLifecycleState, TaskStateRecord
 from hecate.contracts.execution.events import ActorKind, ActorRef
 from hecate.contracts.execution.identity import IdentityChain, WorkloadIdentity
-from hecate.contracts.execution.references import BackendRef, deployment_ref, run_ref
+from hecate.contracts.execution.references import BackendRef, RefKind, deployment_ref, run_ref
 from hecate.contracts.execution.request import TaskAuthorizationSnapshot
 from hecate.execution.governance_events import PlatformEventService
 from hecate.execution.task_run_registry import EXECUTION_MECHANISM, TaskRunRegistry, TaskRunRegistryError
@@ -23,9 +24,47 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+PLATFORM_ISSUER = "hecate"
+_RUN_PROJECTION_TERMINAL = {"succeeded", "failed", "cancelled"}
+
+
+def _definition_digest(snapshot: dict[str, Any], effective_tools: list[dict[str, Any]], model_name: str) -> str:
+    """Freeze the resolved execution definition of one dispatch (step6d).
+
+    Covers tool ORDER plus each resolved tool's identity (name/permission/
+    schema), the model reference, and the persona/guardrail/manifest refs
+    from the frozen execution snapshot. Recorded on the run at first
+    dispatch and recomputed at resume; a mismatch means the interrupted
+    session would continue under a different definition than it started
+    with, so the gate refuses instead of silently re-homing the run.
+    """
+
+    from hecate_durable.contracts.durable import canonical_request_digest
+
+    return canonical_request_digest(
+        {
+            "tools": [
+                {
+                    "name": tool.get("name"),
+                    "permission": tool.get("permission"),
+                    "schema_ref": tool.get("schema_ref") or tool.get("schema"),
+                }
+                for tool in effective_tools
+            ],
+            "tool_refs": snapshot.get("config_snapshot", {}).get("tools") or [],
+            "model": model_name,
+            "guardrail_config": snapshot.get("config_snapshot", {}).get("guardrail_config"),
+            "ref_manifest": snapshot.get("ref_manifest") or [],
+        }
+    )
+
+
+def run_row_ref(run: RunModel) -> BackendRef:
+    """Platform run-row reference for one execution attempt."""
+    return BackendRef(RefKind.RUN, run.issuer_domain, str(run.id))
+
 
 def _run_is_terminal(run: RunModel) -> bool:
-    from hecate.execution.task_dispatcher import _RUN_PROJECTION_TERMINAL
 
     return (run.projection or {}).get("state") in _RUN_PROJECTION_TERMINAL
 
@@ -60,8 +99,6 @@ async def _resume_run_chain(
     attempt and chain (the ledger's receipts demand it). Every other
     gate still applies.
     """
-
-    from hecate.execution.task_dispatcher import _RUN_PROJECTION_TERMINAL, _definition_digest, run_row_ref
 
     self._last_resume_refusal = None
     snapshot = latest.execution_snapshot or {}
@@ -134,8 +171,6 @@ async def _resume_fixed_process(
     waiting_approval stop category).
     """
 
-    from hecate.execution.task_dispatcher import _RUN_PROJECTION_TERMINAL
-
     self._last_resume_refusal = None
     from hecate.execution.fixed_process import (
         default_fixed_process_registry,
@@ -183,8 +218,6 @@ async def _resume_fixed_process(
 async def _chain_has_decisions(self: PlatformTaskDispatcher, latest: RunModel) -> bool:
     """Whether the run's accepted-decision chain carries committed turns."""
 
-    from hecate.execution.task_dispatcher import run_row_ref
-
     count = getattr(self._store, "count_accepted_decisions", None)
     if count is None:
         return False
@@ -198,8 +231,6 @@ async def _new_attempt(
     self: PlatformTaskDispatcher, db: AsyncSession, task: Any, latest: RunModel | None, context: _DispatchContext
 ) -> RunModel:
     """A re-dispatch executes under a NEW attempt run (new run_id)."""
-
-    from hecate.execution.task_dispatcher import PLATFORM_ISSUER
 
     engine_session = uuid.uuid4()
     deployment_id = latest.deployment_id if latest is not None else None
@@ -263,7 +294,8 @@ async def _finish(
     )
     cancel = (
         await asyncio.to_thread(self._requested_cancel, task_ref, context.workspace_id)
-        if terminal is TaskLifecycleState.CANCELLED and (workflow_controller or self._run_harness_binding(run))
+        if terminal is TaskLifecycleState.CANCELLED
+        and (context.fixed_handler is not None or workflow_controller or self._run_harness_binding(run))
         else None
     )
     await asyncio.to_thread(
@@ -405,7 +437,12 @@ async def _finish_reconciliation(
 
 
 async def _reconcile_harness_entry_task(
-    self: PlatformTaskDispatcher, task_ref: BackendRef, record: TaskStateRecord, lease: Any
+    self: PlatformTaskDispatcher,
+    task_ref: BackendRef,
+    record: TaskStateRecord,
+    lease: Any,
+    *,
+    db: AsyncSession | None = None,
 ) -> None:
     """Mirror a completed interactive harness run onto its durable task.
 
@@ -436,15 +473,19 @@ async def _reconcile_harness_entry_task(
             "content": detail.get("final_text") or "",
             "error_category": None,
         }
+        usage = detail.get("usage")
+        if isinstance(usage, dict) and usage:
+            outcome["usage"] = usage
         target = TaskLifecycleState.SUCCEEDED
     elif state == "failed":
-        outcome = {
-            "status": "failed",
-            "content": detail.get("content") or "",
-            "error": detail.get("reason") or "interactive harness failed",
-            "error_category": "harness_execution_failed",
-        }
-        target = TaskLifecycleState.FAILED
+        from hecate.execution.harness_migration import harness_failed_outcome
+
+        outcome = harness_failed_outcome(detail)
+        target = (
+            TaskLifecycleState.RECONCILIATION_REQUIRED
+            if outcome["status"] == "awaiting_reconciliation"
+            else TaskLifecycleState.FAILED
+        )
     elif state == "cancelled":
         outcome = {"status": "cancelled", "content": ""}
         target = TaskLifecycleState.CANCELLED
@@ -492,3 +533,319 @@ async def _reconcile_harness_entry_task(
         extra_update={"result": outcome},
         **({"lease": lease} if lease is not None else {}),
     )
+    if target is TaskLifecycleState.RECONCILIATION_REQUIRED and db is not None and workspace_id is not None:
+        # The previous interactive owner may have died before projecting the
+        # stop. The reconciled Task is authoritative for the original Run.
+        run_ref = await asyncio.to_thread(self._store.run_for_task, task_ref)
+        if run_ref is not None:
+            try:
+                registry = TaskRunRegistry(db)
+                workspace = uuid.UUID(str(workspace_id))
+                await registry.mark_entry_reconciliation(
+                    uuid.UUID(run_ref.id),
+                    workspace,
+                    error_category=outcome["error_category"],
+                )
+                await db.commit()
+            except (TaskRunRegistryError, ValueError):
+                logger.warning("task %s entry reconciliation projection unavailable", task_ref.id)
+
+
+async def _entry_tool_surface(
+    self: PlatformTaskDispatcher, db: AsyncSession, context: _DispatchContext, frozen: Any
+) -> list[dict[str, Any]] | None:
+    """Reload the frozen interactive tool surface by name; drift is None.
+
+    The definitions come from the entry assembly's standard loader (the
+    same source the conversation's first dispatch used); the rebuilt
+    name set must equal the frozen binding's, otherwise the surface
+    changed under a paused conversation and the resume refuses.
+    """
+    from hecate.core.composition.entry_assembly import load_agent_tools
+
+    names = [str(name) for name in (frozen.get("tool_names") or [])]
+    if not names:
+        return []
+    try:
+        tools = await load_agent_tools(db, names, workspace_id=context.workspace_id)
+    except Exception:
+        logger.warning("task %s entry tool reload failed", context.task_id, exc_info=True)
+        return None
+    rebuilt = sorted(
+        tool["function"]["name"] for tool in tools if isinstance(tool, dict) and isinstance(tool.get("function"), dict)
+    )
+    if rebuilt != sorted(names):
+        logger.warning(
+            "task %s entry tool surface drifted: frozen=%s rebuilt=%s",
+            context.task_id,
+            sorted(names),
+            rebuilt,
+        )
+        return None
+    return list(tools)
+
+
+async def _resume_harness_entry(
+    self: PlatformTaskDispatcher,
+    db: AsyncSession,
+    task_ref: BackendRef,
+    record: TaskStateRecord,
+    payload: dict[str, Any],
+    contract: dict[str, Any] | None,
+    lease: Any,
+) -> None:
+    """Drive a platform-woken or taken-over interactive run to its end.
+
+    Two entries into this path: (a) the entry task's approval wait was
+    consumed by a platform decision (``contract`` carries the answered
+    ``approval_ref`` — the bridge records the judgment so the pending
+    action dispatches exactly once; a rejected or revoked action
+    dispatches zero times), or (b) the entry died MID-RUN (contract
+    ``None`` — C09): the surviving SDK checkpoint continues the
+    original run, the ledger arbitrates the interrupted turn, and an
+    unverifiable run converges to reconciliation instead of
+    re-executing. In both shapes the frozen interactive binding
+    rebuilds the SAME durable assembly under the live claim lease and
+    re-submits the entry's stable idempotency key so the backend's
+    durable record arbitrates the claim; a drift against the frozen
+    binding, or a missing binding, converges to reconciliation.
+    """
+    from hecate_deepagents import ExecutionLimits
+    from hecate_llm.service import llm_service
+    from hecate_runtime.accepted_decision import RunRef
+    from hecate_runtime.tool_access import ToolAccessPolicy
+
+    from hecate.contracts.execution.request import ExecutionRequest, TraceCorrelation
+    from hecate.core.composition.entry_assembly import build_tool_registry, get_shared_event_store
+    from hecate.core.composition.guardrail_platform import assemble_guardrails
+    from hecate.core.composition.harness import assemble_platform_harness
+    from hecate.core.composition.runtime_port_adapter import create_runtime_port
+    from hecate.execution.harness_migration import HarnessRunController, load_harness_binding
+
+    context = self._context_of(task_ref, payload)
+    registry = TaskRunRegistry(db)
+    runs = await registry.list_runs_for_task(context.task_id, context.workspace_id)
+    latest = runs[-1] if runs else None
+    reconciliation = {
+        "status": "awaiting_reconciliation",
+        "content": "",
+        "error": "interactive harness resume could not verify its frozen facts",
+        "error_category": "harness_entry_unresolved",
+    }
+    if latest is None:
+        await self._finish_reconciliation(task_ref, record, lease, reconciliation)
+        return
+    frozen = await load_harness_binding(db, str(latest.id), context.workspace_id)
+    if not isinstance(frozen, dict) or frozen.get("harness_type") != "deepagents":
+        await self._finish_reconciliation(task_ref, record, lease, reconciliation)
+        return
+    from hecate.core.composition.runtime_port_adapter import _invoke_params
+
+    model_options = frozen.get("model_options", {})
+    if not isinstance(model_options, dict) or model_options != _invoke_params(model_options):
+        await self._finish_reconciliation(task_ref, record, lease, reconciliation)
+        return
+    provided = context.provided if isinstance(context.provided, dict) else {}
+    controller_run = RunRef(issuer_domain=task_ref.issuer_domain, run_id=str(latest.id))
+    if contract is not None:
+        try:
+            await self._bridge_harness_approval(
+                db, context, task_ref, controller_run, str(provided.get("approval_ref") or ""), lease
+            )
+        except Exception:
+            logger.warning("task %s entry approval bridge refused", task_ref.id, exc_info=True)
+            await self._finish_reconciliation(task_ref, record, lease, reconciliation)
+            return
+
+    event_store = get_shared_event_store()
+    effective_tools = await self._entry_tool_surface(db, context, frozen)
+    if effective_tools is None:
+        await self._finish_reconciliation(task_ref, record, lease, reconciliation)
+        return
+    session_id = (
+        uuid.UUID(str(latest.backend_ref.get("id"))) if isinstance(latest.backend_ref, dict) else context.task_id
+    )
+    bundle = await assemble_guardrails(
+        db,
+        workspace_id=context.workspace_id,
+        agent_id=context.agent_id,
+        guardrail_config=None,
+        event_store=event_store,
+        session_id=session_id,
+        user_id=context.user_id,
+        dlp_scanner=None,
+    )
+    record_waits: list[dict[str, Any]] = []
+    policy, approval_gate = self._harness_gateway_policy_and_gate(
+        bundle,
+        record_waits,
+        access_policy=ToolAccessPolicy(),
+        evaluation_context={
+            "session_id": str(session_id),
+            "workspace_id": str(context.workspace_id),
+            "agent_id": str(context.agent_id),
+            "on_behalf_of_user": str(context.user_id) if context.user_id else None,
+        },
+        tool_meta=await self._harness_tool_meta(db, context, {"tools": list(frozen.get("tool_names") or [])}),
+    )
+    port = create_runtime_port(
+        db,
+        llm_service,
+        tool_registry=build_tool_registry(db, workspace_id=context.workspace_id),
+        workspace_id=context.workspace_id,
+        agent_id=context.agent_id,
+        identity={
+            "actor": str(context.user_id) if context.user_id else f"agent:{context.agent_id}",
+            "agent_principal": str(context.agent_id),
+            "task_scope": str(context.task_id),
+        },
+    )
+    assembled = assemble_platform_harness(
+        port=port,
+        model_config={"model": frozen.get("model") or "", **model_options},
+        freeze_model_options="model_options" in frozen,
+        effective_tools=effective_tools,
+        system_prompt=frozen.get("system_prompt") or "",
+        agent_version=frozen.get("agent_version") or "unversioned",
+        limits=ExecutionLimits(max_model_calls=int((frozen.get("limits") or {}).get("max_model_calls") or 10)),
+        store=self._store,
+        workspace_id=str(context.workspace_id),
+        task_ref=task_ref,
+        controller_run=controller_run,
+        lease=lease,
+        policy=policy,
+        approval_gate=approval_gate,
+        record_wait=lambda wait: record_waits.append(dict(wait)),
+        thread_files=bool(frozen.get("thread_files")),
+        offload_enabled=bool(frozen.get("offload_sink")),
+        correction_should_cancel=lambda: self._controller_should_cancel(task_ref, context),
+    )
+    drift = assembled["binding"].drift(frozen)
+    if drift:
+        logger.warning("task %s entry resume binding drifted: %s", task_ref.id, sorted(drift))
+        await self._finish_reconciliation(task_ref, record, lease, reconciliation)
+        return
+    idempotency_key = f"harness-entry:{context.workspace_id}:{latest.id}"
+    if contract is None:
+        # A lost interactive owner must never restart the original model input.
+        assembled["config"]["require_resume_checkpoint"] = True
+    request = ExecutionRequest(
+        contract_version="0.1",
+        task_ref=BackendRef(RefKind.TASK, task_ref.issuer_domain, task_ref.id),
+        run_ref=BackendRef(RefKind.RUN, task_ref.issuer_domain, str(latest.id)),
+        # The resume digest covers the request identity: the deployment
+        # and authorization refs mirror the interactive entry's own
+        # assembly (the entry-scoped issuer over the workspace id), so
+        # the resumed content digests identically to the paused run.
+        deployment_ref=BackendRef(RefKind.DEPLOYMENT, "hecate-entry", str(context.workspace_id)),
+        authorization_ref=BackendRef(RefKind.AUTHORIZATION, "hecate-entry", str(context.task_id)),
+        input={"messages": context.messages or []},
+        idempotency_key=idempotency_key,
+        trace_correlation=TraceCorrelation(trace_id=str(context.task_id)),
+        backend_config_ns={"deepagents": assembled["config"]},
+    )
+
+    async def should_cancel() -> bool:
+        return await asyncio.to_thread(self._controller_should_cancel, task_ref, context)
+
+    controller = HarnessRunController(
+        backend=assembled["backend"],
+        request=request,
+        config=assembled["config"],
+        idempotency_key=idempotency_key,
+        should_cancel=should_cancel,
+    )
+    try:
+        outcome = await controller.run()
+    except ApprovalWaitSignal as signal:
+        # The resumed pass hit a NEW protected action: park it under the
+        # platform contract exactly like a first dispatch.
+        await db.commit()
+        wait_error = await self._park_approval(db, context, task_ref, signal)
+        if wait_error is None:
+            await self._finish_reconciliation(
+                task_ref,
+                record,
+                lease,
+                {
+                    "status": "failed",
+                    "content": "",
+                    "error": "approval authority unavailable; protected action cannot wait unbound",
+                    "error_category": "approval_wait_persistence_failed",
+                },
+            )
+            return
+        wait_error.contract_ref["run_id"] = str(latest.id)
+        current = await asyncio.to_thread(self._store.get_task_state, task_ref)
+        await self._park(
+            db,
+            task_ref,
+            wait_error,
+            context,
+            run_ref=BackendRef(RefKind.RUN, task_ref.issuer_domain, str(latest.id)),
+            expected_revision=current.revision if current is not None else record.revision + 1,
+            lease=lease,
+        )
+        return
+    await self._finish_entry_outcome(db, task_ref, record, lease, latest, context, outcome)
+
+
+async def _dispatch_harness_entry_owned(
+    self: PlatformTaskDispatcher,
+    db: AsyncSession,
+    task_ref: BackendRef,
+    record: TaskStateRecord,
+    payload: dict[str, Any],
+    context: _DispatchContext,
+    lease: Any,
+) -> None:
+    """Arbitrate an entry-owned run from its durable record and wait contract."""
+    # M2-T1c: an interactive entry OWNS driving this task — the
+    # generic worker never re-executes it. A platform decision that
+    # consumed the task's approval wait hands the paused run to THIS
+    # worker (new-process takeover): the frozen interactive binding
+    # re-assembles the harness and the original Run continues. Any
+    # other claim reconciles from the harness run record:
+    # succeeded/failed/paused mirror the record's durable state; a
+    # still-running record (the entry lease died mid-conversation
+    # without a terminal state) stays untouched for the entry's own
+    # takeover semantics.
+    wait_state = (record.extra or {}).get("wait") or {}
+    contract = wait_state.get("contract_ref") if isinstance(wait_state.get("contract_ref"), dict) else {}
+    if wait_state.get("consumed") is True and contract.get("approval_ref"):
+        try:
+            await self._resume_harness_entry(db, task_ref, record, payload, contract, lease)
+        except Exception:
+            logger.warning("task %s interactive resume failed", task_ref.id, exc_info=True)
+            raise
+        return
+    # The claimed record predates the claim CAS (it still reads
+    # QUEUED): route the takeover by the HARNESS run record's own
+    # durable state, not the task row's lifecycle.
+    from hecate_durable.storage.harness_checkpoints import attach_harness_run_record_store
+
+    entry_records = attach_harness_run_record_store(self._store)
+    entry_durable = (
+        await asyncio.to_thread(
+            entry_records.load_by_idempotency_key_sync,
+            payload.get("harness_idempotency_key") or "",
+            str(context.workspace_id),
+        )
+        or {}
+    )
+    if entry_durable.get("state") in ("running", "resuming"):
+        # C09: the entry died MID-RUN (its lease is gone, the run
+        # never reached a terminal fact). When the SDK checkpoint
+        # survives, the frozen binding reassembles the same harness
+        # and the ORIGINAL run continues under this worker's lease —
+        # zero duplicate side effects (the ledger arbitrates the
+        # interrupted turn). A missing checkpoint is a confirmed
+        # loss: reconciliation, never a blind re-execution.
+        try:
+            await self._resume_harness_entry(db, task_ref, record, payload, None, lease)
+        except Exception:
+            logger.warning("task %s interactive takeover failed", task_ref.id, exc_info=True)
+            raise
+        return
+    await self._reconcile_harness_entry_task(task_ref, record, lease, db=db)
+    return

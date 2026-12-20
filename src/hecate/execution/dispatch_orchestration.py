@@ -1,4 +1,4 @@
-"""Durable dispatch orchestration operations prepared for the shared dispatcher."""
+"""Durable dispatch orchestration operations for the shared dispatcher."""
 
 from __future__ import annotations
 
@@ -9,14 +9,17 @@ import uuid
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from hecate_runtime.errors import ApprovalWaitSignal
 from hecate_runtime.tool_call_executor import ToolCallExecutor
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from hecate.contracts.execution.durable import ControlCommandKind, TaskLifecycleState
+from hecate.contracts.execution.durable import ControlCommandKind, TaskLifecycleState, TaskStateRecord
 from hecate.contracts.execution.references import BackendRef, RefKind
+from hecate.execution.dispatch_lifecycle import PLATFORM_ISSUER, _definition_digest, run_row_ref
+from hecate.execution.dispatch_waits import AgentChildWaitSignalError, TaskWaitingSignalError, TimerWaitSignalError
 from hecate.execution.entry_events import RunEventMapper
 from hecate.execution.governance_events import PlatformEventService
-from hecate.execution.task_run_registry import TaskRunRegistry
+from hecate.execution.task_run_registry import TaskRunRegistry, TaskRunRegistryError
 from hecate.execution.workflow_child import WorkflowChildTaskAdapter
 from hecate.models.agent import AgentModel
 from hecate.models.run import RunModel
@@ -44,8 +47,6 @@ async def _execute_workflow(
     through ``TaskControlService.submit``; the parent parks on the
     child's ``await_task_ref`` until the verified auto-callback wakes it.
     """
-
-    from hecate.execution.task_dispatcher import TaskWaitingSignalError
 
     plan = context.workflow_plan
     if plan is None:  # unreachable: the caller branches on the plan
@@ -189,6 +190,7 @@ async def _execute_fixed_process(
 
     from hecate_llm.service import llm_service
     from hecate_runtime.accepted_decision import DecisionOwnership, RunRef
+    from hecate_runtime.errors import ExecutionStoppedError
 
     from hecate.core.composition.entry_assembly import build_tool_registry, get_shared_event_store
     from hecate.core.composition.guardrail_platform import assemble_guardrails
@@ -348,8 +350,6 @@ async def _execute_fixed_process(
         from hecate.execution.attended_edge import await_edge_result
 
         if await should_cancel():
-            from hecate_runtime.errors import ExecutionStoppedError
-
             raise ExecutionStoppedError("cancelled", "fixed process cancelled before edge wait")
         return await await_edge_result(self._store, task_ref, run_ref, **kwargs)
 
@@ -369,6 +369,14 @@ async def _execute_fixed_process(
             dict(declaration.get("inputs") or {}),
             handler_context,
         )
+    except ExecutionStoppedError as exc:
+        if exc.reason_category == "cancelled":
+            return {"status": "cancelled", "content": "", "error": exc.detail, "error_category": "cancelled"}
+        if exc.reason_category == "attended_edge_wait_expired":
+            return {"status": "failed", "content": "", "error": exc.detail, "error_category": exc.reason_category}
+        # Governance and unknown action stops still follow the dispatcher's
+        # established reconciliation and approval paths.
+        raise
     except (HandlerRedefinitionError, FixedProcessError) as exc:
         # The recorded binding no longer resolves (redefined, withdrawn
         # or incomplete): fail closed instead of reinterpreting.
@@ -404,7 +412,6 @@ async def _execute(
     from hecate.core.composition.guardrail_platform import assemble_guardrails
     from hecate.core.composition.runtime_port_adapter import create_runtime_port
     from hecate.execution.entry_service import CorrelationInput, EntryExecutionService
-    from hecate.execution.task_dispatcher import _definition_digest
     from hecate.models.agent_version import AgentVersionModel
 
     agent = await db.get(AgentModel, context.agent_id)
@@ -660,8 +667,6 @@ async def _issue_child_callback(
     path undoes the child's committed terminal fact.
     """
 
-    from hecate.execution.task_dispatcher import PLATFORM_ISSUER
-
     parent = context.workflow_parent or {}
     raw_ref = parent.get("task_ref") or {}
     declared = outcome.get("status")
@@ -805,3 +810,518 @@ async def _attach_slice_budget(outcome: dict[str, Any], slice_ledger: Any, alloc
         return outcome
     snapshot = await slice_ledger.snapshot()
     return {**outcome, "budget": snapshot}
+
+
+async def _run(
+    self: PlatformTaskDispatcher,
+    task_ref: BackendRef,
+    db: AsyncSession,
+    record: TaskStateRecord,
+    context: _DispatchContext,
+    *,
+    lease: Any,
+) -> None:
+    registry = TaskRunRegistry(db)
+    payload = await asyncio.to_thread(self._store.get_task_input, task_ref) or {}
+    if payload.get("harness_entry_owned") is True:
+        await self._dispatch_harness_entry_owned(db, task_ref, record, payload, context, lease)
+        return
+    if "identity_chain" in payload:
+        from hecate.execution.task_registration import ensure_submission_registration
+
+        try:
+            await ensure_submission_registration(db, task_ref, payload, sql_store=hasattr(self._store, "engine"))
+        except (TaskRunRegistryError, ValueError) as exc:
+            # M1-T5a: registration verifies the admitted authorization
+            # basis against the durable submission; a diverging basis is
+            # a tampered admission, not a transient dispatch error —
+            # converge conservatively instead of retrying forever.
+            await db.rollback()
+            await asyncio.to_thread(
+                self._store.apply_task_state,
+                task_ref,
+                TaskLifecycleState.RECONCILIATION_REQUIRED,
+                expected_revision=record.revision + 1,
+                extra_update={"reconciliation_reason": f"registered submission diverges: {exc}"},
+                **({"lease": lease} if lease is not None else {}),
+            )
+            return
+    task = await registry.get_task(context.task_id, context.workspace_id)
+    runs = await registry.list_runs_for_task(context.task_id, context.workspace_id)
+    latest = runs[-1] if runs else None
+
+    if context.workflow_controller_step and latest is not None:
+        parent_stamp = context.workflow_parent or {}
+        parent_ref = BackendRef.from_dict(parent_stamp["task_ref"])
+        parent_state = await asyncio.to_thread(self._store.get_task_state, parent_ref)
+        parent_wait = (parent_state.extra.get("wait") or {}) if parent_state else {}
+        contract = parent_wait.get("contract_ref") or {}
+        bound = (
+            parent_state is not None
+            and parent_state.lifecycle_state is TaskLifecycleState.WAITING_INPUT
+            and not parent_wait.get("consumed")
+            and contract.get("await_task_ref") == task_ref.to_dict()
+            and contract.get("step_index") == parent_stamp.get("step_index")
+        )
+        if not bound:
+            if parent_state is not None and parent_state.lifecycle_state in {
+                TaskLifecycleState.RUNNING,
+                TaskLifecycleState.QUEUED,
+            }:
+                # A different worker may see the child before the
+                # parent's wait commits. Don't start model work yet.
+                await db.commit()
+                await asyncio.to_thread(
+                    self._store.apply_task_state,
+                    task_ref,
+                    TaskLifecycleState.QUEUED,
+                    expected_revision=record.revision + 1,
+                    lease=lease,
+                )
+            else:
+                await self._finish(
+                    db,
+                    task_ref,
+                    run_row_ref(latest),
+                    context,
+                    {"status": "cancelled", "content": "", "error": "workflow parent no longer holds this step"},
+                    run=latest,
+                    expected_revision=record.revision + 1,
+                    lease=lease,
+                )
+            return
+
+    if context.agent_child_parent is not None and latest is not None:
+        # Recheck the parent before spending model usage. Cancellation
+        # propagation can fail after the parent's terminal commit.
+        parent_ref_raw = context.agent_child_parent.get("task_ref") or {}
+        parent_ref = BackendRef(RefKind.TASK, str(parent_ref_raw.get("issuer_domain")), str(parent_ref_raw.get("id")))
+        parent_state = await asyncio.to_thread(self._store.get_task_state, parent_ref)
+        parent_error = None
+        if parent_state is None or parent_state.lifecycle_state in {
+            TaskLifecycleState.SUCCEEDED,
+            TaskLifecycleState.FAILED,
+            TaskLifecycleState.RECONCILIATION_REQUIRED,
+        }:
+            parent_error = "parent_inactive"
+        elif parent_state.lifecycle_state is TaskLifecycleState.CANCELLED:
+            parent_error = "parent_cancelled"
+        parent_input = await asyncio.to_thread(self._store.get_task_input, parent_ref) or {}
+        parent_deadline = (parent_input.get("controller") or {}).get("deadline")
+        if parent_deadline is not None and parent_error is None:
+            try:
+                parsed = datetime.fromisoformat(parent_deadline)
+                if datetime.now(UTC) >= (parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)):
+                    parent_error = "parent_deadline"
+            except (TypeError, ValueError):
+                parent_error = "parent_deadline_unverifiable"
+        if parent_error is not None:
+            await db.commit()
+            # The finish CAS expects the live row revision: the caller's
+            # record may predate the dispatch claim's own bump.
+            fresh = await asyncio.to_thread(self._store.get_task_state, task_ref)
+            await self._finish(
+                db,
+                task_ref,
+                run_row_ref(latest),
+                context,
+                {
+                    "status": "failed",
+                    "content": "",
+                    "error": "parent task no longer permits child execution",
+                    "error_category": parent_error,
+                },
+                run=latest,
+                expected_revision=fresh.revision if fresh is not None else record.revision + 1,
+                lease=lease,
+            )
+            return
+
+    resume_interrupted = False
+    # step5e: a consumed resume-wait contract IS the authorization fact
+    # that this dispatch continues an approved approval park. The task
+    # path records no run-projection stop category (the entry service's
+    # shared-task correlation carries no run_ref), so the wait contract —
+    # not the projection — routes the wake.
+    wait_state = (record.extra or {}).get("wait") or {}
+    approval_wake = (
+        context.approval_wait
+        and wait_state.get("consumed") is True
+        and wait_state.get("wake_kind") == "resume"
+        and bool((wait_state.get("contract_ref") or {}).get("approval_ref"))
+        and latest is not None
+        and (wait_state.get("contract_ref") or {}).get("run_id") == str(latest.id)
+        and (not self._run_is_terminal(latest) or (latest.projection or {}).get("error_category") == "waiting_approval")
+    )
+    if latest is not None and self._run_is_terminal(latest) and not approval_wake:
+        projection = latest.projection or {}
+        if projection.get("error_category") == "waiting_approval":
+            # Defensive: a terminal waiting_approval projection without a
+            # consumed wait would mean the park lost its contract — fail
+            # closed instead of continuing.
+            outcome: dict[str, str | None] = {
+                "status": "failed",
+                "content": "",
+                "error": "approval park lost its wait contract; fail closed",
+            }
+            await self._finish(
+                db,
+                task_ref,
+                run_row_ref(latest),
+                context,
+                outcome,
+                run=latest,
+                expected_revision=record.revision + 1,
+                lease=lease,
+            )
+            return
+        # Crash window: the run finished but the task-terminal write
+        # never landed. Backfill from the run projection; never
+        # re-execute a finished attempt.
+        raw_error = projection.get("error")
+        outcome = {
+            "status": projection.get("state", "failed"),
+            "content": str(projection.get("result_preview") or ""),
+            "error": str(raw_error) if raw_error is not None else None,
+        }
+        await self._finish(
+            db,
+            task_ref,
+            run_row_ref(latest),
+            context,
+            outcome,
+            run=latest,
+            expected_revision=record.revision + 1,
+            lease=lease,
+        )
+        return
+
+    if latest is not None:
+        try:
+            await registry.validate_run_execution(latest)
+            stored = (latest.execution_snapshot or {}).get("authorization_snapshot")
+            stored_surface = (latest.execution_snapshot or {}).get("authorization_surface")
+            # M1-T5a: the admitted authorization basis is the (snapshot,
+            # surface) pair frozen with the durable submission — resume
+            # verifies the attempt still carries exactly that pair, so a
+            # persisted mutation (even a structurally valid one) closes
+            # the dispatch.
+            if "identity_chain" in payload and (
+                stored != payload.get("authorization_snapshot")
+                or stored_surface != payload.get("authorization_surface")
+            ):
+                raise ValueError("attempt authorization basis differs from the admitted submission")
+            if stored is not None and await self._task_authorization_grant(db, context) is None:
+                raise ValueError("task authorization policy no longer resolves for the admitted snapshot")
+        except (TaskRunRegistryError, ValueError) as exc:
+            await db.commit()
+            await asyncio.to_thread(
+                self._store.apply_task_state,
+                task_ref,
+                TaskLifecycleState.RECONCILIATION_REQUIRED,
+                expected_revision=record.revision + 1,
+                extra_update={"reconciliation_reason": f"execution admission no longer valid: {exc}"},
+                **({"lease": lease} if lease is not None else {}),
+            )
+            return
+
+    if record.revision == 0 and latest is not None and not (latest.projection or {}):
+        run = latest  # the attempt minted at submit; never executed
+    elif (
+        context.fixed_handler is not None
+        and latest is not None
+        and (
+            approval_wake
+            or not (latest.projection or {})
+            or (
+                hasattr(self._store, "list_run_actions")
+                and any(
+                    (action.get("intent") or {}).get("side_effect_class") != "readonly"
+                    for action in await asyncio.to_thread(self._store.list_run_actions, run_row_ref(latest))
+                )
+            )
+        )
+    ):
+        # M1-T2 fixed process: the continuation position is the attempt's
+        # PINNED handler binding plus its Action Ledger receipts — never a
+        # decision chain (a fixed process commits none) and never a fresh
+        # attempt (its receipts are bound to this Run and cannot be
+        # arbitrated elsewhere). Crash recovery, retry and the authorized
+        # approval wake all continue the SAME attempt and replay the
+        # deterministic handler: completed writes backfill from their
+        # receipts, the parked approval resolves from its recorded
+        # decision. The gate refuses drifted or unresolvable bindings
+        # with auditable reasons.
+        if not await self._resume_fixed_process(db, latest, context, approval_wake=approval_wake):
+            reason = self._last_resume_refusal or "fixed process cannot continue on its pinned binding"
+            await asyncio.to_thread(
+                self._store.apply_task_state,
+                task_ref,
+                TaskLifecycleState.RECONCILIATION_REQUIRED,
+                expected_revision=record.revision + 1,
+                extra_update={"reconciliation_reason": reason},
+                **({"lease": lease} if lease is not None else {}),
+            )
+            return
+        run = latest
+        engine_session = self._engine_session_of(latest)
+        resume_interrupted = True
+    elif latest is not None and self._run_harness_binding(latest) is not None:
+        # M2-T1c: the run is frozen to the Deep Agents harness — its
+        # continuation is the backend's durable run record (idempotent
+        # re-submission under the same key), never the accepted-decision
+        # chain and never a fresh attempt run.
+        run = latest
+        engine_session = self._engine_session_of(latest)
+        resume_interrupted = True
+    elif latest is not None and (
+        context.controller_loop
+        or (context.workflow_plan is not None and context.workflow_plan.has_controller_steps)
+        or approval_wake
+        or (
+            hasattr(self._store, "list_run_actions")
+            and any(
+                (action.get("intent") or {}).get("side_effect_class") != "readonly"
+                for action in await asyncio.to_thread(self._store.list_run_actions, run_row_ref(latest))
+            )
+        )
+    ):
+        # M1-T2: the continuation position is the durable
+        # accepted-decision chain keyed by the task's stable run — never
+        # a Pregel engine session. Re-dispatches (crash recovery, retry,
+        # approval/input wake) continue the SAME run and replay the
+        # chain from storage: completed actions backfill from their
+        # ledger receipts and are never re-executed, undecided ones
+        # stop claim-free. The resumption gate refuses graph-era
+        # attempts and drifted definitions with auditable reasons.
+        if not await self._resume_run_chain(db, latest, context, approval_wake=approval_wake):
+            reason = self._last_resume_refusal or "attempt cannot continue its decision chain"
+            await asyncio.to_thread(
+                self._store.apply_task_state,
+                task_ref,
+                TaskLifecycleState.RECONCILIATION_REQUIRED,
+                expected_revision=record.revision + 1,
+                extra_update={"reconciliation_reason": reason},
+                **({"lease": lease} if lease is not None else {}),
+            )
+            return
+        run = latest
+        engine_session = self._engine_session_of(latest)
+        resume_interrupted = True
+    else:
+        if lease is not None and hasattr(self._store, "engine"):
+            await db.run_sync(lambda session: self._store.leases.assert_valid(session, lease))
+        if not resume_interrupted:
+            # A gate-approved resume continues on ``latest``; minting a
+            # fresh attempt here would re-home the interrupted session
+            # onto a clean run and re-execute its protected actions.
+            run = await self._new_attempt(db, task, latest, context)
+    r_ref = run_row_ref(run)
+    engine_session = self._engine_session_of(run)
+    # The live lifecycle revision: starts at the post-claim value and is
+    # advanced by dispatch-internal writes (continuation triggers) so
+    # the park/finish CAS never races our own committed facts.
+    live_revision = {"value": record.revision + 1}
+    try:
+        if context.workflow_plan is not None:
+            outcome = await self._execute_workflow(db, context, task_ref=task_ref, lease=lease)
+        elif context.fixed_handler is not None:
+            outcome = await self._execute_fixed_process(
+                db,
+                context,
+                task_ref=task_ref,
+                run=run if isinstance(run, RunModel) else None,
+                run_ref=r_ref,
+                engine_session=engine_session,
+                lease=lease,
+                latest=latest,
+                resume_interrupted=resume_interrupted,
+            )
+        elif context.controller_loop:
+            if await self._select_harness_dispatch(
+                db, context, run=run, resume_interrupted=resume_interrupted, lease=lease
+            ):
+                outcome = await self._execute_harness(
+                    db,
+                    context,
+                    engine_session=engine_session,
+                    task_ref=task_ref,
+                    run_ref=r_ref,
+                    lease=lease,
+                    resume_interrupted=resume_interrupted,
+                    run=run,
+                    live_revision=live_revision,
+                )
+            else:
+                outcome = await self._execute_controller(
+                    db,
+                    context,
+                    engine_session=engine_session,
+                    task_ref=task_ref,
+                    run_ref=r_ref,
+                    lease=lease,
+                    resume_interrupted=resume_interrupted,
+                    run=run,
+                    live_revision=live_revision,
+                )
+        else:
+            outcome = await self._execute(
+                db,
+                context,
+                engine_session=engine_session,
+                task_ref=task_ref,
+                run_ref=r_ref,
+                lease=lease,
+                resume_interrupted=resume_interrupted,
+                run=run if isinstance(run, RunModel) else None,
+            )
+    except TaskWaitingSignalError as wait:
+        await db.commit()
+        await self._park(
+            db, task_ref, wait, context, run_ref=r_ref, expected_revision=live_revision["value"], lease=lease
+        )
+        return
+    except TimerWaitSignalError as signal:
+        await db.commit()
+        await self._park_timer(
+            db, task_ref, signal, context, run_ref=r_ref, expected_revision=live_revision["value"], lease=lease
+        )
+        return
+    except AgentChildWaitSignalError as signal:
+        await db.commit()
+        await self._park_agent_child(
+            db, task_ref, signal, context, run_ref=r_ref, expected_revision=live_revision["value"], lease=lease
+        )
+        return
+    except ApprovalWaitSignal as signal:
+        # step5e: the durable-wait callback has no synchronous answerer.
+        # The run attempt is already finalized (waiting_approval stop
+        # category) by the entry service; park the task under a PENDING
+        # authority binding. Any persistence failure fails the task —
+        # a protected action must never run without its wait contract.
+        await db.commit()
+        try:
+            wait_error = await self._park_approval(db, context, task_ref, signal)
+            if wait_error is None:
+                raise RuntimeError("approval authority unavailable")
+            wait_error.contract_ref["run_id"] = str(run.id)
+            wait_error.contract_ref["engine_session_id"] = str(engine_session)
+            await self._park(
+                db,
+                task_ref,
+                wait_error,
+                context,
+                run_ref=r_ref,
+                expected_revision=live_revision["value"],
+                lease=lease,
+            )
+        except Exception:
+            logger.warning("task %s could not persist approval wait", task_ref.id, exc_info=True)
+            await db.rollback()
+            run = await registry.get_run(uuid.UUID(r_ref.id), context.workspace_id)
+            await self._finish(
+                db,
+                task_ref,
+                r_ref,
+                context,
+                {
+                    "status": "failed",
+                    "content": "",
+                    "error": "approval wait could not be persisted; fail closed",
+                    "error_category": "approval_wait_persistence_failed",
+                },
+                run=run,
+                expected_revision=live_revision["value"],
+                lease=lease,
+            )
+        return
+    except Exception as exc:
+        from hecate_runtime.errors import ExecutionStoppedError
+
+        if isinstance(exc, ExecutionStoppedError) and exc.reason_category == "needs_review":
+            if context.workflow_parent is not None or not hasattr(self._store, "list_run_actions"):
+                raise
+            actions = await asyncio.to_thread(self._store.list_run_actions, r_ref)
+            if not any(action.get("pending_reconciliation") or action.get("active_claim") for action in actions):
+                raise
+            exc = ExecutionStoppedError("reconciliation_required", str(exc), exc.action_ref)
+        if isinstance(exc, ExecutionStoppedError) and exc.reason_category.startswith("approval_"):
+            await self._finish(
+                db,
+                task_ref,
+                r_ref,
+                context,
+                {
+                    "status": "failed",
+                    "content": "",
+                    "error": exc.reason_category,
+                    "error_category": exc.reason_category,
+                },
+                run=run,
+                expected_revision=live_revision["value"],
+                lease=lease,
+            )
+            return
+        if (
+            isinstance(exc, ExecutionStoppedError)
+            and exc.reason_category == "reconciliation_required"
+            and context.workflow_parent is None
+        ):
+            # A conservative stop settles immediately: the missing or
+            # unestablished receipt can never be created by a
+            # re-dispatch, so the task parks in reconciliation instead
+            # of burning the retry budget on a deterministic stop.
+            # Workflow children keep the deterministic failed
+            # convergence below (the parent's on_failure is their
+            # orchestration handling).
+            await db.commit()
+            await asyncio.to_thread(
+                self._store.apply_task_state,
+                task_ref,
+                TaskLifecycleState.RECONCILIATION_REQUIRED,
+                expected_revision=live_revision["value"],
+                extra_update={"reconciliation_reason": str(exc)[:512]},
+                **({"lease": lease} if lease is not None else {}),
+            )
+            return
+        if context.workflow_parent is None:
+            raise
+        # A workflow child converges deterministically: an execution
+        # failure becomes a failed terminal (which auto-calls the
+        # parent) instead of the worker's retry budget — orchestration
+        # handling is the parent's declared on_failure.
+        await db.commit()
+        await self._finish(
+            db,
+            task_ref,
+            r_ref,
+            context,
+            {"status": "failed", "content": "", "error": str(exc)},
+            run=run,
+            expected_revision=live_revision["value"],
+            lease=lease,
+        )
+        return
+    if hasattr(self._store, "list_run_actions"):
+        actions = await asyncio.to_thread(self._store.list_run_actions, r_ref)
+        if any(action.get("pending_reconciliation") or action.get("active_claim") for action in actions):
+            await db.commit()
+            await asyncio.to_thread(
+                self._store.apply_task_state,
+                task_ref,
+                TaskLifecycleState.RECONCILIATION_REQUIRED,
+                expected_revision=live_revision["value"],
+                extra_update={"reconciliation_reason": "action outcome is not established"},
+                **({"lease": lease} if lease is not None else {}),
+            )
+            return
+    await self._finish(
+        db,
+        task_ref,
+        r_ref,
+        context,
+        outcome,
+        run=run,
+        expected_revision=live_revision["value"],
+        lease=lease,
+    )

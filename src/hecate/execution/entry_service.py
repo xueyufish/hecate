@@ -618,6 +618,18 @@ class EntryExecutionService:
             return
         category = self._stop_category(exc)
         state = "cancelled" if category == "cancelled" else "failed"
+        reconciliation = category in {"harness_governed_stop", "harness_entry_unresolved"}
+        if reconciliation:
+            # A late owner must not publish a second terminal envelope or
+            # replace the settled Run projection with its unwinding stop.
+            try:
+                async with self._finalize_txn() as registry:
+                    if not await registry.mark_entry_reconciliation(
+                        uuid.UUID(correlation_result.run_ref.id), workspace_id, error_category=category
+                    ):
+                        return
+            except Exception as exc_inner:  # noqa: BLE001 — still record the stop when registry writes fail
+                logger.warning("Entry %s reconciliation projection skipped: %s", self._entry_name, exc_inner)
         if mapper is not None:
             partial = getattr(exc, "engine_events", None)
             if isinstance(partial, list):
@@ -631,6 +643,8 @@ class EntryExecutionService:
                     stop_category=category or "execution_failed",
                     error_type=type(exc).__name__,
                 )
+        if reconciliation:
+            return
         try:
             async with self._finalize_txn() as registry:
                 await registry.finalize_run(

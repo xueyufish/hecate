@@ -1,8 +1,8 @@
-# M2-T2 · Durable Execution 并行实施记录
+# M2-T2 · Durable Execution 实施及联合验收记录
 
 ## 状态与集成边界
 
-本分支以已合入 #445 的 `origin/main`（`4b214c17f31f1d0bc3f9ce561aeeae753d4d3d65`）为基线，开发范围为 T2 的独立并行准备及可先行完成的生产入口。T1f 第一阶段负责自主执行策略，并拥有 `task_dispatcher.py` 的限定修改权。T2 在 T1f 合入后才接管 Dispatcher。因此下述提取模块已单独实现并用真实 Worker、持久化存储的测试接线复核，生产 Dispatcher 仍是基线中的实现。本记录不改变路线图整体验收状态。
+本分支先以已合入 #445 的 `4b214c17f31f1d0bc3f9ce561aeeae753d4d3d65` 为独立准备基线。T1f 第一阶段经独立复评批准，并由 #446 squash 合入 `origin/main`；该分支以合入提交 `cdf1c677bd23cb60506add241dd202214aa1fa24` 重新 rebase，接管 Dispatcher、Controller/Harness 入口和共享模型配置边界。本轮直接执行正式生产接线后的自动化验收；真实业务、生产模型、外部端侧设备及历史运营处置仍按下方各自条件验证。
 
 ## 执行链路
 
@@ -14,13 +14,13 @@
 
 ## Dispatcher 职责提取
 
-| 模块 | 已准备操作 |
+| 模块 | 生产职责 |
 | --- | --- |
-| `dispatch_lifecycle.py` | 新尝试、原决策链/固定过程恢复、终态和引擎会话识别、结果与事件投影、Harness 入口对账 |
-| `dispatch_waits.py` | 补件、定时、Agent Child、审批的泊车及已经完成的子任务唤醒 |
-| `dispatch_orchestration.py` | 固定过程、业务步骤和 Child Run 编排、回调、预算切片及现有自主执行入口 |
+| `dispatch_lifecycle.py` | 新尝试、原决策链/固定过程恢复、终态和引擎会话识别、结果与事件投影、交互 Harness 原 Run 接管及对账 |
+| `dispatch_waits.py` | 补件、定时、Agent Child、审批、Attended Edge Wait 的泊车及已经完成的子任务唤醒 |
+| `dispatch_orchestration.py` | 主派发路由、固定过程、业务步骤和 Child Run 编排、回调、预算切片及共享自主执行入口 |
 
-三个模块以现有 typed Dispatcher owner 及上下文为参数，保留方法签名和已验证的调用契约。抽取阶段依赖基线 Dispatcher 的私有辅助函数和现存等待异常类型，避免和 T1f 并行修改共享定义。T1f 合入后应从最新 Dispatcher 重查每个提取方法、接入新模块、搬移真正共享的辅助函数、删除对应旧实现及多余兼容代码，随后执行全量联合回归。现有 `PlatformTaskDispatcher(store, session_factory=None, task_authorization_policy=None)` 调用入口与 Worker 契约不变。
+三个模块由正常生产 `PlatformTaskDispatcher` 绑定和调用，保留原方法签名、异常类型身份、Worker/TaskControlService 兼容入口；移除旧类中的重复实现以及验收 fixture 的运行时方法替换。原 Run 恢复及 entry-owned 任务的持久状态仲裁归 lifecycle，主派发顺序及固定流程/父子编排归 orchestration，等待及回流归 waits。Dispatcher 负责 Worker 适配、执行上下文、授权与共享组装。T1f 的自主执行函数 `_select_harness_dispatch`、`_execute_harness`、旧 `_execute_controller` 及其字段来源、纠正、权限和补件辅助逻辑保留在原类中，避免拆断已接受决策、同 Run 检查点和执行预算边界。当前三个生产模块和原类以 typed owner 组合，并经直接 Worker 接线验收。
 
 ## 等待与 attended edge
 
@@ -30,17 +30,19 @@
 
 该协议无需新增数据库列或迁移，已有 wait 记录依旧按原 kind 读取。当前通用协议仅支持平台固定处理函数，受管客户端及真实跨环境交接留给 M4。结果引用为回流者的持久化引用，当前完整性验证针对提供的内联内容，不宣称已访问外部结果系统。
 
-注意：Handler 上下文接线以及精确 deadline 泊车在新 orchestration/waits 模块中，当前通过测试装配验证，须等 T1f 合入后接管生产 Dispatcher。
+Handler 上下文接线以及精确 deadline 泊车由生产 orchestration/waits 模块执行。原六项显式生产验收迁入默认收集的 `test_attended_edge_wait.py`，覆盖原 Run、授权、过期、并发、失败、取消及重复回流。
 
 ## 固定过程和 Child Run
 
-固定过程沿用 VersionedHandlerRegistry、HandlerBinding、resolve_pinned_binding、FixedProcessContext 和受控 Action Ledger。独立提取测试在 v1 已泊车审批的情况下发布 v2，使用原 Run 恢复 v1；相同审批 command 重放返回原回执，下游计数及 Ledger 均为一次，新提交可使用 v2。缺失或不一致的 pin 继续沿用原拒绝语义。Child 编排继续使用现有父子身份、权限交集、预算预留/消费/释放、提交租约围栏及 verified callback；实际生产编排的行为目前仍由基线 Dispatcher 执行。
+固定过程沿用 VersionedHandlerRegistry、HandlerBinding、resolve_pinned_binding、FixedProcessContext 和受控 Action Ledger。真实 Dispatcher 在 v1 已泊车审批的情况下发布 v2，使用原 Run 恢复 v1；相同审批 command 重放返回原回执，下游计数及 Ledger 均为一次，新提交可使用 v2。缺失或不一致的 pin 继续沿用原拒绝语义。Child 编排继续使用现有父子身份、权限交集、预算预留/消费/释放、提交租约围栏及 verified callback；生产编排统一使用新职责模块；与 Harness 自主执行共同保留原父子关联和受控动作账本。
 
 ## 调度迁移
 
 原 `ops/scheduling/` 模块保留兼容导入指向相同模块对象，避免两套 scheduler owner 和 executor registry。APScheduler 的历史 `hecate.ops.scheduling.manager:_cron_job` 与新 `hecate.execution.scheduling.manager:_cron_job` 解析至同一可调用函数。旧 `python -m hecate.ops.scheduling.upgrade --mapping FILE` CLI 转发给新实现。原 owner、触发账本、并发配额、历史回填和 graph-era retirement 逻辑迁移至 execution domain。Agent cron fire 和固定步骤使用相同触发幂等身份，跨重启重复 fire 保留原 Task/Run，不同 fire 单独入队。
 
-## 验收与验证结果
+## 并行准备阶段的验收与验证（历史记录）
+
+以下为 T1f 合入前的原始证据与当时尚未完成的条件；最终生产接线结果见文末。
 
 | 编号 | 并行阶段证据/状态 |
 | --- | --- |
@@ -167,3 +169,64 @@ PostgreSQL 16 实测 `test_entry_contract_pg_e2e.py` 新增一项并发回归。
 | `test tests/test_execution/test_entry_routing.py tests/test_channel/test_chat_engine_g3_entry.py tests/test_execution/test_entry_service.py tests/test_execution/test_entry_registration_durability.py tests/test_mcp/test_agent_chat_entry_parity.py -q -rs` | 69 passed，0 failed，2 skipped（MCP PostgreSQL 专用负例） |
 | `test tests/test_execution/test_entry_contract_pg_e2e.py tests/test_mcp/test_agent_chat_entry_parity.py -q -rs`（隔离 PostgreSQL 16） | 17 passed，0 failed，0 skipped |
 | `check all` | Ruff、format、mypy 检查均通过 |
+
+
+## T1f 合入后的最终接线
+
+### P1-02 · 正式 Dispatcher
+
+原六项 attended edge 生产验收均改为标准 pytest 收集的正常派发入口，真实 Worker 及固定处理函数在独立 SQLite durable store 上执行。包含待授权回应者、错误身份与回流摘要、令牌并发 CAS、期限、取消、失败及重启后的原 Run 回复。取消、审批、定时及 Child Run 的既有事实边界仍由原 ledger、wait contract、revision 和租约围栏核验。固定流程版本恢复不再以测试 fixture 替换方法。独立复评另发现正在运行的 Handler 已收到 CANCEL、随后请求 attended edge 时，以及绝对期限在首次泊车前已过时，旧路径将结构化 stop 当作 Worker 重试错误。现在固定流程仅对取消与 attended edge 期限这两个明确 stop 收敛终态，先保留既有未知动作账本的核验，再按同一 Run 提交取消/失败，实际取消命令在持久状态转换中消费为 APPLIED。原两个独立反例及新增生产用例验证原 Run 投影、无错误重试、无等待记录、零写入；其他治理终止仍沿原路径。
+
+### P2-02 · 模型参数、预算和实际 Usage
+
+Agent 和通用 Chat OpenAI 兼容请求共同接受 `temperature`、`max_tokens` 和可选 `stream_options.include_usage`。Chat 使用已解析 model 的服务端 provider 配置读取 `timeout`、`num_retries`，仅四个受信模型选项经同一 RuntimePort 配置进入 Controller / Deep Agents 模型调用。客户端请求体中伪造的 timeout/retry 不改变服务端设置；预算按真实模型输入和 `max_tokens` 使用既有模型预算门禁。七项正常收集的 HTTP 验收实际启用现有预算门及 1000 token 的内存账本，默认 4096 token 预留会超限而拒绝，测试真实请求模型参数为 123，供应商两轮各返回 7/4/11 token，累计返回 14/8/22，预算扣减恰为 22。SSE 仅在 opt-in 时发送最终 choices 为空的 usage 汇总，随后发送 `[DONE]`；默认 SSE 不增加 usage 汇总。同步 Schema 修复轮仍独立只修最终文本，并累计该轮真实 usage。
+
+Controller Entry 的模型配置进入已接受决策的 frozen model snapshot，流式 port tee 汇总每轮真实 provider usage。新交互持久 Harness Run 冻结 `harness_binding.model_options`（包括明确无可选参数的空对象）。原已持久绑定如果没有该字段，按旧默认模型配置恢复，不得在同一 Run 中加入新配置。申请同一 Run 的新配置漂移，在绑定核验及模型调用之前拒绝。Worker 接管使用原冻结参数，复用 T1f 的 fenced `DurableHarnessMetrics` 和模型调用准入，在原 Task 上累计实际已报告 token；历史没有已计量事实时不能反推之前的 usage。审批接管矩阵的旧字段及冻结新字段组合覆盖批准、拒绝、撤权及等待持久化失败；成功组审批前两轮实际累计 22 tokens，接管原 Run 后三轮累计 33 tokens、三次调用、业务写入一次；同 Run 漂移负例不新增模型调用、持久 revision 或动作。
+
+### D23 联合验收发现的 Agent Child Harness 缺陷
+
+实际跨入口样本发现 Harness 网关曾查找不存在的 `agent_child_acceptance` 字段，而生产工具返回 `status=agent_child_accepted`、`call` 的标准信封。网关改用现有 `agent_child_acceptance()` 解析器，将真实委派工具的 `call_id` 与本动作的实际 execution ID 一致性作为泊车条件；已确认回流不会重新泊车。Harness 的等待信号补齐原平台 Run ID，以满足既有 `verify_child_call` 审核回流的身份条件。正确、错工具、错动作 ID、旧错误信封和已确认动作的定向用例均实际执行，Child Run 的原授权、预算、幂等和回流门禁继续生效。另在同业务未知回执联合验收发现，交互 Harness 原本将后端结构化 governed_stop 当作普通 RuntimeError 并把 Task 置为 failed。现通过共用的失败映射将结构化 stop_category=governed_stop 收敛为对账，API 使用既有 typed stop，持久 Task 与原 Run 投影同步，入口所有者丢失时 Worker 从 durable backend run record 镜像同一事实。同步成功的持久 Task 也保留 backend 实际 usage。交互 stop 仍使用原 `hecate.entry.terminal/0` 的 `state=failed`、`stop_category=harness_governed_stop`，同步与流式均以原 Run 投影的 reconciliation_required 表达需对账的持久事实。复评补充确保原 Run 的对账投影在 Registry 行锁内读取并判定，已建立的成功、失败、取消或对账投影对晚到 owner 的 stop 保持吸收，拒绝再次追加 terminal envelope。三项预置不同终态的反例均验证投影与原持久事件不变。
+
+### D23 · 相同业务样本的六入口联合工程验收
+
+同一个受控库存报告写入请求，经真实 Chat 同步、Chat SSE、REST Task、Schedule、Event 与 Child Run 六条正常生产入口执行，统一提供 `{"answer":"report saved"}`。测试使用真实 `write_file` 的工具注册、受控治理、实际调用账本和 Task/Run 持久化，替换确定性模型 provider 和外部写入方法以记录真实调用边界。每条路径均为同一业务参数、真实下游写入一次、Action Ledger 成功且 Task/Run 与工作区绑定；REST、Event 和 Schedule 相同身份重投返回同一 Task/Run。Child Run 真正派发到授权目标，父任务等待直到受信子任务结果、一次验证回流修订唤醒，原 Run 恢复得到相同交付，并核对原 initiator 和授权范围。SQLite 及隔离 PostgreSQL 两组均实际六项成功交付全通过。另将同一个受控写入的真实下游响应丢失注入非流 Chat、Chat SSE 和 REST Task：三入口均发生一次不可确认写入，Actual Action Ledger 保留待对账事实，任务进入 RECONCILIATION_REQUIRED，重建的 Worker 禁止重新派发且原 Task/Run 关联可查。Chat 非流使用既有 409 结构化错误，SSE 输出对应错误和 [DONE]，Run 投影明确 reconciliation_required。REST 同业务成功路径验证实际收件箱投影，受控动作事件与其 Task/Run/Action Ledger 一一相关。六项成功和三项未知对账合计九项，SQLite 与隔离 PostgreSQL 均通过。其他失败、取消和等待恢复行为由本节列出的定向生产回归覆盖，生产业务提供者仍需独立验证。
+
+### 最终验收矩阵
+
+| 编号 | 本轮工程证据与结论 |
+| --- | --- |
+| D01 | 实际 Dispatcher 组合三个模块，兼容方法和异常身份，删除测试替换及重复生产实现 |
+| D02–D04 | 原 Worker/TaskControlService、运行尝试及租约 PG 回归通过；同 Run 审批及接管冻结配置/历史链通过 |
+| D05–D07 | 持久补件、一次审批、定时及中断恢复定向与联合回归通过 |
+| D08–D09 | 正式八项 attended edge 自动收集通过（含 Handler 运行中取消及首次泊车前已过期两项独立复评反例），授权、竞争回流与重复/失败/取消证据 |
+| D10–D12 | 实际固定过程独立运行与 v1 原绑定恢复；同审批重复消费、受控动作账本及写入一次 |
+| D13–D15 | Agent Child PG 矩阵、授权交集、预算及持久回流验证 |
+| D16–D18 | 调度 owner、独立触发身份、旧 APScheduler 兼容、真实历史 fire、并发及额度 PG 验证 |
+| D19–D21 | 共用 Entry/TaskControl，七项模型选项/Usage、原 G3、REST 和 SSE 回归通过 |
+| D22 | 已知 direct 会话持久 needs_review 与未知旧写入零重派发继续通过；真实历史完整资料及运营处置仍待完成 |
+| D23 | 同一业务样本，SQLite/隔离 PostgreSQL 各九项（六入口成功、三入口未知回执）；下游写入、事件与账本、原 Run、重投、对账和交付一致 |
+| D24 | T1f 平台无进展、交付纠正、旧决策链、字段来源及 T1e 报告/安全/交接/计量回归通过；Runner 离线 wheel X01/X02 亦通过；Runner X03 和 F24 生产验证仍待完成 |
+| D25 | 生产 Chat 工具调用经共享入口，D23 六入口、D24 T1f 联合验证、原 direct 安全回归及 P2-02 全通过，G3 工程验收关闭 |
+| D26 | M1 可用确定性用例组 134 passed；真实授权业务、模型和外部环境仍待生产复跑 |
+
+### 本轮实际验证
+
+以下命令以本 worktree 的锁定 `.venv/Scripts/python.exe` 调用 `scripts/dev.py`，并使用互不重叠的短路径临时目录；各组存在重叠，计数不累计。
+
+| 测试范围 | 实测通过 |
+| --- | --- |
+| `test tests/test_channel/test_chat_model_contract.py tests/test_channel/test_chat_engine_g3_entry.py tests/test_channel/test_loop_stop_semantics.py tests/test_execution/test_harness_entry_migration.py tests/test_core/test_model_budget.py tests/test_core/test_runtime_port_cost.py tests/test_execution/test_entry_service.py tests/test_execution/test_entry_routing.py tests/test_execution/test_entry_contract_closure.py tests/test_execution/test_entry_registration_durability.py tests/test_execution/test_entry_review_regressions.py tests/test_api/test_chat_session_state_wiring.py tests/test_api/test_chat_regression.py tests/test_api/test_chat_path_a_guardrail.py tests/test_api/test_chat_event_store_wiring.py -q -rs` | 168 passed |
+| `test tests/test_execution/test_fixed_process.py tests/test_execution/test_versioned_handlers.py tests/test_execution/test_fixed_process_version_recovery.py tests/test_execution/test_attended_edge_wait.py tests/test_execution/test_scheduling_migration.py tests/test_execution/test_unified_entry_execution.py tests/test_channel/test_task_control_api.py tests/test_services/test_scheduling/ tests/test_api/test_schedule_access_boundary.py tests/test_api/test_schedule_api.py tests/test_layering_domain.py tests/test_layering_entry_imports.py -q -rs` | 211 passed |
+| `test tests/test_execution/test_controller_continuation_dispatch.py tests/test_execution/test_controller_loop_dispatch.py tests/test_execution/test_harness_platform_migration.py tests/test_execution/test_harness_acceptance_matrix.py tests/test_execution/test_field_provenance.py tests/scenarios/test_m2t1e_harness_security.py tests/scenarios/test_m2t1e_harness_report.py tests/scenarios/test_m2t1e_harness_handoff.py tests/scenarios/test_m2t1e_harness_comparison.py tests/scenarios/test_m2t1e_harness_accounting.py -q -rs` | 323 passed |
+| `test tests/test_execution/test_harness_platform_migration.py -k harness_child_wait -q -rs` | 5 passed |
+| `test tests/test_execution/test_unified_entry_cross_surface.py -q -rs`（SQLite；隔离 PostgreSQL 16 各自运行） | SQLite 9 passed，PostgreSQL 9 passed |
+| 设置 `UV_OFFLINE=1` 后，`test tests/scenarios/test_m2t1e_harness_runner.py -k 'runner_migrated_strategy_records or runner_unsupported_compatibility_cases' -q -rs` | 4 passed，11 deselected |
+| 终态对账及用量补充回归：`test tests/test_channel/test_chat_model_contract.py tests/test_execution/test_harness_acceptance_matrix.py tests/test_execution/test_entry_service.py tests/test_execution/test_entry_events.py -k 'shared_tool_chat_model_options_and_usage or queued_entry_claim or entry_platform_wake or correlation or terminal' -q -rs` | 26 passed，44 deselected |
+| `test tests/test_execution/ tests/test_api/ -k "child or chat or entry or schedule or wait" -q -rs` | 580 passed，30 skipped，2848 deselected，0 failed |
+| 独立复评后的最终定向：`test tests/test_execution/test_attended_edge_wait.py tests/test_execution/test_fixed_process.py tests/test_execution/test_fixed_process_version_recovery.py tests/test_execution/test_entry_contract_closure.py tests/test_execution/test_unified_entry_cross_surface.py -q -rs` | 45 passed（包含两项取消/首次泊车过期和两项结构化终态信封） |
+| 锁定对账投影补充：`test tests/test_execution/test_entry_contract_closure.py tests/test_execution/test_entry_registration_durability.py tests/test_execution/test_harness_acceptance_matrix.py tests/test_execution/test_unified_entry_cross_surface.py -k 'terminal or reconciliation or governed_stop or queued_entry_claim or same_report or entry_platform_wake' -q -rs` | 29 passed，38 deselected |
+| `check all` | Ruff lint / format（1605 个文件），mypy（897 个源文件）零错误 |
+| 本地隔离 PostgreSQL 16，`test tests/scenarios/test_fixed_process_pg.py tests/scenarios/test_schedule_ownership_pg.py tests/test_execution/test_agent_child_postgres_matrix.py tests/test_execution/test_entry_contract_pg_e2e.py -q -rs` | 39 passed，零跳过 |
+| `test tests/scenarios/test_m1t5a_zero_plaintext_persistence.py tests/scenarios/test_m1t5a_source_scopes_lifecycle.py tests/scenarios/test_m1t5b_end_cloud_handoff.py tests/scenarios/test_m1t5b_cross_person_skill_reuse.py tests/scenarios/test_m1t5b_cost_and_evidence_provenance.py tests/scenarios/test_m1t5b_adversarial_pairs_report.py tests/scenarios/test_autonomous_baseline_report.py -q -rs` | 134 passed |
+
+指定矩阵均零失败。宽范围矩阵第一次与 D23 未完成 fixture 并行执行，出现该 fixture 的三项失败，其他 572 项通过。修订 D23 后完整复跑为 580 passed/30 skipped，零失败；新增的 unknown/持久 usage 补充回归使用后续定向 26 项及最终 D23 SQLite/PG 各九项独立验收。宽范围的跳过项来自未配置 PG URL 的子任务、入口等专用矩阵及 Slack 观察专用数据库，任务书指定的真实 PG 四文件已另行执行零跳过。其余指定测试组零跳过；警告为第三方或现存 API 废弃提示及已有 collection 警告。生产边界使用隔离 PostgreSQL、SQLite 及受控业务服务，模型和受控下游调用使用确定性替身，不宣称实际生产费用、真实模型五维、F24 真正绑定生产环境或 Runner X03 已验收。AgentController 正式退役仍需全部 M2-T1 退役前置条件满足；当前保留旧 Controller 链和服务端迁移门，已登记的 direct 历史不得自动重派发。

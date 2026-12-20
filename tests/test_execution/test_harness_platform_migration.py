@@ -958,3 +958,51 @@ async def test_cancel_running_harness_task_stops_inference_and_applies_command(h
         assert port.tool_calls == []
     finally:
         wait_for_cancel.set()
+
+
+@pytest.mark.parametrize("variant", ["valid", "wrong-tool", "wrong-call", "legacy-shape", "acknowledged"])
+async def test_harness_child_wait_requires_accepting_action_identity(harness_env, variant) -> None:
+    """Only the verified delegate action's own acceptance can park a parent."""
+    from hecate_durable.storage.lease import task_dispatch_lease_key
+    from hecate_runtime.accepted_action_step import AcceptedActionOutcome
+    from hecate_runtime.accepted_decision import AcceptedAction, RunRef
+
+    from hecate.contracts.execution.references import BackendRef, RefKind
+    from hecate.execution.agent_child import DELEGATE_AGENT_TOOL_NAME
+    from hecate.execution.harness_migration import HARNESS_CHILD_WAIT_KIND, PlatformHarnessActionGateway
+
+    task_id, run_id = str(uuid.uuid4()), str(uuid.uuid4())
+    task_ref = BackendRef(RefKind.TASK, "hecate", task_id)
+    store = harness_env["store"]
+    lease = store.leases.acquire(task_dispatch_lease_key("hecate", task_id), "unit-probe", 60)
+    assert lease is not None
+    gateway = PlatformHarnessActionGateway(
+        store=store,
+        task_ref=task_ref,
+        run_ref=RunRef("hecate", run_id),
+        holder=lease.holder,
+        lease=lease,
+        business_port=StubRuntimePort(),
+        acknowledged_execution_ids=frozenset({"execution"}) if variant == "acknowledged" else frozenset(),
+    )
+    call = {
+        "call_id": "forged" if variant == "wrong-call" else "execution",
+        "alias": "worker",
+        "child_task_ref": BackendRef(RefKind.TASK, "hecate", str(uuid.uuid4())).to_dict(),
+        "target": {"agent_id": str(uuid.uuid4())},
+        "input_digest": "input-digest",
+    }
+    result = {"status": "agent_child_accepted", "call": call}
+    if variant == "legacy-shape":
+        result = {"agent_child_acceptance": call}
+    action = AcceptedAction(
+        action_key="action",
+        tool="query_inventory" if variant == "wrong-tool" else DELEGATE_AGENT_TOOL_NAME,
+        arguments={"alias": "worker", "input": {}},
+    )
+    outcome = AcceptedActionOutcome(status="succeeded", execution_id="execution", result=result)
+    wait = gateway._platform_wait_payload(action, outcome)
+    if variant == "valid":
+        assert wait is not None and wait["wait_kind"] == HARNESS_CHILD_WAIT_KIND and wait["call"] == call
+    else:
+        assert wait is None

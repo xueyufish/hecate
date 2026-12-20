@@ -61,9 +61,11 @@ class MultiToolPort(ScriptedLoopPort):
         self._turns = turns
         self._tool_results = tool_results or {}
         self.calls = 0
+        self.model_configs: list[dict[str, Any]] = []
 
     async def llm_invoke_structured(self, messages: list[dict], config: dict):
         self.model_calls += 1
+        self.model_configs.append(dict(config))
         self.messages_seen.append([dict(message) for message in messages])
         index = min(self.calls, len(self._turns) - 1)
         self.calls += 1
@@ -779,8 +781,8 @@ def _request_details() -> dict[str, Any]:
     }
 
 
-@pytest.mark.parametrize("has_terminal_record", [False, True])
-async def test_queued_entry_claim_reconciles_without_execution(harness_env, monkeypatch, has_terminal_record):  # noqa: F811
+@pytest.mark.parametrize("record_state", [None, "succeeded", "failed", "governed-stop"])
+async def test_queued_entry_claim_reconciles_without_execution(harness_env, monkeypatch, record_state):  # noqa: F811
     """An entry-owned queued task is reconciled with or without a terminal record."""
     from hecate_durable.contracts.durable import IdempotencyKey
     from hecate_durable.storage.harness_checkpoints import attach_harness_run_record_store
@@ -807,17 +809,21 @@ async def test_queued_entry_claim_reconciles_without_execution(harness_env, monk
             "harness_idempotency_key": idempotency_key,
         },
     )
-    if has_terminal_record:
+    if record_state:
         records = attach_harness_run_record_store(store)
         records.save_sync(
             run_id=str(run_uuid),
             idempotency_key=idempotency_key,
             workspace_id=str(WS),
-            state="succeeded",
+            state="failed" if record_state == "governed-stop" else record_state,
             binding_digest=None,
             config_digest=None,
             request_snapshot={"task_ref": {"issuer_domain": "hecate", "id": str(task_uuid)}},
-            detail={"final_text": "mirrored once"},
+            detail=(
+                {"reason": "unestablished tool outcome", "stop_category": "governed_stop"}
+                if record_state == "governed-stop"
+                else {"final_text": "mirrored once"}
+            ),
         )
 
     await _drive_once(harness_env, worker, task_uuid)
@@ -825,9 +831,15 @@ async def test_queued_entry_claim_reconciles_without_execution(harness_env, monk
     record = await asyncio.to_thread(store.get_task_state, task_ref)
     assert record is not None
     result = record.extra["result"]
-    if has_terminal_record:
+    if record_state == "succeeded":
         assert record.lifecycle_state is TaskLifecycleState.SUCCEEDED, record.extra
         assert result["content"] == "mirrored once"
+    elif record_state == "failed":
+        assert record.lifecycle_state is TaskLifecycleState.FAILED, record.extra
+        assert result["error_category"] == "harness_execution_failed"
+    elif record_state == "governed-stop":
+        assert record.lifecycle_state is TaskLifecycleState.RECONCILIATION_REQUIRED, record.extra
+        assert result["error_category"] == "harness_governed_stop"
     else:
         assert record.lifecycle_state is TaskLifecycleState.RECONCILIATION_REQUIRED, record.extra
         assert result["error_category"] == "harness_entry_unresolved"
@@ -1132,7 +1144,15 @@ async def test_same_user_interleaved_tasks_stay_isolated(harness_env, monkeypatc
     "approved, revoked, mint_fails",
     [(True, False, False), (False, False, False), (True, True, False), (False, False, True)],
 )
-async def test_entry_platform_wake_takes_over_paused_run(harness_env, monkeypatch, approved, revoked, mint_fails):  # noqa: F811
+@pytest.mark.parametrize("freeze_options", [False, True], ids=["legacy-binding", "frozen-options"])
+async def test_entry_platform_wake_takes_over_paused_run(
+    harness_env,  # noqa: F811
+    monkeypatch,
+    approved,
+    revoked,
+    mint_fails,
+    freeze_options,
+):
     """A rebuilt worker resumes the original SDK run under the current policy.
 
     The platform guardrail callback has no synchronous answerer. An active
@@ -1151,6 +1171,9 @@ async def test_entry_platform_wake_takes_over_paused_run(harness_env, monkeypatc
     from hecate.execution.harness_entry import HarnessEntryEngine
 
     port = _write_and_query_port()
+    options = {"temperature": 0.31, "max_tokens": 123, "timeout": 13, "num_retries": 2}
+    for turn in port._turns:
+        turn[-1]["usage"] = {"prompt_tokens": 7, "completion_tokens": 4, "total_tokens": 11}
     store = harness_env["store"]
     sessions = harness_env["session_factory"]
     live_lease_refusals = []
@@ -1209,6 +1232,7 @@ async def test_entry_platform_wake_takes_over_paused_run(harness_env, monkeypatc
                 agent_mode="chat",
                 messages=[{"role": "user", "content": "ship order A-1"}],
                 model="test-model",
+                model_options=options if freeze_options else None,
                 tools=_both_tools(),
                 stream=False,
                 max_iterations=6,
@@ -1243,6 +1267,33 @@ async def test_entry_platform_wake_takes_over_paused_run(harness_env, monkeypatc
     assert contract["tool_name"] == "ship_order"
     assert contract["approval_ref"] and contract["invocation_id"]
     assert all(name != "ship_order" for name, _ in port.tool_calls), "审批前零派发"
+
+    # New options are immutable; a legacy binding also cannot be upgraded
+    # in place by a new request carrying options.
+    binding = run_row.execution_snapshot["harness_binding"]
+    if freeze_options:
+        assert binding["model_options"] == options
+        assert task.extra["harness_model_usage"]["total_tokens"] == 22
+    else:
+        assert "model_options" not in binding
+    with pytest.raises(ExecutionStoppedError) as drift:
+        async with sessions() as db:
+            engine = HarnessEntryEngine(port=port, db=db, registry_session_factory=sessions)
+            await engine.execute(
+                messages=[{"role": "user", "content": "ship order A-1"}],
+                model="test-model",
+                model_options={**options, "max_tokens": 321},
+                tools=_both_tools(),
+                max_iterations=6,
+                user_id=OWNER,
+                agent_id=harness_env["agent_id"],
+                workspace_id=WS,
+                platform_run_id=str(run_row.id),
+                platform_task_id=str(task_uuid),
+            )
+    assert drift.value.reason_category == "harness_binding_drift"
+    assert port.model_calls == 2
+    assert store.get_task_state(t_ref).revision == task.revision
 
     # A worker cannot claim the parked task before the platform decides:
     # the dispatch attempt must refuse with zero effect.
@@ -1305,6 +1356,11 @@ async def test_entry_platform_wake_takes_over_paused_run(harness_env, monkeypatc
         assert final.lifecycle_state is TaskLifecycleState.SUCCEEDED, final.extra
         assert final.extra["result"]["content"] == json.dumps({"answer": "shipped"})
         assert [name for name, _ in port.tool_calls].count("ship_order") == 1, "审批后原动作恰好派发一次"
+        if freeze_options:
+            assert final.extra["result"]["usage"]["total_tokens"] == 33
+            assert final.extra["harness_model_usage"]["model_calls"] == 3
+            assert [config.get("max_tokens") for config in port.model_configs] == [123, 123, 123]
+            assert [{key: config.get(key) for key in options} for config in port.model_configs] == [options] * 3
     else:
         if not revoked:
             assert final.lifecycle_state is TaskLifecycleState.FAILED, final.extra
