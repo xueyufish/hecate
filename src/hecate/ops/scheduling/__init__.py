@@ -1,1 +1,1 @@
-"""Scheduled task execution service for cron-based automation."""
+"""Compatibility package for persisted scheduler references."""

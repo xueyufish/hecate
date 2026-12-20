@@ -372,6 +372,29 @@ class TaskRunRegistry:
             run.projection = deepcopy(projection)
             await self._session.flush()
 
+    async def mark_entry_reconciliation(
+        self, run_id: uuid.UUID, workspace_id: uuid.UUID, *, error_category: str
+    ) -> bool:
+        """Project an uncertain entry outcome without overwriting a terminal Run.
+
+        A stale entry owner may finish unwinding after another worker has
+        established the original run's terminal result. Read and check the
+        projection under the same row lock used by the actual update.
+        """
+        run = await self._locked_run(run_id, workspace_id)
+        previous = run.projection or {}
+        if previous.get("state") in _ENTRY_TERMINAL_STATES | {"reconciliation_required"}:
+            return False
+        run.projection = deepcopy(
+            {
+                **previous,
+                "state": "reconciliation_required",
+                "error_category": error_category,
+            }
+        )
+        await self._session.flush()
+        return True
+
     async def finalize_run(
         self,
         run_id: uuid.UUID,

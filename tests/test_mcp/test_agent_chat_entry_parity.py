@@ -394,6 +394,54 @@ async def test_mcp_protocol_multi_round_and_receipt_resume(mcp_client, mcp_env):
     assert [(m["tool_call_id"], m["content"]) for m in receipts] == [("call_1", "3"), ("call_2", "3")]
 
 
+@pytest.mark.parametrize("first_entry", ["mcp", "im"])
+async def test_legacy_review_survives_mcp_or_im_request_rollback(mcp_client, mcp_env, monkeypatch, first_entry):
+    """The shared review write commits even though these entry sessions close on a refusal."""
+    from hecate_runtime.errors import ExecutionStoppedError
+
+    from hecate.core import database
+    from hecate.core.composition.im_entry import IMEntryExecutionAdapter
+
+    client, session_id = mcp_client
+    async with mcp_env.stack.server_factory() as db:
+        session = await db.get(SessionModel, uuid.UUID(session_id))
+        assert session is not None
+        session.metadata_ = {"chat_execution_path": "direct", "legacy_label": "preserve"}
+        await db.commit()
+
+    if first_entry == "mcp":
+        refused = await _protocol_chat(client, session_id, "retry without the historic transcript")
+        assert "needs_review" in refused["error"]
+    else:
+        monkeypatch.setattr(database, "async_session_factory", mcp_env.stack.server_factory)
+        with pytest.raises(ExecutionStoppedError, match="needs_review"):
+            await IMEntryExecutionAdapter().execute(
+                agent_mode="chat",
+                agent_id=mcp_env.agent.id,
+                workspace_id=ZERO_WS,
+                user_id=uuid.UUID(int=1),
+                session_id=session_id,
+                messages=[{"role": "user", "content": "retry without the historic transcript"}],
+                model="stub-model",
+                stream=False,
+            )
+
+    async with mcp_env.stack.reader_factory() as fresh:
+        session = await fresh.get(SessionModel, uuid.UUID(session_id))
+        assert session is not None and session.metadata_ == {
+            "chat_execution_path": "direct",
+            "legacy_label": "preserve",
+            "chat_legacy_history": "needs_review",
+        }
+
+    refused = await _protocol_chat(client, session_id, "retry again")
+    assert "needs_review" in refused["error"]
+    assert not mcp_env.llm.calls and not mcp_env.executor.calls
+    async with mcp_env.stack.reader_factory() as fresh:
+        session = await fresh.get(SessionModel, uuid.UUID(session_id))
+        assert session is not None and session.metadata_["chat_legacy_history"] == "needs_review"
+
+
 @pytest.mark.parametrize("action", ["deny", "ask"])
 @pytest.mark.skipif(not PG_URL, reason="MCP denial audit plus independent terminal writes require PostgreSQL")
 async def test_mcp_protocol_denial_has_no_business_dispatch(mcp_client, mcp_env, action):

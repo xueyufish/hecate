@@ -261,3 +261,20 @@ async def test_sse_stream_renders_until_terminal(client: AsyncClient, db_session
                 break
     assert collected, "SSE stream produced no events"
     assert collected[-1]["payload_schema_ref"] == "hecate.platform.run_terminal/0"
+
+
+async def test_event_entry_deduplicates_and_rejects_conflicting_or_spoofed_identity(client, db_session, entry_stub):
+    agent_id = await _seed_agent(db_session)
+    body = _body(agent_id)
+    body.pop("wait")
+    body.update(source="inventory-service", event_id="message-one")
+    first = await client.post("/api/tasks/events", json=body)
+    assert first.status_code == 201, first.text
+    second = await client.post("/api/tasks/events", json=body)
+    assert second.status_code == 200
+    assert second.json()["task_id"] == first.json()["task_id"]
+    assert second.json()["run_id"] == first.json()["run_id"]
+    conflict = await client.post("/api/tasks/events", json={**body, "goal": "conflicting"})
+    assert conflict.status_code == 409
+    spoof = await client.post("/api/tasks", json=_body(agent_id, idempotency_key="event:untrusted"))
+    assert spoof.status_code == 422

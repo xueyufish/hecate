@@ -30,7 +30,7 @@ FORBIDDEN_SYMBOLS = ("PregelRuntime", "GraphCompiler")
 # entry execution service.
 TAIL_EXECUTOR_MODULES = (
     SRC_ROOT / "channel" / "a2a" / "server" / "executor.py",
-    SRC_ROOT / "ops" / "scheduling" / "executors.py",
+    SRC_ROOT / "execution" / "scheduling" / "executors.py",
 )
 DIRECT_LLM_CALLS = ("llm_service.chat(", "llm_service.chat_stream(")
 
@@ -39,7 +39,7 @@ DIRECT_LLM_CALLS = ("llm_service.chat(", "llm_service.chat_stream(")
 # process-wide store singletons (the default in-memory backends make each
 # module-level instance a private, mutually invisible store) and must not
 # import other entries' private assembly helpers.
-ASSEMBLY_SCAN_TREES = ENTRY_TREES + (SRC_ROOT / "ops" / "scheduling",)
+ASSEMBLY_SCAN_TREES = ENTRY_TREES + (SRC_ROOT / "execution" / "scheduling",)
 STORE_SINGLETON_NAMES = ("_shared_event_store", "_shared_session_state_store", "_shared_stores")
 FORBIDDEN_PRIVATE_ASSEMBLY_IMPORTS = (
     "_build_tool_registry",

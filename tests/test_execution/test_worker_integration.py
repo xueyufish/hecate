@@ -22,11 +22,12 @@ import uuid
 import pytest
 from hecate_durable.contracts.durable import InvalidTaskTransitionError
 
+import hecate.execution.scheduling.manager as _manager_module  # noqa: E402, F401
+
 # Imported at module scope so the scheduler models register in Base.metadata
 # before the session-scoped create_all runs (the autouse row-clearing fixture
 # must see every table it deletes from).
 import hecate.execution.task_control as _tc_module  # noqa: E402, F401
-import hecate.ops.scheduling.manager as _manager_module  # noqa: E402, F401
 from hecate.contracts.execution.durable import (
     CommandState,
     ControlCommandKind,

@@ -297,11 +297,13 @@ async def test_relay_recovers_the_projection_after_a_lost_dispatcher_write(harne
         pass
 
     calls = {"n": 0}
+    projection_attempted = asyncio.Event()
     original = TaskRunRegistry.converge_terminal_projection
 
     async def fail_first(self, *args, **kwargs):  # noqa: ANN001, ANN003
         calls["n"] += 1
         if calls["n"] == 1:
+            projection_attempted.set()
             raise _ProjectionDownError("projection write lost (simulated crash)")
         return await original(self, *args, **kwargs)
 
@@ -309,6 +311,9 @@ async def test_relay_recovers_the_projection_after_a_lost_dispatcher_write(harne
     port = ScriptedLoopPort(final_text=json.dumps({"answer": "three items in stock"}))
     record, _t_ref, _port = await _dispatch_to_completion(harness, port=port, acceptance=_DECLARED)
     assert record.lifecycle_state is TaskLifecycleState.SUCCEEDED  # durable terminal committed
+    # The terminal-state poll can win before the dispatcher attempts its
+    # independent projection. Wait for the injected write failure itself.
+    await asyncio.wait_for(projection_attempted.wait(), timeout=10)
     assert calls["n"] == 1  # ...but its projection write was lost
     monkeypatch.setattr(TaskRunRegistry, "converge_terminal_projection", original)
 

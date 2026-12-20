@@ -20,19 +20,19 @@ import pytest
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+import hecate.execution.scheduling.manager as manager_module
 import hecate.models.scheduled_task  # noqa: F401  (metadata registration)
-import hecate.ops.scheduling.manager as manager_module
 import tests.conftest  # noqa: F401  (registers the full model set)
 from hecate.core.database import Base
+from hecate.execution.scheduling.executors import ExecutorRegistry, TaskExecutor
+from hecate.execution.scheduling.manager import ScheduleManager, set_executor_registry
+from hecate.execution.scheduling.service import ScheduledTaskService
 from hecate.models.scheduled_task import (
     ExecutionStatus,
     ScheduledTaskExecutionModel,
     ScheduledTaskModel,
     ScheduleState,
 )
-from hecate.ops.scheduling.executors import ExecutorRegistry, TaskExecutor
-from hecate.ops.scheduling.manager import ScheduleManager, set_executor_registry
-from hecate.ops.scheduling.service import ScheduledTaskService
 
 _FIRE = datetime(2026, 1, 1, 6, 0, tzinfo=UTC)
 _NEXT_FIRE = datetime(2026, 1, 2, 6, 0, tzinfo=UTC)
@@ -398,13 +398,13 @@ async def test_app_lifecycle_owns_one_scheduler_and_recovers_persisted_jobs(disp
 
     from hecate.core.composition.wiring import start_schedule_runtime, stop_schedule_runtime
     from hecate.core.config import settings
+    from hecate.execution.scheduling.manager import set_shared_schedule_manager
+    from hecate.execution.scheduling.service import ScheduledTaskService
     from hecate.models.agent import AgentModel
     from hecate.models.organization import OrganizationModel
     from hecate.models.user import UserModel
     from hecate.models.workspace import WorkspaceModel
     from hecate.ops.api.schedules import get_schedule_manager
-    from hecate.ops.scheduling.manager import set_shared_schedule_manager
-    from hecate.ops.scheduling.service import ScheduledTaskService
 
     store = _DurableStub()
     executor = _SubmittingExecutor(store, _QUEUED_OUTCOME)
@@ -493,7 +493,7 @@ def test_release_jobstore_is_the_business_database_not_a_local_file(tmp_path):
 
     from hecate.core.composition.durable_platform import to_sync_database_url
     from hecate.core.config import settings
-    from hecate.ops.scheduling.manager import business_jobstore_url
+    from hecate.execution.scheduling.manager import business_jobstore_url
 
     original = settings.DATABASE_URL
     settings.DATABASE_URL = f"sqlite+aiosqlite:///{tmp_path / 'business.db'}"

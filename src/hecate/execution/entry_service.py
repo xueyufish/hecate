@@ -22,16 +22,19 @@ import logging
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from anyio import CancelScope
 from hecate_runtime.accepted_decision import DecisionOwnership
-from hecate_runtime.errors import ApprovalWaitSignal
+from hecate_runtime.errors import ApprovalWaitSignal, ExecutionStoppedError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from hecate.contracts.execution.identity import IdentityChain, WorkloadIdentity
 from hecate.contracts.execution.references import BackendRef, RefKind, deployment_ref, run_ref
+
+if TYPE_CHECKING:
+    from hecate.execution.task_control import SubmitResult, TaskControlService
 
 logger = logging.getLogger(__name__)
 
@@ -169,6 +172,67 @@ class EntryExecutionService:
             durable_store=durable_store,
         )
 
+    @staticmethod
+    async def submit_task(
+        task_control: TaskControlService,
+        *,
+        workspace_id: uuid.UUID,
+        user_id: uuid.UUID | None,
+        goal: str,
+        agent_id: uuid.UUID,
+        input: dict[str, Any],
+        idempotency_key: str | None = None,
+        wait: bool = False,
+        stream: bool = False,
+        result_delivery: str | None = None,
+        verified_schedule_trigger: bool = False,
+    ) -> SubmitResult:
+        """Submit one durable execution through the shared task control service."""
+        return await task_control.submit(
+            workspace_id=workspace_id,
+            user_id=user_id,
+            goal=goal,
+            agent_id=agent_id,
+            input=input,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            stream=stream,
+            result_delivery=result_delivery,
+            _verified_schedule_trigger=verified_schedule_trigger,
+        )
+
+    @staticmethod
+    async def submit_event(
+        task_control: TaskControlService,
+        *,
+        workspace_id: uuid.UUID,
+        user_id: uuid.UUID,
+        source: str,
+        event_id: str,
+        goal: str,
+        agent_id: uuid.UUID,
+        input: dict[str, Any],
+    ) -> SubmitResult:
+        """Accept an authenticated event once per workspace, subject and source."""
+        from hecate_durable.contracts.durable import canonical_request_digest
+
+        from hecate.execution.task_control import TaskControlValidationError
+
+        if user_id is None or not source.strip() or not event_id.strip():
+            raise TaskControlValidationError("event requires an authenticated subject, source and identity")
+        if "event_trigger" in input:
+            raise TaskControlValidationError("event_trigger is reserved for the event entry")
+        trigger = {"source": source, "event_id": event_id, "subject": str(user_id)}
+        return await task_control.submit(
+            workspace_id=workspace_id,
+            user_id=user_id,
+            goal=goal,
+            agent_id=agent_id,
+            input={**input, "event_trigger": trigger},
+            idempotency_key=f"event:{canonical_request_digest(trigger)}",
+            _verified_event_trigger=True,
+        )
+
     async def _use_harness_engine(self, execute_kwargs: dict[str, Any], workspace_id: uuid.UUID | None) -> bool:
         """Whether THIS entry execution runs on the Deep Agents harness.
 
@@ -207,6 +271,7 @@ class EntryExecutionService:
         *,
         correlation: CorrelationInput | None = None,
         process_result: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
+        legacy_session_registry: Any | None = None,
         **execute_kwargs: Any,
     ) -> ExecutionOutcome:
         """Delegate to the platform adapter and correlate the execution.
@@ -222,6 +287,7 @@ class EntryExecutionService:
         """
         correlation = correlation or CorrelationInput()
         session_id = execute_kwargs.get("session_id")
+        has_supplied_session_id = session_id is not None or correlation.session_id is not None
         if session_id is None:
             # Reuse the caller's session when given; mint only when neither
             # side carries one, so the correlation's backend run reference
@@ -235,8 +301,27 @@ class EntryExecutionService:
         execute_kwargs["session_id"] = session_id
         correlation = replace(correlation, session_id=session_id)
 
-        correlation_result = await self._correlate(correlation, session_id=session_id)
         workspace_id = correlation.workspace_id
+        admission_error: Exception | None = None
+        if self._db is not None and has_supplied_session_id and execute_kwargs.get("agent_mode", "chat") == "chat":
+            from hecate.execution.entry_routing import SessionPathAccessError, require_verified_chat_history
+
+            try:
+                await require_verified_chat_history(
+                    self._db,
+                    session_id,
+                    workspace_id=workspace_id,
+                    agent_id=correlation.agent_id,
+                    registry_session_factory=self._registry_session_factory,
+                )
+            except SessionPathAccessError:
+                admission_error = ExecutionStoppedError("needs_review", "session cannot be used by this execution")
+            except Exception as exc:
+                admission_error = exc
+
+        # Record and project a refused admission through the same lifecycle,
+        # after the independent review transaction has committed.
+        correlation_result = await self._correlate(correlation, session_id=session_id)
         # One mapper per execution keeps the run's envelope sequence monotonic
         # across stream events and the terminal envelope.
         mapper = self._mapper(correlation_result)
@@ -266,6 +351,13 @@ class EntryExecutionService:
                 lease_key=f"entry:{owner_id}", fence_token=1, holder=f"entry:{owner_id}"
             )
         try:
+            if admission_error is not None:
+                raise admission_error
+            if legacy_session_registry is not None:
+                # A receipt registry is not a complete historical call inventory.
+                raise ExecutionStoppedError(
+                    "needs_review", "historical direct session has no verified complete server-side tool history"
+                )
             if await self._use_harness_engine(execute_kwargs, workspace_id):
                 # Use the registry's identities for the harness binding.
                 execute_kwargs["workspace_id"] = workspace_id
@@ -526,6 +618,18 @@ class EntryExecutionService:
             return
         category = self._stop_category(exc)
         state = "cancelled" if category == "cancelled" else "failed"
+        reconciliation = category in {"harness_governed_stop", "harness_entry_unresolved"}
+        if reconciliation:
+            # A late owner must not publish a second terminal envelope or
+            # replace the settled Run projection with its unwinding stop.
+            try:
+                async with self._finalize_txn() as registry:
+                    if not await registry.mark_entry_reconciliation(
+                        uuid.UUID(correlation_result.run_ref.id), workspace_id, error_category=category
+                    ):
+                        return
+            except Exception as exc_inner:  # noqa: BLE001 — still record the stop when registry writes fail
+                logger.warning("Entry %s reconciliation projection skipped: %s", self._entry_name, exc_inner)
         if mapper is not None:
             partial = getattr(exc, "engine_events", None)
             if isinstance(partial, list):
@@ -539,6 +643,8 @@ class EntryExecutionService:
                     stop_category=category or "execution_failed",
                     error_type=type(exc).__name__,
                 )
+        if reconciliation:
+            return
         try:
             async with self._finalize_txn() as registry:
                 await registry.finalize_run(

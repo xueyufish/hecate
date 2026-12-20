@@ -675,7 +675,7 @@ async def _seed_schedule(stack: dict[str, Any], max_concurrent_runs: int = 5) ->
 
 
 async def _fire_trigger(stack: dict[str, Any], schedule_id: uuid.UUID, config: dict[str, Any], fired_at) -> dict:
-    from hecate.ops.scheduling.executors import WorkflowExecutor
+    from hecate.execution.scheduling.executors import WorkflowExecutor
 
     patches = _schedule_patches(stack)
     with patches[0], patches[1], patches[2]:
@@ -786,9 +786,9 @@ async def test_manager_entry_one_fire_one_task_until_next_due(fixed_stack) -> No
     """
     from datetime import UTC, datetime
 
-    import hecate.ops.scheduling.manager as manager_module
-    from hecate.ops.scheduling.executors import ExecutorRegistry, WorkflowExecutor
-    from hecate.ops.scheduling.manager import ScheduleManager, set_executor_registry
+    import hecate.execution.scheduling.manager as manager_module
+    from hecate.execution.scheduling.executors import ExecutorRegistry, WorkflowExecutor
+    from hecate.execution.scheduling.manager import ScheduleManager, set_executor_registry
 
     stack = fixed_stack
     schedule_id, config = await _seed_schedule(stack)
@@ -823,9 +823,9 @@ async def test_manager_entry_one_fire_one_task_until_next_due(fixed_stack) -> No
 async def _manager_fire(stack: dict[str, Any], schedule_id: uuid.UUID, fired_at) -> None:
     """One manager-entry fire over this stack (registry + factory + queue-only)."""
 
-    import hecate.ops.scheduling.manager as manager_module
-    from hecate.ops.scheduling.executors import ExecutorRegistry, WorkflowExecutor
-    from hecate.ops.scheduling.manager import ScheduleManager, set_executor_registry
+    import hecate.execution.scheduling.manager as manager_module
+    from hecate.execution.scheduling.executors import ExecutorRegistry, WorkflowExecutor
+    from hecate.execution.scheduling.manager import ScheduleManager, set_executor_registry
 
     registry = ExecutorRegistry()
     registry.register("workflow", WorkflowExecutor())
@@ -952,10 +952,10 @@ async def test_manager_entry_serializes_concurrent_fires_against_the_same_quota(
     """Two callbacks on distinct connections share the same schedule quota."""
     from datetime import UTC, datetime
 
-    import hecate.ops.scheduling.manager as manager_module
+    import hecate.execution.scheduling.manager as manager_module
+    from hecate.execution.scheduling.executors import ExecutorRegistry, WorkflowExecutor
+    from hecate.execution.scheduling.manager import ScheduleManager
     from hecate.models.scheduled_task import ScheduledTaskModel
-    from hecate.ops.scheduling.executors import ExecutorRegistry, WorkflowExecutor
-    from hecate.ops.scheduling.manager import ScheduleManager
 
     stack = fixed_stack
     schedule_id, _ = await _seed_schedule(stack)

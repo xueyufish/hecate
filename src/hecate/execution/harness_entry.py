@@ -59,6 +59,7 @@ def _entry_binding(
     tool_names: list[str],
     agent_version: str,
     limits: Any,
+    model_options: dict[str, Any] | None = None,
 ) -> Any:
     """The frozen interactive harness binding for the platform run.
 
@@ -76,6 +77,7 @@ def _entry_binding(
         agent_version=agent_version,
         checkpoint_format_version=CHECKPOINT_FORMAT_VERSION,
         model=model,
+        model_options=model_options,
         system_prompt=system_prompt,
         limits={
             "max_model_calls": getattr(limits, "max_model_calls", None),
@@ -257,6 +259,7 @@ class HarnessEntryEngine:
         resume_interrupted: bool = False,
         run_ref: dict[str, str] | None = None,
         execution_context: dict[str, Any] | None = None,
+        model_options: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncIterator[dict[str, Any]]:
         """Execute one entry run on the Deep Agents harness."""
@@ -273,6 +276,9 @@ class HarnessEntryEngine:
         if kwargs.get("input_data") is not None:
             raise ValueError("input_data requires workflow mode and a channel mapping")
         session_uuid = session_id if isinstance(session_id, uuid.UUID) else uuid.UUID(str(session_id or uuid.uuid4()))
+        from hecate.core.composition.runtime_port_adapter import _invoke_params
+
+        model_options = _invoke_params(model_options) if model_options is not None else None
         messages = messages or []
         if not resume_interrupted:
             messages = await self._state._restore_chat_history(
@@ -355,6 +361,7 @@ class HarnessEntryEngine:
                 user_id=user_id,
                 agent_id=agent_id,
                 model=model,
+                model_options=model_options,
                 system_prompt=system_prompt,
                 messages=messages,
                 effective_tools=effective_tools,
@@ -364,7 +371,7 @@ class HarnessEntryEngine:
         else:
             config = assemble_deepagents_config(
                 self._port,
-                model_config={"model": model},
+                model_config={"model": model, **(model_options or {})},
                 tool_bridge=bridge,
                 system_prompt=system_prompt,
                 limits=limits,
@@ -443,17 +450,35 @@ class HarnessEntryEngine:
                                 "error_category": "harness_entry_unresolved",
                             }
                         elif status.state.value == "succeeded":
+                            from hecate.execution.entry_usage import provider_usage
+
                             state = LifecycleState.SUCCEEDED
                             result_payload = {
                                 "status": "succeeded",
                                 "content": status.detail_ns.get("final_text") or "",
                             }
+                            usage = provider_usage(status.detail_ns.get("usage"))
+                            if usage:
+                                result_payload["usage"] = usage
+                        elif status.state.value == "failed":
+                            from hecate.execution.harness_migration import harness_failed_outcome
+
+                            result_payload = harness_failed_outcome(status.detail_ns)
+                            state = (
+                                LifecycleState.RECONCILIATION_REQUIRED
+                                if result_payload["status"] == "awaiting_reconciliation"
+                                else LifecycleState.FAILED
+                            )
                         elif status.state.value == "cancelled":
                             state = LifecycleState.CANCELLED
                             result_payload = {"status": "cancelled", "content": ""}
                         elif status.state.value == "unknown":
                             state = LifecycleState.RECONCILIATION_REQUIRED
-                            result_payload = {"status": "unknown", "content": ""}
+                            result_payload = {
+                                "status": "awaiting_reconciliation",
+                                "content": "",
+                                "error_category": "harness_entry_unresolved",
+                            }
                         extra_update: dict[str, Any] = {"result": result_payload}
                         wait_error = None
                         if state is LifecycleState.WAITING_APPROVAL:
@@ -667,6 +692,7 @@ class HarnessEntryEngine:
         user_id: Any,
         agent_id: Any,
         model: str,
+        model_options: dict[str, Any] | None,
         system_prompt: str,
         messages: list[dict[str, Any]],
         effective_tools: list[dict[str, Any]],
@@ -696,7 +722,7 @@ class HarnessEntryEngine:
         from hecate_runtime.tool_access import AccessDecision, ToolAccessPolicy
         from sqlalchemy import select
 
-        from hecate.core.composition.harness import task_has_committed_decisions
+        from hecate.core.composition.harness import configure_harness_accounting, task_has_committed_decisions
         from hecate.execution.harness_migration import (
             PlatformHarnessActionGateway,
             load_harness_binding,
@@ -735,6 +761,30 @@ class HarnessEntryEngine:
                 "interactive harness could not acquire its entry dispatch lease",
             )
         try:
+            # Re-read under the acquired fence. Historical bindings have no
+            # options and may continue only with their original default config.
+            existing_binding = await load_harness_binding(
+                self._db,
+                platform_run_id,
+                workspace_id,
+                registry_session_factory=self._registry_session_factory,
+            )
+            if existing_binding is not None and "model_options" not in existing_binding and not model_options:
+                model_options = None
+            tool_names = [tool["function"]["name"] for tool in effective_tools]
+            binding = _entry_binding(
+                platform_run_id=platform_run_id,
+                model=model,
+                model_options=model_options,
+                system_prompt=system_prompt,
+                tool_names=tool_names,
+                agent_version=f"entry:{agent_version or 0}",
+                limits=limits,
+            )
+            if existing_binding is not None and binding.drift(existing_binding):
+                raise ExecutionStoppedError(
+                    "harness_binding_drift", "interactive harness configuration differs from its frozen Run binding"
+                )
             idempotency_key = f"harness-entry:{workspace_id}:{platform_run_id}"
             store.submit_task(
                 key=IdempotencyKey(
@@ -780,7 +830,6 @@ class HarnessEntryEngine:
                 },
             )
 
-            tool_names = [tool["function"]["name"] for tool in effective_tools]
             workspace_names = [name for name in tool_names if name not in BUILTIN_TOOL_DEFINITIONS]
             tool_metadata = {
                 name: BUILTIN_TOOL_DEFINITIONS[name] for name in tool_names if name in BUILTIN_TOOL_DEFINITIONS
@@ -891,7 +940,7 @@ class HarnessEntryEngine:
             )
             config = assemble_deepagents_config(
                 self._port,
-                model_config={"model": model},
+                model_config={"model": model, **(model_options or {})},
                 tool_bridge=bridge_for(effective_tools, self._port),
                 system_prompt=system_prompt,
                 limits=limits,
@@ -900,18 +949,21 @@ class HarnessEntryEngine:
                 agent_version=f"entry:{agent_version or 0}",
                 lease=lease,
             )
+            if model_options is not None:
+                configure_harness_accounting(
+                    config,
+                    port=self._port,
+                    store=store,
+                    task_ref=task_ref,
+                    controller_run=controller_run,
+                    lease=lease,
+                    limits=limits,
+                )
             await persist_harness_binding(
                 self._db,
                 platform_run_id,
                 workspace_id,
-                _entry_binding(
-                    platform_run_id=platform_run_id,
-                    model=model,
-                    system_prompt=system_prompt,
-                    tool_names=tool_names,
-                    agent_version=f"entry:{agent_version or 0}",
-                    limits=limits,
-                ),
+                binding,
                 registry_session_factory=self._registry_session_factory,
             )
             return backend, config
@@ -988,7 +1040,12 @@ class HarnessEntryEngine:
                 if status.state.value == "succeeded":
                     final_text = status.detail_ns.get("final_text") or ""
                 elif status.state.value == "failed":
-                    raise RuntimeError(status.detail_ns.get("reason") or "harness execution failed")
+                    from hecate.execution.harness_migration import harness_failed_outcome
+
+                    outcome = harness_failed_outcome(status.detail_ns)
+                    if outcome["status"] == "awaiting_reconciliation":
+                        raise ExecutionStoppedError(outcome["error_category"], outcome["error"])
+                    raise RuntimeError(outcome["error"])
                 elif status.state.value == "cancelled":
                     raise asyncio.CancelledError("harness execution cancelled")
                 elif status.state.value == "paused":
@@ -1009,12 +1066,17 @@ class HarnessEntryEngine:
                         context={"invocation_id": wait.get("execution_id"), "harness_wait": dict(wait)},
                     )
                 else:
-                    raise RuntimeError("harness execution outcome is unknown")
+                    raise ExecutionStoppedError("harness_entry_unresolved", "harness execution outcome is unknown")
                 break
             if asyncio.get_running_loop().time() >= deadline:
                 raise RuntimeError("harness execution did not finish within the dispatch window")
             await asyncio.sleep(0.02)
-        yield ("done", {"final_text": final_text, "events": events})
+        from hecate.execution.entry_usage import provider_usage
+
+        yield (
+            "done",
+            {"final_text": final_text, "events": events, "usage": provider_usage(status.detail_ns.get("usage"))},
+        )
 
     async def _run_to_completion(
         self,
@@ -1043,7 +1105,7 @@ class HarnessEntryEngine:
                     final_text = item["final_text"]
                     events = item["events"]
                     terminal_state = LifecycleState.SUCCEEDED
-                    terminal_result = {"status": "succeeded", "content": final_text}
+                    terminal_result = {"status": "succeeded", "content": final_text, "usage": item["usage"]}
         except ApprovalWaitSignal:
             wrap_up = None  # The drain already settled the wait and released its lease.
             raise
@@ -1068,7 +1130,7 @@ class HarnessEntryEngine:
         result: dict[str, Any] = {
             "content": final_text,
             "model": model,
-            "usage": {},
+            "usage": terminal_result.get("usage", {}),
             "finish_reason": "stop",
         }
         from hecate.core.output_artifacts import declared_output_artifacts
@@ -1108,9 +1170,11 @@ class HarnessEntryEngine:
                     final_text = item["final_text"]
                     events = item["events"]
                     terminal_state = LifecycleState.SUCCEEDED
-                    terminal_result = {"status": "succeeded", "content": final_text}
+                    terminal_result = {"status": "succeeded", "content": final_text, "usage": item["usage"]}
             exchange, _ = _synthesize_exchange(events, final_text)
             state: dict[str, Any] = {"messages": exchange}
+            if terminal_result.get("usage"):
+                state["usage"] = terminal_result["usage"]
             from hecate.core.output_artifacts import declared_output_artifacts
 
             declared = declared_output_artifacts({"messages": exchange})

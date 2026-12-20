@@ -14,14 +14,14 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from hecate.models.agent import AgentModel
-from hecate.models.task import TaskModel
-from hecate.ops.scheduling.executors import (
+from hecate.execution.scheduling.executors import (
     AgentExecutor,
     ExecutorRegistry,
     WorkflowExecutor,
     create_default_registry,
 )
+from hecate.models.agent import AgentModel
+from hecate.models.task import TaskModel
 
 
 def _session_factory(session: AsyncSession):
@@ -535,3 +535,33 @@ async def test_scheduled_graph_target_refuses_uniformly_without_dispatch(db_sess
     assert result["retired"] is True
     assert result["reason"] == "graph_workflow_retired"
     entry.assert_not_called()
+
+
+async def test_agent_cron_trigger_deduplicates_across_restarts(tmp_path, db_session, default_workspace):
+    harness = await _durable_harness(tmp_path, db_session, default_workspace.id)
+    schedule_id = uuid.uuid4()
+    with _dispatch_patches(harness):
+        first = await AgentExecutor().execute(
+            schedule_id,
+            {"message": "inventory"},
+            workspace_id=default_workspace.id,
+            agent_id=harness.agent_id,
+            triggered_at=_FIRE_ONE,
+        )
+        replay = await AgentExecutor().execute(
+            schedule_id,
+            {"message": "inventory"},
+            workspace_id=default_workspace.id,
+            agent_id=harness.agent_id,
+            triggered_at=_FIRE_ONE,
+        )
+        later = await AgentExecutor().execute(
+            schedule_id,
+            {"message": "inventory"},
+            workspace_id=default_workspace.id,
+            agent_id=harness.agent_id,
+            triggered_at=_FIRE_TWO,
+        )
+    assert first["submitted"] is True
+    assert replay["durable"] == first["durable"]
+    assert later["durable"] != first["durable"]

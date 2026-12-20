@@ -333,6 +333,7 @@ class TaskControlService:
         _verified_agent_child: bool = False,
         _verified_workflow_step: bool = False,
         _verified_schedule_trigger: bool = False,
+        _verified_event_trigger: bool = False,
         dispatch_lease: Any = None,
         dispatch_parent_ref: BackendRef | None = None,
         dispatch_step_index: int | None = None,
@@ -397,6 +398,10 @@ class TaskControlService:
             raise TaskControlValidationError("workflow submission keys are reserved for the host adapter")
         if idempotency_key and idempotency_key.startswith("schedule:") and not _verified_schedule_trigger:
             raise TaskControlValidationError("schedule submission keys are reserved for the host scheduler")
+        if not _verified_event_trigger and (
+            input.get("event_trigger") is not None or (idempotency_key and idempotency_key.startswith("event:"))
+        ):
+            raise TaskControlValidationError("event trigger identities are reserved for the event entry")
         workflow_step = input.get("workflow_step")
         workflow_controller_step = (
             _verified_workflow_step and isinstance(workflow_step, dict) and workflow_step.get("mode") == "controller"
@@ -616,6 +621,12 @@ class TaskControlService:
             # step5e: durable approval wait opt-in — the dispatch assembly
             # parks on a policy-required approval instead of asking inline.
             "approval_wait": input.get("approval_wait") is True,
+            **({"event_trigger": input["event_trigger"]} if _verified_event_trigger else {}),
+            **(
+                {"schedule_trigger": input["schedule_trigger"]}
+                if _verified_schedule_trigger and isinstance(input.get("schedule_trigger"), dict)
+                else {}
+            ),
             # M1-T2 fixed process: the model-free versioned handler binding
             # (name, version, digest, inputs) rides the durable task row —
             # the dispatch freezes its facts into the run snapshot before
@@ -1466,8 +1477,13 @@ class TaskControlService:
         detail_ns: dict[str, Any] | None = None,
         _verified_workflow_callback: bool = False,
         _verified_agent_child_callback: bool = False,
+        _verified_attended_edge_callback: bool = False,
     ) -> CommandIssueResult:
         """Record a command and act on what the platform can enforce."""
+        from hecate.execution.attended_edge import ATTENDED_EDGE_RESULT_SCHEMA
+
+        if payload_schema_ref == ATTENDED_EDGE_RESULT_SCHEMA and not _verified_attended_edge_callback:
+            raise TaskControlValidationError("attended edge result requires the verified callback")
         if payload_schema_ref == TASK_USER_INPUT_SCHEMA_REF and (
             kind is not ControlCommandKind.PROVIDE_INPUT or not isinstance(payload, dict)
         ):
@@ -1586,6 +1602,9 @@ class TaskControlService:
             delivery = await self._live_input_delivery_map(t_ref, [refreshed])
             return CommandIssueResult(record=refreshed, detail=detail, delivery=delivery.get(record.command_id))
         if managed_delivery is not None:
+            if _verified_attended_edge_callback:
+                rejected_edge = await self._transition_rejected(record.command_id)
+                return CommandIssueResult(record=rejected_edge, detail="attended edge waits are platform-local")
             if _expired(record.expires_at):
                 expired = await asyncio.to_thread(self._recorder.transition, record.command_id, CommandState.EXPIRED)
                 return CommandIssueResult(record=expired, detail="command expired before host delivery")
@@ -1612,6 +1631,7 @@ class TaskControlService:
                 payload=payload or {},
                 verified_workflow_callback=_verified_workflow_callback,
                 verified_agent_child_callback=_verified_agent_child_callback,
+                verified_attended_edge_callback=_verified_attended_edge_callback,
             )
         elif kind is ControlCommandKind.RESUME:
             detail = await self._wake_waiting(
@@ -1625,6 +1645,41 @@ class TaskControlService:
             detail = "builtin deployments declare no pause capability"
         refreshed = await asyncio.to_thread(self._recorder.get, record.command_id)
         return CommandIssueResult(record=refreshed or record, detail=detail)
+
+    async def submit_attended_edge_result(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        task_id: uuid.UUID,
+        command_id: str,
+        subject: str,
+        wait_token: str,
+        expected_revision: int,
+        payload: dict[str, Any],
+    ) -> CommandIssueResult:
+        """Submit an authenticated response to a pinned attended-edge request."""
+        from hecate.execution.attended_edge import ATTENDED_EDGE_RESULT_SCHEMA
+
+        if (
+            not subject
+            or not wait_token
+            or not command_id
+            or type(expected_revision) is not int
+            or expected_revision < 0
+        ):
+            raise TaskControlValidationError("attended edge requires subject, command, revision and wait token")
+        return await self.issue_command(
+            workspace_id=workspace_id,
+            task_id=task_id,
+            kind=ControlCommandKind.PROVIDE_INPUT,
+            issuer=subject,
+            command_id=command_id,
+            payload=payload,
+            payload_schema_ref=ATTENDED_EDGE_RESULT_SCHEMA,
+            expected_revision=expected_revision,
+            detail_ns={"wait_token": wait_token},
+            _verified_attended_edge_callback=True,
+        )
 
     async def submit_workflow_callback(
         self,
@@ -2614,6 +2669,7 @@ class TaskControlService:
         payload: dict[str, Any],
         verified_workflow_callback: bool = False,
         verified_agent_child_callback: bool = False,
+        verified_attended_edge_callback: bool = False,
     ) -> str:
         """Wake a durable wait with the single-use token (revision-CAS consumed)."""
 
@@ -2659,6 +2715,26 @@ class TaskControlService:
             # input form must never advance it.
             await self._transition_rejected(record.command_id)
             return "workflow child waits reject provide_input; use the verified callback"
+        from hecate.execution.attended_edge import ATTENDED_EDGE_WAIT_KIND, verify_edge_result
+
+        edge_wait = contract_ref.get("kind") == ATTENDED_EDGE_WAIT_KIND
+        if edge_wait != verified_attended_edge_callback:
+            await self._transition_rejected(record.command_id)
+            return "attended edge requires a matching verified wait callback"
+        edge_result: dict[str, Any] | None = None
+        if edge_wait:
+            try:
+                run_link = await asyncio.to_thread(self._store.run_for_task, t_ref)
+                if run_link is None or run_link != record.run_ref:
+                    raise ValueError("attended edge wait run linkage is missing or changed")
+                edge_result = verify_edge_result(
+                    contract_ref, payload, subject=record.issuer, task_ref=t_ref, run_ref=run_link
+                )
+                if wait.get("wait_expires_at") != contract_ref.get("deadline"):
+                    raise ValueError("attended edge deadline binding changed")
+            except (AttributeError, TypeError, ValueError) as exc:
+                await self._transition_rejected(record.command_id)
+                return str(exc)
         wake_payload = dict(payload)
         approval_deadline: str | None = None
         approval_clock: Callable[[], datetime] | None = None
@@ -2680,7 +2756,22 @@ class TaskControlService:
         controller_loop = base_input.get("controller_loop") is True
         input_revision: dict[str, Any] | None = None
         budget_used_delta: int | None = None
-        if controller_loop:
+        if edge_result is not None:
+            if controller_loop or not isinstance(base_input.get("handler"), dict):
+                await self._transition_rejected(record.command_id)
+                return "attended edge wait requires a versioned fixed process"
+            merged_input = dict(base_input)
+            existing_results = base_input.get("_attended_edge_results") or {}
+            if not isinstance(existing_results, dict):
+                await self._transition_rejected(record.command_id)
+                return "persisted attended edge result index is malformed"
+            results = dict(existing_results)
+            if edge_result["request_id"] in results:
+                await self._transition_rejected(record.command_id)
+                return "attended edge request already settled"
+            results[edge_result["request_id"]] = edge_result
+            merged_input["_attended_edge_results"] = results
+        elif controller_loop:
             # Controller input wakes record an immutable revision (never a
             # latest-snapshot overwrite); approval-resume wakes keep
             # ``provided`` as the pure control transport the approval

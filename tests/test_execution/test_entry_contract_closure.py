@@ -525,3 +525,79 @@ async def test_request_side_artifact_injection_has_no_effect(
     reader = RunEventMapper(outcome.correlation.task_ref, outcome.correlation.run_ref, event_store=event_store)
     page = await reader.read_events()
     assert "artifacts" not in page.events[-1].payload
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_governed_stop_retains_reconciliation_and_terminal_envelope(
+    db_session, default_workspace, fake_service, event_store, stream
+) -> None:
+    """The original terminal envelope vocabulary carries the typed reconciliation stop."""
+    from hecate.contracts.execution.references import BackendRef
+    from hecate.execution.task_run_registry import TaskRunRegistry
+
+    agent = await _agent_with_deployment(db_session, default_workspace.id)
+    stopped = ExecutionStoppedError("harness_governed_stop", "unestablished tool outcome")
+
+    async def failing_stream():
+        yield {"type": "message", "content": "partial"}
+        raise stopped
+
+    fake_service["behavior"] = failing_stream() if stream else stopped
+    entry = EntryExecutionService(port=None, entry_name="contract-test", db=db_session, event_store=event_store)
+    with pytest.raises(ExecutionStoppedError):
+        outcome = await entry.execute(
+            stream=stream,
+            correlation=CorrelationInput(workspace_id=default_workspace.id, agent_id=agent.id),
+        )
+        if stream:
+            _ = [event async for event in outcome.result]
+
+    task_ref = BackendRef.from_dict(stopped.platform_correlation["task_ref"])
+    run_ref = BackendRef.from_dict(stopped.platform_correlation["run_ref"])
+    run = await TaskRunRegistry(db_session).get_run(uuid.UUID(run_ref.id), default_workspace.id)
+    assert run.projection["state"] == "reconciliation_required"
+    assert run.projection["error_category"] == "harness_governed_stop"
+    page = await RunEventMapper(task_ref, run_ref, event_store=event_store).read_events()
+    terminal = page.events[-1]
+    assert terminal.kind is EventKind.TERMINAL
+    assert terminal.payload_schema_ref == "hecate.entry.terminal/0"
+    assert terminal.payload == {
+        "state": "failed",
+        "stop_category": "harness_governed_stop",
+        "error": {"type": "ExecutionStoppedError"},
+    }
+
+
+@pytest.mark.parametrize("terminal_state", ["succeeded", "failed", "cancelled"])
+async def test_late_governed_stop_cannot_overwrite_settled_run(
+    db_session, default_workspace, fake_service, event_store, terminal_state
+) -> None:
+    """A late entry owner preserves the committed terminal result and event stream."""
+    from hecate.execution.task_run_registry import TaskRunRegistry
+
+    agent = await _agent_with_deployment(db_session, default_workspace.id)
+    fake_service["behavior"] = {"content": "answer"}
+    entry = EntryExecutionService(port=None, entry_name="contract-test", db=db_session, event_store=event_store)
+    outcome = await entry.execute(correlation=CorrelationInput(workspace_id=default_workspace.id, agent_id=agent.id))
+    correlation = outcome.correlation
+    registry = TaskRunRegistry(db_session)
+    # Model an already settled Run when a previous entry owner finishes
+    # unwinding a governed stop. Other terminal states are seeded explicitly.
+    seeded = await registry.update_projection(
+        uuid.UUID(correlation.run_ref.id),
+        default_workspace.id,
+        projection={"state": terminal_state, "summary": "settled fact"},
+    )
+    expected = dict(seeded.projection)
+    reader = RunEventMapper(correlation.task_ref, correlation.run_ref, event_store=event_store)
+    before = await reader.read_events()
+    await entry._finalize_failure(
+        correlation,
+        default_workspace.id,
+        ExecutionStoppedError("harness_governed_stop", "late unestablished outcome"),
+        mapper=reader,
+    )
+    run = await registry.get_run(uuid.UUID(correlation.run_ref.id), default_workspace.id)
+    assert run.projection == expected
+    after = await reader.read_events()
+    assert after.events == before.events

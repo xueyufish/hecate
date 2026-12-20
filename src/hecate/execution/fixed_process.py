@@ -109,6 +109,28 @@ class FixedProcessContext:
     execute_tool: Callable[[str, dict[str, Any], str], Awaitable[Any]]
     should_cancel: Callable[[], Awaitable[bool]]
 
+    attended_edge: Callable[..., Awaitable[dict[str, Any]]] | None = None
+
+    async def await_attended_edge(
+        self,
+        *,
+        step_id: str,
+        request_id: str,
+        subject: str,
+        result_schema: dict[str, Any],
+        deadline: str,
+    ) -> dict[str, Any]:
+        """Suspend this handler until its authorized edge request is settled."""
+        if self.attended_edge is None:
+            raise FixedProcessError("fixed process host does not support attended edge waits")
+        return await self.attended_edge(
+            step_id=step_id,
+            request_id=request_id,
+            subject=subject,
+            result_schema=result_schema,
+            deadline=deadline,
+        )
+
 
 def pinned_binding_facts(name: str, version: int, digest: str) -> dict[str, Any]:
     """Record-facing binding facts frozen before the first dispatch."""
@@ -172,12 +194,14 @@ async def execute_fixed_process(
     exception is recorded as a failed run with the stable error detail, and
     a cooperative cancel surfaces as ``cancelled``.
     """
+    from hecate.execution.task_dispatcher import TaskWaitingSignalError
+
     binding = resolve_pinned_binding(registry, recorded)
     try:
         result = binding.func(inputs, context)
         if hasattr(result, "__await__"):
             result = await result
-    except ExecutionStoppedError:
+    except (ExecutionStoppedError, TaskWaitingSignalError):
         # An indeterminate governed write (needs_review /
         # reconciliation_required) stops the run for the platform to record;
         # it must never degrade into a plain handler-failure outcome.
@@ -197,7 +221,9 @@ async def execute_fixed_process(
 default_fixed_process_registry: VersionedHandlerRegistry = default_handler_registry
 
 
-async def confirm_dispatch_identity(db: Any, workspace_id: Any, agent_id: Any) -> str | None:
+async def confirm_dispatch_identity(
+    db: Any, workspace_id: Any, agent_id: Any, *, require_active_principal: bool = False
+) -> str | None:
     """Confirm the trigger's same-tenant dispatchable identity + default deployment.
 
     Returns a correctable refusal reason, or ``None`` when the trigger has
@@ -221,13 +247,35 @@ async def confirm_dispatch_identity(db: Any, workspace_id: Any, agent_id: Any) -
         return f"mapping_identity_unconfirmed: agent {agent_id} does not resolve"
     if workspace_id is None or agent.workspace_id != workspace_id:
         return f"mapping_agent_wrong_tenant: agent {agent_id} is not in the schedule workspace"
-    deployment = await db.scalar(
-        select(AgentDeploymentModel).where(
-            AgentDeploymentModel.agent_id == agent.id,
-            AgentDeploymentModel.is_default.is_(True),
-            AgentDeploymentModel.deleted.is_(False),
+    deployments = (
+        await db.scalars(
+            select(AgentDeploymentModel).where(
+                AgentDeploymentModel.agent_id == agent.id,
+                AgentDeploymentModel.workspace_id == workspace_id,
+                AgentDeploymentModel.is_default.is_(True),
+                AgentDeploymentModel.deleted.is_(False),
+            )
         )
-    )
+    ).all()
+    deployment = deployments[0] if len(deployments) == 1 else None
     if deployment is None or deployment.backend_type != "builtin" or deployment.access_mode != "in_process":
         return f"mapping_agent_not_dispatchable: agent {agent_id} has no builtin/in_process default deployment"
+    if require_active_principal:
+        from hecate.models.agent_principal import AgentPrincipalModel, PrincipalLifecycle
+        from hecate.models.agent_version import AgentVersionModel
+
+        version = await db.get(AgentVersionModel, deployment.agent_version_id)
+        if version is None or version.deleted or version.agent_id != agent.id:
+            return "mapping_agent_version_unavailable: deployment version does not resolve to its agent"
+        principals = (
+            await db.scalars(
+                select(AgentPrincipalModel).where(
+                    AgentPrincipalModel.agent_id == agent.id,
+                    AgentPrincipalModel.workspace_id == workspace_id,
+                    AgentPrincipalModel.deleted.is_(False),
+                )
+            )
+        ).all()
+        if len(principals) != 1 or principals[0].lifecycle is not PrincipalLifecycle.ACTIVE:
+            return "mapping_agent_principal_unavailable: agent needs an active execution principal"
     return None
