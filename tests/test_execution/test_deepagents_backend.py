@@ -467,3 +467,169 @@ async def test_offloaded_result_read_uses_run_binding_and_current_source_grant()
     current_scopes.clear()
     with pytest.raises(OffloadAccessDeniedError):
         await reader.execute("read_offloaded_result", {"reference": {"object_ref": reference["object_ref"]}}, {})
+
+
+@pytest.mark.parametrize(
+    ("limit", "repair_tools", "expected_state", "category"),
+    [
+        (1, False, RunState.FAILED, "iteration_limit"),
+        (2, True, RunState.FAILED, "invalid_output"),
+        (2, False, RunState.SUCCEEDED, None),
+    ],
+)
+async def test_structured_output_repair_uses_original_run_budget_and_idempotency(
+    limit, repair_tools, expected_state, category
+):
+    """A replayed structured request has one bounded, tool-free final answer repair."""
+    from dataclasses import replace
+
+    from hecate_deepagents import ExecutionLimits
+
+    model_calls = []
+
+    async def stream(messages, config):
+        model_calls.append(messages)
+        if len(model_calls) == 1:
+            yield {"content": "not JSON", "tool_calls": None}
+        else:
+            assert config["tools"] is None
+            yield {"content": '{"answer": 5}', "tool_calls": None}
+            if repair_tools:
+                yield {"content": None, "tool_calls": [{"id": "new-call", "function": {"name": "write"}}]}
+        yield {"content": None, "usage": {"prompt_tokens": 7, "completion_tokens": 4, "total_tokens": 11}}
+        yield {"content": None, "tool_calls": None, "finish_reason": "stop"}
+
+    backend = _make_backend()
+    request = _make_request(managed_stream=stream)
+    request = replace(
+        request,
+        input={**request.input, "output_schema": {"type": "object", "required": ["answer"]}},
+        backend_config_ns={
+            "deepagents": {**request.backend_config_ns["deepagents"], "limits": ExecutionLimits(max_model_calls=limit)}
+        },
+    )
+    receipt = backend.submit(request)
+    assert backend.submit(request) == receipt
+    assert await _wait_for_terminal(backend, receipt.run_ref) is expected_state
+    assert backend.submit(request) == receipt
+    status = backend.get_run(receipt.run_ref)
+    assert status.detail_ns.get("output_error_category") == category
+    assert status.detail_ns["model_calls"] == len(model_calls) == limit
+    assert status.detail_ns["usage"]["total_tokens"] == limit * 11
+    events = [event.payload for event in backend.read_events(receipt.run_ref).events]
+    terminal = [event for event in events if event["type"] == "run_result"]
+    assert len(terminal) == 1 and terminal[0]["status"] == expected_state.value
+    if expected_state is RunState.SUCCEEDED:
+        assert terminal[0]["final_text"] == status.detail_ns["final_text"] == '{"answer": 5}'
+    else:
+        assert terminal[0]["final_text"] is None
+    with pytest.raises(ExecutionBackendError) as drift:
+        backend.submit(replace(request, input={**request.input, "output_schema": {"type": "string"}}))
+    assert drift.value.error.code is BackendErrorCode.VERSION_CONFLICT
+
+
+async def test_structured_repair_accepts_awaitable_managed_stream():
+    """Both inference and repair use the host's awaitable stream contract."""
+    from dataclasses import replace
+
+    calls = []
+
+    async def callback(messages, config):
+        calls.append(messages)
+        return _scripted_stream(content="not JSON" if len(calls) == 1 else '{"answer": 5}')(messages, config)
+
+    backend = _make_backend()
+    request = _make_request(managed_stream=callback)
+    request = replace(request, input={**request.input, "output_schema": {"type": "object"}})
+    receipt = backend.submit(request)
+    assert await _wait_for_terminal(backend, receipt.run_ref) is RunState.SUCCEEDED
+    assert backend.get_run(receipt.run_ref).detail_ns["final_text"] == '{"answer": 5}'
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("stop", ["cancel", "timeout"])
+async def test_structured_repair_closes_blocked_model_stream(stop):
+    """A repair cannot outlive the original run's timeout or a cancel request."""
+    from dataclasses import replace
+
+    from hecate_deepagents import ExecutionLimits
+
+    entered = asyncio.Event()
+    closed = asyncio.Event()
+    calls = 0
+
+    async def callback(messages, config):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            yield {"content": "not JSON", "tool_calls": None}
+            yield {"content": None, "usage": {"prompt_tokens": 7, "completion_tokens": 4, "total_tokens": 11}}
+            yield {"content": None, "tool_calls": None, "finish_reason": "stop"}
+        else:
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                closed.set()
+
+    backend = _make_backend()
+    request = _make_request(managed_stream=callback)
+    request = replace(
+        request,
+        input={**request.input, "output_schema": {"type": "object"}},
+        backend_config_ns={
+            "deepagents": {
+                **request.backend_config_ns["deepagents"],
+                "limits": ExecutionLimits(timeout_seconds=2 if stop == "timeout" else None),
+            }
+        },
+    )
+    receipt = backend.submit(request)
+    await asyncio.wait_for(entered.wait(), timeout=10)
+    if stop == "cancel":
+        cancel = backend.request_cancel(receipt.run_ref)
+        assert cancel.detail_ns["signalled"] is True
+    expected = RunState.CANCELLED if stop == "cancel" else RunState.FAILED
+    assert await _wait_for_terminal(backend, receipt.run_ref, timeout=10) is expected
+    assert closed.is_set()
+    detail = backend.get_run(receipt.run_ref).detail_ns
+    assert detail.get("final_text") is None
+    assert detail["usage"]["total_tokens"] == 11
+    if stop == "timeout":
+        assert detail["output_error_category"] == "execution_timeout"
+    assert calls == 2
+
+
+async def test_unconfirmed_structured_terminal_returns_immediate_reconciliation(monkeypatch):
+    """The resumed-run controller must never wait out its dispatch timeout or claim success."""
+    from dataclasses import replace
+
+    from hecate.execution.backend import backend_error
+    from hecate.execution.harness_migration import HarnessRunController
+
+    backend = _make_backend()
+    original_persist = backend._persist_run_record
+
+    def lose_terminal(record, state, *, required=False):
+        if state == "succeeded" and required:
+            raise backend_error(BackendErrorCode.UNREACHABLE, record.run_ref, "terminal record unavailable")
+        return original_persist(record, state, required=required)
+
+    monkeypatch.setattr(backend, "_persist_run_record", lose_terminal)
+    request = _make_request(
+        managed_stream=_scripted_stream(
+            content='{"answer": 5}', usage={"prompt_tokens": 7, "completion_tokens": 4, "total_tokens": 11}
+        )
+    )
+    request = replace(request, input={**request.input, "output_schema": {"type": "object"}})
+    controller = HarnessRunController(
+        backend=backend,
+        request=request,
+        config=request.backend_config_ns["deepagents"],
+        idempotency_key=request.idempotency_key,
+    )
+    outcome = await asyncio.wait_for(controller.run(), timeout=10)
+    assert outcome["status"] == "awaiting_reconciliation"
+    assert outcome["error_category"] == "harness_entry_unresolved"
+    assert outcome["content"] == ""
+    assert outcome["usage"]["total_tokens"] == 11

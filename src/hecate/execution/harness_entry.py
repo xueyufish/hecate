@@ -260,9 +260,12 @@ class HarnessEntryEngine:
         run_ref: dict[str, str] | None = None,
         execution_context: dict[str, Any] | None = None,
         model_options: dict[str, Any] | None = None,
+        output_schema: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> dict[str, Any] | AsyncIterator[dict[str, Any]]:
         """Execute one entry run on the Deep Agents harness."""
+        if output_schema is not None and stream:
+            raise ValueError("structured harness output requires buffered delivery")
         # Retired graph-only modes and features refuse exactly like the
         # controller engine — the admission contract is engine-independent.
         self._state._refuse_retired(
@@ -278,6 +281,10 @@ class HarnessEntryEngine:
         session_uuid = session_id if isinstance(session_id, uuid.UUID) else uuid.UUID(str(session_id or uuid.uuid4()))
         from hecate.core.composition.runtime_port_adapter import _invoke_params
 
+        # A structured run always freezes its managed model options, even
+        # when the caller uses defaults, so recovery reassembles accounting.
+        if output_schema is not None and model_options is None:
+            model_options = {}
         model_options = _invoke_params(model_options) if model_options is not None else None
         messages = messages or []
         if not resume_interrupted:
@@ -367,6 +374,7 @@ class HarnessEntryEngine:
                 effective_tools=effective_tools,
                 limits=limits,
                 agent_version=agent_version,
+                output_schema=output_schema,
             )
         else:
             config = assemble_deepagents_config(
@@ -396,7 +404,7 @@ class HarnessEntryEngine:
             ),
             deployment_ref=BackendRef(RefKind.DEPLOYMENT, "hecate-entry", str(workspace_id or session_uuid)),
             authorization_ref=BackendRef(RefKind.AUTHORIZATION, "hecate-entry", str(session_uuid)),
-            input={"messages": messages},
+            input={"messages": messages, **({"output_schema": output_schema} if output_schema is not None else {})},
             idempotency_key=(
                 f"harness-entry:{workspace_id}:{platform_run_id}"
                 if use_durable
@@ -440,6 +448,8 @@ class HarnessEntryEngine:
                 settling = True
                 with CancelScope(shield=True):
                     try:
+                        from hecate.execution.entry_usage import provider_usage
+
                         status = backend.get_run(receipt.run_ref)
                         if status.state.value in ("pending", "running"):
                             backend.request_cancel(receipt.run_ref)
@@ -450,16 +460,11 @@ class HarnessEntryEngine:
                                 "error_category": "harness_entry_unresolved",
                             }
                         elif status.state.value == "succeeded":
-                            from hecate.execution.entry_usage import provider_usage
-
                             state = LifecycleState.SUCCEEDED
                             result_payload = {
                                 "status": "succeeded",
                                 "content": status.detail_ns.get("final_text") or "",
                             }
-                            usage = provider_usage(status.detail_ns.get("usage"))
-                            if usage:
-                                result_payload["usage"] = usage
                         elif status.state.value == "failed":
                             from hecate.execution.harness_migration import harness_failed_outcome
 
@@ -479,6 +484,15 @@ class HarnessEntryEngine:
                                 "content": "",
                                 "error_category": "harness_entry_unresolved",
                             }
+                        if state in {
+                            LifecycleState.SUCCEEDED,
+                            LifecycleState.FAILED,
+                            LifecycleState.CANCELLED,
+                            LifecycleState.RECONCILIATION_REQUIRED,
+                        }:
+                            usage = provider_usage(status.detail_ns.get("usage"))
+                            if usage:
+                                result_payload["usage"] = usage
                         extra_update: dict[str, Any] = {"result": result_payload}
                         wait_error = None
                         if state is LifecycleState.WAITING_APPROVAL:
@@ -515,9 +529,19 @@ class HarnessEntryEngine:
                             state,
                             lease=lease,
                             extra_update=extra_update,
+                            **(
+                                {"terminal_payload": {**result_payload, "entry_output": True}}
+                                if output_schema is not None
+                                and state in {LifecycleState.SUCCEEDED, LifecycleState.FAILED, LifecycleState.CANCELLED}
+                                else {}
+                            ),
                         )
                         if wait_error is not None:
                             raise wait_error
+                        if output_schema is not None and status.state.value in ("pending", "running"):
+                            raise ExecutionStoppedError(
+                                "harness_entry_unresolved", "structured execution cancellation could not be confirmed"
+                            )
                     finally:
                         await asyncio.to_thread(
                             durable_store.leases.release,
@@ -551,6 +575,7 @@ class HarnessEntryEngine:
             heartbeat=heartbeat,
             durable=durable_store,
             lease=lease,
+            require_terminal_commit=output_schema is not None,
         )
 
     def _is_durable_required(self, kwargs: dict[str, Any]) -> bool:
@@ -698,6 +723,7 @@ class HarnessEntryEngine:
         effective_tools: list[dict[str, Any]],
         limits: Any,
         agent_version: int | None,
+        output_schema: dict[str, Any] | None = None,
     ) -> tuple[Any, dict[str, Any]]:
         """Assemble the durable harness for one interactive conversation run.
 
@@ -785,6 +811,14 @@ class HarnessEntryEngine:
                 raise ExecutionStoppedError(
                     "harness_binding_drift", "interactive harness configuration differs from its frozen Run binding"
                 )
+            if output_schema is not None:
+                from hecate.core.output_schema import check_persistable_output_schema
+
+                try:
+                    check_persistable_output_schema(output_schema)
+                except ValueError as exc:
+                    raise ExecutionStoppedError("invalid_output_schema", str(exc)) from exc
+
             idempotency_key = f"harness-entry:{workspace_id}:{platform_run_id}"
             store.submit_task(
                 key=IdempotencyKey(
@@ -808,6 +842,7 @@ class HarnessEntryEngine:
                     "goal": "interactive harness conversation",
                     "harness_entry_owned": True,
                     "harness_idempotency_key": idempotency_key,
+                    **({"output_schema": output_schema} if output_schema is not None else {}),
                 },
             )
             # The entry task starts RUNNING under the entry's lease — the
@@ -827,6 +862,7 @@ class HarnessEntryEngine:
                     "goal": "interactive harness conversation",
                     "harness_entry_owned": True,
                     "harness_idempotency_key": idempotency_key,
+                    **({"output_schema": output_schema} if output_schema is not None else {}),
                 },
             )
 
@@ -1045,6 +1081,15 @@ class HarnessEntryEngine:
                     outcome = harness_failed_outcome(status.detail_ns)
                     if outcome["status"] == "awaiting_reconciliation":
                         raise ExecutionStoppedError(outcome["error_category"], outcome["error"])
+                    if outcome["error_category"] in {
+                        "invalid_output",
+                        "budget_exhausted",
+                        "iteration_limit",
+                        "execution_timeout",
+                    }:
+                        error = ExecutionStoppedError(outcome["error_category"], outcome["error"])
+                        error.engine_events = events
+                        raise error
                     raise RuntimeError(outcome["error"])
                 elif status.state.value == "cancelled":
                     raise asyncio.CancelledError("harness execution cancelled")
@@ -1092,6 +1137,7 @@ class HarnessEntryEngine:
         heartbeat: Any | None = None,
         durable: Any | None = None,
         lease: Any | None = None,
+        require_terminal_commit: bool = False,
     ) -> dict[str, Any]:
         final_text = ""
         events: list[dict[str, Any]] = []
@@ -1125,7 +1171,13 @@ class HarnessEntryEngine:
             if wrap_up is not None:
                 try:
                     await wrap_up(terminal_state, terminal_result)
-                except Exception:
+                except Exception as exc:
+                    if require_terminal_commit:
+                        if isinstance(exc, ExecutionStoppedError):
+                            raise
+                        raise ExecutionStoppedError(
+                            "harness_entry_unresolved", "structured output terminal commit could not be confirmed"
+                        ) from exc
                     logger.warning("interactive harness close failed", exc_info=True)
         result: dict[str, Any] = {
             "content": final_text,

@@ -1576,8 +1576,13 @@ async def test_dispatch_entry_offload_read_recovers_by_original_run(harness_env,
         assert final.extra["result"]["usage"]["total_tokens"] == 5 + 13 * port.recovery_compactions
 
 
-@pytest.mark.parametrize("checkpoint_survives", [True, False])
-async def test_entry_mid_run_death_continues_the_original_run(harness_env, monkeypatch, checkpoint_survives):  # noqa: F811
+@pytest.mark.parametrize(("checkpoint_survives", "structured"), [(True, False), (False, False), (True, True)])
+async def test_entry_mid_run_death_continues_the_original_run(
+    harness_env,  # noqa: F811
+    monkeypatch,
+    checkpoint_survives,
+    structured,
+):
     """A rebuilt Worker resumes only when the interrupted entry has a checkpoint."""
     from hecate_deepagents import DeepAgentsAdapter
     from hecate_durable.storage.harness_checkpoints import attach_harness_run_record_store
@@ -1657,6 +1662,7 @@ async def test_entry_mid_run_death_continues_the_original_run(harness_env, monke
                 messages=[{"role": "user", "content": "ship order A-1"}],
                 model="test-model",
                 tools=_both_tools(),
+                output_schema={"type": "object", "required": ["answer"]} if structured else None,
                 stream=False,
                 max_iterations=6,
                 user_id=OWNER,
@@ -1666,6 +1672,7 @@ async def test_entry_mid_run_death_continues_the_original_run(harness_env, monke
         turns=[
             _turn(tool_call=_call("q1", "query_inventory", {"sku": "S-1"})),
             _turn(tool_call=_call("d1", "ship_order", {"order_id": "A-1"})),
+            _turn(text="not JSON" if structured else json.dumps({"answer": "shipped"})),
             _turn(text=json.dumps({"answer": "shipped"})),
         ],
         tool_results={"query_inventory": {"quantity": 3}, "ship_order": {"shipment_id": "SHP-1"}},
@@ -1705,19 +1712,27 @@ async def test_entry_mid_run_death_continues_the_original_run(harness_env, monke
 
         monkeypatch.setattr(DeepAgentsAdapter, "checkpoint_exists", missing_checkpoint)
 
+    # The dead HTTP owner cannot continue polling or open a registry
+    # transaction while the new worker claims its lease. Its detached SDK
+    # provider remains blocked until the takeover finishes, so the old
+    # generation can still attempt (and fail) a stale checkpoint write.
+    entry_task.cancel()
+    (old_outcome,) = await asyncio.gather(entry_task, return_exceptions=True)
+    if structured:
+        from hecate_runtime.errors import ExecutionStoppedError
+
+        assert isinstance(old_outcome, (asyncio.CancelledError, StaleFenceError, ExecutionStoppedError)), old_outcome
+    else:
+        assert isinstance(old_outcome, (asyncio.CancelledError, StaleFenceError)), old_outcome
+
     worker = await _service_for(harness_env, port=port, monkeypatch=monkeypatch)
     _patch_multi_tools(harness_env, port, definitions=_both_tools(), ask_tools=["ship_order"])
-    # Pass one requeues the stale RUNNING task; pass two dispatches it to
-    # the takeover resume.
     try:
         await worker.reconcile()
         await _drive_once(harness_env, worker, task_uuid)
         final = await _wait_terminal(harness_env, task_uuid)
     finally:
-        entry_task.cancel()
-        (old_outcome,) = await asyncio.gather(entry_task, return_exceptions=True)
         port.death_done.set()
-        assert isinstance(old_outcome, (asyncio.CancelledError, StaleFenceError)), old_outcome
 
     if not checkpoint_survives:
         assert final.lifecycle_state is TaskLifecycleState.RECONCILIATION_REQUIRED, final.extra
@@ -1739,5 +1754,157 @@ async def test_entry_mid_run_death_continues_the_original_run(harness_env, monke
     records = attach_harness_run_record_store(store)
     durable_final = records.load_by_idempotency_key_sync(f"harness-entry:{WS}:{str(run_row.id)}", str(WS))
     assert durable_final is not None and durable_final["state"] == "succeeded"
+    if structured:
+        assert durable_final["detail"]["output_accepted"] is True
+        assert durable_final["detail"]["output_repair_started"] is True
+        assert final.extra["harness_model_calls"] == 4
+        assert port.model_calls == 4
     tail = (durable_final.get("detail") or {}).get("event_tail") or {}
     assert tail.get("cursor", 0) > 0 and len(tail.get("events") or []) > 0
+
+
+@pytest.mark.parametrize(
+    ("interrupted", "cancel_direct"),
+    [(False, False), (True, False), (True, True)],
+    ids=["after-acceptance", "during-repair", "client-cancel"],
+)
+async def test_structured_entry_takeover_preserves_accepted_result_or_reconciles(
+    harness_env,  # noqa: F811
+    monkeypatch,
+    interrupted,
+    cancel_direct,
+):
+    """Recover the original task from a durable terminal fact, or stop an uncertain repair."""
+    from hecate_durable.storage.harness_checkpoints import attach_harness_run_record_store
+    from hecate_durable.storage.models import LeaseRow
+    from hecate_runtime.errors import ExecutionStoppedError
+
+    from hecate.execution.entry_service import CorrelationInput, EntryExecutionService
+    from hecate.execution.harness_entry import HarnessEntryEngine
+
+    store = harness_env["store"]
+    sessions = harness_env["session_factory"]
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    closed = asyncio.Event()
+    measured = {"prompt_tokens": 7, "completion_tokens": 4, "total_tokens": 11}
+    accepted = '{"answer": 5}'
+
+    class RepairPort(MultiToolPort):
+        async def llm_invoke_structured(self, messages, config):
+            if self.calls == 2:
+                assert config.get("tools") is None
+                assert "violates the required output schema" in messages[-1]["content"]
+                if interrupted:
+                    entered.set()
+                    try:
+                        await release.wait()
+                    finally:
+                        closed.set()
+            async for chunk in super().llm_invoke_structured(messages, config):
+                yield chunk
+
+    port = RepairPort(
+        turns=[
+            _turn(tool_call=_call("q1", "query_inventory", {"sku": "S-1"}), usage=measured),
+            _turn(text="not JSON", usage=measured),
+            _turn(text=accepted, usage=measured),
+        ]
+    )
+
+    async def durable_boundary(self, kwargs):
+        return {"store": store}
+
+    monkeypatch.setattr(HarnessEntryEngine, "_resolve_durable_boundary", durable_boundary)
+    apply_state = store.apply_task_state
+    failed_commit = False
+
+    def lose_task_commit(task_ref, state, **kwargs):
+        nonlocal failed_commit
+        if not interrupted and state is TaskLifecycleState.SUCCEEDED and not failed_commit:
+            failed_commit = True
+            raise RuntimeError("entry owner died before committing the accepted task")
+        return apply_state(task_ref, state, **kwargs)
+
+    monkeypatch.setattr(store, "apply_task_state", lose_task_commit)
+
+    async def run_entry():
+        async with sessions() as db:
+            entry = EntryExecutionService(
+                port=port,
+                entry_name="durable-chat",
+                db=db,
+                harness_enabled=True,
+                registry_session_factory=sessions,
+            )
+            return await entry.execute(
+                correlation=CorrelationInput(workspace_id=WS, agent_id=harness_env["agent_id"], user_id=OWNER),
+                agent_mode="chat",
+                messages=[{"role": "user", "content": "calculate"}],
+                model="test-model",
+                model_options={"max_tokens": 123},
+                tools=[TOOL_DEFINITION],
+                output_schema={"type": "object", "required": ["answer"]},
+                max_iterations=4,
+                user_id=OWNER,
+            )
+
+    entry_task = asyncio.create_task(run_entry())
+    try:
+        if interrupted:
+            await asyncio.wait_for(entered.wait(), timeout=15)
+        else:
+            with pytest.raises(ExecutionStoppedError, match="terminal commit"):
+                await entry_task
+            assert failed_commit
+        async with sessions() as db:
+            run_row = (await db.scalars(select(RunModel).where(RunModel.workspace_id == WS))).one()
+        task_uuid = run_row.task_id
+        task_ref = task_ref_of(task_uuid)
+        records = attach_harness_run_record_store(store)
+        key = f"harness-entry:{WS}:{run_row.id}"
+        durable = records.load_by_idempotency_key_sync(key, str(WS))
+        assert durable["detail"]["output_repair_started"] is True
+        assert durable["state"] == ("running" if interrupted else "succeeded")
+        if cancel_direct:
+            entry_task.cancel()
+            with pytest.raises(ExecutionStoppedError) as stopped:
+                await entry_task
+            assert stopped.value.reason_category == "harness_entry_unresolved"
+            await asyncio.wait_for(closed.wait(), timeout=5)
+            final = store.get_task_state(task_ref)
+            assert final.lifecycle_state is TaskLifecycleState.RECONCILIATION_REQUIRED
+            assert final.extra["result"]["usage"]["total_tokens"] == 22
+            async with sessions() as db:
+                projected_run = await db.get(RunModel, run_row.id)
+                assert projected_run.projection["state"] == TaskLifecycleState.RECONCILIATION_REQUIRED.value
+            assert port.tool_calls == [("query_inventory", {"sku": "S-1"})]
+            return
+        if interrupted:
+            lease_key = task_dispatch_lease_key("hecate", str(task_uuid))
+            with store.session_factory() as db:
+                lease = db.get(LeaseRow, lease_key)
+                holder, token = lease.holder, lease.fencing_token
+            store.leases.release(lease_key, holder, fencing_token=token)
+
+        worker = await _service_for(harness_env, port=port, monkeypatch=monkeypatch)
+        _patch_multi_tools(harness_env, port, definitions=[TOOL_DEFINITION], ask_tools=[])
+        await worker.reconcile()
+        await _drive_once(harness_env, worker, task_uuid)
+        final = await _wait_terminal(harness_env, task_uuid)
+        expected_state = TaskLifecycleState.RECONCILIATION_REQUIRED if interrupted else TaskLifecycleState.SUCCEEDED
+        assert final.lifecycle_state is expected_state, final.extra
+        async with sessions() as db:
+            projected_run = await db.get(RunModel, run_row.id)
+            assert projected_run.projection["state"] == expected_state.value
+            if not interrupted:
+                assert projected_run.projection["summary"] == final.extra["result"]["content"] == accepted
+                assert final.extra["result"]["usage"]["total_tokens"] == 33
+        assert not await worker.dispatch_once(task_ref)
+        assert port.tool_calls == [("query_inventory", {"sku": "S-1"})]
+        assert port.model_calls == (2 if interrupted else 3)
+    finally:
+        if not entry_task.done():
+            entry_task.cancel()
+            await asyncio.gather(entry_task, return_exceptions=True)
+        release.set()

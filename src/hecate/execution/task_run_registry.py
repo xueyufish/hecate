@@ -368,6 +368,16 @@ class TaskRunRegistry:
             "error_category": outcome.get("error_category"),
             **delivery_projection(outcome, previous),
         }
+        if outcome.get("entry_output") is True and previous.get("entry_name"):
+            projection = {"state": state, "entry_name": previous["entry_name"]}
+            if state == "succeeded":
+                summary = str(outcome.get("content") or "").strip()[:500]
+                if summary:
+                    projection["summary"] = summary
+                if previous.get("artifacts") is not None:
+                    projection["artifacts"] = previous["artifacts"]
+            elif outcome.get("error_category"):
+                projection["error_category"] = outcome["error_category"]
         if projection != previous:
             run.projection = deepcopy(projection)
             await self._session.flush()
