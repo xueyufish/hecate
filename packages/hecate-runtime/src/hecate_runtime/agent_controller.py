@@ -57,6 +57,7 @@ from hecate_runtime.delivery_acceptance import (
 )
 from hecate_runtime.execution_driver import ExecutionDriver
 from hecate_runtime.harness_turn import HarnessTurnPipeline, ModelCallRejectedError
+from hecate_runtime.no_progress import advance_observation, observation_signature
 from hecate_runtime.turn_projection import project_turn_feedback, project_turn_messages
 
 __all__ = [
@@ -346,6 +347,7 @@ class ControllerContinuation:
         *,
         task_ref: dict[str, str],
         run_ref: dict[str, str],
+        previous_run_refs: tuple[dict[str, str], ...] = (),
     ) -> tuple[ControllerContinuation, ...]:
         """Restore host trigger facts without rerunning their historical checks.
 
@@ -380,7 +382,7 @@ class ControllerContinuation:
                 or receipt.get("version") != acceptance.version
                 or receipt.get("declaration_sha256") != acceptance.sha256
                 or receipt.get("task_ref") != task_ref
-                or receipt.get("run_ref") != run_ref
+                or receipt.get("run_ref") not in (run_ref, *previous_run_refs)
                 or receipt.get("final_decision")
                 != {
                     "decision_step_id": entry.candidate_decision_step_id,
@@ -994,14 +996,9 @@ class AgentController:
                 signature, saw_unobserved = self._observation_signature(
                     spec.no_progress, outcome, spec.readonly_observation_tools
                 )
-                if saw_unobserved or signature is None:
-                    no_progress_streak = 0
-                    previous_signature = None
-                elif signature == previous_signature:
-                    no_progress_streak += 1
-                else:
-                    no_progress_streak = 1
-                    previous_signature = signature
+                previous_signature, no_progress_streak = advance_observation(
+                    previous_signature, no_progress_streak, signature, saw_unobserved
+                )
                 if no_progress_streak >= spec.no_progress.limit:
                     yield self._terminal(
                         _STOPPED,
@@ -1089,13 +1086,6 @@ class AgentController:
             if not observed:
                 saw_unobserved = True
                 continue
-            digest = action_outcome.result_digest
-            if (
-                not isinstance(digest, str)
-                or len(digest) != 64
-                or any(char not in "0123456789abcdef" for char in digest)
-            ):
-                raise DecisionStoreUnavailableError("no-progress observation has no verifiable ledger result digest")
             identities.append(
                 {
                     "tool": action.tool,
@@ -1103,9 +1093,7 @@ class AgentController:
                     "result_digest": action_outcome.result_digest,
                 }
             )
-        if not identities:
-            return None, saw_unobserved
-        return hashlib.sha256(canonical_json(identities).encode("utf-8")).hexdigest(), saw_unobserved
+        return observation_signature(identities), saw_unobserved
 
     def _terminal(
         self,

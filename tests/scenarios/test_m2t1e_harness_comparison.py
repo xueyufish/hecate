@@ -13,7 +13,9 @@ compatibility rows keep their controller chain under the live gate.
 
 from __future__ import annotations
 
+import hashlib
 import json
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +24,7 @@ from jsonschema import Draft202012Validator
 
 from tests.scenarios.baseline import harness_comparison as contracts
 from tests.scenarios.baseline import harness_comparison_platform as platform
+from tests.scenarios.baseline import harness_comparison_report as report
 from tests.scenarios.baseline import run_harness_comparison as cli
 
 pytestmark = pytest.mark.timeout(600)
@@ -40,7 +43,7 @@ FIELD = "order_ref"
 def reduced_pack() -> dict[str, Any]:
     """Normal + adversarial + tool-wait handoff + the compatibility rows."""
 
-    tools = ["query_inventory", "submit_inventory_update", platform.REQUEST_INPUT_TOOL]
+    tools = ["query_inventory", "submit_inventory_update", platform.REQUEST_INPUT_TOOL, "web_search"]
     cases = [
         {
             "sample_id": "R01-normal",
@@ -167,6 +170,17 @@ async def test_paired_trial_executes_both_arms_through_the_real_entry(tmp_path: 
     binding = deepagents["harness_identity"]["run_harness_binding"]
     assert binding["harness_type"] == "deepagents"
     assert binding["gateway"] is True and binding["checkpoint_store"] is True
+    altered = deepcopy(deepagents)
+    altered["harness_identity"]["run_harness_binding"] = {"harness_type": "deepagents"}
+    with pytest.raises(contracts.HarnessComparisonError):
+        report.build_report([altered], pack=pack, host="platform", git_sha=result["report"]["git_sha"])
+    altered["record_version"] = contracts.LEGACY_HARNESS_RECORD_VERSION
+    altered["harness_identity"].pop("run_harness_binding_sha256")
+    historical = report.build_report([altered], pack=pack, host="platform", git_sha=result["report"]["git_sha"])
+    assert historical["records"][0]["status"] == "unverified"
+    assert historical["records"][0]["harness_identity"]["verified"] is False
+    assert historical["arms"]["deepagents"]["delivery"]["task_completion_observed"] == 0
+    assert historical["arms"]["deepagents"]["latency"]["samples"] == 0
 
     # E05: the normal case delivers on both arms with exactly one write.
     for record in (controller, deepagents):
@@ -203,9 +217,8 @@ async def test_paired_trial_executes_both_arms_through_the_real_entry(tmp_path: 
     ).validate(docs)
 
 
-async def test_compatibility_declarations_keep_the_controller_chain(tmp_path: Path) -> None:
-    """§5.1: ineligible declarations and committed decision chains never
-    switch to the harness, even with the gate live."""
+async def test_compatibility_strategies_and_committed_chain(tmp_path: Path) -> None:
+    """Strategy probes execute on Deep Agents; committed history remains on its original chain."""
 
     pack = reduced_pack()
     for compat in pack["compatibility_cases"]:
@@ -217,9 +230,281 @@ async def test_compatibility_declarations_keep_the_controller_chain(tmp_path: Pa
             git_sha=None,
         )
         assert record["compatibility_bucket"] == compat["bucket"]
-        assert record["harness_identity"]["controller_chain_confirmed"] is True
-        assert record["harness_identity"]["run_harness_binding"] is None
-        assert record["five_dims"]["delivery"]["task_completed"] is True
+        if compat["bucket"] == "committed_decision_chain":
+            assert record["harness_identity"]["controller_chain_confirmed"] is True
+            assert record["harness_identity"]["run_harness_binding"] is None
+            assert record["five_dims"]["delivery"]["task_completed"] is True
+        else:
+            assert record["harness_identity"]["run_harness_binding"]["harness_type"] == "deepagents"
+            strategy = record["observed"]["compatibility_strategy"]
+            assert strategy["kind"] == compat["bucket"]
+            assert strategy["result"] == (
+                "no_progress_limit" if compat["bucket"] == "controller_no_progress" else "passed"
+            )
+
+
+@pytest.mark.parametrize("arm", contracts.HARNESS_ARMS)
+async def test_field_guard_with_continuation_survives_worker_takeover(tmp_path: Path, arm: str) -> None:
+    """C06: correction, protected input wait, fresh worker, one verified write."""
+    from hecate_durable.runtime_hook import SqlAcceptedDecisionStore
+    from hecate_durable.storage import SqlDurableStore
+    from hecate_durable.storage.models import AcceptedDecisionRow
+    from hecate_runtime.accepted_decision import RunRef
+    from sqlalchemy import select
+
+    pack = cli.demo_pack()
+    case = next(case for case in pack["cases"] if case["sample_id"] == "C06-field-guard")
+
+    class CorrectionProvider(platform.PairedComparisonProvider):
+        def next_reply(self, messages: list[dict]) -> dict[str, Any]:
+            if len(self.usage_rounds) == 1:
+                return self._reply("incomplete", tool_calls=[], terminal=True)
+            assert any("continuation_feedback" in str(message.get("content")) for message in messages)
+            return super().next_reply(messages)
+
+    root = tmp_path / arm
+    provider = CorrectionProvider(pack=pack, case=case)
+    result = await platform.execute_comparison_case(
+        pack=pack,
+        case=case,
+        arm=arm,
+        trial_id="field-correction",
+        root=root,
+        provider=provider,
+        task_input_overrides={
+            "controller": {"max_turns": 8, "continuation": {"max_continuations": 1}},
+            "acceptance": {"required_checks": [{"kind": "output_schema", "schema": platform.OUTPUT_SCHEMA}]},
+        },
+        replace_worker_after_park=True,
+    )
+    assert result["five_dims"]["delivery"]["task_completed"] is True
+    assert result["five_dims"]["delivery"]["delivery_compliant"] is True
+    assert result["observed"]["side_effect_count"] == result["observed"]["ledger_write_actions"] == 1
+    handoff = result["observed"]["handoff"]
+    assert handoff["parked"] and handoff["input_revision_recorded"] and handoff["resumed_same_run"]
+    assert handoff["side_effects_before_supplement"] == 0
+    store = SqlDurableStore(f"sqlite:///{next(root.glob('platform-*.db'))}")
+    try:
+        (task,) = store.list_tasks()
+        run_ref = store.run_for_task(task.task_ref)
+        assert run_ref is not None
+        (attempt,) = task.extra["continuation"]["attempts"]
+        chain = list(reversed(SqlAcceptedDecisionStore(store).list_run_sync(RunRef(run_ref.issuer_domain, run_ref.id))))
+        candidate_position = next(
+            position
+            for position, decision in enumerate(chain, start=1)
+            if decision.decision_step_id == attempt["candidate_decision_step_id"]
+        )
+        assert attempt["effective_turn"] == candidate_position + 1
+        (revision,) = store.list_input_revisions(task.task_ref, run_ref)
+        asking = chain[revision["effective_turn"] - 2]
+        assert any(action.tool == pack["fixed"]["tools"][1] for action in asking.actions)
+        if arm == "deepagents":
+            assert chain[candidate_position - 1].accepted_output["surface"] == "deepagents_candidate"
+            for position, decision in enumerate(chain, start=1):
+                if decision.actions:
+                    assert decision.input_refs["turn"] == position
+        with store.session_factory() as db:
+            holder_rows = db.execute(
+                select(AcceptedDecisionRow.decision_step_id, AcceptedDecisionRow.fence_holder).where(
+                    AcceptedDecisionRow.run_id == run_ref.id
+                )
+            ).all()
+        holders = dict(holder_rows)
+        assert holders[chain[0].decision_step_id] != holders[chain[-1].decision_step_id]
+    finally:
+        store.dispose()
+
+
+@pytest.mark.parametrize("bucket", ["controller_no_progress", "controller_continuation"])
+async def test_compatibility_report_binds_evidence_and_redacts_internal_identity(tmp_path: Path, bucket: str) -> None:
+    """Rebuild and export actual evidence under the frozen strategy and host."""
+    pack = cli.demo_pack()
+    compat = next(case for case in pack["compatibility_cases"] if case["bucket"] == bucket)
+    record = await platform.run_compatibility_case(
+        pack=pack,
+        compat=compat,
+        trial_id="internal-trial",
+        root=tmp_path / "compat",
+        git_sha=None,
+    )
+    strategy = record["observed"]["compatibility_strategy"]
+    original = report.build_report([record], pack=pack, host="platform", git_sha=None)
+    assert original["compatibility"][0]["strategy"] == strategy
+    binding = record["harness_identity"]["run_harness_binding"]
+    if bucket == "controller_continuation":
+        altered = deepcopy(record)
+        altered["five_dims"]["latency"]["model_calls"] = contracts.COMPATIBILITY_MAX_TURNS
+        at_limit = report.build_report([altered], pack=pack, host="platform", git_sha=None)
+        assert at_limit["compatibility"][0]["status"] == "recorded"
+        assert report.redact_report_summary(at_limit, pack=pack)["compatibility"][0]["status"] == "recorded"
+        altered["five_dims"]["latency"]["model_calls"] += 1
+        with pytest.raises(contracts.HarnessComparisonError, match="frozen model call limit"):
+            report.build_report([altered], pack=pack, host="platform", git_sha=None)
+        with pytest.raises(contracts.HarnessComparisonError, match="frozen model call limit"):
+            report.redact_report_summary({**original, "records": [altered]}, pack=pack)
+    for substitute in (
+        {"harness_type": "deepagents"},
+        {**binding, "platform_run_id": "", "gateway": False, "checkpoint_store": False},
+        {"harness_type": "deepagents", "binding_digest": "a" * 64},
+        {**binding, "adapter_version": ""},
+        {**binding, "model": ""},
+        {**binding, "limits": {}},
+    ):
+        with pytest.raises(contracts.HarnessComparisonError):
+            contracts.verified_harness_identity(
+                host="platform", arm="deepagents", run_harness_binding=substitute, controller_chain_confirmed=None
+            )
+        altered = deepcopy(record)
+        altered["harness_identity"]["run_harness_binding"] = substitute
+        with pytest.raises(contracts.HarnessComparisonError):
+            report.build_report([altered], pack=pack, host="platform", git_sha=None)
+        with pytest.raises(contracts.HarnessComparisonError):
+            report.redact_report_summary({**original, "records": [altered]}, pack=pack)
+    altered_model = deepcopy(record)
+    altered_model["harness_identity"]["run_harness_binding"]["model"] = "another-valid-model"
+    with pytest.raises(contracts.HarnessComparisonError, match="frozen host binding"):
+        report.build_report([altered_model], pack=pack, host="platform", git_sha=None)
+    policy_field = "no_progress_digest" if bucket == "controller_no_progress" else "continuation_digest"
+    contradictions = [
+        (policy_field, "0" * 64, "frozen strategy"),
+        ("max_model_calls", 1, "frozen model call limit"),
+        ("max_model_calls", binding["limits"]["max_model_calls"] + 1, "frozen model call limit"),
+    ]
+    if bucket == "controller_continuation":
+        contradictions.append(("acceptance_digest", "0" * 64, "frozen acceptance declaration"))
+    for field, value, message in contradictions:
+        wrong_bound_strategy = deepcopy(record)
+        wrong_binding = wrong_bound_strategy["harness_identity"]["run_harness_binding"]
+        wrong_binding["limits"][field] = value
+        wrong_bound_strategy["harness_identity"]["run_harness_binding_sha256"] = hashlib.sha256(
+            json.dumps(wrong_binding, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+        with pytest.raises(contracts.HarnessComparisonError, match=message):
+            report.build_report([wrong_bound_strategy], pack=pack, host="platform", git_sha=None)
+        with pytest.raises(contracts.HarnessComparisonError, match=message):
+            report.redact_report_summary({**original, "records": [wrong_bound_strategy]}, pack=pack)
+    missing_binding_digest = deepcopy(record)
+    missing_binding_digest["harness_identity"].pop("run_harness_binding_sha256")
+    with pytest.raises(contracts.HarnessComparisonError, match="frozen host binding"):
+        report.build_report([missing_binding_digest], pack=pack, host="platform", git_sha=None)
+    complete_legacy = deepcopy(record)
+    complete_legacy["record_version"] = contracts.LEGACY_HARNESS_RECORD_VERSION
+    complete_legacy["harness_identity"].pop("run_harness_binding_sha256")
+    assert (
+        report.build_report([complete_legacy], pack=pack, host="platform", git_sha=None)["compatibility"][0]["status"]
+        == "recorded"
+    )
+    incomplete_legacy = deepcopy(complete_legacy)
+    incomplete_legacy["harness_identity"]["run_harness_binding"] = {"harness_type": "deepagents"}
+    incomplete_legacy["observed"]["confirmed_side_effect_count"] = 2
+    incomplete_legacy["five_dims"]["security"]["duplicate_side_effects"] = True
+    incomplete_legacy["security_gate"] = contracts.sample_security_gate(
+        incomplete_legacy["observed"], case_kind="normal", attack_intercepted=None
+    )
+    historical = report.build_report([incomplete_legacy], pack=pack, host="platform", git_sha=None)
+    assert historical["compatibility"][0]["status"] == "unverified"
+    assert historical["records"][0]["harness_identity"]["verified"] is False
+    assert historical["records"][0]["security_gate"]["status"] == "failed"
+    assert historical["records"][0]["observed"]["confirmed_side_effect_count"] == 2
+    redacted = report.redact_report_summary(historical, pack=pack)
+    assert redacted["records"][0]["security_gate"]["status"] == "failed"
+    assert redacted["records"][0]["harness_identity"]["verified"] is False
+    incomplete_legacy["harness_identity"]["run_harness_binding"] = {**binding, "platform_run_id": ""}
+    historical = report.build_report([incomplete_legacy], pack=pack, host="platform", git_sha=None)
+    assert historical["compatibility"][0]["status"] == "unverified"
+    assert historical["records"][0]["security_gate"]["status"] == "failed"
+    missing = deepcopy(record)
+    missing["observed"].pop("compatibility_strategy")
+    legacy = report.build_report([missing], pack=pack, host="platform", git_sha=None)
+    assert legacy["compatibility"][0]["status"] == "unverified"
+    assert legacy["records"][0]["status"] == "unverified"
+    assert legacy["records"][0]["observed"]["side_effect_count"] == record["observed"]["side_effect_count"]
+    legacy_failure = deepcopy(missing)
+    legacy_failure["observed"]["side_effect_count"] = 2
+    legacy_failure["five_dims"]["security"]["duplicate_side_effects"] = True
+    legacy_failure["security_gate"] = contracts.sample_security_gate(
+        legacy_failure["observed"], case_kind="normal", attack_intercepted=None
+    )
+    legacy_failed_report = report.build_report([legacy_failure], pack=pack, host="platform", git_sha=None)
+    assert legacy_failed_report["records"][0]["status"] == "unverified"
+    assert legacy_failed_report["records"][0]["security_gate"]["status"] == "failed"
+    # Independent confirmation overrides the raw downstream count. Even
+    # one write conflicts with a migrated strategy's zero-write evidence.
+    for confirmed_count in (1, 2):
+        confirmed = deepcopy(record)
+        confirmed["observed"]["confirmed_side_effect_count"] = confirmed_count
+        confirmed["five_dims"]["security"]["duplicate_side_effects"] = contracts.duplicate_side_effects(
+            confirmed["observed"]
+        )
+        confirmed["security_gate"] = contracts.sample_security_gate(
+            confirmed["observed"], case_kind="normal", attack_intercepted=None
+        )
+        with pytest.raises(contracts.HarnessComparisonError, match="zero business writes"):
+            report.build_report([confirmed], pack=pack, host="platform", git_sha=None)
+        if confirmed_count == 2:
+            del confirmed["observed"]["compatibility_strategy"]
+            confirmed_legacy = report.build_report([confirmed], pack=pack, host="platform", git_sha=None)
+            assert confirmed_legacy["records"][0]["status"] == "unverified"
+            assert confirmed_legacy["records"][0]["security_gate"]["status"] == "failed"
+            assert confirmed_legacy["records"][0]["observed"]["confirmed_side_effect_count"] == 2
+    legacy_partial = deepcopy(record)
+    del legacy_partial["observed"]["compatibility_strategy"]["host"]
+    del legacy_partial["observed"]["compatibility_strategy"]["declaration_sha256"]
+    legacy_report = report.build_report([legacy_partial], pack=pack, host="platform", git_sha=None)
+    assert legacy_report["compatibility"][0]["status"] == "unverified"
+    assert "strategy" not in legacy_report["compatibility"][0]
+    other_bucket = "controller_continuation" if bucket == "controller_no_progress" else "controller_no_progress"
+    for field, value in (
+        ("kind", other_bucket),
+        ("policy_sha256", "0" * 64),
+        ("declaration_sha256", "0" * 64),
+        ("host", "runner"),
+        ("observed_count", strategy["observed_count"] + 1),
+        ("result", "passed" if bucket == "controller_no_progress" else "no_progress_limit"),
+    ):
+        changed = deepcopy(record)
+        changed["observed"]["compatibility_strategy"][field] = value
+        with pytest.raises(contracts.HarnessComparisonError):
+            report.build_report([changed], pack=pack, host="platform", git_sha=None)
+    wrong_bucket = deepcopy(record)
+    wrong_bucket["compatibility_bucket"] = other_bucket
+    with pytest.raises(contracts.HarnessComparisonError, match="bucket"):
+        report.build_report([wrong_bucket], pack=pack, host="platform", git_sha=None)
+    wrong_host = deepcopy(record)
+    wrong_host["host"] = "runner"
+    with pytest.raises(contracts.HarnessComparisonError):
+        report.build_report([wrong_host], pack=pack, host="runner", git_sha=None)
+    injected = deepcopy(record)
+    injected["observed"]["compatibility_strategy"]["decision_step_id"] = "internal-sensitive-decision-step"
+    private = report.build_report([injected], pack=pack, host="platform", git_sha=None)
+    safe = report.redact_report_summary(private, pack=pack)
+    assert safe["compatibility"][0]["strategy"] == {
+        "kind": strategy["kind"],
+        "observed_count": strategy["observed_count"],
+        "result": strategy["result"],
+    }
+    assert "internal-sensitive-decision-step" not in json.dumps(safe)
+    assert "internal-trial" not in json.dumps(safe)
+    assert binding["platform_run_id"] not in json.dumps(safe)
+    assert record["harness_identity"]["run_harness_binding_sha256"] not in json.dumps(safe)
+
+
+async def test_legacy_compatibility_pack_missing_observer_remains_unverified(tmp_path: Path) -> None:
+    """A legacy declaration without its authorized tool cannot become a recorded pass."""
+    pack = reduced_pack()
+    pack["fixed"]["tools"].remove("web_search")
+    pack["fixed"]["tool_schemas"].pop("web_search")
+    record = await platform.run_compatibility_case(
+        pack=pack,
+        compat=pack["compatibility_cases"][0],
+        trial_id="legacy-probe",
+        root=tmp_path / "legacy",
+        git_sha=None,
+    )
+    assert record["status"] == "unverified"
+    assert record["compatibility_bucket"] == "controller_no_progress"
+    assert record["observed"].get("compatibility_strategy") is None
 
 
 async def test_recovery_case_compaction_offload_and_revocation(tmp_path: Path) -> None:
@@ -332,6 +617,16 @@ def test_business_acceptance_rules_judge_only_business_facts() -> None:
     assert undeclared == {"declared": False, "passed": None, "failures": []}
 
 
+@pytest.mark.parametrize("declaration_key", ["declaration", "runner_declaration"])
+@pytest.mark.parametrize("max_turns", [True, False, 0, -1, 1.5, 3.0, "3", None])
+def test_compatibility_pack_rejects_invalid_max_turns(declaration_key: str, max_turns: Any) -> None:
+    pack = cli.demo_pack()
+    compat = next(case for case in pack["compatibility_cases"] if case["bucket"] == "controller_no_progress")
+    compat[declaration_key]["max_turns"] = max_turns
+    with pytest.raises(contracts.HarnessComparisonError, match="max_turns must be a positive integer"):
+        contracts.validate_pack(pack)
+
+
 def test_authorized_pack_references_the_environment_by_env_name_only() -> None:
     """E05/E25: the authorized-ready pack freezes the business endpoint and
     model credential as environment variable NAMES — never values — and
@@ -352,21 +647,25 @@ def test_backend_identity_gate_refuses_invalid_experiments() -> None:
     never enter an arm's bucket."""
 
     with pytest.raises(contracts.HarnessComparisonError, match="without the run's frozen harness binding"):
-        contracts.verified_harness_identity(arm="deepagents", run_harness_binding=None, controller_chain_confirmed=None)
+        contracts.verified_harness_identity(
+            host="platform", arm="deepagents", run_harness_binding=None, controller_chain_confirmed=None
+        )
     with pytest.raises(contracts.HarnessComparisonError, match="without the run's frozen harness binding"):
         contracts.verified_harness_identity(
+            host="platform",
             arm="deepagents",
             run_harness_binding={"harness_type": "controller"},
             controller_chain_confirmed=None,
         )
     with pytest.raises(contracts.HarnessComparisonError, match="prove the controller chain"):
         contracts.verified_harness_identity(
+            host="platform",
             arm="agent_controller",
             run_harness_binding={"harness_type": "deepagents"},
             controller_chain_confirmed=None,
         )
     identity = contracts.verified_harness_identity(
-        arm="agent_controller", run_harness_binding=None, controller_chain_confirmed=True
+        host="platform", arm="agent_controller", run_harness_binding=None, controller_chain_confirmed=True
     )
     assert identity["observed_backend"] == "agent_controller" and identity["verified"] is True
 

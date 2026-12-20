@@ -64,6 +64,14 @@ class TestReserve:
         assert second.status is ReservationStatus.INSUFFICIENT
         assert second.remaining == pytest.approx(20.0)
 
+    async def test_model_headroom_compares_scaled_reservation_units(self, db_session: AsyncSession) -> None:
+        await _quota(db_session, limit=0.05)
+        ledger = QuotaBudgetLedger(db_session, workspace_id=WS, unit_scale=0.00001)
+        assert await ledger.can_reserve_units(4096)
+        assert not await ledger.can_reserve_units(6000)
+        assert (await ledger.reserve("model-first", 4096)).status is ReservationStatus.RESERVED
+        assert not await ledger.can_reserve_units(4096)
+
     async def test_duplicate_reserve_same_amount_idempotent(self, db_session: AsyncSession) -> None:
         await _quota(db_session)
         ledger = _ledger(db_session)

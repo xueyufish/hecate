@@ -947,6 +947,18 @@ class ExecutionEngine:
             "detail": f"local policy denied: {decision.reason}",
         }
 
+    def _model_reservation_units(self) -> int:
+        return 4096 if self._profile.config.model_backend == "endpoint" else 1
+
+    async def _can_admit_correction(self, messages: list[dict[str, Any]]) -> bool:  # noqa: ARG002 — fixed host meter
+        if self._budget_gate is None:
+            return True
+        try:
+            remaining = await self._budget_gate._ledger.remaining()
+        except Exception:  # noqa: BLE001 — unreadable budget cannot authorize correction
+            return False
+        return remaining >= self._model_reservation_units()
+
     async def _reserve_model_budget(self, state: RunState) -> WorkerResult | None:
         """Reserve budget for one metered model call; None = proceed.
 
@@ -959,9 +971,7 @@ class ExecutionEngine:
 
         key = f"model:{state.run_id}:{uuid.uuid4()}"
         state.model_invocation_id = key
-        outcome = await self._budget_gate.ensure_budget(
-            key, 4096 if self._profile.config.model_backend == "endpoint" else 1
-        )
+        outcome = await self._budget_gate.ensure_budget(key, self._model_reservation_units())
         if outcome.status is not ReservationStatus.RESERVED:
             try:
                 self._evidence.append(
@@ -1083,12 +1093,6 @@ class ExecutionEngine:
             if not isinstance(controller, dict):
                 raise ValueError("controller must be an object")
             ControllerLimits(max_turns=controller.get("max_turns", 16), deadline=controller.get("deadline"))
-            if self._profile.config.harness == "deepagents":
-                if controller.get("no_progress") is not None:
-                    raise ValueError("controller.no_progress is unsupported by the deepagents harness")
-                if controller.get("continuation") is not None:
-                    raise ValueError("controller.continuation is unsupported by the deepagents harness")
-                return
             progress_policy = NoProgressPolicy.from_declaration(controller.get("no_progress"))
             if progress_policy is not None:
                 progress_policy.validate_observations(self._controller_readonly_observations())
@@ -2507,22 +2511,6 @@ class ExecutionEngine:
         state.event_seq = cursor
 
         controller_options = run_input.get("controller") or {}
-        if isinstance(controller_options, dict) and (
-            controller_options.get("no_progress") is not None or controller_options.get("continuation") is not None
-        ):
-            unsupported = (
-                "controller.no_progress"
-                if controller_options.get("no_progress") is not None
-                else "controller.continuation"
-            )
-            state.status = "failed"
-            state.error = f"{unsupported} is unsupported by the deepagents harness"
-            state.result = {
-                "status": "failed",
-                "error_category": "unsupported_controller_option",
-                "error": state.error,
-            }
-            return
         host_config = self._profile.config.deepagents or DeepAgentsHostConfig()
         try:
             resolved_limits = resolve_task_limits(host_config, run_input)
@@ -2575,6 +2563,25 @@ class ExecutionEngine:
             resolved_limits=resolved_limits,
             composed_harness=composed_harness,
         )
+        from hecate_durable.harness_continuation import DurableHarnessContinuation
+        from hecate_runtime.agent_controller import ControllerContinuationPolicy
+        from hecate_runtime.delivery_acceptance import declared_acceptance
+
+        continuation_policy = ControllerContinuationPolicy.from_declaration(controller_options.get("continuation"))
+        acceptance = declared_acceptance(run_input.get("acceptance"))
+        continuation = None
+        if continuation_policy is not None and acceptance is not None:
+            continuation = DurableHarnessContinuation(
+                store=self._durable.store,
+                task_ref=state.task_ref,
+                run_ref=controller_run,
+                lease=handle,
+                policy=continuation_policy,
+                acceptance=acceptance,
+                evaluator={"host": "runner", "principal": state.principal},
+                max_model_calls=resolved_limits.max_model_calls,
+                deadline=resolved_limits.deadline_at,
+            )
         binding = adapter.binding_for(thread_ref)
         prior_record = await _asyncio.to_thread(run_records.load_by_run_id_sync, run_id)
         if prior_record is not None and prior_record.get("binding_digest") not in (None, binding.binding_digest):
@@ -2784,6 +2791,29 @@ class ExecutionEngine:
                 state.limit_stop_category = "controller_deadline"
                 adapter_handle.cancel()
 
+        if continuation is not None:
+            try:
+                pending_feedback = await continuation.pending_feedback(
+                    adapter, thread_ref, previous_thread_ref=thread_ref_for
+                )
+            except Exception as exc:  # noqa: BLE001 — invalid durable history must stop
+                state.needs_reconciliation = True
+                state.status = "unknown"
+                state.error = f"continuation history is unverifiable: {exc}"
+                state.result = {
+                    "status": "unknown",
+                    "error_category": "continuation_history_unavailable",
+                    "error": state.error,
+                }
+                return
+            if pending_feedback is not None:
+                feedback_id, feedback_messages = pending_feedback
+                if has_checkpoint:
+                    messages = feedback_messages
+                    revision_ids = {0: feedback_id}
+                else:
+                    messages = [*feedback_messages, *messages]
+                    revision_ids = {0: feedback_id, **{index + 1: revision for index, revision in revision_ids.items()}}
         _adapter_handle_done = False
         try:
             adapter_handle = adapter.start(
@@ -2812,8 +2842,76 @@ class ExecutionEngine:
         watcher = _asyncio.get_running_loop().create_task(_cancel_watcher())
         if resolved_limits.deadline_at is not None:
             deadline_watcher = _asyncio.get_running_loop().create_task(_deadline_watcher())
+
+        async def correction_budget_allows(messages: list[dict[str, Any]]) -> bool:
+            if self._trust_revocation(state, "model:deepagents") is not None or state.cancel_requested:
+                return False
+            has_budget = await self._can_admit_correction(messages)
+            return (
+                has_budget and self._trust_revocation(state, "model:deepagents") is None and not state.cancel_requested
+            )
+
+        candidate_decision = None
         try:
             result = await adapter_handle.wait()
+            while continuation is not None and result.status == "succeeded":
+                if state.needs_reconciliation or await gateway.has_unsettled_originals():
+                    break
+                if state.cancel_requested or _deadline_hit:
+                    result = replace(result, status="cancelled", error="cancelled before correction")
+                    break
+                try:
+                    if (
+                        await continuation.pending_feedback(adapter, thread_ref, previous_thread_ref=thread_ref_for)
+                        is not None
+                    ):
+                        raise ValueError("previous correction feedback has not entered the checkpoint")
+                    revoked = self._trust_revocation(state, "model:deepagents")
+                    candidate_decision, _, entry = await continuation.candidate(
+                        result.final_text or "",
+                        allow_continue=revoked is None,
+                        budget_allows=correction_budget_allows,
+                    )
+                except Exception as exc:  # noqa: BLE001 — invalid durable history must stop
+                    state.needs_reconciliation = True
+                    state.error = f"continuation history is unverifiable: {exc}"
+                    break
+                if entry is None:
+                    break
+                if state.cancel_requested or await _asyncio.to_thread(
+                    self._durable.pending_cancel_commands, state.task_ref
+                ):
+                    result = replace(result, status="cancelled", error="cancelled before correction")
+                    break
+                if (
+                    _deadline_hit
+                    or resolved_limits.deadline_at is not None
+                    and datetime.now(UTC) >= resolved_limits.deadline_at
+                ):
+                    _deadline_hit = True
+                    state.limit_stop_category = "controller_deadline"
+                    result = replace(result, status="cancelled", error="controller deadline exceeded")
+                    break
+                if self._trust_revocation(state, "model:deepagents") is not None:
+                    break
+                revision_id, feedback_messages = continuation.feedback_messages(entry)
+                adapter_handle = adapter.start(
+                    feedback_messages, run_id=thread_ref, resume=True, input_revision_id=revision_id
+                )
+                previous = result
+                result = await adapter_handle.wait()
+                from dataclasses import replace as replace_result
+
+                usage = {
+                    key: (previous.usage or {}).get(key, 0) + (result.usage or {}).get(key, 0)
+                    for key in (previous.usage or {}).keys() | (result.usage or {}).keys()
+                }
+                result = replace_result(
+                    result,
+                    events=(*previous.events, *result.events),
+                    model_calls=previous.model_calls + result.model_calls,
+                    usage=usage or None,
+                )
         except _asyncio.CancelledError:
             # The cancel watcher cancelled the run handle; the adapter's
             # _drive converts the cancellation into a terminal cancelled
@@ -2826,6 +2924,21 @@ class ExecutionEngine:
                 watcher.cancel()
             if deadline_watcher is not None:
                 deadline_watcher.cancel()
+        if continuation is not None and getattr(result, "admission_refused", False):
+            prior = await continuation.last_rejected_candidate()
+            if prior is not None:
+                candidate_decision = prior
+                result = replace(result, status="succeeded", final_text=prior.accepted_output["text"])
+        from hecate_durable.harness_metrics import DurableHarnessMetrics
+
+        self._renew_dispatch_lease(state)
+        metrics = DurableHarnessMetrics(self._durable.store, state.task_ref)
+        cumulative_calls, cumulative_usage, _ = await _asyncio.to_thread(metrics.snapshot)
+        result = replace(
+            result,
+            model_calls=cumulative_calls if cumulative_calls is not None else result.model_calls,
+            usage=cumulative_usage if cumulative_usage is not None else result.usage,
+        )
         _event_payload = {
             "type": "run_result",
             "status": result.status,
@@ -2860,7 +2973,9 @@ class ExecutionEngine:
             text = result.final_text or ""
             declaration = evaluation_declaration(run_input.get("acceptance"), run_input.get("output_schema"))
             try:
-                decision = await gateway.commit_final_answer(text, declaration.sha256 if declaration else None)
+                decision = candidate_decision or await gateway.commit_final_answer(
+                    text, declaration.sha256 if declaration else None
+                )
             except (
                 DecisionConflictError,
                 DecisionStoreUnavailableError,
@@ -2881,7 +2996,7 @@ class ExecutionEngine:
                 },
                 evaluator={"host": "runner", "principal": state.principal},
                 task_ref={"issuer": state.task_ref.issuer_domain, "id": state.task_ref.id},
-                run_ref={"issuer": controller_run.issuer_domain, "id": controller_run.run_id},
+                run_ref={"issuer": decision.run_ref.issuer_domain, "id": decision.run_ref.run_id},
             )
             state.result = {"content": text, "acceptance": record}
             if record["status"] not in ("passed", "not_declared"):
@@ -2936,7 +3051,14 @@ class ExecutionEngine:
         else:
             final_status = "failed"
             state.error = result.error or "deepagents harness failed"
-            if state.limit_stop_category == "controller_max_turns" or "model call budget exhausted" in state.error:
+            if result.no_progress is not None:
+                state.result = {
+                    "status": "failed",
+                    "error_category": "no_progress_limit",
+                    "error": state.error,
+                    "no_progress": result.no_progress,
+                }
+            elif state.limit_stop_category == "controller_max_turns" or "model call budget exhausted" in state.error:
                 state.result = {
                     "status": "failed",
                     "error_category": "controller_max_turns",

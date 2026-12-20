@@ -406,7 +406,14 @@ class _Store:
 
 @pytest.fixture(autouse=True)
 def _lookup_from_double(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(SqlAcceptedDecisionStore, "lookup_sync", lambda self, run_ref, step: self._store.lookup(step))
+    real_lookup = SqlAcceptedDecisionStore.lookup_sync
+
+    def lookup(self, run_ref, step):
+        if isinstance(self._store, _Store):
+            return self._store.lookup(step)
+        return real_lookup(self, run_ref, step)
+
+    monkeypatch.setattr(SqlAcceptedDecisionStore, "lookup_sync", lookup)
 
 
 def _load(store: _Store, decision, index: int = 0, *, arguments: dict | None = None) -> fp.ProvenanceFacts:
@@ -578,6 +585,162 @@ class TestLoader:
 class _RaisingStore:
     def __getattr__(self, name: str) -> Any:
         raise AssertionError(f"the guard read {name} for an unprotected or unbound call")
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "none",
+        "missing_trigger",
+        "missing_candidate",
+        "candidate_binding",
+        "candidate_policy",
+        "candidate_identity",
+        "foreign_run",
+    ],
+)
+async def test_harness_candidate_cannot_supply_field_provenance(tmp_path, damage: str) -> None:
+    """Canonical candidate records require their original trigger and never vouch for fields."""
+    from hecate_durable.contracts.durable import IdempotencyKey, TaskLifecycleState
+    from hecate_durable.harness_continuation import DurableHarnessContinuation
+    from hecate_durable.storage import SqlDurableStore
+    from hecate_durable.storage.lease import task_dispatch_lease_key
+    from hecate_durable.storage.models import AcceptedDecisionRow
+    from hecate_runtime.agent_controller import ControllerContinuationPolicy
+    from hecate_runtime.delivery_acceptance import (
+        continuation_feedback_payload,
+        declared_acceptance,
+        evaluate_delivery,
+    )
+    from sqlalchemy import select
+
+    store = SqlDurableStore(f"sqlite:///{tmp_path / 'provenance.db'}")
+    store.create_schema()
+    acceptance_payload = {"required_checks": [{"kind": "content_contains", "value": "verified"}]}
+    acceptance = declared_acceptance(acceptance_payload)
+    assert acceptance is not None
+    policy = ControllerContinuationPolicy(max_continuations=1)
+    store.submit_task(
+        key=IdempotencyKey(key="provenance", subject="user", workspace="ws", request_digest="d" * 32),
+        task_ref=TASK,
+        run_ref=RUN_REF,
+        input_payload={
+            "controller": {"continuation": {"max_continuations": 1}},
+            "acceptance": acceptance_payload,
+        },
+    )
+    lease = store.leases.acquire(task_dispatch_lease_key(TASK.issuer_domain, TASK.id), "worker", 900)
+    assert lease is not None
+    store.apply_task_state(TASK, TaskLifecycleState.RUNNING, lease=lease)
+    correction = DurableHarnessContinuation(
+        store=store,
+        task_ref=TASK,
+        run_ref=RUN,
+        lease=lease,
+        policy=policy,
+        acceptance=acceptance,
+        evaluator={"host": "test"},
+        max_model_calls=4,
+    )
+    guard = fp.ControllerFieldProvenanceGuard(
+        PROFILE, store=store, task_ref=TASK, run_ref=RUN_REF, controller_run=RUN, harness=True
+    )
+    try:
+        candidate, _, trigger = await correction.candidate('{"order_ref":"PO-FROM-CANDIDATE"}')
+        assert trigger is not None
+        base = {"continuation_digest": policy.sha256, "acceptance_digest": acceptance.sha256}
+        # No checkpoint tool result or input revision exists. The legitimate
+        # candidate occupies position one but cannot supply the protected field.
+        refs = await guard.harness_decision_refs("write", base, None, "thread")
+        assert refs["turn"] == 2 and refs["observed_reads"] == [] and refs["inputs"] == []
+        decision = await SqlAcceptedDecisionStore(store).commit(
+            AcceptedDecisionRecord(
+                run_ref=RUN,
+                decision_step_id="write",
+                input_refs=refs,
+                accepted_output={"surface": "deepagents"},
+                actions=(AcceptedAction("write-action", WRITE, _write(order_ref="PO-FROM-CANDIDATE")),),
+            ),
+            correction.ownership,
+        )
+        if damage == "missing_trigger":
+            store.update_task_extra(TASK, {"continuation": None}, lease=lease)
+        elif damage != "none":
+            tampered = None
+            with store.session_factory() as db, db.begin():
+                row = db.execute(
+                    select(AcceptedDecisionRow).where(
+                        AcceptedDecisionRow.decision_step_id == candidate.decision_step_id
+                    )
+                ).scalar_one()
+                if damage == "missing_candidate":
+                    db.delete(row)
+                elif damage in ("candidate_binding", "candidate_policy"):
+                    refs = dict(candidate.input_refs)
+                    if damage == "candidate_binding":
+                        refs["task_ref"] = {"issuer": TASK.issuer_domain, "id": "other-task"}
+                    else:
+                        refs["continuation_digest"] = "0" * 64
+                    tampered = replace(candidate, input_refs=refs)
+                elif damage == "candidate_identity":
+                    tampered = replace(candidate, decision_step_id="fake-candidate")
+                else:
+                    foreign = RunRef(RUN.issuer_domain, "foreign-run")
+                    row.run_id = foreign.run_id
+                    row.content_digest = canonical_decision_digest(replace(candidate, run_ref=foreign))
+                if tampered is not None:
+                    row.decision_step_id = tampered.decision_step_id
+                    row.input_refs = tampered.input_refs
+                    row.content_digest = canonical_decision_digest(tampered)
+            if tampered is not None:
+                # Even an internally recomputed row and trigger receipt
+                # cannot authorize a candidate with the wrong binding.
+                digest = canonical_decision_digest(tampered)
+                receipt = evaluate_delivery(
+                    tampered.accepted_output["text"],
+                    acceptance,
+                    final_decision={"decision_step_id": tampered.decision_step_id, "content_digest": digest},
+                    evaluator={"host": "test"},
+                    task_ref=correction.task_identity,
+                    run_ref=correction.run_identity,
+                )
+                block = store.get_task_state(TASK).extra["continuation"]
+                block["attempts"][0].update(
+                    candidate_decision_step_id=tampered.decision_step_id,
+                    candidate_digest=digest,
+                    acceptance_record=receipt,
+                    feedback=continuation_feedback_payload(receipt, attempt=1, max_continuations=1),
+                )
+                store.update_task_extra(TASK, {"continuation": block}, lease=lease)
+        call_id = tool_call_id_for_action(RUN, decision.decision_step_id, "write-action")
+        context = {
+            "tool_call_id": call_id,
+            "invocation_id": execution_id_for_action(RUN, decision.decision_step_id, "write-action"),
+        }
+        if damage == "none":
+            facts = fp.load_provenance_facts(
+                store,
+                PROFILE,
+                RULES,
+                task_ref=TASK,
+                run_ref=RUN_REF,
+                controller_run=RUN,
+                tool_call_id=call_id,
+                tool=WRITE,
+                arguments=decision.actions[0].arguments,
+                harness=True,
+            )
+            assert facts.turn == 2 and facts.reads == () and facts.supplements == ()
+        verdict = await guard.check(WRITE, decision.actions[0].arguments, context)
+        if damage == "none":
+            assert verdict["status"] == "input_required"
+        else:
+            assert json.loads(verdict)["reason"] == "unavailable"
+            with pytest.raises((ValueError, fp._UnavailableError)):
+                await guard.harness_decision_refs("next", base, None, "thread")
+        assert store.list_run_actions(RUN_REF) == []
+    finally:
+        store.dispose()
 
 
 class TestGuard:

@@ -71,6 +71,7 @@ from hecate_runtime.accepted_decision import (
 )
 from hecate_runtime.action_ledger import tool_arguments_digest
 from hecate_runtime.tool_call_executor import ToolCallExecutor
+from hecate_runtime.tool_side_effects import SideEffectClass
 
 logger = logging.getLogger(__name__)
 
@@ -251,6 +252,7 @@ class RunnerGovernedActionGateway:
         self._executor = ToolCallExecutor(
             port=_GatewayBusinessPort(engine, state),
             action_hook=self._hook,
+            tool_side_effects={name: SideEffectClass(effect) for name, effect in self._tool_side_effects.items()},
         )
         self._step = AcceptedActionStep(self._decisions, self._executor)
         # Successor-run adoption: dedicated identity pairs bound to EACH
@@ -272,6 +274,7 @@ class RunnerGovernedActionGateway:
             adopted_executor = ToolCallExecutor(
                 port=_GatewayBusinessPort(engine, state),
                 action_hook=adopted_hook,
+                tool_side_effects={name: SideEffectClass(effect) for name, effect in self._tool_side_effects.items()},
             )
             self._adopted_steps[original_run] = AcceptedActionStep(self._decisions, adopted_executor)
         self._refs: dict[str, ActionExecutionRef] = {}

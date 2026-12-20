@@ -310,6 +310,12 @@ class QuotaBudgetLedger(BudgetLedger):
         usage = await self._usage(quota)
         usage.used_value = max(0.0, usage.used_value + delta)
 
+    async def can_reserve_units(self, units: int) -> bool:
+        """Read whether the quota has headroom for the reservation's input meter units."""
+        if units < 0:
+            raise ValueError("reservation units must be non-negative")
+        return units * self._unit_scale <= await self.remaining()
+
     async def remaining(self) -> float:
         if self._factory is not None:
             async with self._factory.begin() as db:

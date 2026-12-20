@@ -712,6 +712,7 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
                 lease=cfg.get("lease"),
                 offload_sink=cfg.get("offload_sink"),
                 synchronous_checkpoints=bool(cfg.get("synchronous_checkpoints", False)),
+                observation_check=cfg.get("observation_check"),
             )
             self._bind_provenance_checkpoint(cfg, adapter, run_ref.id)
             handle = adapter.start(list(request.input.get("messages") or []), run_id=run_ref.id)
@@ -720,7 +721,13 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
                 async for event in events:
                     self._append_event(record, event)
             result = await handle.wait()
+            result, candidate = await self._continue_candidate(record, adapter, result, cfg)
+            result = await self._cumulative_metrics(result, cfg)
             record.detail = {"usage": result.usage, "model_calls": result.model_calls}
+            if candidate is not None:
+                record.detail["final_decision"] = candidate
+            if result.no_progress is not None:
+                record.detail["no_progress"] = result.no_progress
             record.binding_digest = result.binding_digest
             if result.binding_digest:
                 record.detail["binding_digest"] = result.binding_digest
@@ -748,6 +755,12 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
                 record.detail["reason"] = result.error or "unknown failure"
             self._persist_run_record(record, record.state.value)
         except Exception as exc:  # noqa: BLE001 — harness failure is a run fact, not a crash
+            from hecate_deepagents.tools import OutcomeUnknownBlockError
+
+            if isinstance(exc, OutcomeUnknownBlockError):
+                self._map_turn_result(record, _DeliveryOutcome(status="stopped", error=exc.detail))
+                self._persist_run_record(record, record.state.value)
+                return
             logger.warning("deepagents run %s failed: %s", run_ref.id, exc, exc_info=True)
             record.state = RunState.FAILED
             record.detail = {"reason": str(exc)}
@@ -793,6 +806,7 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
                 lease=cfg.get("lease"),
                 offload_sink=cfg.get("offload_sink"),
                 synchronous_checkpoints=bool(cfg.get("synchronous_checkpoints", False)),
+                observation_check=cfg.get("observation_check"),
             )
             self._bind_provenance_checkpoint(cfg, adapter, run_ref.id)
             binding = adapter.binding_for(run_ref.id)
@@ -832,13 +846,20 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
                     recovered = await gateway.recover_pending_batch()
                     for ref in (recovered or {}).values():
                         recovery = await asyncio.to_thread(gateway.store.recovery, ref.execution_id)
-                        if recovery.last_outcome is None or recovery.pending_reconciliation:
+                        if recovery.pending_reconciliation or (
+                            recovery.last_outcome is None
+                            and not (hasattr(gateway, "verified_withheld") and await gateway.verified_withheld(ref))
+                        ):
                             pending_unsettled = True
                             break
                 except Exception as exc:  # noqa: BLE001 — unreadable arbitration facts stop the shortcut
                     logger.warning("harness pending-action arbitration failed for run %s: %s", run_ref.id, exc)
                     pending_unsettled = True
             has_checkpoint = await adapter.checkpoint_exists(run_ref.id)
+            continuation = cfg.get("continuation")
+            feedback = await continuation.pending_feedback(adapter, run_ref.id) if continuation is not None else None
+            if feedback is not None and pending_unsettled:
+                raise OutcomeUnknownBlockError("pending correction cannot be delivered over an unresolved action")
             if not has_checkpoint and (
                 cfg.get("require_resume_checkpoint") or recovered or pending_unsettled or progress or record.wait
             ):
@@ -862,7 +883,16 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
             ]
 
             result = None
-            if has_checkpoint and undelivered and not pending_unsettled:
+            if feedback is not None and not pending_unsettled:
+                revision_id, feedback_messages = feedback
+                handle = adapter.start(feedback_messages, run_id=run_ref.id, resume=True, input_revision_id=revision_id)
+                record.handle = handle
+                async with aclosing(handle.listen()) as events:
+                    async for event in events:
+                        self._append_event(record, event)
+                result = await handle.wait()
+                record.detail = {"usage": result.usage, "model_calls": result.model_calls, "input_delivery": progress}
+            elif has_checkpoint and undelivered and not pending_unsettled:
                 # The resumed turn recovers the interrupted turn's pending
                 # actions and carries the supplements in one pass (durable
                 # order; a paused delivery blocks later revisions).
@@ -886,6 +916,8 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
                         self._append_event(record, event)
                 result = await handle.wait()
                 record.detail = {"usage": result.usage, "model_calls": result.model_calls}
+                if result.no_progress is not None:
+                    record.detail["no_progress"] = result.no_progress
                 if result.binding_digest:
                     record.detail["binding_digest"] = result.binding_digest
                 if progress:
@@ -930,12 +962,22 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
                     self._persist_run_record(record, "resuming", required=True)
                     delivered_result = await self._deliver_supplement_turns(record, adapter, run_ref, bound_turns)
                     result = delivered_result or result
+            result, candidate = await self._continue_candidate(record, adapter, result, cfg)
+            result = await self._cumulative_metrics(result, cfg)
+            if candidate is not None:
+                record.detail["final_decision"] = candidate
+            record.detail["usage"] = result.usage
+            record.detail["model_calls"] = result.model_calls
             self._map_turn_result(record, result)
             self._persist_run_record(record, record.state.value)
         except OutcomeUnknownBlockError as blocked:
             self._map_turn_result(record, _DeliveryOutcome(status="stopped", error=blocked.detail))
             self._persist_run_record(record, record.state.value)
         except Exception as exc:  # noqa: BLE001 — resume failure is a run fact
+            if cfg.get("continuation") is not None:
+                self._map_turn_result(record, _DeliveryOutcome(status="stopped", error=str(exc)))
+                self._persist_run_record(record, record.state.value)
+                return
             logger.warning("deepagents resume %s failed: %s", run_ref.id, exc, exc_info=True)
             record.state = RunState.FAILED
             record.detail["reason"] = str(exc)
@@ -958,8 +1000,105 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
             logger.warning("harness supplement history unavailable for run %s", record.run_ref.id, exc_info=True)
             raise OutcomeUnknownBlockError("durable supplement history is unavailable") from exc
 
+    @staticmethod
+    async def _cumulative_metrics(result: Any, cfg: dict[str, Any]) -> Any:
+        """Use the task's durable admitted calls and reported usage across worker generations."""
+        metrics = cfg.get("metrics")
+        if metrics is None:
+            return result
+        calls, usage, _ = await asyncio.to_thread(metrics.snapshot)
+        return replace(
+            result,
+            model_calls=calls if calls is not None else result.model_calls,
+            usage=usage if usage is not None else result.usage,
+        )
+
+    async def _continue_candidate(
+        self, record: _RunRecord, adapter: Any, result: Any, cfg: dict[str, Any]
+    ) -> tuple[Any, dict[str, Any] | None]:
+        """Keep correction turns on the original checkpoint and durable execution budget."""
+        from hecate_deepagents.tools import OutcomeUnknownBlockError
+
+        continuation = cfg.get("continuation")
+        if continuation is None:
+            return result, None
+
+        async def budget_allows(feedback: list[dict[str, Any]]) -> bool:
+            authorized = cfg.get("correction_authorized")
+            if authorized is not None and not await authorized():
+                return False
+            should_cancel = cfg.get("correction_should_cancel")
+            if should_cancel is not None and should_cancel():
+                return False
+            preview = cfg.get("budget_preview")
+            if preview is None:
+                return True
+            messages = await adapter.checkpoint_model_messages(record.run_ref.id)
+            metrics = cfg.get("metrics")
+            if metrics is not None:
+                _, _, system_chars = await asyncio.to_thread(metrics.snapshot)
+                known_system_chars = sum(
+                    len(str(message.get("content") or "")) for message in messages if message.get("role") == "system"
+                )
+                if system_chars > known_system_chars:
+                    messages.insert(0, {"role": "system", "content": " " * (system_chars - known_system_chars)})
+            has_budget = await preview([*messages, *feedback], cfg.get("model_config") or {})
+            return (
+                has_budget
+                and (authorized is None or await authorized())
+                and (should_cancel is None or not should_cancel())
+            )
+
+        def cancellation_requested() -> bool:
+            return record.cancel_state == CancelRequestState.REQUESTED
+
+        candidate = None
+        while result.status == "succeeded":
+            if cancellation_requested():
+                return replace(result, status="cancelled", error="cancelled before correction"), None
+            try:
+                if await continuation.pending_feedback(adapter, record.run_ref.id) is not None:
+                    raise ValueError("previous correction feedback has not entered the checkpoint")
+                decision, _, entry = await continuation.candidate(result.final_text or "", budget_allows=budget_allows)
+            except Exception as exc:
+                raise OutcomeUnknownBlockError(f"continuation history is unverifiable: {exc}") from exc
+            candidate = {"decision_step_id": decision.decision_step_id, "content_digest": decision.content_digest}
+            if entry is None:
+                break
+            should_cancel = cfg.get("correction_should_cancel")
+            if cancellation_requested() or should_cancel is not None and should_cancel():
+                return replace(result, status="cancelled", error="cancelled before correction"), candidate
+            if continuation.deadline is not None and datetime.now(UTC) >= continuation.deadline:
+                return replace(result, status="cancelled", error="controller deadline exceeded"), candidate
+            authorized = cfg.get("correction_authorized")
+            if authorized is not None and not await authorized():
+                break
+            if cancellation_requested():
+                return replace(result, status="cancelled", error="cancelled before correction"), candidate
+            revision_id, messages = continuation.feedback_messages(entry)
+            handle = adapter.start(messages, run_id=record.run_ref.id, resume=True, input_revision_id=revision_id)
+            record.handle = handle
+            async with aclosing(handle.listen()) as events:
+                async for event in events:
+                    self._append_event(record, event)
+            previous = result
+            result = await handle.wait()
+            usage = {
+                key: (previous.usage or {}).get(key, 0) + (result.usage or {}).get(key, 0)
+                for key in (previous.usage or {}).keys() | (result.usage or {}).keys()
+            }
+            result = replace(result, model_calls=previous.model_calls + result.model_calls, usage=usage or None)
+        if getattr(result, "admission_refused", False):
+            prior = await continuation.last_rejected_candidate()
+            if prior is not None:
+                candidate = {"decision_step_id": prior.decision_step_id, "content_digest": prior.content_digest}
+                result = replace(result, status="succeeded", final_text=prior.accepted_output["text"])
+        return result, candidate
+
     def _map_turn_result(self, record: _RunRecord, result: Any) -> None:
         """Map one adapter turn outcome onto the run record (single mapping)."""
+        if getattr(result, "no_progress", None) is not None:
+            record.detail["no_progress"] = result.no_progress
         if result.status == "succeeded":
             record.state = RunState.SUCCEEDED
             record.detail["final_text"] = result.final_text

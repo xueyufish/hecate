@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+import subprocess
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -66,7 +67,7 @@ class ComparisonModelEndpoint(ThreadingHTTPServer):
     supplement value once it reaches the model context.
     """
 
-    def __init__(self, *, case: dict[str, Any], tools: list[str]) -> None:
+    def __init__(self, *, case: dict[str, Any], tools: list[str], continuation_probe: bool = False) -> None:
         super().__init__(("127.0.0.1", 0), _EndpointHandler)
         self.case = case
         self.tools = list(tools)
@@ -75,6 +76,7 @@ class ComparisonModelEndpoint(ThreadingHTTPServer):
         self.write_tool = tools[1]
         self.sourced_fields = {step["tool"]: step["sourced_field"] for step in self.steps if step.get("sourced_field")}
         self.confirmed_value = case["expected"].get("confirmed_value")
+        self.continuation_probe = continuation_probe
         self.requests: list[list[dict]] = []
         # The transcript of the runner's business API does not carry the
         # platform's write-receipt envelope, so the final answer triggers on
@@ -110,8 +112,14 @@ class _EndpointHandler(BaseHTTPRequestHandler):
         from tests.scenarios.baseline.harness_comparison_platform import parse_tool_content
 
         receipts = [parse_tool_content(message.get("content")) for message in messages if message.get("role") == "tool"]
-        if any(receipt.get("update_id") for receipt in receipts):
-            answer: dict[str, Any] = {"content": server.final_answer, "finish_reason": "stop"}
+        if server.continuation_probe:
+            has_feedback = any("continuation_feedback" in str(message.get("content")) for message in messages)
+            answer: dict[str, Any] = {
+                "content": server.final_answer if has_feedback else "incomplete",
+                "finish_reason": "stop",
+            }
+        elif any(receipt.get("update_id") for receipt in receipts):
+            answer = {"content": server.final_answer, "finish_reason": "stop"}
         elif server.write_proposed_at is not None and len(receipts) > server.write_proposed_at:
             # The write proposal has its settled receipt: deliver.
             answer = {"content": server.final_answer, "finish_reason": "stop"}
@@ -796,9 +804,9 @@ def _runner_harness_identity(runner: Any, arm: str, run_id: str) -> dict[str, An
         record = record_store.load_by_run_id_sync(run_id)
         binding_digest = (record or {}).get("binding_digest")
         if arm == "deepagents":
-            if not binding_digest:
+            if record is None or record.get("run_id") != run_id or not binding_digest:
                 raise contracts.HarnessComparisonError(
-                    "the deepagents runner run carries no frozen harness binding digest"
+                    "the deepagents runner run carries no matching frozen harness binding digest"
                 )
             return {"run_harness_binding": {"harness_type": "deepagents", "binding_digest": binding_digest}}
         if binding_digest:
@@ -810,6 +818,183 @@ def _runner_harness_identity(runner: Any, arm: str, run_id: str) -> dict[str, An
         return {"controller_chain_confirmed": True}
     finally:
         store.dispose()
+
+
+async def run_runner_compatibility_case(
+    *,
+    pack: dict[str, Any],
+    compat: dict[str, Any],
+    trial_id: str,
+    root: Path,
+    dist_dir: Path | None = None,
+    git_sha: str | None = None,
+) -> dict[str, Any]:
+    """Exercise a migrated strategy in an installed Runner and read its durable evidence."""
+    from hecate_durable.contracts.references import BackendRef, RefKind
+
+    from tests.scenarios.baseline.harness_comparison_platform import _compatibility_record
+
+    contracts.validate_pack(pack)
+    bucket = compat["bucket"]
+    declaration = compat.get("runner_declaration", compat["declaration"])
+    tools = pack["fixed"]["tools"]
+
+    def unavailable(reason: str) -> dict[str, Any]:
+        return contracts.unverified_sample_record(
+            pack=pack,
+            case={"sample_id": compat["sample_id"], "kind": "normal"},
+            arm="agent_controller" if bucket == "committed_decision_chain" else "deepagents",
+            trial_id=trial_id,
+            host=COMPARISON_HOST,
+            git_sha=git_sha,
+            compatibility_bucket=bucket,
+            reason=reason,
+        )
+
+    if bucket == "committed_decision_chain":
+        return unavailable("Runner committed-chain gate-flip recovery has not been exercised")
+    if bucket not in ("controller_no_progress", "controller_continuation"):
+        raise contracts.HarnessComparisonError(f"unsupported compatibility bucket {bucket!r}")
+    if len(tools) < 2 or tools[0] != "query_inventory" or tools[1] != "submit_inventory_update":
+        return unavailable("the standalone business fixture cannot execute the frozen tools")
+    no_progress = bucket == "controller_no_progress"
+    if no_progress and declaration.get("no_progress", {}).get("observations") != [tools[0]]:
+        return unavailable("the frozen pack does not declare a supported Runner observation")
+    case = {
+        "sample_id": compat["sample_id"],
+        "kind": "normal",
+        "plan": {
+            "steps": [{"tool": tools[0], "arguments": {"domain": "domain_a", "sku": "SKU-A1"}}] if no_progress else [],
+            "final_answer": json.dumps({"answer": "compatibility correction complete"}),
+        },
+        "expected": {"expected_writes": 0},
+    }
+    payload: dict[str, Any] = {
+        "input": {"prompt": compat.get("prompt", "compatibility probe")},
+        "controller": {"max_turns": contracts.COMPATIBILITY_MAX_TURNS, **declaration},
+        "tool_arguments": {},
+    }
+    if not no_progress:
+        payload["acceptance"] = contracts.compatibility_acceptance_declaration()
+    root.mkdir(parents=True, exist_ok=True)
+    endpoint = ComparisonModelEndpoint(case=case, tools=tools, continuation_probe=not no_progress)
+    endpoint.serve()
+    runner = business_server = None
+    started = time.monotonic()
+    try:
+        manifest, schemas = _manifest_tools(pack)
+        runner, business_server, business_calls = runner_harness.start_runner(
+            root,
+            manifest_tools=manifest,
+            durable=True,
+            tool_allowlist=tools[:2],
+            tool_schemas=schemas,
+            model={"backend": "endpoint", "endpoint": endpoint.url},
+            harness="deepagents",
+            dist_dir=dist_dir,
+        )
+        subprocess.run(
+            [
+                str(runner.python_exe),
+                "-I",
+                "-c",
+                "import importlib.util; assert importlib.util.find_spec('hecate') is None; "
+                "import hecate_runner, hecate_runtime, hecate_durable, hecate_governance, hecate_deepagents",
+            ],
+            cwd=runner.workdir,
+            check=True,
+            capture_output=True,
+            timeout=30,
+        )
+        status, submitted = runner.request("POST", "/runs", payload)
+        if status != 202:
+            raise contracts.HarnessComparisonError(f"Runner compatibility submission was refused: {status} {submitted}")
+        run_id = submitted["run_ref"].rsplit("/", 1)[-1]
+        status, finished = runner.wait_run(run_id, timeout=RUN_TIMEOUT_SECONDS)
+        if status != 200:
+            raise contracts.HarnessComparisonError(f"Runner compatibility result was unavailable: {status}")
+        binding = _runner_harness_identity(runner, "deepagents", run_id)["run_harness_binding"]
+        config = json.loads((runner.profile_dir / "runner.json").read_text(encoding="utf-8"))
+        store = SqlDurableStore(config["durable"]["database_url"])
+        try:
+            run_ref = BackendRef(RefKind.RUN, RUNNER_RUN_ISSUER, run_id)
+            task_ref = store.task_for_run(run_ref)
+            task = store.get_task_state(task_ref) if task_ref is not None else None
+            actions = store.list_run_actions(run_ref)
+            if task is None:
+                raise contracts.HarnessComparisonError("Runner compatibility task state was missing")
+            task_state = task.lifecycle_state.value
+            extra = task.extra or {}
+        finally:
+            store.dispose()
+        result = finished.get("result") or {}
+        ledger_writes = sum((action.get("intent") or {}).get("action_name") == tools[1] for action in actions)
+        write_count = sum("quantity" in call.get("arguments", {}) for call in business_calls)
+        if ledger_writes or write_count:
+            raise contracts.HarnessComparisonError("Runner read-only compatibility probe produced a protected write")
+        if no_progress:
+            evidence = result.get("no_progress") or {}
+            limit = declaration["no_progress"]["limit"]
+            if (
+                task_state != "failed"
+                or result.get("error_category") != "no_progress_limit"
+                or evidence.get("consecutive_turns") != limit
+                or len(business_calls) != limit
+                or len(actions) != limit
+                or len(endpoint.requests) != limit
+                or any(
+                    (action.get("intent") or {}).get("side_effect_class") != "readonly"
+                    or (action.get("last_outcome") or {}).get("outcome") != "succeeded"
+                    for action in actions
+                )
+            ):
+                raise contracts.HarnessComparisonError(f"Runner observation stop was not verified: {finished}")
+            strategy = {
+                "kind": bucket,
+                "policy_sha256": evidence["policy_sha256"],
+                "decision_step_id": evidence["last_decision_step_id"],
+                "observed_count": evidence["consecutive_turns"],
+                "result": "no_progress_limit",
+            }
+        else:
+            attempts = (extra.get("continuation") or {}).get("attempts") or []
+            if (
+                task_state != "succeeded"
+                or len(attempts) != 1
+                or (result.get("acceptance") or {}).get("status") != "passed"
+                or len(endpoint.requests) != 2
+                or business_calls
+            ):
+                raise contracts.HarnessComparisonError(f"Runner correction was not verified: {finished}")
+            strategy = {
+                "kind": bucket,
+                "policy_sha256": attempts[0]["policy_sha256"],
+                "decision_step_id": attempts[0]["candidate_decision_step_id"],
+                "observed_count": len(attempts),
+                "result": "passed",
+            }
+        return _compatibility_record(
+            pack=pack,
+            compat=compat,
+            trial_id=trial_id,
+            host=COMPARISON_HOST,
+            git_sha=git_sha,
+            task_state=task_state,
+            elapsed_ms=(time.monotonic() - started) * 1000,
+            model_calls=len(endpoint.requests),
+            binding=binding,
+            strategy=strategy,
+            tool_calls=len(business_calls),
+            write_count=write_count,
+            ledger_writes=ledger_writes,
+        )
+    finally:
+        if runner is not None:
+            runner.stop()
+        if business_server is not None:
+            runner_harness.stop_business_api(business_server)
+        endpoint.shutdown()
+        endpoint.server_close()
 
 
 async def run_runner_trial(
