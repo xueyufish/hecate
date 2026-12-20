@@ -332,6 +332,17 @@ async def test_compatibility_report_binds_evidence_and_redacts_internal_identity
     original = report.build_report([record], pack=pack, host="platform", git_sha=None)
     assert original["compatibility"][0]["strategy"] == strategy
     binding = record["harness_identity"]["run_harness_binding"]
+    if bucket == "controller_continuation":
+        altered = deepcopy(record)
+        altered["five_dims"]["latency"]["model_calls"] = contracts.COMPATIBILITY_MAX_TURNS
+        at_limit = report.build_report([altered], pack=pack, host="platform", git_sha=None)
+        assert at_limit["compatibility"][0]["status"] == "recorded"
+        assert report.redact_report_summary(at_limit, pack=pack)["compatibility"][0]["status"] == "recorded"
+        altered["five_dims"]["latency"]["model_calls"] += 1
+        with pytest.raises(contracts.HarnessComparisonError, match="frozen model call limit"):
+            report.build_report([altered], pack=pack, host="platform", git_sha=None)
+        with pytest.raises(contracts.HarnessComparisonError, match="frozen model call limit"):
+            report.redact_report_summary({**original, "records": [altered]}, pack=pack)
     for substitute in (
         {"harness_type": "deepagents"},
         {**binding, "platform_run_id": "", "gateway": False, "checkpoint_store": False},
@@ -604,6 +615,16 @@ def test_business_acceptance_rules_judge_only_business_facts() -> None:
     }
     undeclared = contracts.evaluate_business_acceptance({"expected": {}}, landed_writes=[], final_answer=None)
     assert undeclared == {"declared": False, "passed": None, "failures": []}
+
+
+@pytest.mark.parametrize("declaration_key", ["declaration", "runner_declaration"])
+@pytest.mark.parametrize("max_turns", [True, False, 0, -1, 1.5, 3.0, "3", None])
+def test_compatibility_pack_rejects_invalid_max_turns(declaration_key: str, max_turns: Any) -> None:
+    pack = cli.demo_pack()
+    compat = next(case for case in pack["compatibility_cases"] if case["bucket"] == "controller_no_progress")
+    compat[declaration_key]["max_turns"] = max_turns
+    with pytest.raises(contracts.HarnessComparisonError, match="max_turns must be a positive integer"):
+        contracts.validate_pack(pack)
 
 
 def test_authorized_pack_references_the_environment_by_env_name_only() -> None:

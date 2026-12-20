@@ -228,6 +228,28 @@ $env:UV_OFFLINE = '1'
 
 各组存在重叠，测试数量不累计。共享 Ruff lint / format 及 mypy 885 个源文件检查均通过。平台回归中的两个第三方 Python 库废弃提示未影响结果。
 
+### Runner 模型调用上限复评修复
+
+P2-01-R2 独立复评确认，旧兼容评测只在 Platform 分支核对模型调用上限，Runner X02 的记录超出冻结调用上限仍可能被采信。现在两宿主共用严格的冻结声明 `max_turns` 解析，未声明时取探针默认值 `COMPATIBILITY_MAX_TURNS`，拒绝布尔值、非整数及非正数声明。在迁移策略的共同证据校验中，实际模型调用次数不得超过该上限；Platform 实际绑定中的 `max_model_calls` 仍须与冻结声明精确一致。采集、报告重建和脱敏共用此校验。历史缺少可信绑定或策略证据时仍保留 `unverified` 状态和已确认的安全失败。
+
+实际离线 Runner X02 探针覆盖默认上限八次及显式上限三次，均从独立 wheel 安装实际获得两次模型调用的记录。默认上限下，对实际记录的调用次数分别进行一、二、八、九次反例试验，显式上限下分别进行一、二、三、四次反例试验。低于纠正策略所需最小调用次数或高于冻结上限的记录，在采集、报告重建和脱敏中均被拒绝；有效实际调用次数及恰好达到上限的记录继续通过。另保留 X01 观察策略和历史证据降级验证，加入两宿主冻结声明非法 `max_turns` 及 Platform X02 上限边界回归。
+
+本轮实际使用独立短路径临时目录执行以下验证。
+
+```powershell
+$env:UV_OFFLINE = '1'
+& $py scripts/dev.py test tests/scenarios/test_m2t1e_harness_runner.py -k 'runner_migrated_strategy_records or runner_unsupported_compatibility_cases' -q -rs
+& $py scripts/dev.py test tests/scenarios/test_m2t1e_harness_comparison.py tests/scenarios/test_m2t1e_harness_report.py tests/scenarios/test_m2t1e_harness_security.py tests/scenarios/test_m2t1e_harness_handoff.py tests/scenarios/test_m2t1e_harness_accounting.py tests/scenarios/test_manifest_consistency.py -q -rs
+& $py scripts/dev.py check all
+```
+
+| 实际验证组 | Passed | Failed | Skipped |
+| --- | ---: | ---: | ---: |
+| Runner 独立离线 wheel X01/X02 默认与显式上限、历史记录专项 | 4 | 0 | 0 |
+| 平台 T1e、报告、交接、安全、费用及 manifest 完整回归 | 97 | 0 | 0 |
+
+Runner 专项另有十一项未被本轮定向选择。Ruff lint / format 及 mypy 885 个源文件通过。平台回归中的两个第三方 Python 库废弃提示未影响结果。
+
 ## 真实生产环境待验证
 
 自动化证据是确定性注入和受控服务模拟。以下填写真实证据时，应附实际 Task/Run、冻结绑定、样本授权、模型配置及成本记录引用，不把缺失数据归为通过。

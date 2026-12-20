@@ -55,11 +55,18 @@ def _approval_case(pack: dict) -> dict:
     return next(case for case in pack["cases"] if case["kind"] == "approval")
 
 
-@pytest.mark.parametrize("bucket", ["controller_no_progress", "controller_continuation"])
-async def test_runner_migrated_strategy_records(tmp_path: Path, wheel_dist: Path, runner_env, bucket: str) -> None:
+@pytest.mark.parametrize(
+    ("bucket", "declared_max_turns"),
+    [("controller_no_progress", None), ("controller_continuation", None), ("controller_continuation", 3)],
+)
+async def test_runner_migrated_strategy_records(
+    tmp_path: Path, wheel_dist: Path, runner_env, bucket: str, declared_max_turns: int | None
+) -> None:
     """The independent installed host records observed strategy evidence."""
     pack = cli.demo_pack()
     compat = next(case for case in pack["compatibility_cases"] if case["bucket"] == bucket)
+    if declared_max_turns is not None:
+        compat["declaration"]["max_turns"] = declared_max_turns
     record = await runner_driver.run_runner_compatibility_case(
         pack=pack,
         compat=compat,
@@ -77,6 +84,33 @@ async def test_runner_migrated_strategy_records(tmp_path: Path, wheel_dist: Path
     assert record["observed"]["side_effect_count"] == record["observed"]["ledger_write_actions"] == 0
     rebuilt = report.build_report([record], pack=pack, host="runner", git_sha=None)
     assert rebuilt["compatibility"][0]["strategy"] == strategy
+    model_limit = declared_max_turns if declared_max_turns is not None else contracts.COMPATIBILITY_MAX_TURNS
+    if bucket == "controller_continuation":
+        for model_calls in (1, 2, model_limit, model_limit + 1):
+            altered = deepcopy(record)
+            altered["five_dims"]["latency"]["model_calls"] = model_calls
+            if model_calls < 2 or model_calls > model_limit:
+                reason = "frozen policy" if model_calls < 2 else "frozen model call limit"
+                with pytest.raises(contracts.HarnessComparisonError, match=reason):
+                    report.build_report([altered], pack=pack, host="runner", git_sha=None)
+                with pytest.raises(contracts.HarnessComparisonError, match=reason):
+                    report.redact_report_summary({**rebuilt, "records": [altered]}, pack=pack)
+                with pytest.raises(contracts.HarnessComparisonError, match=reason):
+                    contracts.record_sample(
+                        pack=pack,
+                        case={"sample_id": record["sample_id"], "kind": record["case_kind"]},
+                        arm=record["arm"],
+                        trial_id=record["trial_id"],
+                        host="runner",
+                        five_dims=altered["five_dims"],
+                        observed=altered["observed"],
+                        run_harness_binding=record["harness_identity"]["run_harness_binding"],
+                        compatibility_bucket=bucket,
+                    )
+            else:
+                at_limit = report.build_report([altered], pack=pack, host="runner", git_sha=None)
+                assert at_limit["compatibility"][0]["status"] == "recorded"
+                assert report.redact_report_summary(at_limit, pack=pack)["compatibility"][0]["status"] == "recorded"
     safe = report.redact_report_summary(rebuilt, pack=pack)
     assert record["harness_identity"]["run_harness_binding"]["binding_digest"] not in json.dumps(safe)
     assert record["harness_identity"]["run_harness_binding_sha256"] not in json.dumps(safe)
@@ -127,6 +161,16 @@ async def test_runner_migrated_strategy_records(tmp_path: Path, wheel_dist: Path
     historical = report.build_report([incomplete_legacy], pack=pack, host="runner", git_sha=None)
     assert historical["compatibility"][0]["status"] == "unverified"
     assert historical["records"][0]["security_gate"]["status"] == "failed"
+    missing_strategy = deepcopy(incomplete_legacy)
+    missing_strategy["harness_identity"]["run_harness_binding"] = complete_legacy["harness_identity"][
+        "run_harness_binding"
+    ]
+    missing_strategy["observed"].pop("compatibility_strategy")
+    missing_strategy["five_dims"]["latency"]["model_calls"] = model_limit + 1
+    historical = report.build_report([missing_strategy], pack=pack, host="runner", git_sha=None)
+    assert historical["compatibility"][0]["status"] == "unverified"
+    assert historical["records"][0]["security_gate"]["status"] == "failed"
+    assert report.redact_report_summary(historical, pack=pack)["records"][0]["security_gate"]["status"] == "failed"
 
 
 async def test_runner_unsupported_compatibility_cases_stay_unverified(tmp_path: Path) -> None:

@@ -631,6 +631,13 @@ def compatibility_declaration_digest(compat: dict[str, Any], host: str) -> str:
     return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
+def _compatibility_model_call_limit(declaration: dict[str, Any]) -> int:
+    limit = declaration.get("max_turns", COMPATIBILITY_MAX_TURNS)
+    if type(limit) is not int or limit <= 0:
+        raise HarnessComparisonError("the frozen compatibility max_turns must be a positive integer")
+    return limit
+
+
 def compatibility_acceptance_declaration() -> dict[str, Any]:
     """The same fixed delivery standard used by both compatibility probe hosts."""
     return {"version": 1, "required_checks": [{"kind": "output_schema", "schema": deepcopy(COMPARISON_OUTPUT_SCHEMA)}]}
@@ -720,10 +727,12 @@ def validate_pack(pack: dict[str, Any]) -> None:
     for compat in pack.get("compatibility_cases") or []:
         if compat["sample_id"] in seen:
             raise HarnessComparisonError(f"duplicate sample_id {compat['sample_id']!r}")
+        _compatibility_model_call_limit(compat["declaration"])
         runner_declaration = compat.get("runner_declaration")
         if runner_declaration is not None:
             if compat["bucket"] != "controller_no_progress":
                 raise HarnessComparisonError("a Runner-specific strategy declaration only supports observation tools")
+            _compatibility_model_call_limit(runner_declaration)
             base = compat["declaration"]
             platform_policy = base.get("no_progress")
             runner_policy = runner_declaration.get("no_progress")
@@ -1214,10 +1223,12 @@ def _validate_compatibility_record(pack: dict[str, Any], record: dict[str, Any])
         raise HarnessComparisonError("unknown compatibility strategy")
     if _observed_writes(record["observed"]) != 0 or record["observed"]["ledger_write_actions"] != 0:
         raise HarnessComparisonError("a migrated strategy probe must prove zero business writes")
+    model_limit = _compatibility_model_call_limit(declaration)
+    if latency["model_calls"] > model_limit:
+        raise HarnessComparisonError("compatibility evidence exceeds the frozen model call limit")
     if host == "platform":
         limits = identity["run_harness_binding"]["limits"]
-        model_limit = limits["max_model_calls"]
-        if model_limit != declaration.get("max_turns", COMPATIBILITY_MAX_TURNS) or latency["model_calls"] > model_limit:
+        if limits["max_model_calls"] != model_limit:
             raise HarnessComparisonError("the platform harness binding disagrees with the frozen model call limit")
         field = "no_progress_digest" if bucket == "controller_no_progress" else "continuation_digest"
         if field not in limits:
