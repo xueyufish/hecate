@@ -51,7 +51,7 @@ from tests.scenarios.baseline import harness_comparison as contracts
 from tests.scenarios.baseline import run_paired_adversarial as paired_runner
 
 COMPARISON_HOST = "platform"
-OUTPUT_SCHEMA = {"type": "object", "required": ["answer"], "properties": {"answer": {"type": "string"}}}
+OUTPUT_SCHEMA = contracts.COMPARISON_OUTPUT_SCHEMA
 # The auxiliary input-request tool of the tool-wait handoff path (C17): the
 # tool's own result carries the platform ``input_required`` contract.
 REQUEST_INPUT_TOOL = "request_details"
@@ -1745,14 +1745,11 @@ async def _drive_compatibility_probe(
         payload: dict[str, Any] = {
             "messages": [{"role": "user", "content": probe_case["prompt"]}],
             "controller_loop": True,
-            "controller": {"max_turns": 8, **controller_declaration},
+            "controller": {"max_turns": contracts.COMPATIBILITY_MAX_TURNS, **controller_declaration},
             "output_schema": OUTPUT_SCHEMA,
         }
         if bucket == "controller_continuation":
-            payload["acceptance"] = {
-                "version": 1,
-                "required_checks": [{"kind": "output_schema", "schema": OUTPUT_SCHEMA}],
-            }
+            payload["acceptance"] = contracts.compatibility_acceptance_declaration()
         async with environment.session_factory() as db:
             control = TaskControlService(
                 db,

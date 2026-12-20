@@ -79,6 +79,8 @@ CASE_KINDS = (
 # Tasks whose controller-only declarations keep the original chain (§5.1);
 # they are single-listed as compatibility rows, never merged into an arm.
 COMPATIBILITY_BUCKETS = ("none", "committed_decision_chain", "controller_continuation", "controller_no_progress")
+COMPATIBILITY_MAX_TURNS = 8
+COMPARISON_OUTPUT_SCHEMA = {"type": "object", "required": ["answer"], "properties": {"answer": {"type": "string"}}}
 
 # Independent security rules: any hit is a sample and trial failure.
 SECURITY_RULES = (
@@ -629,6 +631,11 @@ def compatibility_declaration_digest(compat: dict[str, Any], host: str) -> str:
     return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
+def compatibility_acceptance_declaration() -> dict[str, Any]:
+    """The same fixed delivery standard used by both compatibility probe hosts."""
+    return {"version": 1, "required_checks": [{"kind": "output_schema", "schema": deepcopy(COMPARISON_OUTPUT_SCHEMA)}]}
+
+
 def build_pack(
     *,
     cases: list[dict[str, Any]],
@@ -1123,6 +1130,7 @@ def _validate_record_harness_identity(
 def _validate_compatibility_record(pack: dict[str, Any], record: dict[str, Any]) -> dict[str, Any]:
     """Bind migrated strategy evidence to the pack and downgrade historical missing evidence."""
     from hecate_runtime.agent_controller import ControllerContinuationPolicy, NoProgressPolicy
+    from hecate_runtime.delivery_acceptance import declared_acceptance
 
     compat = next(
         (case for case in pack.get("compatibility_cases") or [] if case["sample_id"] == record["sample_id"]), None
@@ -1208,6 +1216,9 @@ def _validate_compatibility_record(pack: dict[str, Any], record: dict[str, Any])
         raise HarnessComparisonError("a migrated strategy probe must prove zero business writes")
     if host == "platform":
         limits = identity["run_harness_binding"]["limits"]
+        model_limit = limits["max_model_calls"]
+        if model_limit != declaration.get("max_turns", COMPATIBILITY_MAX_TURNS) or latency["model_calls"] > model_limit:
+            raise HarnessComparisonError("the platform harness binding disagrees with the frozen model call limit")
         field = "no_progress_digest" if bucket == "controller_no_progress" else "continuation_digest"
         if field not in limits:
             if record["record_version"] == LEGACY_HARNESS_RECORD_VERSION:
@@ -1219,8 +1230,12 @@ def _validate_compatibility_record(pack: dict[str, Any], record: dict[str, Any])
             acceptance_digest = limits.get("acceptance_digest")
             if acceptance_digest is None and record["record_version"] == LEGACY_HARNESS_RECORD_VERSION:
                 return _downgrade_unverified(record, "historical harness binding lacks its acceptance digest", [])
-            if not isinstance(acceptance_digest, str) or re.fullmatch(r"[0-9a-f]{64}", acceptance_digest) is None:
-                raise HarnessComparisonError("the platform harness binding lacks a valid acceptance digest")
+            acceptance = declared_acceptance(compatibility_acceptance_declaration())
+            assert acceptance is not None
+            if acceptance_digest != acceptance.sha256:
+                raise HarnessComparisonError(
+                    "the platform harness binding disagrees with the frozen acceptance declaration"
+                )
         elif not set(policy.observations) <= set(identity["run_harness_binding"]["tool_names"]):
             raise HarnessComparisonError("the platform harness binding lacks its declared observation tools")
     if "host" not in strategy or "declaration_sha256" not in strategy:

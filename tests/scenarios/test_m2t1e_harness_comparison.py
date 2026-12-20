@@ -354,15 +354,25 @@ async def test_compatibility_report_binds_evidence_and_redacts_internal_identity
     altered_model["harness_identity"]["run_harness_binding"]["model"] = "another-valid-model"
     with pytest.raises(contracts.HarnessComparisonError, match="frozen host binding"):
         report.build_report([altered_model], pack=pack, host="platform", git_sha=None)
-    wrong_bound_strategy = deepcopy(record)
-    wrong_binding = wrong_bound_strategy["harness_identity"]["run_harness_binding"]
     policy_field = "no_progress_digest" if bucket == "controller_no_progress" else "continuation_digest"
-    wrong_binding["limits"][policy_field] = "0" * 64
-    wrong_bound_strategy["harness_identity"]["run_harness_binding_sha256"] = hashlib.sha256(
-        json.dumps(wrong_binding, sort_keys=True, ensure_ascii=False).encode("utf-8")
-    ).hexdigest()
-    with pytest.raises(contracts.HarnessComparisonError, match="frozen strategy"):
-        report.build_report([wrong_bound_strategy], pack=pack, host="platform", git_sha=None)
+    contradictions = [
+        (policy_field, "0" * 64, "frozen strategy"),
+        ("max_model_calls", 1, "frozen model call limit"),
+        ("max_model_calls", binding["limits"]["max_model_calls"] + 1, "frozen model call limit"),
+    ]
+    if bucket == "controller_continuation":
+        contradictions.append(("acceptance_digest", "0" * 64, "frozen acceptance declaration"))
+    for field, value, message in contradictions:
+        wrong_bound_strategy = deepcopy(record)
+        wrong_binding = wrong_bound_strategy["harness_identity"]["run_harness_binding"]
+        wrong_binding["limits"][field] = value
+        wrong_bound_strategy["harness_identity"]["run_harness_binding_sha256"] = hashlib.sha256(
+            json.dumps(wrong_binding, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+        with pytest.raises(contracts.HarnessComparisonError, match=message):
+            report.build_report([wrong_bound_strategy], pack=pack, host="platform", git_sha=None)
+        with pytest.raises(contracts.HarnessComparisonError, match=message):
+            report.redact_report_summary({**original, "records": [wrong_bound_strategy]}, pack=pack)
     missing_binding_digest = deepcopy(record)
     missing_binding_digest["harness_identity"].pop("run_harness_binding_sha256")
     with pytest.raises(contracts.HarnessComparisonError, match="frozen host binding"):

@@ -832,7 +832,7 @@ async def run_runner_compatibility_case(
     """Exercise a migrated strategy in an installed Runner and read its durable evidence."""
     from hecate_durable.contracts.references import BackendRef, RefKind
 
-    from tests.scenarios.baseline.harness_comparison_platform import OUTPUT_SCHEMA, _compatibility_record
+    from tests.scenarios.baseline.harness_comparison_platform import _compatibility_record
 
     contracts.validate_pack(pack)
     bucket = compat["bucket"]
@@ -871,11 +871,11 @@ async def run_runner_compatibility_case(
     }
     payload: dict[str, Any] = {
         "input": {"prompt": compat.get("prompt", "compatibility probe")},
-        "controller": {"max_turns": 8, **declaration},
+        "controller": {"max_turns": contracts.COMPATIBILITY_MAX_TURNS, **declaration},
         "tool_arguments": {},
     }
     if not no_progress:
-        payload["acceptance"] = {"version": 1, "required_checks": [{"kind": "output_schema", "schema": OUTPUT_SCHEMA}]}
+        payload["acceptance"] = contracts.compatibility_acceptance_declaration()
     root.mkdir(parents=True, exist_ok=True)
     endpoint = ComparisonModelEndpoint(case=case, tools=tools, continuation_probe=not no_progress)
     endpoint.serve()

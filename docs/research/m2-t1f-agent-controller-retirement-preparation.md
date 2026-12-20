@@ -200,11 +200,11 @@ $env:UV_OFFLINE = '1'
 
 ### Harness 运行绑定证据复评修复
 
-第二轮独立复评 P2-01-R1 发现，仅包含 `harness_type` 的不完整运行绑定仍可能被旧评测契约采信。采集、报告重建与脱敏现在共用宿主绑定校验。平台绑定须具有有效 Run UUID、SDK / adapter / agent / checkpoint 版本、模型、实际执行限制、工具与执行配置以及已启用的 governed gateway 和 checkpoint store；平台采集还验证快照确属所读取的 Run，真实模型试验将冻结的模型标识写入试验 Run 配置。策略探针的冻结策略摘要与实际平台绑定一致，绑定须包含其声明的观察工具或适用的有效验收摘要。Runner 绑定须从该 Run 自身的持久记录读取有效 SHA-256 `binding_digest`，拒绝平台绑定结构。两个宿主的证据不能互换。
+第二轮独立复评 P2-01-R1 发现，仅包含 `harness_type` 的不完整运行绑定仍可能被旧评测契约采信。采集、报告重建与脱敏现在共用宿主绑定校验。平台绑定须具有有效 Run UUID、SDK / adapter / agent / checkpoint 版本、模型、实际执行限制、工具与执行配置以及已启用的 governed gateway 和 checkpoint store；平台采集还验证快照确属所读取的 Run，真实模型试验将冻结的模型标识写入试验 Run 配置。策略探针的冻结策略摘要与实际平台绑定一致，绑定须包含其声明的观察工具或适用的固定验收声明摘要。平台探针的模型调用上限须与冻结声明的 `max_turns`（未声明时使用两宿主共用的探针默认值）及实际模型调用次数一致。统一 `compatibility_acceptance_declaration()` 供两宿主实际提交及报告验证使用，确保重算绑定摘要后仍不能替换真实验收标准。Runner 绑定须从该 Run 自身的持久记录读取有效 SHA-256 `binding_digest`，拒绝平台绑定结构。两个宿主的证据不能互换。
 
 新增 `harness-comparison-record-2` 记录保存 `run_harness_binding_sha256`，重建时检查所保存的绑定内容与摘要一致。该摘要提供记录内一致性校验，后端身份在真实采集时仍以持久 Run 记录为依据。历史 `harness-comparison-record-1` 可继续读取；完整且一致的绑定保留原验收状态，缺失必要事实的历史记录在重建时降级 `unverified`，不修改原始报告文件。独立已确认业务写入和已观测的安全失败仍保留，未验证记录的交付、人工干预、延迟和成本不参与已验证执行统计。脱敏输出仍只保留公开身份判定，不携带 Run UUID、原绑定内容或绑定摘要。
 
-实际 platform X01/X02 反例覆盖仅保留 `harness_type`、缺失 Run 身份、关闭执行能力、Runner 绑定替代平台绑定、缺失版本或模型与限制，以及修改有效模型但未匹配记录摘要。同步重算记录摘要后仍拒绝与实际冻结策略矛盾的证据。实际 Runner 离线 wheel X01/X02 反例覆盖缺失和畸形摘要、空摘要、平台绑定替代 Runner 绑定、修改有效摘要但未匹配记录摘要。普通平台配对记录也进行重建校验。两宿主的历史缺失绑定负例均验证降级、原安全失败保留及脱敏重建，不将不完整证据列为 `recorded`。T2 的生产接线与原生产验收缺口保持待验证。
+实际 platform X01/X02 反例覆盖仅保留 `harness_type`、缺失 Run 身份、关闭执行能力、Runner 绑定替代平台绑定、缺失版本或模型与限制，以及修改有效模型但未匹配记录摘要。再次独立复评发现重算记录摘要后替换模型调用上限与验收摘要的矛盾仍可被采信；新增反例在真实平台两次模型调用的记录上，将绑定上限改为一次或改为不同的冻结上限，或将 X02 的验收摘要改为全零，并重新计算记录绑定摘要，报告生成和脱敏均拒绝。同样拒绝重算摘要后的冻结策略错配。实际 Runner 离线 wheel X01/X02 反例覆盖缺失和畸形摘要、空摘要、平台绑定替代 Runner 绑定、修改有效摘要但未匹配记录摘要。普通平台配对记录也进行重建校验。两宿主的历史缺失绑定负例均验证降级、原安全失败保留及脱敏重建，不将不完整证据列为 `recorded`。T2 的生产接线与原生产验收缺口保持待验证。
 
 本轮使用同一 worktree 的锁定 Python 环境及独立短路径临时目录重复执行以下测试。
 
@@ -214,6 +214,7 @@ $env:UV_OFFLINE = '1'
 & $py scripts/dev.py test tests/scenarios/test_m2t1e_harness_runner.py -q -rs
 & $py scripts/dev.py test tests/scenarios/test_m2t1e_harness_runner.py -k 'runner_migrated_strategy_records or runner_unsupported_compatibility_cases' -q -rs
 & $py scripts/dev.py test tests/scenarios/test_m2t1e_harness_comparison.py tests/scenarios/test_m2t1e_harness_runner.py -k 'compatibility_report_binds or runner_migrated_strategy_records or backend_identity_gate' -q -rs
+& $py scripts/dev.py test tests/scenarios/test_m2t1e_harness_comparison.py tests/scenarios/test_m2t1e_harness_runner.py -k 'compatibility_report_binds or runner_migrated_strategy_records or backend_identity_gate or compatibility_strategies_and_committed_chain or runner_unsupported_compatibility_cases' -q -rs
 & $py scripts/dev.py check all
 ```
 
@@ -223,6 +224,7 @@ $env:UV_OFFLINE = '1'
 | Runner 完整离线 wheel 回归 | 14 | 0 | 0 |
 | 最终 Runner X01/X02 及历史记录专项 | 3 | 0 | 0 |
 | 最终双宿主绑定反例、收集门禁及脱敏 | 5 | 0 | 0 |
+| 追加独立复评矛盾绑定、平台原链及 Runner 历史记录 | 7 | 0 | 0 |
 
 各组存在重叠，测试数量不累计。共享 Ruff lint / format 及 mypy 885 个源文件检查均通过。平台回归中的两个第三方 Python 库废弃提示未影响结果。
 
