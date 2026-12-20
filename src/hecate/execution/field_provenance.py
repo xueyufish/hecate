@@ -525,22 +525,21 @@ def _load(
         ):
             raise _UnavailableError("accepted decision history is not verifiable")
         records.append(record)
-    turns: dict[str, int] = {}
+    turns = _harness_decision_turns(store, task_ref, run_ref, controller_run, profile, records) if harness else {}
+    if harness:
+        records = [record for record in records if record.decision_step_id in turns]
     current = None
     for record in records:
-        turn = record.input_refs.get("turn")
-        if harness:
-            _verify_harness_decision(record, profile)
-        elif record.input_refs.get("controller") != CONTROLLER_LOOP_MARKER or type(turn) is not int or turn < 1:
-            raise _UnavailableError("an accepted decision lacks its controller turn")
-        turns[record.decision_step_id] = turn
+        if not harness:
+            turn = record.input_refs.get("turn")
+            if record.input_refs.get("controller") != CONTROLLER_LOOP_MARKER or type(turn) is not int or turn < 1:
+                raise _UnavailableError("an accepted decision lacks its controller turn")
+            turns[record.decision_step_id] = turn
         for action in record.actions:
             if tool_call_id_for_action(controller_run, record.decision_step_id, action.action_key) == tool_call_id:
                 current = (record, action)
     if len(set(turns.values())) != len(turns):
         raise _UnavailableError("two accepted decisions claim the same turn")
-    if harness and sorted(turns.values()) != list(range(1, len(turns) + 1)):
-        raise _UnavailableError("the harness decision history contains a missing turn")
     if current is None:
         raise _UnboundError("the call is not an action of an accepted decision of this run")
     record, action = current
@@ -833,17 +832,69 @@ def field_provenance_refusal(
     return {"execution_id": execution_id, "tool": tool, "fields": list(fields), "reason": result["reason"]}
 
 
-def _verify_harness_decision(record: Any, profile: FieldProvenanceProfile) -> None:
+def _verify_harness_decision(record: Any, profile: FieldProvenanceProfile, position: int) -> None:
+    from hecate_runtime.accepted_decision import ACTION_DECISION_SCHEMA_VERSION
+
     refs = record.input_refs
     turn = refs.get("turn")
     if (
-        record.accepted_output.get("surface") != HARNESS_PROVENANCE_SURFACE
+        record.schema_version != ACTION_DECISION_SCHEMA_VERSION
+        or not record.actions
+        or record.accepted_output.get("surface") != HARNESS_PROVENANCE_SURFACE
         or refs.get("provenance_surface") != HARNESS_PROVENANCE_SURFACE
         or refs.get("field_provenance") != profile.pin()
         or type(turn) is not int
-        or turn < 1
+        or turn != position
     ):
         raise _UnavailableError("the accepted harness decision lacks its provenance binding")
+
+
+def _harness_decision_turns(
+    store: Any,
+    task_ref: Any,
+    run_ref: Any,
+    controller_run: Any,
+    profile: FieldProvenanceProfile,
+    records: list[Any],
+) -> dict[str, int]:
+    """Return tool turns in complete chronological order, including verified candidate positions."""
+    from hecate_durable.harness_continuation import read_verified_harness_continuations
+    from hecate_runtime.accepted_decision import canonical_decision_digest
+    from hecate_runtime.agent_controller import ControllerContinuationPolicy
+    from hecate_runtime.delivery_acceptance import declared_acceptance
+
+    if (run_ref.issuer_domain, run_ref.id) != (controller_run.issuer_domain, controller_run.run_id):
+        raise _UnavailableError("the harness provenance run binding is inconsistent")
+    payload = store.get_task_input(task_ref) or {}
+    policy = ControllerContinuationPolicy.from_declaration((payload.get("controller") or {}).get("continuation"))
+    acceptance = declared_acceptance(payload.get("acceptance"))
+    entries = read_verified_harness_continuations(store, task_ref, controller_run, policy, acceptance)
+    run_identity = {"issuer": controller_run.issuer_domain, "id": controller_run.run_id}
+    candidates = {
+        entry.candidate_decision_step_id: entry
+        for entry in entries
+        if (entry.acceptance_record or {}).get("run_ref") == run_identity
+    }
+    turns = {}
+    for position, record in enumerate(records, start=1):
+        if record.run_ref != controller_run or canonical_decision_digest(record) != record.content_digest:
+            raise _UnavailableError("the harness decision history is not verifiable")
+        if record.accepted_output.get("surface") == "deepagents_candidate":
+            entry = candidates.pop(record.decision_step_id, None)
+            if entry is None or record.content_digest != entry.candidate_digest or entry.effective_turn != position + 1:
+                raise _UnavailableError("the harness candidate has no verified correction trigger")
+            continue
+        _verify_harness_decision(record, profile, position)
+        if policy is not None and (
+            acceptance is None
+            or record.input_refs.get("continuation_digest") != policy.sha256
+            or record.input_refs.get("acceptance_digest") != acceptance.sha256
+        ):
+            raise _UnavailableError("the harness tool decision has a different continuation binding")
+        turns[record.decision_step_id] = position
+    if candidates:
+        raise _UnavailableError("the harness correction trigger has no candidate in its run")
+    return turns
 
 
 def _matches_harness_receipt(content: str, payload: dict[str, Any], tool_call_id: str) -> bool:
@@ -907,16 +958,24 @@ class ControllerFieldProvenanceGuard:
         from hecate_durable.runtime_hook import SqlAcceptedDecisionStore
         from hecate_runtime.accepted_action_step import execution_id_for_action, tool_call_id_for_action
 
-        records = await asyncio.to_thread(SqlAcceptedDecisionStore(self._store).list_run_sync, self._controller_run)
+        records = list(
+            reversed(await asyncio.to_thread(SqlAcceptedDecisionStore(self._store).list_run_sync, self._controller_run))
+        )
+        turns = await asyncio.to_thread(
+            _harness_decision_turns,
+            self._store,
+            self._task_ref,
+            self._run_ref,
+            self._controller_run,
+            self._profile,
+            records,
+        )
         for record in records:
-            _verify_harness_decision(record, self._profile)
-        if sorted(record.input_refs["turn"] for record in records) != list(range(1, len(records) + 1)):
-            raise _UnavailableError("the harness decision history is not contiguous")
-        for record in records:
-            if record.decision_step_id == step_id:
+            if record.decision_step_id == step_id and step_id in turns:
                 return dict(record.input_refs)  # replay must preserve the original decision's pins
 
         turn = len(records) + 1
+        records = [record for record in records if record.decision_step_id in turns]
         call_counts = Counter(action.origin_call_id for record in records for action in record.actions)
         source_actions = [
             (record, action)

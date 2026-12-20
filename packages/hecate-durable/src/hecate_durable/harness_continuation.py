@@ -14,6 +14,7 @@ from hecate_runtime.accepted_decision import (
     AcceptedDecisionRecord,
     DecisionOwnership,
     RunRef,
+    canonical_decision_digest,
 )
 from hecate_runtime.agent_controller import ControllerContinuation, ControllerContinuationPolicy
 from hecate_runtime.delivery_acceptance import AcceptanceDeclaration, continuation_feedback_payload, evaluate_delivery
@@ -21,6 +22,69 @@ from hecate_runtime.delivery_acceptance import AcceptanceDeclaration, continuati
 from hecate_durable.contracts.durable import TaskLifecycleState
 from hecate_durable.contracts.references import BackendRef, RefKind
 from hecate_durable.runtime_hook import SqlAcceptedDecisionStore
+
+
+def read_verified_harness_continuations(
+    store: Any,
+    task_ref: BackendRef,
+    run_ref: RunRef,
+    policy: ControllerContinuationPolicy | None,
+    acceptance: AcceptanceDeclaration | None,
+) -> tuple[ControllerContinuation, ...]:
+    """Read trigger history and verify each candidate against its original decision chain."""
+    task = store.get_task_state(task_ref)
+    if task is None:
+        raise ValueError("continuation task state is missing")
+    task_identity = {"issuer": task_ref.issuer_domain, "id": task_ref.id}
+    run_identity = {"issuer": run_ref.issuer_domain, "id": run_ref.run_id}
+    task_runs = store.bound_event_runs_for_task(task_ref)
+    entries = ControllerContinuation.from_block(
+        (task.extra or {}).get("continuation"),
+        policy,
+        acceptance,
+        task_ref=task_identity,
+        run_ref=run_identity,
+        previous_run_refs=tuple({"issuer": run.issuer_domain, "id": run.id} for run in task_runs),
+    )
+    if not entries:
+        return entries
+    if policy is None or acceptance is None:
+        raise ValueError("continuation policy or acceptance is missing")
+    decisions = SqlAcceptedDecisionStore(store)
+    bound_runs = {RunRef(run.issuer_domain, run.id) for run in task_runs}
+    for entry in entries:
+        receipt = entry.acceptance_record or {}
+        ref = receipt["run_ref"]
+        run = RunRef(ref["issuer"], ref["id"])
+        if run not in bound_runs:
+            raise ValueError("continuation candidate run is not bound to its task")
+        chain = list(reversed(decisions.list_run_sync(run)))
+        by_id = {record.decision_step_id: (position, record) for position, record in enumerate(chain, start=1)}
+        found = by_id.get(entry.candidate_decision_step_id)
+        if found is None:
+            raise ValueError("continuation candidate decision is missing")
+        position, candidate = found
+        if (
+            candidate.run_ref != run
+            or candidate.decision_step_id != f"deepagents-candidate-{entry.attempt}"
+            or candidate.schema_version != FINAL_ANSWER_SCHEMA_VERSION
+            or candidate.actions
+            or candidate.content_digest != entry.candidate_digest
+            or canonical_decision_digest(candidate) != candidate.content_digest
+            or candidate.input_refs
+            != {
+                "continuation_digest": policy.sha256,
+                "acceptance_digest": acceptance.sha256,
+                "task_ref": task_identity,
+            }
+            or candidate.accepted_output.get("surface") != "deepagents_candidate"
+            or candidate.accepted_output.keys() != {"surface", "text"}
+            or hashlib.sha256(candidate.accepted_output["text"].encode("utf-8")).hexdigest()
+            != receipt.get("content_sha256")
+            or entry.effective_turn != position + 1
+        ):
+            raise ValueError("continuation candidate history is unverifiable")
+    return entries
 
 
 class DurableHarnessContinuation:
@@ -64,37 +128,9 @@ class DurableHarnessContinuation:
         return {"issuer": self.run_ref.issuer_domain, "id": self.run_ref.run_id}
 
     def _history(self) -> tuple[ControllerContinuation, ...]:
-        task = self.store.get_task_state(self.task_ref)
-        if task is None:
-            raise ValueError("continuation task state is missing")
-        task_runs = self.store.bound_event_runs_for_task(self.task_ref)
-        entries = ControllerContinuation.from_block(
-            (task.extra or {}).get("continuation"),
-            self.policy,
-            self.acceptance,
-            task_ref=self.task_identity,
-            run_ref=self.run_identity,
-            previous_run_refs=tuple({"issuer": run.issuer_domain, "id": run.id} for run in task_runs),
+        return read_verified_harness_continuations(
+            self.store, self.task_ref, self.run_ref, self.policy, self.acceptance
         )
-        for entry in entries:
-            receipt = entry.acceptance_record or {}
-            ref = receipt["run_ref"]
-            run = RunRef(ref["issuer"], ref["id"])
-            chain = list(reversed(self.decisions.list_run_sync(run)))
-            by_id = {record.decision_step_id: (position, record) for position, record in enumerate(chain, start=1)}
-            position, candidate = by_id[entry.candidate_decision_step_id]
-            if (
-                candidate.content_digest != entry.candidate_digest
-                or candidate.input_refs.get("continuation_digest") != self.policy.sha256
-                or candidate.input_refs.get("acceptance_digest") != self.acceptance.sha256
-                or candidate.input_refs.get("task_ref") != self.task_identity
-                or candidate.accepted_output.get("surface") != "deepagents_candidate"
-                or hashlib.sha256(candidate.accepted_output["text"].encode("utf-8")).hexdigest()
-                != receipt.get("content_sha256")
-                or entry.effective_turn != position + 1
-            ):
-                raise ValueError("continuation candidate history is unverifiable")
-        return entries
 
     @staticmethod
     def feedback_messages(entry: ControllerContinuation) -> tuple[str, list[dict[str, Any]]]:

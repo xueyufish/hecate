@@ -732,6 +732,8 @@ async def execute_comparison_case(
     report_dir: Path | None = None,
     git_sha: str | None = None,
     offload_storage: Any | None = None,
+    task_input_overrides: dict[str, Any] | None = None,
+    replace_worker_after_park: bool = False,
 ) -> dict[str, Any]:
     """Execute one case on one arm through the real platform entry.
 
@@ -881,6 +883,8 @@ async def execute_comparison_case(
                 }
                 if case["kind"] in ("approval", contracts.RECOVERY_KIND):
                     payload["approval_wait"] = True
+                if task_input_overrides is not None:
+                    payload.update(task_input_overrides)
                 response = await client.post(
                     "/api/tasks",
                     json={
@@ -924,6 +928,10 @@ async def execute_comparison_case(
                             await registry.fetch_downstream_records() if service is None else service.requests
                         )
                         side_effects_before = len(prior_writes) if prior_writes is not None else None
+                        if replace_worker_after_park:
+                            if await worker.drain(timeout=5):
+                                raise contracts.HarnessComparisonError("the parked worker did not drain")
+                            worker = environment.make_worker()
                         async with _reconnect(base_url, token) as terminal:
                             notice, cursor = await tdriver._inbox_notice(
                                 terminal, relay, task_id, run_id, "input_required"
@@ -1970,6 +1978,16 @@ def _compatibility_record(
             "handoff": None,
             "recovery": None,
             "downstream": None,
-            **({"compatibility_strategy": strategy} if strategy is not None else {}),
+            **(
+                {
+                    "compatibility_strategy": {
+                        **strategy,
+                        "host": host,
+                        "declaration_sha256": contracts.compatibility_declaration_digest(compat, host),
+                    }
+                }
+                if strategy is not None
+                else {}
+            ),
         },
     )

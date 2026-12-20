@@ -463,7 +463,18 @@ def redact_report_summary(report: dict[str, Any], *, pack: dict[str, Any]) -> di
             },
         },
         "compatibility": [
-            {**row, "sample_id": sample_aliases[row["sample_id"]], "trial_id": trial_aliases[row["trial_id"]]}
+            {
+                "sample_id": sample_aliases[row["sample_id"]],
+                "trial_id": trial_aliases[row["trial_id"]],
+                "bucket": row["bucket"],
+                "status": row["status"],
+                "kept_controller_chain": row["kept_controller_chain"],
+                **(
+                    {"strategy": {field: row["strategy"][field] for field in ("kind", "observed_count", "result")}}
+                    if "strategy" in row
+                    else {}
+                ),
+            }
             for row in rebuilt["compatibility"]
         ],
         "unverified_items": [

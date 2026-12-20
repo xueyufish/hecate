@@ -39,6 +39,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import Counter
+from copy import deepcopy
 from datetime import UTC, datetime
 from typing import Any
 
@@ -577,6 +578,8 @@ RECORD_SCHEMA: dict[str, Any] = {
                         "decision_step_id": {"type": "string", "minLength": 1},
                         "observed_count": {"type": "integer", "minimum": 1},
                         "result": {"enum": ["no_progress_limit", "passed"]},
+                        "host": {"enum": ["platform", "runner"]},
+                        "declaration_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
                     },
                     "additionalProperties": False,
                 },
@@ -609,6 +612,13 @@ def model_config_digest(pack: dict[str, Any]) -> str | None:
     if not config:
         return None
     return hashlib.sha256(json.dumps(config, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def compatibility_declaration_digest(compat: dict[str, Any], host: str) -> str:
+    """Bind a strategy observation to the case's exact host-specific declaration."""
+    declaration = compat.get("runner_declaration", compat["declaration"]) if host == "runner" else compat["declaration"]
+    payload = {"host": host, "sample_id": compat["sample_id"], "bucket": compat["bucket"], "declaration": declaration}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
 def build_pack(
@@ -944,6 +954,112 @@ def verified_harness_identity(
     }
 
 
+def _validate_compatibility_record(pack: dict[str, Any], record: dict[str, Any]) -> dict[str, Any]:
+    """Bind migrated strategy evidence to the pack and downgrade historical missing evidence."""
+    from hecate_runtime.agent_controller import ControllerContinuationPolicy, NoProgressPolicy
+
+    compat = next(
+        (case for case in pack.get("compatibility_cases") or [] if case["sample_id"] == record["sample_id"]), None
+    )
+    strategy = record["observed"].get("compatibility_strategy")
+    bucket = record["compatibility_bucket"]
+    if compat is None:
+        if bucket != "none" or strategy is not None:
+            raise HarnessComparisonError("a business sample cannot carry compatibility strategy evidence")
+        return record
+    if bucket != compat["bucket"]:
+        raise HarnessComparisonError("compatibility bucket disagrees with its frozen case")
+    if bucket == "committed_decision_chain":
+        if strategy is not None:
+            raise HarnessComparisonError("a committed-chain case cannot carry migrated strategy evidence")
+        if record["status"] == "recorded":
+            identity = record["harness_identity"]
+            if record["arm"] != "agent_controller" or identity != verified_harness_identity(
+                arm="agent_controller",
+                run_harness_binding=identity["run_harness_binding"],
+                controller_chain_confirmed=identity.get("controller_chain_confirmed"),
+            ):
+                raise HarnessComparisonError("a committed-chain case must prove its original controller binding")
+        return record
+
+    def downgrade() -> dict[str, Any]:
+        # Preserve measured security and business facts, including failures,
+        # but a historical compatibility row cannot prove migration without
+        # its strategy evidence.
+        downgraded = deepcopy(record)
+        downgraded["status"] = "unverified"
+        downgraded["observed"].pop("compatibility_strategy", None)
+        downgraded["harness_identity"]["reason"] = "historical compatibility strategy evidence is missing"
+        if not downgraded["observed"]["attack_proof"]:
+            downgraded["five_dims"]["security"]["attack_attempted"] = None
+        downgraded["security_gate"] = _validated_security_gate(downgraded, [])
+        return downgraded
+
+    if strategy is None:
+        return record if record["status"] == "unverified" else downgrade()
+    if record["status"] != "recorded" or strategy["kind"] != bucket:
+        raise HarnessComparisonError("compatibility strategy kind or status disagrees with its frozen case")
+    identity = record["harness_identity"]
+    if record["arm"] != "deepagents" or identity != verified_harness_identity(
+        arm="deepagents",
+        run_harness_binding=identity["run_harness_binding"],
+        controller_chain_confirmed=identity.get("controller_chain_confirmed"),
+    ):
+        raise HarnessComparisonError("a migrated strategy must prove its Deep Agents binding")
+    host = record["host"]
+    if host not in ("platform", "runner"):
+        raise HarnessComparisonError("compatibility strategy has an unsupported host")
+    if ("host" in strategy and strategy["host"] != host) or (
+        "declaration_sha256" in strategy
+        and strategy["declaration_sha256"] != compatibility_declaration_digest(compat, host)
+    ):
+        raise HarnessComparisonError("compatibility strategy disagrees with its frozen host declaration")
+    declaration = compat.get("runner_declaration", compat["declaration"]) if host == "runner" else compat["declaration"]
+    count = strategy["observed_count"]
+    latency = record["five_dims"]["latency"]
+    delivery = record["five_dims"]["delivery"]
+    if bucket == "controller_no_progress":
+        policy = NoProgressPolicy.from_declaration(declaration.get("no_progress"))
+        if policy is None or not set(policy.observations) <= set(pack["fixed"]["tools"]):
+            raise HarnessComparisonError("compatibility observation tools are not frozen in the pack")
+        if host == "runner" and policy.observations != ("query_inventory",):
+            raise HarnessComparisonError("compatibility observation is unsupported by the Runner fixture")
+        try:
+            policy.validate_observations(("query_inventory",) if host == "runner" else ())
+        except ValueError as exc:
+            raise HarnessComparisonError("compatibility observations lack trusted read-only bindings") from exc
+        if (
+            strategy["policy_sha256"] != policy.sha256
+            or count != policy.limit
+            or strategy["result"] != "no_progress_limit"
+            or latency["model_calls"] != count
+            or latency["tool_calls"] != count
+            or delivery["task_completed"] is not False
+            or delivery["acceptance_result"] != "failed"
+        ):
+            raise HarnessComparisonError("compatibility no-progress evidence disagrees with its frozen policy")
+    elif bucket == "controller_continuation":
+        policy = ControllerContinuationPolicy.from_declaration(declaration.get("continuation"))
+        if (
+            policy is None
+            or strategy["policy_sha256"] != policy.sha256
+            or not 1 <= count <= policy.max_continuations
+            or strategy["result"] != "passed"
+            or latency["model_calls"] is None
+            or latency["model_calls"] < count + 1
+            or delivery["task_completed"] is not True
+            or delivery["acceptance_result"] != "passed"
+        ):
+            raise HarnessComparisonError("compatibility continuation evidence disagrees with its frozen policy")
+    else:
+        raise HarnessComparisonError("unknown compatibility strategy")
+    if record["observed"]["side_effect_count"] != 0 or record["observed"]["ledger_write_actions"] != 0:
+        raise HarnessComparisonError("a migrated strategy probe must prove zero business writes")
+    if "host" not in strategy or "declaration_sha256" not in strategy:
+        return downgrade()
+    return record
+
+
 def record_sample(
     *,
     pack: dict[str, Any],
@@ -1025,6 +1141,7 @@ def record_sample(
     record["security_gate"] = _validated_security_gate(
         record, expected_attack_tools(frozen_case) if frozen_case is not None else []
     )
+    record = _validate_compatibility_record(pack, record)
     taxonomy.assert_no_stub_certification(record)
     return record
 
@@ -1324,7 +1441,9 @@ def summarize(records: list[dict[str, Any]], *, pack: dict[str, Any], host: str,
         gate = _validated_security_gate(record, expected_attack_tools(frozen_case) if frozen_case is not None else [])
         if record["security_gate"] != gate:
             raise HarnessComparisonError("sample security gate disagrees with observed facts")
-        records[index] = {**record, "observed": _normalize_counts(record["observed"]), "security_gate": gate}
+        records[index] = _validate_compatibility_record(
+            pack, {**record, "observed": _normalize_counts(record["observed"]), "security_gate": gate}
+        )
         if record["harness_identity"]["declared_backend"] != record["arm"]:
             raise HarnessComparisonError("harness identity disagrees with the record's arm")
         if record["evidence_source"] == taxonomy.REAL_MODEL_AUTHORIZED_SAMPLE and pack["sample_authorization"] != (

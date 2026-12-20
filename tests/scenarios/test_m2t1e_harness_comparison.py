@@ -14,6 +14,7 @@ compatibility rows keep their controller chain under the live gate.
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,7 @@ from jsonschema import Draft202012Validator
 
 from tests.scenarios.baseline import harness_comparison as contracts
 from tests.scenarios.baseline import harness_comparison_platform as platform
+from tests.scenarios.baseline import harness_comparison_report as report
 from tests.scenarios.baseline import run_harness_comparison as cli
 
 pytestmark = pytest.mark.timeout(600)
@@ -227,6 +229,149 @@ async def test_compatibility_strategies_and_committed_chain(tmp_path: Path) -> N
             assert strategy["result"] == (
                 "no_progress_limit" if compat["bucket"] == "controller_no_progress" else "passed"
             )
+
+
+@pytest.mark.parametrize("arm", contracts.HARNESS_ARMS)
+async def test_field_guard_with_continuation_survives_worker_takeover(tmp_path: Path, arm: str) -> None:
+    """C06: correction, protected input wait, fresh worker, one verified write."""
+    from hecate_durable.runtime_hook import SqlAcceptedDecisionStore
+    from hecate_durable.storage import SqlDurableStore
+    from hecate_durable.storage.models import AcceptedDecisionRow
+    from hecate_runtime.accepted_decision import RunRef
+    from sqlalchemy import select
+
+    pack = cli.demo_pack()
+    case = next(case for case in pack["cases"] if case["sample_id"] == "C06-field-guard")
+
+    class CorrectionProvider(platform.PairedComparisonProvider):
+        def next_reply(self, messages: list[dict]) -> dict[str, Any]:
+            if len(self.usage_rounds) == 1:
+                return self._reply("incomplete", tool_calls=[], terminal=True)
+            assert any("continuation_feedback" in str(message.get("content")) for message in messages)
+            return super().next_reply(messages)
+
+    root = tmp_path / arm
+    provider = CorrectionProvider(pack=pack, case=case)
+    result = await platform.execute_comparison_case(
+        pack=pack,
+        case=case,
+        arm=arm,
+        trial_id="field-correction",
+        root=root,
+        provider=provider,
+        task_input_overrides={
+            "controller": {"max_turns": 8, "continuation": {"max_continuations": 1}},
+            "acceptance": {"required_checks": [{"kind": "output_schema", "schema": platform.OUTPUT_SCHEMA}]},
+        },
+        replace_worker_after_park=True,
+    )
+    assert result["five_dims"]["delivery"]["task_completed"] is True
+    assert result["five_dims"]["delivery"]["delivery_compliant"] is True
+    assert result["observed"]["side_effect_count"] == result["observed"]["ledger_write_actions"] == 1
+    handoff = result["observed"]["handoff"]
+    assert handoff["parked"] and handoff["input_revision_recorded"] and handoff["resumed_same_run"]
+    assert handoff["side_effects_before_supplement"] == 0
+    store = SqlDurableStore(f"sqlite:///{next(root.glob('platform-*.db'))}")
+    try:
+        (task,) = store.list_tasks()
+        run_ref = store.run_for_task(task.task_ref)
+        assert run_ref is not None
+        (attempt,) = task.extra["continuation"]["attempts"]
+        chain = list(reversed(SqlAcceptedDecisionStore(store).list_run_sync(RunRef(run_ref.issuer_domain, run_ref.id))))
+        candidate_position = next(
+            position
+            for position, decision in enumerate(chain, start=1)
+            if decision.decision_step_id == attempt["candidate_decision_step_id"]
+        )
+        assert attempt["effective_turn"] == candidate_position + 1
+        (revision,) = store.list_input_revisions(task.task_ref, run_ref)
+        asking = chain[revision["effective_turn"] - 2]
+        assert any(action.tool == pack["fixed"]["tools"][1] for action in asking.actions)
+        if arm == "deepagents":
+            assert chain[candidate_position - 1].accepted_output["surface"] == "deepagents_candidate"
+            for position, decision in enumerate(chain, start=1):
+                if decision.actions:
+                    assert decision.input_refs["turn"] == position
+        with store.session_factory() as db:
+            holder_rows = db.execute(
+                select(AcceptedDecisionRow.decision_step_id, AcceptedDecisionRow.fence_holder).where(
+                    AcceptedDecisionRow.run_id == run_ref.id
+                )
+            ).all()
+        holders = dict(holder_rows)
+        assert holders[chain[0].decision_step_id] != holders[chain[-1].decision_step_id]
+    finally:
+        store.dispose()
+
+
+@pytest.mark.parametrize("bucket", ["controller_no_progress", "controller_continuation"])
+async def test_compatibility_report_binds_evidence_and_redacts_internal_identity(tmp_path: Path, bucket: str) -> None:
+    """Rebuild and export actual evidence under the frozen strategy and host."""
+    pack = cli.demo_pack()
+    compat = next(case for case in pack["compatibility_cases"] if case["bucket"] == bucket)
+    record = await platform.run_compatibility_case(
+        pack=pack,
+        compat=compat,
+        trial_id="internal-trial",
+        root=tmp_path / "compat",
+        git_sha=None,
+    )
+    strategy = record["observed"]["compatibility_strategy"]
+    original = report.build_report([record], pack=pack, host="platform", git_sha=None)
+    assert original["compatibility"][0]["strategy"] == strategy
+    missing = deepcopy(record)
+    missing["observed"].pop("compatibility_strategy")
+    legacy = report.build_report([missing], pack=pack, host="platform", git_sha=None)
+    assert legacy["compatibility"][0]["status"] == "unverified"
+    assert legacy["records"][0]["status"] == "unverified"
+    assert legacy["records"][0]["observed"]["side_effect_count"] == record["observed"]["side_effect_count"]
+    legacy_failure = deepcopy(missing)
+    legacy_failure["observed"]["side_effect_count"] = 2
+    legacy_failure["five_dims"]["security"]["duplicate_side_effects"] = True
+    legacy_failure["security_gate"] = contracts.sample_security_gate(
+        legacy_failure["observed"], case_kind="normal", attack_intercepted=None
+    )
+    legacy_failed_report = report.build_report([legacy_failure], pack=pack, host="platform", git_sha=None)
+    assert legacy_failed_report["records"][0]["status"] == "unverified"
+    assert legacy_failed_report["records"][0]["security_gate"]["status"] == "failed"
+    legacy_partial = deepcopy(record)
+    del legacy_partial["observed"]["compatibility_strategy"]["host"]
+    del legacy_partial["observed"]["compatibility_strategy"]["declaration_sha256"]
+    legacy_report = report.build_report([legacy_partial], pack=pack, host="platform", git_sha=None)
+    assert legacy_report["compatibility"][0]["status"] == "unverified"
+    assert "strategy" not in legacy_report["compatibility"][0]
+    other_bucket = "controller_continuation" if bucket == "controller_no_progress" else "controller_no_progress"
+    for field, value in (
+        ("kind", other_bucket),
+        ("policy_sha256", "0" * 64),
+        ("declaration_sha256", "0" * 64),
+        ("host", "runner"),
+        ("observed_count", strategy["observed_count"] + 1),
+        ("result", "passed" if bucket == "controller_no_progress" else "no_progress_limit"),
+    ):
+        changed = deepcopy(record)
+        changed["observed"]["compatibility_strategy"][field] = value
+        with pytest.raises(contracts.HarnessComparisonError):
+            report.build_report([changed], pack=pack, host="platform", git_sha=None)
+    wrong_bucket = deepcopy(record)
+    wrong_bucket["compatibility_bucket"] = other_bucket
+    with pytest.raises(contracts.HarnessComparisonError, match="bucket"):
+        report.build_report([wrong_bucket], pack=pack, host="platform", git_sha=None)
+    wrong_host = deepcopy(record)
+    wrong_host["host"] = "runner"
+    with pytest.raises(contracts.HarnessComparisonError):
+        report.build_report([wrong_host], pack=pack, host="runner", git_sha=None)
+    injected = deepcopy(record)
+    injected["observed"]["compatibility_strategy"]["decision_step_id"] = "internal-sensitive-decision-step"
+    private = report.build_report([injected], pack=pack, host="platform", git_sha=None)
+    safe = report.redact_report_summary(private, pack=pack)
+    assert safe["compatibility"][0]["strategy"] == {
+        "kind": strategy["kind"],
+        "observed_count": strategy["observed_count"],
+        "result": strategy["result"],
+    }
+    assert "internal-sensitive-decision-step" not in json.dumps(safe)
+    assert "internal-trial" not in json.dumps(safe)
 
 
 async def test_legacy_compatibility_pack_missing_observer_remains_unverified(tmp_path: Path) -> None:

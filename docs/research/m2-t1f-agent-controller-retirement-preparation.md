@@ -77,22 +77,22 @@
 | F04 | 通过 | 平台迁移和 Runner 重复观察测试，新的模型 tool_call_id 不改变判断 |
 | F05 | 通过 | Runner 相同参数、先变化再重复的真实结果序列为事实变化重新计数 |
 | F06 | 通过 | `test_harness_observation_window_survives_lease_takeover`，新租约重读已接受决策及真实账本 |
-| F07 | 通过 | 平台 `test_harness_continuation_corrects_same_run` 和 Runner bounded continuation 的持久 trigger |
-| F08 | 通过 | 同一 thread 的验收纠正及最终 acceptance passed |
+| F07 | 通过 | 平台 `test_harness_continuation_corrects_same_run`、Runner bounded continuation 的持久 trigger，以及 C06 保护字段任务双 Harness 组合 |
+| F08 | 通过 | 同一 thread 的验收纠正及最终 acceptance passed；C06 首次验收失败、纠正后实际只读与补件保护、恢复后交付成功 |
 | F09 | 通过 | Runner 持续失败参数化测试并检查持久消耗次数 |
 | F10 | 通过 | `test_harness_unavailable_acceptance_never_creates_trigger` 在真实 SDK 和 durable store 提交候选，持久标准不可用导致验收 unverified，无 trigger 或反馈、仅首次模型调用 |
-| F11 | 通过 | `test_harness_correction_trigger_recovers_between_workers` 模拟新 worker 接管，持久触发仅一次，反馈 checkpoint marker 不重复投递 |
+| F11 | 通过 | `test_harness_correction_trigger_recovers_between_workers` 触发后新 worker 接管、反馈 marker 不重复投递；C06 纠正后字段补件等待，drain 原 worker、新 worker 接管，验证不同持久 fence holder、原 Run、原纠正次数与写一次 |
 | F12 | 受控验证通过 | 最大模型轮次耗尽、真实预算不足、trigger 后预算竞态、取消和撤权负例全部实测通过；共享预算跨存储原子预留及真实生产环境仍待验证 |
-| F13 | 通过 | `test_harness_continuation_refuses_drifted_record`、`test_harness_observation_rejects_policy_drift`、`test_harness_observation_rejects_historical_unknown_ledger` 验证策略和候选摘要漂移、决策策略不一致、历史 unknown ledger 保守停止；Runner HTTP 摘要篡改回归校验独立重建 |
+| F13 | 通过 | `test_harness_continuation_refuses_drifted_record`、`test_harness_observation_rejects_policy_drift`、`test_harness_observation_rejects_historical_unknown_ledger` 验证策略和候选摘要漂移、决策策略不一致、历史 unknown ledger 保守停止；Runner HTTP 摘要篡改回归校验独立重建；字段保护候选缺失、触发缺失、身份/Task/策略绑定漂移与异 Run 负例，即使重算候选摘要及验收记录仍拒绝 |
 | F14 | 通过 | X01/X02、平台迁移门开启测试和反向 AgentController 构造断言 |
 | F15 | 通过 | X03 在原控制器链等待补件后翻转迁移门，延续原已接受决策链 |
 | F16 | 通过 | `test_gate_flip_keeps_frozen_harness_binding` 及已绑定 Runner 漂移回归 |
 | F17 | 通过（已测场景） | 平台、Runner 合法声明都执行；`test_deepagents_correction_survives_managed_approval_successor` 验证受管后继 Run 保留一次纠正额度且写入一次 |
 | F18 | 通过（受控离线安装） | `UV_OFFLINE=1` 构建、安装 5 个子包 wheels 于独立临时 venv，`python -I` 断言无 hecate 平台包且 5 个子包成功 import；实际 Runner HTTP X01/X02 探针从独立子进程完成 |
-| F19 | 通过（受控服务） | `test_deepagents_governed_recovery`、平台验收矩阵、Runner successor 和审批回归记录独立 downstream 次数及 ledger |
+| F19 | 通过（受控服务） | `test_deepagents_governed_recovery`、平台验收矩阵、Runner successor 和审批回归记录独立 downstream 次数及 ledger；C06 双 Harness 组合各零补件前写入、恢复后实际下游和账本确认恰好一次 |
 | F20 | 通过（受控服务） | 既有未知写入结果、对账和撤权负例全组回归 |
-| F21 | 通过 | 历史 report/rebuild 回归和 `test_legacy_compatibility_pack_missing_observer_remains_unverified` |
-| F22 | 通过 | T1e 安全门禁和 strict schema 回归全部通过 |
+| F21 | 通过 | 历史 report/rebuild 回归、`test_legacy_compatibility_pack_missing_observer_remains_unverified`；缺策略观察证据或宿主声明绑定的旧行降级 unverified，保留已观察安全事实 |
+| F22 | 通过 | T1e 安全门禁及兼容证据冻结声明、宿主、策略 SHA、阈值、类型/结果错配回归；脱敏仅导出策略 kind、observed_count、result |
 | F23 | 通过 | 本文与 `controller_retirement_inventory` 只读入口、补件等待测试 |
 | F24 | 待验证 | 真实业务、模型费用、真人端云交接和私有部署证据不足，保留以下生产验收表 |
 
@@ -166,6 +166,36 @@ $env:UV_OFFLINE = '1'
 
 短租约时序回归一轮与其他测试并发时，因 0.25s lease 过期失败，共 86 passed、1 failed；隔离复跑及最终整组验证通过，未调整原测试等待窗口。真实业务、生产模型费用、真人端云交接等 F24 验收仍保留待验证。
 
+### 字段来源与兼容评测独立复评修复
+
+独立复评 P1-01 实际发现 C06 任务的 acceptance 候选被字段来源守卫误作工具决策，阻止后续真实工具读取及保护写入。经协调，本轮 `field_provenance.py` 为 Agent A 独占。两个字段来源读取入口现在共享完整已接受决策的时间顺序，以持久决策位置作为回合编号，与纠正 trigger 的 effective_turn 及已应用补件修订一致。共享只读 continuation 验证核对候选的 schema、无动作形态、尝试编号身份、规范化决策摘要、纠正策略及验收标准摘要、Task/原 Run 关联、验收文本摘要及 trigger effective_turn。任何候选缺失对应触发、触发缺失候选或绑定损坏均保守拒绝。候选只占完整链位置；实际工具动作、checkpoint 已曝光读取的账本收据及已应用补件才参与保护字段取证。
+
+实际 C06 双 Harness 使用同一合成样本、同一 output schema 验收规则、同一确定性 provider 行为。首次交付失败且模型收到持久纠正反馈，开始只读观察，受保护字段触发补件等待；确认原 worker drain 后，由新 worker 领取原 Run 的派发租约并恢复。两个 Harness 各取得成功交付、补件前独立业务写入为零、恢复后实际业务和 ledger 成功写入恰好一次。测试读取真实持久数据库验证两代 fence holder 不同、纠正次数为一、补件 effective_turn 对应原请求动作、Harness 工具决策真实位置连续（含候选占位）。真实 SQL 独立负例验证候选文本中的保护字段值仍需合法来源补件，候选/trigger 缺失、Task 绑定、策略摘要、身份和 Run 迁移漂移均拒绝；对部分篡改同步重算决策摘要、验收 receipt 和 feedback 仍不能授权。
+
+P2-01 修复在实际采集及报告重建时验证策略证据与冻结样本、兼容 bucket、实际宿主、Deep Agents 绑定、宿主专属声明 SHA、策略 SHA、计数上限及终态结果一致。新记录携带 host 与 declaration_sha256；历史缺失策略或宿主声明绑定的记录保留原始观测、安全事实并降级 unverified，同时保留原报告文件不变。完整报告仍保有内部调试证据；脱敏兼容行明确限定字段，仅保留别名、公开兼容分类及状态和策略 kind、observed_count、result，不携带 decision_step_id、策略摘要或声明摘要。
+
+本轮实际核验命令（同一锁定 worktree 解释器）：
+
+```powershell
+& $py -m pytest tests/test_execution/test_field_provenance.py tests/test_execution/test_deepagents_governed_recovery.py tests/test_execution/test_harness_platform_migration.py tests/test_execution/test_controller_continuation_dispatch.py tests/scenarios/test_m2t1e_harness_comparison.py tests/scenarios/test_m2t1e_harness_handoff.py tests/scenarios/test_controller_trusted_field.py -q -rs
+& $py -m pytest tests/scenarios/test_m2t1e_harness_comparison.py -k 'compatibility_report_binds or field_guard_with_continuation' -q -rs
+& $py -m pytest tests/test_execution/test_field_provenance.py -k 'harness_candidate_cannot_supply' -q -rs
+& $py -m pytest packages/hecate-runner/tests/test_deepagents_harness.py -k 'continuation or correction or final_provider_gate' -q -rs
+$env:UV_OFFLINE = '1'
+& $py -m pytest tests/scenarios/test_m2t1e_harness_runner.py -k 'migrated_strategy_records or unsupported_compatibility_cases' -q
+& $py scripts/dev.py check all
+```
+
+| 本轮实际组 | Passed | Failed | Skipped |
+| --- | ---: | ---: | ---: |
+| 平台 Field Provenance、治理恢复、纠正、迁移、T1e 对照交接和原 trusted-field | 228 | 0 | 0 |
+| 最终定向 C06 双 Harness 与 X01/X02 历史、绑定、错配及脱敏 | 4 | 0 | 0 |
+| 最终真实 SQL candidate 合法无来源及篡改负例 | 7 | 0 | 0 |
+| Runner 纠正、受管后继 Run 及最终 provider admission | 11 | 0 | 0 |
+| Runner 独立离线 wheel 策略与历史兼容 | 3 | 0 | 0 |
+
+各组重叠不累计。历史策略证据缺失且已观测安全失败的负例继续为安全失败。全部实际组零失败、零跳过；Ruff lint/format、mypy 885 个源文件通过。websockets/uvicorn 两条废弃提示未影响结果。F24 真实生产证据、Runner X03、T2 G3 和正式退役门禁仍保留。
+
 ## 真实生产环境待验证
 
 自动化证据是确定性注入和受控服务模拟。以下填写真实证据时，应附实际 Task/Run、冻结绑定、样本授权、模型配置及成本记录引用，不把缺失数据归为通过。
@@ -184,4 +214,4 @@ $env:UV_OFFLINE = '1'
 
 M2-T2 完成入口收口、历史清点且生产门禁通过后，可删除 `hecate_runtime.agent_controller.AgentController` 循环及其专属 responder/driver、`execution/controller_entry.py` 中仅旧循环使用的装配，以及 `task_dispatcher.py` / Runner `engine.py` 中旧控制器分支。保留的输入策略、声明/纠正记录校验、接受决策和动作治理应先独立迁移；`builtin.py` 与 `controller_loop` 持久声明需维持向后读取，不能直接整体删除。旧评测数据、账本、事件、已经交付的 Run 及未消费等待必须继续可追溯。
 
-本阶段尚未执行真实生产清点，不授权结束真实任务或移除数据。Runner 同格式 T1e 策略记录、真实业务双 Harness 对照、真实费用、私有部署与人工端云交接，以及 T2 生产 G3 关闭，是正式退役剩余门禁。
+本阶段尚未执行真实生产清点，不授权结束真实任务或移除数据。Runner X03 原控制器历史链专属验证、真实业务双 Harness 对照、真实费用、私有部署与人工端云交接，以及 T2 生产 G3 关闭，是正式退役剩余门禁。
