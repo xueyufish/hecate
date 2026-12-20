@@ -10,6 +10,7 @@ Each test class corresponds to a tutorial step.
 from __future__ import annotations
 
 import uuid
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -296,6 +297,27 @@ class TestStep4ChatWithAgent:
 # --------------------------------------------------------------------------- #
 # Step 5 — Bind a tool and watch tool calling
 # --------------------------------------------------------------------------- #
+def _mock_tool_stream(*rounds: list[dict]) -> MagicMock:
+    """Script provider stream chunks and retain the real invocation arguments."""
+    pending = iter(rounds)
+
+    async def stream(**kwargs):
+        for chunk in next(pending):
+            yield chunk
+
+    return MagicMock(side_effect=stream)
+
+
+def _search_tool_delta() -> SimpleNamespace:
+    """The SDK's structured streaming tool-call shape, before host normalization."""
+    return SimpleNamespace(
+        index=0,
+        id="call_1",
+        type="function",
+        function=SimpleNamespace(name="web_search", arguments='{"query": "latest python"}'),
+    )
+
+
 class TestStep5AgentTools:
     """Verify that an agent's configured ``tools`` drive the tool-calling loop.
 
@@ -341,7 +363,9 @@ class TestStep5AgentTools:
             patch("hecate.channel.api.v1.chat._build_tool_registry") as mock_registry_builder,
         ):
             mock_registry_builder.return_value = MagicMock()
-            mock_llm.chat = AsyncMock(return_value=_mock_llm("answer"))
+            mock_llm.chat_stream = _mock_tool_stream(
+                [{"content": "answer", "tool_calls": None, "finish_reason": "stop"}]
+            )
             response = await client.post(
                 f"/v1/agents/{agent_id}/chat/completions",
                 json={
@@ -355,7 +379,7 @@ class TestStep5AgentTools:
             )
         assert response.status_code == 200, response.text
         # The tools kwarg the LLM received must include web_search.
-        tools_passed = mock_llm.chat.call_args.kwargs.get("tools")
+        tools_passed = mock_llm.chat_stream.call_args.kwargs.get("tools")
         assert tools_passed, "Expected agent tools to be forwarded to the LLM"
         assert any(t["function"]["name"] == "web_search" for t in tools_passed)
 
@@ -379,21 +403,13 @@ class TestStep5AgentTools:
         fake_registry.completed_result = AsyncMock(return_value=(False, None))
         fake_registry.describe = AsyncMock(return_value={})
 
-        tool_call = {
-            "id": "call_1",
-            "type": "function",
-            "function": {"name": "web_search", "arguments": '{"query": "latest python"}'},
-        }
-
         with (
             patch("hecate.channel.api.v1.chat.llm_service") as mock_llm,
             patch("hecate.channel.api.v1.chat._build_tool_registry", return_value=fake_registry),
         ):
-            mock_llm.chat = AsyncMock(
-                side_effect=[
-                    _mock_llm("", tool_calls=[tool_call]),
-                    _mock_llm("Python 3.13 is the latest stable release."),
-                ]
+            mock_llm.chat_stream = _mock_tool_stream(
+                [{"content": "", "tool_calls": [_search_tool_delta()], "finish_reason": "tool_calls"}],
+                [{"content": "Python 3.13 is the latest stable release.", "tool_calls": None, "finish_reason": "stop"}],
             )
             response = await client.post(
                 f"/v1/agents/{agent_id}/chat/completions",
@@ -421,10 +437,10 @@ class TestStep5AgentTools:
         assert args == {"query": "latest python"}
 
         # The second LLM round received the injected tool result.
-        second_messages = mock_llm.chat.call_args_list[1].kwargs["messages"]
+        second_messages = mock_llm.chat_stream.call_args_list[1].kwargs["messages"]
         assert any(m["role"] == "tool" for m in second_messages)
         # And tools were forwarded on the first round.
-        first_tools = mock_llm.chat.call_args_list[0].kwargs.get("tools")
+        first_tools = mock_llm.chat_stream.call_args_list[0].kwargs.get("tools")
         assert first_tools
         assert any(t["function"]["name"] == "web_search" for t in first_tools)
 
@@ -448,25 +464,15 @@ class TestStep5AgentTools:
         fake_registry.completed_result = AsyncMock(return_value=(False, None))
         fake_registry.describe = AsyncMock(return_value={})
 
-        tool_call = {
-            "id": "call_1",
-            "type": "function",
-            "function": {"name": "web_search", "arguments": '{"query": "latest python"}'},
-        }
-
         # chat_stream is called once per tool-loop round: round 1 streams a
         # tool_call, round 2 streams the final answer.
-        rounds = [
-            [{"content": None, "tool_calls": [tool_call], "finish_reason": "tool_calls"}],
+        fake_chat_stream = _mock_tool_stream(
+            [{"content": None, "tool_calls": [_search_tool_delta()], "finish_reason": "tool_calls"}],
             [
                 {"content": "Python 3.13 ", "finish_reason": None},
                 {"content": "is the latest.", "finish_reason": "stop"},
             ],
-        ]
-
-        async def fake_chat_stream(*args, **kwargs):
-            for chunk in rounds.pop(0):
-                yield chunk
+        )
 
         with (
             patch("hecate.channel.api.v1.chat.llm_service") as mock_llm,

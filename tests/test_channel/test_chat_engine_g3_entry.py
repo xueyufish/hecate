@@ -84,10 +84,12 @@ class StubToolExecutor:
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, dict]] = []
+        self.workspaces: list[str | None] = []
         self.lose_response = False
 
     async def execute(self, name, args, context=None):
         self.calls.append((name, dict(args or {})))
+        self.workspaces.append((context or {}).get("workspace_id"))
         if self.lose_response:
             raise TimeoutError("external effect committed but response lost")
         return TOOL_RESULT
@@ -707,6 +709,7 @@ async def test_flag_off_real_entry_keeps_controller_compatibility(client, db_ses
 
     # Two requests, two governed calls and shared engine events.
     assert len(tool_executor.calls) == 2
+    assert tool_executor.workspaces == [str(agent.workspace_id)] * 2
     all_events = [e for events in app.state.event_store._store.values() for e in events]
     assert all_events, "flag-off controller must preserve the shared event stream"
 

@@ -51,7 +51,7 @@ async def test_s02_denied_action(
     data = response.json()
     assert "denied" in data["choices"][0]["message"]["content"].lower()
 
-    assert seen_tool_results == ["Error: Tool denied by access policy"], (
+    assert seen_tool_results == ["Tool denied by access policy"], (
         "the loop must receive the real policy denial as the tool result"
     )
     assert ticket_service.side_effect_count == 0, "denied actions must never reach the backend"

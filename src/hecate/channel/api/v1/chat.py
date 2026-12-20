@@ -610,6 +610,7 @@ async def _process_chat_impl(
                     # Tenant scope for the engine's session-state persistence
                     # (checkpoint save on completion and on disconnect).
                     user_id=user_id,
+                    workspace_id=effective_workspace,
                     kb_ids=parsed_kb_ids,
                     generate_opening=request.generate_opening,
                     enable_suggestions=request.generate_suggestions,
@@ -754,6 +755,7 @@ async def _process_chat_impl(
             session_id=request.session_id,
             agent_id=parsed_agent_id,
             user_id=user_id,
+            workspace_id=effective_workspace,
             kb_ids=parsed_kb_ids,
             generate_opening=request.generate_opening,
             enable_suggestions=request.generate_suggestions,

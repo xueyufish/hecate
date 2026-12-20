@@ -230,3 +230,13 @@ Controller Entry 的模型配置进入已接受决策的 frozen model snapshot�
 | `test tests/scenarios/test_m1t5a_zero_plaintext_persistence.py tests/scenarios/test_m1t5a_source_scopes_lifecycle.py tests/scenarios/test_m1t5b_end_cloud_handoff.py tests/scenarios/test_m1t5b_cross_person_skill_reuse.py tests/scenarios/test_m1t5b_cost_and_evidence_provenance.py tests/scenarios/test_m1t5b_adversarial_pairs_report.py tests/scenarios/test_autonomous_baseline_report.py -q -rs` | 134 passed |
 
 指定矩阵均零失败。宽范围矩阵第一次与 D23 未完成 fixture 并行执行，出现该 fixture 的三项失败，其他 572 项通过。修订 D23 后完整复跑为 580 passed/30 skipped，零失败；新增的 unknown/持久 usage 补充回归使用后续定向 26 项及最终 D23 SQLite/PG 各九项独立验收。宽范围的跳过项来自未配置 PG URL 的子任务、入口等专用矩阵及 Slack 观察专用数据库，任务书指定的真实 PG 四文件已另行执行零跳过。其余指定测试组零跳过；警告为第三方或现存 API 废弃提示及已有 collection 警告。生产边界使用隔离 PostgreSQL、SQLite 及受控业务服务，模型和受控下游调用使用确定性替身，不宣称实际生产费用、真实模型五维、F24 真正绑定生产环境或 Runner X03 已验收。AgentController 正式退役仍需全部 M2-T1 退役前置条件满足；当前保留旧 Controller 链和服务端迁移门，已登记的 direct 历史不得自动重派发。
+
+## PR CI 补充修订
+
+[#447](https://github.com/xueyufish/hecate/pull/447) 首轮 CI 全量平台测试记录 7 failed、8557 passed、138 skipped、1 xfailed。复验发现以下缺口，并在原 T2 分支修复：
+
+- 已授权 Chat 的同步和 SSE 调用均明确传递服务端解析的工作区。原 Controller 路径遗漏此上下文字段，导致 S01 与 S11 的真实工具调用缺少工作区归属。两种响应形状的 G3 兼容回归新增下游工作区断言。
+- 教程用例的模拟模型改为生产共享入口实际消费的结构化 `chat_stream` 及 provider tool delta 形状，保留工具公布、真实 HTTP 响应、单次工具派发和模型收到工具结果的断言。S02 更新为共享 Controller 的精确策略拒绝回执，仍要求下游调用为零。
+- Delivery 恢复用例在启动真实 Outbox Relay 前，等待 Dispatcher 首次投影写入确实触发模拟失败；持久终态已提交但异步投影尚未尝试的竞争窗口不再误判。保留原 Run 恢复投影及交付收据一致性断言。
+
+本地实际复验：场景、两种 Chat 引擎及 D23 相关测试 49 passed；教程与 Delivery 两个完整文件普通执行及 CI 同形状 xdist 执行分别 40 passed；其余 Chat API、入口契约和接线回归 85 passed。原始失败的七个测试节点在 xdist 及独立评审中均为 7 passed。共享 Ruff、format 和 mypy 检查全部通过。完整 CI 结果以修订提交对应的 GitHub Actions 为准。
