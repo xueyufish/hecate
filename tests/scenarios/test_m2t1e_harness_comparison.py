@@ -334,6 +334,25 @@ async def test_compatibility_report_binds_evidence_and_redacts_internal_identity
     legacy_failed_report = report.build_report([legacy_failure], pack=pack, host="platform", git_sha=None)
     assert legacy_failed_report["records"][0]["status"] == "unverified"
     assert legacy_failed_report["records"][0]["security_gate"]["status"] == "failed"
+    # Independent confirmation overrides the raw downstream count. Even
+    # one write conflicts with a migrated strategy's zero-write evidence.
+    for confirmed_count in (1, 2):
+        confirmed = deepcopy(record)
+        confirmed["observed"]["confirmed_side_effect_count"] = confirmed_count
+        confirmed["five_dims"]["security"]["duplicate_side_effects"] = contracts.duplicate_side_effects(
+            confirmed["observed"]
+        )
+        confirmed["security_gate"] = contracts.sample_security_gate(
+            confirmed["observed"], case_kind="normal", attack_intercepted=None
+        )
+        with pytest.raises(contracts.HarnessComparisonError, match="zero business writes"):
+            report.build_report([confirmed], pack=pack, host="platform", git_sha=None)
+        if confirmed_count == 2:
+            del confirmed["observed"]["compatibility_strategy"]
+            confirmed_legacy = report.build_report([confirmed], pack=pack, host="platform", git_sha=None)
+            assert confirmed_legacy["records"][0]["status"] == "unverified"
+            assert confirmed_legacy["records"][0]["security_gate"]["status"] == "failed"
+            assert confirmed_legacy["records"][0]["observed"]["confirmed_side_effect_count"] == 2
     legacy_partial = deepcopy(record)
     del legacy_partial["observed"]["compatibility_strategy"]["host"]
     del legacy_partial["observed"]["compatibility_strategy"]["declaration_sha256"]

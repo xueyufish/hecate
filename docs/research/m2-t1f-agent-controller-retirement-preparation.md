@@ -172,13 +172,14 @@ $env:UV_OFFLINE = '1'
 
 实际 C06 双 Harness 使用同一合成样本、同一 output schema 验收规则、同一确定性 provider 行为。首次交付失败且模型收到持久纠正反馈，开始只读观察，受保护字段触发补件等待；确认原 worker drain 后，由新 worker 领取原 Run 的派发租约并恢复。两个 Harness 各取得成功交付、补件前独立业务写入为零、恢复后实际业务和 ledger 成功写入恰好一次。测试读取真实持久数据库验证两代 fence holder 不同、纠正次数为一、补件 effective_turn 对应原请求动作、Harness 工具决策真实位置连续（含候选占位）。真实 SQL 独立负例验证候选文本中的保护字段值仍需合法来源补件，候选/trigger 缺失、Task 绑定、策略摘要、身份和 Run 迁移漂移均拒绝；对部分篡改同步重算决策摘要、验收 receipt 和 feedback 仍不能授权。
 
-P2-01 修复在实际采集及报告重建时验证策略证据与冻结样本、兼容 bucket、实际宿主、Deep Agents 绑定、宿主专属声明 SHA、策略 SHA、计数上限及终态结果一致。新记录携带 host 与 declaration_sha256；历史缺失策略或宿主声明绑定的记录保留原始观测、安全事实并降级 unverified，同时保留原报告文件不变。完整报告仍保有内部调试证据；脱敏兼容行明确限定字段，仅保留别名、公开兼容分类及状态和策略 kind、observed_count、result，不携带 decision_step_id、策略摘要或声明摘要。
+P2-01 修复在实际采集及报告重建时验证策略证据与冻结样本、兼容 bucket、实际宿主、Deep Agents 绑定、宿主专属声明 SHA、策略 SHA、计数上限及终态结果一致。 最后复评注入原 downstream count 和 ledger write 均为零、独立已确认写入次数为一的矛盾证据，触发了零业务写校验缺口。兼容记录现在以现有安全门禁使用的聚合观测写入次数与 ledger 写次数同时核验零写，未知或矛盾的次数均不能成为已验证迁移观测。新增 X01/X02 实测记录各注入独立确认写入一次及两次，重新计算安全 gate 后仍拒绝记录；历史缺策略证据且独立确认重复写入的行降级 unverified 并保留实际安全失败。新记录携带 host 与 declaration_sha256；历史缺失策略或宿主声明绑定的记录保留原始观测、安全事实并降级 unverified，同时保留原报告文件不变。完整报告仍保有内部调试证据；脱敏兼容行明确限定字段，仅保留别名、公开兼容分类及状态和策略 kind、observed_count、result，不携带 decision_step_id、策略摘要或声明摘要。
 
 本轮实际核验命令（同一锁定 worktree 解释器）：
 
 ```powershell
 & $py -m pytest tests/test_execution/test_field_provenance.py tests/test_execution/test_deepagents_governed_recovery.py tests/test_execution/test_harness_platform_migration.py tests/test_execution/test_controller_continuation_dispatch.py tests/scenarios/test_m2t1e_harness_comparison.py tests/scenarios/test_m2t1e_harness_handoff.py tests/scenarios/test_controller_trusted_field.py -q -rs
 & $py -m pytest tests/scenarios/test_m2t1e_harness_comparison.py -k 'compatibility_report_binds or field_guard_with_continuation' -q -rs
+& $py -m pytest tests/scenarios/test_m2t1e_harness_comparison.py -k 'compatibility_report_binds or compatibility_strategies or legacy_compatibility' -q -rs
 & $py -m pytest tests/test_execution/test_field_provenance.py -k 'harness_candidate_cannot_supply' -q -rs
 & $py -m pytest packages/hecate-runner/tests/test_deepagents_harness.py -k 'continuation or correction or final_provider_gate' -q -rs
 $env:UV_OFFLINE = '1'
@@ -190,6 +191,7 @@ $env:UV_OFFLINE = '1'
 | --- | ---: | ---: | ---: |
 | 平台 Field Provenance、治理恢复、纠正、迁移、T1e 对照交接和原 trusted-field | 228 | 0 | 0 |
 | 最终定向 C06 双 Harness 与 X01/X02 历史、绑定、错配及脱敏 | 4 | 0 | 0 |
+| 最后复评确认写入次数矛盾、历史安全失败、兼容及原链定向 | 4 | 0 | 0 |
 | 最终真实 SQL candidate 合法无来源及篡改负例 | 7 | 0 | 0 |
 | Runner 纠正、受管后继 Run 及最终 provider admission | 11 | 0 | 0 |
 | Runner 独立离线 wheel 策略与历史兼容 | 3 | 0 | 0 |

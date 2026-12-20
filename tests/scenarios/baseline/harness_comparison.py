@@ -1053,7 +1053,7 @@ def _validate_compatibility_record(pack: dict[str, Any], record: dict[str, Any])
             raise HarnessComparisonError("compatibility continuation evidence disagrees with its frozen policy")
     else:
         raise HarnessComparisonError("unknown compatibility strategy")
-    if record["observed"]["side_effect_count"] != 0 or record["observed"]["ledger_write_actions"] != 0:
+    if _observed_writes(record["observed"]) != 0 or record["observed"]["ledger_write_actions"] != 0:
         raise HarnessComparisonError("a migrated strategy probe must prove zero business writes")
     if "host" not in strategy or "declaration_sha256" not in strategy:
         return downgrade()
