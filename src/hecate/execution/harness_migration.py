@@ -135,15 +135,93 @@ class PlatformHarnessActionGateway(DurableGovernedActionGateway):
         acknowledged_execution_ids: frozenset[str] | None = None,
         allow_timer_wait: bool = False,
         field_guard: Any | None = None,
+        pre_approval_check: Any | None = None,
+        preflight: Any | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
         self._acknowledged_execution_ids = frozenset(acknowledged_execution_ids or ())
         self._allow_timer_wait = allow_timer_wait
         self._field_guard = field_guard
+        # M2-T3: the boundary's authoritative pre-approval evaluation
+        # (``PlatformGovernance.pre_approval_check`` / ``preflight``). It runs
+        # before the approval gate and before any durable approval is
+        # consumed, so no human is asked — and no approval is spent — for an
+        # action any layer of the chain is going to refuse.
+        self._pre_approval_check = pre_approval_check
+        self._preflight = preflight
         self._provenance_adapter: Any | None = None
         self._provenance_thread_id: str | None = None
         self.provenance_refusal: dict[str, Any] | None = None
+
+    def _hook_context(self, ref: Any) -> dict[str, Any]:
+        from hecate_runtime.accepted_action_step import tool_call_id_for_action
+
+        return {
+            "invocation_id": ref.execution_id,
+            "ledger_owned": True,
+            "task_id": self._task_ref.id,
+            "run_id": self._run_ref.run_id,
+            "tool_policy_rules": self._tool_policy_rules,
+            "tool_call_id": tool_call_id_for_action(self._run_ref, ref.decision_step_id, ref.action_key),
+        }
+
+    async def _audit_proposal_refusal(self, step_id: str, proposal: Any, *, schema: bool) -> None:
+        """Record a frozen-schema or proposal-policy rejection without claiming an action."""
+        if self._preflight is None:
+            return
+        from hecate_deepagents.tools import ActionExecutionRef
+        from hecate_runtime.accepted_action_step import execution_id_for_action
+
+        key = self._action_key(step_id, proposal)
+        ref = ActionExecutionRef(step_id, key, execution_id_for_action(self._run_ref, step_id, key))
+        flag = "proposal_schema_refused" if schema else "proposal_policy_refused"
+        await self._preflight(proposal.name, dict(proposal.arguments), {**self._hook_context(ref), flag: True})
+
+    async def _pre_approval(self, ref: Any, action: Any) -> tuple[str, str | None]:
+        """Run the boundary's authoritative pre-approval evaluation for one action."""
+        from hecate_deepagents.tools import OutcomeUnknownBlockError
+
+        from hecate.core.composition.governance import GovernanceDeniedError
+
+        if self._pre_approval_check is None:
+            return "pass", None
+        try:
+            context = self._hook_context(ref)
+            governed = await self._pre_approval_check(action.tool, dict(action.arguments), context)
+        except GovernanceDeniedError as refused:
+            # Zero asks, zero consumption, zero dispatch: the refusal is the
+            # action's controlled outcome, exactly like a policy denial.
+            return "withheld", refused.reason
+        except Exception as exc:  # noqa: BLE001 — a failing evaluation never reaches approval
+            raise OutcomeUnknownBlockError(
+                f"pre-approval evaluation could not verify the action: {exc}", action_ref=ref.execution_id
+            ) from exc
+        if governed is not None:
+            return "governed", None
+        return ("ask" if context.get("governance_requires_approval") else "pass"), None
+
+    async def _dispatch_approval_ref(self, execution_id: str) -> str | None:
+        """Only a consumed platform wait for the same task and action may supply a binding."""
+        state = await asyncio.to_thread(self._store.get_task_state, self._task_ref)
+        wait = (state.extra or {}).get("wait") or {} if state else {}
+        contract = wait.get("contract_ref") or {}
+        if (
+            wait.get("consumed") is True
+            and contract.get("task_scope") == self._task_ref.id
+            and contract.get("invocation_id") == execution_id
+        ):
+            ref = contract.get("approval_ref")
+            if isinstance(ref, str) and ref:
+                return ref
+        return None
+
+    async def _receipt_allowed(self, ref: Any, action: Any) -> bool:
+        """Re-check the current hard denials before releasing a settled receipt."""
+        if self._preflight is None:
+            return True
+        verdict = await self._preflight(action.tool, dict(action.arguments), self._hook_context(ref), receipt_only=True)
+        return verdict.violation is None
 
     def bind_provenance_checkpoint(self, adapter: Any, thread_id: str) -> None:
         """Bind the host-owned checkpoint reader for this dispatch's protected decisions."""

@@ -63,6 +63,26 @@ GRAPH_MODE_RETIRED = "graph_workflow_retired"
 FEATURE_PENDING_HANDLER = "feature_pending_handler_binding"
 
 
+def port_pre_approval_check(port: Any) -> Any:
+    """The port governance's authoritative pre-approval evaluation, when the port carries one.
+
+    ``PlatformGovernance.pre_approval_check`` runs the whole chain short of
+    the approval binding — hard deny, ceiling, parameters and provenance,
+    sandbox feasibility — on trusted registry metadata. The entry executors
+    and the harness gateway consult it BEFORE any approval is requested, so
+    every entry keeps the boundary's fixed order: a refusal at an entry
+    leaves zero asks, zero consumption and zero dispatch.
+    """
+    check = getattr(getattr(port, "_governance", None), "pre_approval_check", None)
+    return check if callable(check) else None
+
+
+def port_preflight(port: Any) -> Any:
+    """The port governance's non-raising preflight (receipt re-checks on recovery)."""
+    preflight = getattr(getattr(port, "_governance", None), "preflight", None)
+    return preflight if callable(preflight) else None
+
+
 class RetiredFeatureError(ValueError):
     """Stable refusal for graph-only modes and features.
 
@@ -729,6 +749,10 @@ class ControllerEntryEngine:
             action_hook=self._action_hook,
             access_policy=self._access_policy,
             approval_callback=self._approval_callback,
+            # M2-T3: the port governance's authoritative pre-approval
+            # evaluation runs before the approval callback (the boundary's
+            # own fixed order).
+            pre_approval_check=port_pre_approval_check(self._port),
             event_store=self._event_store,
             tool_rules=self._tool_policy_rules,
             middleware_chains=self._middleware_chains,

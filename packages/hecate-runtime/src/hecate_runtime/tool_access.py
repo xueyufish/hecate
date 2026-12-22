@@ -28,6 +28,8 @@ from hecate_runtime.decision_sink import decision_emitter
 
 logger = logging.getLogger(__name__)
 
+ACCESS_POLICY_VERSION = "tool-access-1"
+
 
 # ---------------------------------------------------------------------------
 # Enums
@@ -124,6 +126,31 @@ class ToolRule:
     pattern: str
     priority: int = 0
     arg_conditions: dict[str, str] | None = None
+
+    @property
+    def rule_id(self) -> str:
+        """Stable identifier of this rule for decision evidence."""
+        return f"rule:{self.action.value}:{self.pattern}:{self.priority}"
+
+
+@dataclass(frozen=True)
+class AccessExplanation:
+    """Why the access policy reached its decision.
+
+    ``sub_layer`` names the internal layer that decided (``dangerous_patterns``,
+    ``rules``, ``workspace_boundary``, ``risk_level`` or ``default``),
+    ``rule_id`` the stable identifier of the deciding rule (empty when the
+    layer has no rule) and ``hard_deny`` marks a bypass-immune built-in ban.
+    ``sandbox`` marks a non-deny decision of a sandbox-enabled tool: the
+    dispatch must run in the sandbox, also when approval is required.
+    """
+
+    decision: AccessDecision
+    sub_layer: str
+    reason: str = ""
+    rule_id: str = ""
+    hard_deny: bool = False
+    sandbox: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -314,7 +341,8 @@ class ToolAccessPolicy:
         Returns:
             AccessDecision indicating what to do with the tool call.
         """
-        decision = self._evaluate_impl(tool_meta, rules, context, arguments)
+        explanation = self.explain(tool_meta, rules, context, arguments)
+        decision = explanation.decision
 
         tool_name = context.get("tool_name", "") or tool_meta.get("name", "")
         args_hash = ""
@@ -331,12 +359,36 @@ class ToolAccessPolicy:
                 decision=decision.value,
                 reason=f"ToolAccessPolicy: {decision.value}",
                 arguments_hash=args_hash,
+                policy_version=ACCESS_POLICY_VERSION,
                 session_id=context.get("session_id"),
                 on_behalf_of_user=context.get("on_behalf_of_user"),
+                layer_results=[
+                    {
+                        "layer": explanation.sub_layer,
+                        "decision": decision.value,
+                        "reason": explanation.reason,
+                        "rule_id": explanation.rule_id,
+                        "hard_deny": explanation.hard_deny,
+                    }
+                ],
             )
         )
 
         return decision
+
+    def explain(
+        self,
+        tool_meta: dict[str, Any],
+        rules: list[ToolRule],
+        context: dict[str, Any],
+        arguments: dict[str, Any] | None = None,
+    ) -> AccessExplanation:
+        """Evaluate and explain which internal layer decided the access.
+
+        Same judgment as :meth:`evaluate` without the audit emission; the
+        explanation feeds the policy pipeline's decision trace.
+        """
+        return self._explain_impl(tool_meta, rules, context, arguments)
 
     def _evaluate_impl(
         self,
@@ -345,24 +397,60 @@ class ToolAccessPolicy:
         context: dict[str, Any],
         arguments: dict[str, Any] | None = None,
     ) -> AccessDecision:
+        """The bare decision of :meth:`explain` (kept for internal callers)."""
+        return self._explain_impl(tool_meta, rules, context, arguments).decision
+
+    def _explain_impl(
+        self,
+        tool_meta: dict[str, Any],
+        rules: list[ToolRule],
+        context: dict[str, Any],
+        arguments: dict[str, Any] | None = None,
+    ) -> AccessExplanation:
         """Internal evaluation logic (see :meth:`evaluate`)."""
         tool_name = context.get("tool_name", "") or tool_meta.get("name", "")
 
         # Layer 0: Dangerous patterns (bypass-immune, cannot be overridden)
-        if arguments and self._match_dangerous_patterns(tool_name, arguments):
-            logger.warning("Dangerous pattern matched for tool '%s'", tool_name)
-            return AccessDecision.DENY
+        if arguments:
+            pattern = self._match_dangerous_patterns(tool_name, arguments)
+            if pattern is not None:
+                logger.warning("Dangerous pattern matched for tool '%s'", tool_name)
+                return AccessExplanation(
+                    AccessDecision.DENY,
+                    "dangerous_patterns",
+                    f"built-in dangerous pattern: {pattern.description}",
+                    f"dangerous_pattern:{pattern.tool_pattern}:{pattern.arg_key}:{pattern.arg_pattern}",
+                    hard_deny=True,
+                )
+
+        # Every non-deny outcome of a sandbox-enabled tool must dispatch in
+        # the sandbox: the sandbox constraint and an approval requirement
+        # apply at the same time and neither relaxes the other.
+        sandbox_enabled = bool(tool_meta.get("sandbox_enabled", False))
 
         # Layer 1: User rules (DENY → ASK → ALLOW with arg_conditions)
-        rule_action = self._match_rules(tool_name, rules, arguments)
-        if rule_action == RuleAction.DENY:
-            return AccessDecision.DENY
-        if rule_action == RuleAction.ASK:
-            return AccessDecision.REQUIRE_APPROVAL
-
-        sandbox_enabled = tool_meta.get("sandbox_enabled", False)
-        if rule_action == RuleAction.ALLOW:
-            return AccessDecision.EXECUTE_SANDBOX if sandbox_enabled else AccessDecision.EXECUTE
+        matched = self._match_rules(tool_name, rules, arguments)
+        if matched is not None:
+            rule_action, rule = matched
+            if rule_action == RuleAction.DENY:
+                return AccessExplanation(
+                    AccessDecision.DENY, "rules", f"access rule denies '{rule.pattern}'", rule.rule_id
+                )
+            if rule_action == RuleAction.ASK:
+                return AccessExplanation(
+                    AccessDecision.REQUIRE_APPROVAL,
+                    "rules",
+                    f"access rule asks for '{rule.pattern}'",
+                    rule.rule_id,
+                    sandbox=sandbox_enabled,
+                )
+            return AccessExplanation(
+                AccessDecision.EXECUTE_SANDBOX if sandbox_enabled else AccessDecision.EXECUTE,
+                "rules",
+                f"access rule allows '{rule.pattern}'",
+                rule.rule_id,
+                sandbox=sandbox_enabled,
+            )
 
         # Layer 2: Workspace boundary (if workspace_root in context)
         if arguments:
@@ -370,27 +458,50 @@ class ToolAccessPolicy:
             if workspace_root:
                 boundary = self._workspace_policy.check(tool_name, arguments, workspace_root)
                 if boundary is not None:
-                    return boundary
+                    if boundary == AccessDecision.EXECUTE:
+                        return AccessExplanation(
+                            boundary, "workspace_boundary", "path inside the workspace root", sandbox=sandbox_enabled
+                        )
+                    return AccessExplanation(
+                        boundary,
+                        "workspace_boundary",
+                        "path outside the workspace root",
+                        "workspace_boundary:outside",
+                        sandbox=sandbox_enabled,
+                    )
 
         # Layer 3: Risk level fallback
         if tool_meta.get("approval_required", False):
-            return AccessDecision.REQUIRE_APPROVAL
+            return AccessExplanation(
+                AccessDecision.REQUIRE_APPROVAL,
+                "risk_level",
+                "tool declares approval_required",
+                "risk_level:approval_required",
+                sandbox=sandbox_enabled,
+            )
 
-        return self._risk_level_fallback(tool_meta, sandbox_enabled)
+        risk_fallback = self._risk_level_fallback(tool_meta, sandbox_enabled)
+        return AccessExplanation(
+            risk_fallback,
+            "risk_level",
+            f"risk level '{str(tool_meta.get('risk_level', 'low')).lower()}' default",
+            f"risk_level:{str(tool_meta.get('risk_level', 'low')).lower()}",
+            sandbox=sandbox_enabled,
+        )
 
     def _match_dangerous_patterns(
         self,
         tool_name: str,
         arguments: dict[str, Any],
-    ) -> bool:
-        """Check if any built-in dangerous pattern matches.
+    ) -> DangerousPattern | None:
+        """Return the first built-in dangerous pattern that matches, if any.
 
         Args:
             tool_name: Name of the tool being called.
             arguments: Parsed tool call arguments.
 
         Returns:
-            True if a dangerous pattern matched.
+            The matching pattern, or ``None``.
         """
         # T3.2 (guardrail-upgrade-trio): shell-class tools first attempt the
         # content-aware decomposition. If shell_analysis flags a segment, the
@@ -404,7 +515,7 @@ class ToolAccessPolicy:
                 continue
             # Always run the legacy glob matcher first — preserved behavior.
             if fnmatch.fnmatch(str(arg_value), pattern.arg_pattern):
-                return True
+                return pattern
             # Content-aware check (T3.2): only for shell-class tools.
             from hecate_runtime.sandbox_router import is_shell_tool
             from hecate_runtime.shell_analysis import analyze_command
@@ -422,16 +533,16 @@ class ToolAccessPolicy:
 
                 analysis = analyze_command(arg_value, matcher_fn=matcher)
                 if analysis["matched"]:
-                    return True
-        return False
+                    return pattern
+        return None
 
     def _match_rules(
         self,
         tool_name: str,
         rules: list[ToolRule],
         arguments: dict[str, Any] | None = None,
-    ) -> RuleAction | None:
-        """Match tool name against rules, returning the winning action.
+    ) -> tuple[RuleAction, ToolRule] | None:
+        """Match tool name against rules, returning the winning rule.
 
         Evaluation order: DENY first, then ASK, then ALLOW.
         Within each tier, higher priority rules are checked first.
@@ -443,7 +554,7 @@ class ToolAccessPolicy:
             arguments: Parsed tool call arguments (optional).
 
         Returns:
-            The winning RuleAction, or None if no rule matched.
+            The winning action and its rule, or None if no rule matched.
         """
         for action in (RuleAction.DENY, RuleAction.ASK, RuleAction.ALLOW):
             tier = [r for r in rules if r.action == action]
@@ -456,13 +567,13 @@ class ToolAccessPolicy:
                     if arguments is None:
                         # No arguments available — treat as name-only match
                         # (backward compatible with 9.4 behavior)
-                        return action
+                        return action, rule
                     if self._match_arg_conditions(arguments, rule.arg_conditions):
-                        return action
+                        return action, rule
                     # arg_conditions present but don't match — skip rule
                     continue
                 # No arg_conditions — name-only match
-                return action
+                return action, rule
         return None
 
     def _match_arg_conditions(

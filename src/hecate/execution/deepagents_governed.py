@@ -120,6 +120,7 @@ class DurableGovernedActionGateway:
         record_wait: WaitRecorder | None = None,
         tool_side_effects: dict[str, str] | None = None,
         tool_schemas: dict[str, dict[str, Any]] | None = None,
+        tool_policy_rules: list[Any] | None = None,
         input_refs: dict[str, Any] | None = None,
         render_result: ResultRenderer | None = None,
         business_port: Any | None = None,
@@ -146,6 +147,7 @@ class DurableGovernedActionGateway:
             record_wait: Durable wait recorder, required when approval is pending.
             tool_side_effects: Per-tool side-effect classification.
             tool_schemas: Per-tool JSON schemas for pre-commit validation.
+            tool_policy_rules: Host runtime rules bound to each action evaluation and dispatch.
             input_refs: Frozen input references recorded with each decision.
             render_result: Business-result desensitizer for model text.
             business_port: The host business dispatch (RuntimePort-shaped
@@ -169,6 +171,7 @@ class DurableGovernedActionGateway:
         self._record_wait = record_wait
         self._tool_side_effects = dict(tool_side_effects or {})
         self._tool_schemas = dict(tool_schemas or {})
+        self._tool_policy_rules = list(tool_policy_rules or [])
         self._input_refs = dict(input_refs or {})
         self._render = render_result or _default_render
         self._business_port = business_port
@@ -185,7 +188,9 @@ class DurableGovernedActionGateway:
         if executor is not None:
             self._executor = executor
         elif business_port is not None:
-            self._executor = ToolCallExecutor(port=business_port, action_hook=self._hook)
+            self._executor = ToolCallExecutor(
+                port=business_port, action_hook=self._hook, tool_rules=self._tool_policy_rules
+            )
         else:
             raise ValueError("gateway requires a host executor or a business_port to dispatch against")
         self._step = AcceptedActionStep(self._decisions, self._executor)
@@ -208,7 +213,9 @@ class DurableGovernedActionGateway:
                 holder=holder,
                 lease=lease,
             )
-            adopted_executor = ToolCallExecutor(port=business_port, action_hook=adopted_hook)
+            adopted_executor = ToolCallExecutor(
+                port=business_port, action_hook=adopted_hook, tool_rules=self._tool_policy_rules
+            )
             self._adopted_step = AcceptedActionStep(self._decisions, adopted_executor)
         self._refs: dict[str, ActionExecutionRef] = {}
         self._denied: dict[str, str] = {}
@@ -266,12 +273,14 @@ class DurableGovernedActionGateway:
                 continue
             problem = self._validate_arguments(proposal)
             if problem is not None:
+                await self._audit_proposal_refusal(step_id, proposal, schema=True)
                 self._invalid[proposal.call_id] = problem
                 continue
             verdict = (
                 "allow" if self._policy is None else await self._policy(proposal.name, proposal.arguments, step_id)
             )
             if verdict not in ("allow", "ask"):
+                await self._audit_proposal_refusal(step_id, proposal, schema=False)
                 self._denied[proposal.call_id] = f"tool {proposal.name!r} denied by platform policy; execution withheld"
                 continue
             valid.append(proposal)
@@ -592,9 +601,13 @@ class DurableGovernedActionGateway:
             action = next(
                 action for action in self._batch_actions[ref.decision_step_id] if action.action_key == ref.action_key
             )
+            # Defer receipt reads until execute() checks the current
+            # authorization, including for cached replays: a current hard
+            # denial (revocation, freeze, ban, ceiling) withholds the receipt.
             if (
                 self._policy is None
                 or await self._policy(action.tool, action.arguments, ref.decision_step_id) != "allow"
+                or not await self._receipt_allowed(ref, action)
             ):
                 return ControlledActionResult(
                     status="failed",
@@ -670,6 +683,7 @@ class DurableGovernedActionGateway:
             # approval or policy — its dispatch decision was made when the
             # claim was taken, and recovery replays that decision.
             recovery = await asyncio.to_thread(self._store.recovery, execution_id)
+            dispatch_context = {"session_id": self._log_session()}
             if recovery.last_outcome is None:
                 # A recovered batch can reach dispatch without registering its proposals again.
                 policy = "allow" if self._policy is None else await self._policy(action.tool, action.arguments, step_id)
@@ -677,64 +691,88 @@ class DurableGovernedActionGateway:
                     statuses[action.action_key] = "withheld"
                     contents[action.action_key] = f"tool {action.tool!r} denied by current policy; execution withheld"
                     continue
-                if policy == "ask" and self._approval_gate is None:
-                    statuses[action.action_key] = "stopped"
-                    contents[action.action_key] = f"tool {action.tool!r} requires a host approval gate"
-                    break
-                verdict = await self._ledger_verdict(action, execution_id, identity)
-                has_approval = verdict is not None
-                if verdict is None:
-                    if self._approval_gate is None:
-                        verdict = "approved"
-                    else:
-                        verdict = await self._approval_gate(
-                            {
-                                **self._action_view(action),
-                                "arguments": dict(action.arguments),
-                                "policy": policy,
-                                "decision_step_id": step_id,
-                                "execution_id": execution_id,
-                            }
-                        )
-                        if verdict in ("approved", "denied"):
-                            await self._persist_approval_verdict(action, execution_id, verdict, identity)
-                            verdict = await self._ledger_verdict(action, execution_id, identity)
-                            has_approval = True
-                if verdict == "pending":
-                    wait = self._wait_payload(
-                        ActionExecutionRef(step_id, action.action_key, execution_id), "waiting for approval"
-                    )
-                    if self._record_wait is None:
-                        statuses[action.action_key] = "stopped"
-                        contents[action.action_key] = "host approval wait recorder is unavailable"
-                        break
-                    if action.action_key not in self._wait_emitted:
-                        await self._record_wait(wait)
-                        self._wait_emitted.add(action.action_key)
-                    statuses[action.action_key] = "paused"
-                    contents[action.action_key] = wait["reason"]
-                    break
-                if verdict == "denied":
+                # M2-T3 fixed order: the host's authoritative pre-approval
+                # evaluation (hard deny, ceiling, parameters and provenance,
+                # sandbox feasibility) runs before a human is asked and before
+                # any durable approval is consumed. A refusal withholds the
+                # action (zero asks, zero consumption, zero dispatch); a
+                # governed outcome skips the approval entirely and the
+                # dispatch below reaches the authoritative boundary, which
+                # records that outcome with no approval.
+                pre_approval, refusal = await self._pre_approval(
+                    ActionExecutionRef(step_id, action.action_key, execution_id), action
+                )
+                if pre_approval == "withheld":
                     statuses[action.action_key] = "withheld"
-                    contents[action.action_key] = f"tool {action.tool!r} approval denied; execution withheld"
+                    contents[action.action_key] = (
+                        refusal or f"tool {action.tool!r} refused before approval; execution withheld"
+                    )
                     continue
-                if verdict != "approved":
-                    statuses[action.action_key] = "stopped"
-                    contents[action.action_key] = "host approval gate returned an invalid verdict"
-                    break
-                # Consumption boundary: bind the ledger judgment to THIS
-                # invocation (stable per original execution id) so a retry of
-                # the same action reuses the original consumed decision while
-                # no other action can borrow it.
-                if has_approval:
-                    await self._consume_approval_verdict(action, execution_id, identity)
+                if pre_approval != "governed":
+                    if pre_approval == "ask":
+                        policy = "ask"
+                    if policy == "ask" and self._approval_gate is None:
+                        statuses[action.action_key] = "stopped"
+                        contents[action.action_key] = f"tool {action.tool!r} requires a host approval gate"
+                        break
+                    verdict = await self._ledger_verdict(action, execution_id, identity)
+                    has_approval = verdict is not None
+                    if verdict is None:
+                        if self._approval_gate is None:
+                            verdict = "approved"
+                        else:
+                            verdict = await self._approval_gate(
+                                {
+                                    **self._action_view(action),
+                                    "arguments": dict(action.arguments),
+                                    "policy": policy,
+                                    "decision_step_id": step_id,
+                                    "execution_id": execution_id,
+                                }
+                            )
+                            if verdict in ("approved", "denied"):
+                                await self._persist_approval_verdict(action, execution_id, verdict, identity)
+                                verdict = await self._ledger_verdict(action, execution_id, identity)
+                                has_approval = True
+                    if verdict == "pending":
+                        wait = self._wait_payload(
+                            ActionExecutionRef(step_id, action.action_key, execution_id), "waiting for approval"
+                        )
+                        if self._record_wait is None:
+                            statuses[action.action_key] = "stopped"
+                            contents[action.action_key] = "host approval wait recorder is unavailable"
+                            break
+                        if action.action_key not in self._wait_emitted:
+                            await self._record_wait(wait)
+                            self._wait_emitted.add(action.action_key)
+                        statuses[action.action_key] = "paused"
+                        contents[action.action_key] = wait["reason"]
+                        break
+                    if verdict == "denied":
+                        statuses[action.action_key] = "withheld"
+                        contents[action.action_key] = f"tool {action.tool!r} approval denied; execution withheld"
+                        continue
+                    if verdict != "approved":
+                        statuses[action.action_key] = "stopped"
+                        contents[action.action_key] = "host approval gate returned an invalid verdict"
+                        break
+                    # Consumption boundary: bind the ledger judgment to THIS
+                    # invocation (stable per original execution id) so a retry of
+                    # the same action reuses the original consumed decision while
+                    # no other action can borrow it.
+                    if has_approval:
+                        await self._consume_approval_verdict(action, execution_id, identity)
+                        if policy == "ask":
+                            ref = await self._dispatch_approval_ref(execution_id)
+                            if ref:
+                                dispatch_context["approval_ref"] = ref
             try:
                 outcome = await step.dispatch(
                     run_ref=identity,
                     decision_step_id=step_id,
                     action_key=action.action_key,
                     ownership=self._ownership,
-                    execution_context={"session_id": self._log_session()},
+                    execution_context=dispatch_context,
                 )
             except DecisionStoreUnavailableError as exc:
                 statuses[action.action_key] = "stopped"
@@ -815,6 +853,34 @@ class DurableGovernedActionGateway:
             raise OutcomeUnknownBlockError(f"pending action reference could not be persisted: {exc}") from exc
 
     # --- helpers -----------------------------------------------------------------------
+
+    async def _audit_proposal_refusal(self, step_id: str, proposal: ToolProposal, *, schema: bool) -> None:
+        """Record an action refused before it can enter the committed batch."""
+
+    async def _pre_approval(self, ref: ActionExecutionRef, action: AcceptedAction) -> tuple[str, str | None]:
+        """The host's pre-approval verdict for one not-yet-dispatched action.
+
+        ``("pass", None)`` preserves the gate policy, ``("ask", None)`` requires
+        the approval gate, and ``("governed", None)``
+        skips approval and dispatches so the authoritative boundary settles
+        a governed outcome; ``("withheld", reason)`` stops the action with
+        zero asks, zero consumption and zero dispatch. The base gateway has
+        no host evaluation; the platform gateway overrides this with the
+        boundary's authoritative preflight.
+        """
+        return "pass", None
+
+    async def _receipt_allowed(self, ref: ActionExecutionRef, action: AcceptedAction) -> bool:
+        """Whether a settled receipt of this action may still be released on recovery.
+
+        Settled receipts replay read-only; only a current hard denial
+        (revocation, freeze, enterprise ban or ceiling) withholds them.
+        """
+        return True
+
+    async def _dispatch_approval_ref(self, execution_id: str) -> str | None:
+        """Return a host authority reference for this locally approved execution."""
+        return None
 
     def _approval_ref(self, execution_id: str, identity: RunRef | None = None) -> str:
         """The approval-ledger key for one governed action.

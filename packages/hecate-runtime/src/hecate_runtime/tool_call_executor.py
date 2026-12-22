@@ -26,6 +26,7 @@ import json
 import logging
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from inspect import isawaitable
 from typing import Any, Literal
@@ -68,6 +69,21 @@ from hecate_runtime.tool_side_effects import (
 )
 
 logger = logging.getLogger(__name__)
+
+PreApprovalCheck = Callable[[str, dict[str, Any], dict[str, Any]], Awaitable[Any | None]]
+"""Authoritative pre-approval evaluation hook (M2-T3).
+
+``(tool_name, arguments, hook_context)`` returns the governed outcome that
+replaces dispatch — an input request or a typed refusal the authoritative
+boundary records — or ``None`` when the action may proceed to approval. A
+raised exception is a refusal. The executor consults it BEFORE any approval
+callback: the host runs its full authoritative chain there (hard deny,
+ceiling, parameters and provenance, sandbox feasibility), so a human is
+never asked to approve an action any layer is going to refuse, and a
+governed outcome reaches the port without an approval reference for the
+boundary to settle. The hook may mark the server-built hook context with
+``sandbox_required`` so the dispatch is routed through the sandbox port.
+"""
 
 
 def _is_indeterminate_error(exc: Exception) -> bool:
@@ -234,6 +250,7 @@ class ToolCallExecutor:
         denial_tracker: Any | None = None,
         action_hook: ActionLedgerHook | None = None,
         tool_side_effects: dict[str, SideEffectClass] | None = None,
+        pre_approval_check: PreApprovalCheck | None = None,
     ) -> None:
         self._event_store = event_store
         self._port = port
@@ -241,6 +258,9 @@ class ToolCallExecutor:
         self._post_hook = post_tool_hook or NoOpPostToolHook()
         self._access_policy = access_policy
         self._approval_callback = approval_callback
+        # M2-T3: the host's authoritative pre-approval evaluation, consulted
+        # before the local access check and any approval callback.
+        self._pre_approval_check = pre_approval_check
         self._sandbox_enforcement = sandbox_enforcement or SandboxEnforcementRouter(
             enabled=False,
         )
@@ -962,82 +982,119 @@ class ToolCallExecutor:
                     # validation identity.
                     return {**session_recovery, "tool_call_id": tc_id}
 
-        approval_ref = None
+        # Accepted actions can carry an already answered host wait. Only the
+        # trusted execution envelope may supply it, never the channel snapshot.
+        approval_ref = (execution_context or {}).get("approval_ref") if accepted is not None else None
         context = dict(context or {})
         context["tool_call_id"] = tc_id
         context["invocation_id"] = execution_id
-        access_decision = self._check_access(name, arguments, context, tc_id=tc_id, execution_context=execution_context)
-        if access_decision is not None:
-            if access_decision == AccessDecision.DENY:
-                # T3.3: record denial so subsequent identical calls are
-                # refused without re-evaluating the policy pipeline.
+        context.setdefault("tool_policy_rules", self._tool_rules)
+        # The durable outcome lookup above precedes checks for new effects.
+        governed_outcome = None
+        if self._pre_approval_check is not None:
+            try:
+                governed_outcome = await self._pre_approval_check(name, arguments, context)
+            except Exception as exc:  # noqa: BLE001 - a failing evaluation never reaches approval
+                refusal = str(exc) or type(exc).__name__
                 if getattr(self, "_denial_tracker", None) is not None and tc_id:
                     self._denial_tracker.deny(tc_id)
-                # T3.5: emit CHANNEL_WRITE_REJECTED for audit (fold-skipped).
                 await self._emit_channel_write_rejected(
                     execution_context=execution_context,
                     tool_call_id=tc_id,
                     tool_name=name,
-                    reason="access_policy_deny",
-                    source="tool_access_policy",
+                    reason="pre_approval_refused",
+                    source="pre_approval_check",
                 )
                 await self._capture_evidence(
                     execution_context=execution_context,
                     node_id=node_id,
                     name=name,
                     arguments=arguments,
-                    result="Tool denied by access policy",
+                    result=f"Tool denied before approval: {refusal}",
                     is_error=True,
                 )
                 return {
                     "role": "tool",
                     "tool_call_id": tc_id,
-                    "content": "Tool denied by access policy",
+                    "content": f"Tool denied before approval: {refusal}",
                     "is_error": True,
                 }
-            if access_decision == AccessDecision.REQUIRE_APPROVAL:
-                if self._approval_callback is None:
-                    if getattr(self, "_denial_tracker", None) is not None and tc_id:
-                        self._denial_tracker.deny(tc_id)
-                    await self._emit_channel_write_rejected(
-                        execution_context=execution_context,
-                        tool_call_id=tc_id,
-                        tool_name=name,
-                        reason="no_answerer",
-                        source="approval_callback",
-                    )
-                    return {
-                        "role": "tool",
-                        "tool_call_id": tc_id,
-                        "content": "Tool requires approval but no callback configured",
-                        "is_error": True,
-                    }
-                approval = await self._approval_callback.request_approval(
+        access_decision = self._check_access(name, arguments, context, tc_id=tc_id, execution_context=execution_context)
+        if access_decision == AccessDecision.DENY:
+            # T3.3: record denial so subsequent identical calls are
+            # refused without re-evaluating the policy pipeline.
+            if getattr(self, "_denial_tracker", None) is not None and tc_id:
+                self._denial_tracker.deny(tc_id)
+            # T3.5: emit CHANNEL_WRITE_REJECTED for audit (fold-skipped).
+            await self._emit_channel_write_rejected(
+                execution_context=execution_context,
+                tool_call_id=tc_id,
+                tool_name=name,
+                reason="access_policy_deny",
+                source="tool_access_policy",
+            )
+            await self._capture_evidence(
+                execution_context=execution_context,
+                node_id=node_id,
+                name=name,
+                arguments=arguments,
+                result="Tool denied by access policy",
+                is_error=True,
+            )
+            return {
+                "role": "tool",
+                "tool_call_id": tc_id,
+                "content": "Tool denied by access policy",
+                "is_error": True,
+            }
+        needs_approval = access_decision == AccessDecision.REQUIRE_APPROVAL or context.get(
+            "governance_requires_approval", False
+        )
+        if needs_approval and governed_outcome is None:
+            if self._approval_callback is None:
+                if getattr(self, "_denial_tracker", None) is not None and tc_id:
+                    self._denial_tracker.deny(tc_id)
+                await self._emit_channel_write_rejected(
+                    execution_context=execution_context,
+                    tool_call_id=tc_id,
                     tool_name=name,
-                    arguments=arguments,
-                    risk_level=str(context.get("risk_level", "low")),
-                    context=context,
+                    reason="no_answerer",
+                    source="approval_callback",
                 )
-                approval_ref = approval.approval_ref
-                if not approval.approved:
-                    await self._capture_evidence(
-                        execution_context=execution_context,
-                        node_id=node_id,
-                        name=name,
-                        arguments=arguments,
-                        result=f"Tool call rejected: {approval.reason}",
-                        is_error=True,
-                    )
-                    return {
-                        "role": "tool",
-                        "tool_call_id": tc_id,
-                        "content": f"Tool call rejected: {approval.reason}",
-                        "is_error": True,
-                    }
+                return {
+                    "role": "tool",
+                    "tool_call_id": tc_id,
+                    "content": "Tool requires approval but no callback configured",
+                    "is_error": True,
+                }
+            approval = await self._approval_callback.request_approval(
+                tool_name=name,
+                arguments=arguments,
+                risk_level=str(context.get("risk_level", "low")),
+                context=context,
+            )
+            approval_ref = approval.approval_ref
+            if not approval.approved:
+                await self._capture_evidence(
+                    execution_context=execution_context,
+                    node_id=node_id,
+                    name=name,
+                    arguments=arguments,
+                    result=f"Tool call rejected: {approval.reason}",
+                    is_error=True,
+                )
+                return {
+                    "role": "tool",
+                    "tool_call_id": tc_id,
+                    "content": f"Tool call rejected: {approval.reason}",
+                    "is_error": True,
+                }
 
-        use_sandbox = access_decision == AccessDecision.EXECUTE_SANDBOX
-        if access_decision == AccessDecision.REQUIRE_APPROVAL:
-            use_sandbox = context.get("sandbox_enabled", False)
+        use_sandbox = (
+            access_decision == AccessDecision.EXECUTE_SANDBOX
+            or bool(context.get("sandbox_required"))
+            or (needs_approval and bool(context.get("sandbox_enabled")))
+        )
 
         # Check sandbox enforcement routing — when enabled, shell tools
         # with EXECUTE_SANDBOX route to DockerEnvironment.exec_shell().
@@ -1182,7 +1239,6 @@ class ToolCallExecutor:
             tool_context["invocation_id"] = execution_id
             tool_context["ledger_owned"] = self._action_hook is not None or self._event_store is not None
             tool_context["approval_ref"] = approval_ref
-            tool_context["tool_policy_rules"] = self._tool_rules
             if execution_context:
                 tool_context.setdefault("agent_id", execution_context.get("agent_id"))
                 tool_context.setdefault("workspace_id", execution_context.get("workspace_id"))

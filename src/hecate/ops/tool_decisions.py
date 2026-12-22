@@ -3,6 +3,16 @@
 Implements ``DecisionSink`` from the engine layer, buffering events in an
 async queue and flushing to ``ToolDecisionModel`` in batches. Provides
 query API for the REST endpoint.
+
+Two write paths serve two guarantees (M2-T3):
+
+- ``emit`` stays non-blocking and best effort: per-layer audit events from
+  the policy pipeline ride the batch queue, and a full queue drops with a
+  warning (the layer events are explanatory, never authoritative).
+- ``persist_required`` is the reliable write-ahead path for the platform
+  boundary's authoritative decision evidence: one committed row per
+  judgment, raising on failure so the boundary refuses to dispatch an
+  action whose evidence could not be persisted.
 """
 
 from __future__ import annotations
@@ -15,7 +25,7 @@ from typing import Any
 
 from hecate_runtime.decision_sink import DecisionSink
 from sqlalchemy import delete, func, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from hecate.core.config import settings
 from hecate.core.database import async_session_factory
@@ -26,6 +36,83 @@ from hecate.models.tool_decision import (
 )
 
 logger = logging.getLogger(__name__)
+
+_EVIDENCE_COLUMNS = (
+    "decision_layer",
+    "violation",
+    "policy_decision",
+    "rule_id",
+    "rule_ids",
+    "policy_digest",
+    "scope_basis",
+    "input_attributes",
+    "task_ref",
+    "run_ref",
+    "action_ref",
+    "evidence_schema_version",
+    "evidence_origin",
+)
+
+
+def _emit_siem(event: dict[str, Any]) -> None:
+    """Export one decision event to the SIEM pipeline (best effort)."""
+    from hecate.ops.siem.collector import emit_to_siem
+    from hecate.ops.siem.event import from_tool_decision
+
+    siem_event = from_tool_decision(
+        agent_id=event.get("agent_id"),
+        workspace_id=event.get("workspace_id"),
+        tool_name=event.get("tool_name", ""),
+        decision=event.get("decision", ""),
+        reason=event.get("reason", ""),
+        session_id=event.get("session_id"),
+        on_behalf_of_user=event.get("on_behalf_of_user"),
+        arguments_hash=event.get("arguments_hash", ""),
+        policy_version=event.get("policy_version", ""),
+    )
+    emit_to_siem(siem_event)
+
+
+def _row_from_event(event: dict[str, Any]) -> ToolDecisionModel:
+    """The ORM row of one decision event, evidence columns included."""
+    values: dict[str, Any] = {
+        "agent_id": event.get("agent_id", ""),
+        "workspace_id": event.get("workspace_id", ""),
+        "session_id": event.get("session_id"),
+        "tool_name": event.get("tool_name", ""),
+        "arguments_hash": event.get("arguments_hash", ""),
+        "decision": event.get("decision", ""),
+        "reason": event.get("reason", ""),
+        "policy_version": event.get("policy_version", ""),
+        "on_behalf_of_user": event.get("on_behalf_of_user"),
+        "layer_results": event.get("layer_results", []),
+    }
+    for column in _EVIDENCE_COLUMNS:
+        value = event.get(column)
+        if value is not None:
+            values[column] = value
+    return ToolDecisionModel(**values)
+
+
+class SqlDecisionEvidenceWriter:
+    """Reliable write-ahead store over ``tool_decisions``.
+
+    Each ``persist_required`` commits one row on its own session before the
+    caller dispatches; any failure propagates so the boundary can refuse the
+    action. ``ToolDecisionService`` exposes the same contract for callers
+    that already hold the singleton service.
+    """
+
+    def __init__(self, session_factory: async_sessionmaker | None = None) -> None:
+        self._factory = session_factory or async_session_factory
+
+    async def persist_required(self, event: dict[str, Any]) -> None:
+        """Commit one evidence row; raise when it could not be persisted."""
+        row = _row_from_event(event)
+        async with self._factory() as session:
+            session.add(row)
+            await session.commit()
+        _emit_siem(event)
 
 
 class ToolDecisionService(DecisionSink):
@@ -45,6 +132,7 @@ class ToolDecisionService(DecisionSink):
         batch_size: int | None = None,
         flush_interval: float | None = None,
         retention_days: int | None = None,
+        session_factory: async_sessionmaker | None = None,
     ) -> None:
         self._batch_size = batch_size or settings.AGENT_ENV_DECISION_BATCH_SIZE
         self._flush_interval = flush_interval or settings.AGENT_ENV_DECISION_FLUSH_INTERVAL
@@ -54,6 +142,7 @@ class ToolDecisionService(DecisionSink):
         )
         self._drain_task: asyncio.Task[None] | None = None
         self._cleanup_task: asyncio.Task[None] | None = None
+        self._writer = SqlDecisionEvidenceWriter(session_factory)
 
     # ------------------------------------------------------------------
     # DecisionSink implementation (called from engine, must be non-blocking)
@@ -64,6 +153,8 @@ class ToolDecisionService(DecisionSink):
 
         Non-blocking: uses ``put_nowait``. If queue is full, logs a warning
         and drops the event (fail-open to avoid blocking tool execution).
+        Authoritative boundary evidence never rides this path — it is written
+        through :meth:`persist_required` before the action dispatches.
         Also emits to SIEM collector if enabled.
         """
         try:
@@ -74,23 +165,11 @@ class ToolDecisionService(DecisionSink):
                 self._queue.maxsize,
                 event.get("tool_name", "?"),
             )
+        _emit_siem(event)
 
-        # Emit to SIEM export pipeline
-        from hecate.ops.siem.collector import emit_to_siem
-        from hecate.ops.siem.event import from_tool_decision
-
-        siem_event = from_tool_decision(
-            agent_id=event.get("agent_id"),
-            workspace_id=event.get("workspace_id"),
-            tool_name=event.get("tool_name", ""),
-            decision=event.get("decision", ""),
-            reason=event.get("reason", ""),
-            session_id=event.get("session_id"),
-            on_behalf_of_user=event.get("on_behalf_of_user"),
-            arguments_hash=event.get("arguments_hash", ""),
-            policy_version=event.get("policy_version", ""),
-        )
-        emit_to_siem(siem_event)
+    async def persist_required(self, event: dict[str, Any]) -> None:
+        """Reliably persist one authoritative decision evidence record."""
+        await self._writer.persist_required(event)
 
     # ------------------------------------------------------------------
     # Background tasks
@@ -149,19 +228,7 @@ class ToolDecisionService(DecisionSink):
         try:
             async with async_session_factory() as session:
                 for event in batch:
-                    row = ToolDecisionModel(
-                        agent_id=event.get("agent_id", ""),
-                        workspace_id=event.get("workspace_id", ""),
-                        session_id=event.get("session_id"),
-                        tool_name=event.get("tool_name", ""),
-                        arguments_hash=event.get("arguments_hash", ""),
-                        decision=event.get("decision", ""),
-                        reason=event.get("reason", ""),
-                        policy_version=event.get("policy_version", ""),
-                        on_behalf_of_user=event.get("on_behalf_of_user"),
-                        layer_results=event.get("layer_results", []),
-                    )
-                    session.add(row)
+                    session.add(_row_from_event(event))
                 await session.commit()
                 logger.debug("Flushed %d tool decision events", len(batch))
         except Exception:
@@ -229,6 +296,14 @@ class ToolDecisionService(DecisionSink):
             stmt = stmt.where(ToolDecisionModel.decision == params.decision)
         if params.tool_name:
             stmt = stmt.where(ToolDecisionModel.tool_name == params.tool_name)
+        if params.task_ref:
+            stmt = stmt.where(ToolDecisionModel.task_ref == params.task_ref)
+        if params.run_ref:
+            stmt = stmt.where(ToolDecisionModel.run_ref == params.run_ref)
+        if params.action_ref:
+            stmt = stmt.where(ToolDecisionModel.action_ref == params.action_ref)
+        if params.decision_layer:
+            stmt = stmt.where(ToolDecisionModel.decision_layer == params.decision_layer)
         if params.start:
             stmt = stmt.where(ToolDecisionModel.timestamp >= params.start)
         if params.end:
@@ -246,3 +321,36 @@ class ToolDecisionService(DecisionSink):
         events = [ToolDecisionReadSchema.model_validate(row) for row in rows]
 
         return events, total
+
+    async def reverify(
+        self,
+        action_ref: str,
+        profile: Any,
+        *,
+        retained_arguments: dict[str, Any] | None = None,
+        retained_tool_metadata: dict[str, Any] | None = None,
+        runtime_rules: tuple[Any, ...] | None = None,
+        session: AsyncSession | None = None,
+    ) -> Any:
+        """Judge the newest retained evidence of one action under a newer policy.
+
+        Offline by construction: only the stored record and the caller's
+        retained original facts are read — never the live principal, policy
+        or freeze state. ``runtime_rules`` must be the rule set recorded as
+        in force (``()`` when none was); a mismatch is insufficient input.
+        """
+        from hecate.tools.policy.decision_evidence import DecisionEvidence, reverify_historical
+
+        records, _ = await self.query(
+            ToolDecisionQuerySchema(action_ref=action_ref, limit=1),
+            session=session,
+        )
+        if not records:
+            raise KeyError(f"no retained decision evidence for action {action_ref!r}")
+        return await reverify_historical(
+            DecisionEvidence.from_event(records[0].model_dump(mode="json")),
+            profile,
+            retained_arguments=retained_arguments,
+            retained_tool_metadata=retained_tool_metadata,
+            runtime_rules=runtime_rules,
+        )

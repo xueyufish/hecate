@@ -416,6 +416,50 @@ async def test_replayed_call_id_resolves_receipt_instead_of_writing_twice(harnes
 # --- approval park + resume against the recorded decision -----------------------
 
 
+async def test_fixed_process_preflight_refuses_before_parking(harness) -> None:
+    """A workspace ask rule cannot park an action that fails the trusted schema."""
+    from sqlalchemy import select
+
+    from hecate.models.tool import ToolModel
+    from hecate.models.tool_decision import ToolDecisionModel
+
+    async with harness["session_factory"]() as db:
+        db.add(
+            ToolModel(
+                name=PROTECTED_TOOL,
+                description="Approval-gated ticket",
+                parameters={"type": "object", "required": ["project"]},
+                source="builtin",
+                workspace_id=WS,
+                approval_required=True,
+            )
+        )
+        await db.commit()
+
+    async def handler(inputs: dict[str, Any], context: Any) -> dict[str, Any]:
+        result = await context.execute_tool(PROTECTED_TOOL, dict(PROTECTED_ARGS), "create-1")
+        return {"content": str(result.get("is_error"))}
+
+    name = f"fp-preflight-{uuid.uuid4().hex}"
+    binding = _register(name, 1, handler)
+    task_id, ref, worker = await _submit_fixed(
+        harness, handler={"name": name, "version": 1, "digest": binding.digest}, approval_wait=True
+    )
+    record = await _wait_for_state(harness, ref, "succeeded", "failed", "waiting_approval", worker=worker)
+    assert record.lifecycle_state is TaskLifecycleState.SUCCEEDED
+    async with harness["session_factory"]() as db:
+        row = (
+            await db.execute(
+                select(ToolDecisionModel).where(
+                    ToolDecisionModel.evidence_origin == "platform-preflight",
+                    ToolDecisionModel.task_ref == str(task_id),
+                )
+            )
+        ).scalar_one()
+        assert (row.decision, row.rule_id) == ("deny", "schema:invalid")
+        assert row.action_ref and row.run_ref
+
+
 async def test_approval_deny_withholds_the_external_write(harness, monkeypatch) -> None:
     port = _install_port(monkeypatch)
     name = f"fp-deny-{uuid.uuid4().hex}"

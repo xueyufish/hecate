@@ -79,7 +79,7 @@ PolicyDecision = str  # "allow" | "deny" | "ask"
 GateDecision = str  # "approved" | "denied" | "pending"
 
 PolicyCallback = Callable[[str, dict[str, Any], str], Awaitable[PolicyDecision]]
-"""Async ``(tool, arguments, action_key) -> allow/deny/ask`` (host audit trail)."""
+"""Async ``(tool, arguments, execution_id) -> allow/deny/ask`` (host audit trail)."""
 
 ApprovalGate = Callable[[dict[str, Any]], Awaitable[GateDecision]]
 """Async ``(action_view) -> approved/denied/pending`` consulted on every dispatch."""
@@ -339,6 +339,8 @@ class RunnerGovernedActionGateway:
         """
         step_id = await self._durable_step_for(proposals)
         valid: list[ToolProposal] = []
+        occurrences: dict[str, int] = {}
+        counts: dict[tuple[str, str], int] = {}
         for proposal in proposals:
             # A successor worker first tries to adopt the proposal into a
             # validated pending ORIGINAL action reference — matched by durable
@@ -359,16 +361,21 @@ class RunnerGovernedActionGateway:
             if problem is not None:
                 self._invalid[proposal.call_id] = problem
                 continue
+            key = (proposal.name, tool_arguments_digest(proposal.arguments))
+            occurrence = counts.get(key, 0)
+            action_key = self._action_key(step_id, proposal, occurrence)
+            execution_id = execution_id_for_action(self._run_ref, step_id, action_key)
             verdict = (
-                "allow" if self._policy is None else await self._policy(proposal.name, proposal.arguments, step_id)
+                "allow" if self._policy is None else await self._policy(proposal.name, proposal.arguments, execution_id)
             )
             if verdict not in ("allow", "ask"):
                 self._denied[proposal.call_id] = f"tool {proposal.name!r} denied by runner policy; execution withheld"
                 continue
+            counts[key] = occurrence + 1
+            occurrences[proposal.call_id] = occurrence
             valid.append(proposal)
         if not valid:
             return step_id
-        occurrences = self._occurrence_indices(valid)
         actions = tuple(self._accepted_action(step_id, proposal, occurrences[proposal.call_id]) for proposal in valid)
         record = AcceptedDecisionRecord(
             run_ref=self._run_ref,
@@ -678,10 +685,7 @@ class RunnerGovernedActionGateway:
             action = next(
                 action for action in self._batch_actions[ref.decision_step_id] if action.action_key == ref.action_key
             )
-            if (
-                self._policy is None
-                or await self._policy(action.tool, action.arguments, ref.decision_step_id) != "allow"
-            ):
+            if self._policy is None or await self._policy(action.tool, action.arguments, ref.execution_id) != "allow":
                 return ControlledActionResult(
                     status="failed",
                     content="original receipt withheld by current runner policy",
@@ -778,7 +782,9 @@ class RunnerGovernedActionGateway:
             if recovery.last_outcome is None:
                 # A recovered batch can reach dispatch without registering
                 # its proposals again.
-                policy = "allow" if self._policy is None else await self._policy(action.tool, action.arguments, step_id)
+                policy = (
+                    "allow" if self._policy is None else await self._policy(action.tool, action.arguments, execution_id)
+                )
                 if policy not in ("allow", "ask"):
                     statuses[action.action_key] = "withheld"
                     contents[action.action_key] = f"tool {action.tool!r} denied by current policy; execution withheld"
@@ -796,6 +802,7 @@ class RunnerGovernedActionGateway:
                         verdict = await self._approval_gate(
                             {
                                 **self._action_view(action),
+                                "policy": policy,
                                 "arguments": dict(action.arguments),
                                 "decision_step_id": step_id,
                                 "execution_id": execution_id,
@@ -1128,17 +1135,6 @@ class RunnerGovernedActionGateway:
             counts[key] = occurrence + 1
             entries.append({"tool": proposal.name, "arguments_digest": digest, "occurrence": occurrence})
         return entries
-
-    def _occurrence_indices(self, proposals: list[ToolProposal]) -> dict[str, int]:
-        """Per-call occurrence index among identical (tool, arguments) peers."""
-        counts: dict[tuple[str, str], int] = {}
-        indices: dict[str, int] = {}
-        for proposal in proposals:
-            key = (proposal.name, tool_arguments_digest(proposal.arguments))
-            occurrence = counts.get(key, 0)
-            counts[key] = occurrence + 1
-            indices[proposal.call_id] = occurrence
-        return indices
 
     async def _pending_originals_remain(self) -> bool:
         """True while the successor still has unresolved original actions.

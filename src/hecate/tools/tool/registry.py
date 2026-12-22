@@ -68,11 +68,31 @@ class ToolRegistry:
         """Resolve trusted tool metadata and schemas in this registry's scope."""
         if name in self._builtin_names:
             if name in BUILTIN_TOOL_DEFINITIONS:
-                return {"name": name, "source": "builtin", **BUILTIN_TOOL_DEFINITIONS[name]}
+                return {
+                    "name": name,
+                    "source": "builtin",
+                    "risk_level": "low",
+                    "approval_required": False,
+                    "sandbox_enabled": name == "execute_code",
+                    "available_when": None,
+                    "plugin_name": None,
+                    "mcp_server": None,
+                    **BUILTIN_TOOL_DEFINITIONS[name],
+                }
             host_definition = getattr(self._builtin, "host_tool_definition", None)
             definition = host_definition(name) if callable(host_definition) else None
             if definition is not None:
-                return {"name": name, "source": "builtin", **definition}
+                return {
+                    "name": name,
+                    "source": "builtin",
+                    "risk_level": "low",
+                    "approval_required": False,
+                    "sandbox_enabled": False,
+                    "available_when": None,
+                    "plugin_name": None,
+                    "mcp_server": None,
+                    **definition,
+                }
         query = select(ToolModel).where(ToolModel.name == name, ~ToolModel.deleted)
         if self._workspace_id is not None:
             query = query.where(ToolModel.workspace_id == self._workspace_id)
@@ -85,9 +105,22 @@ class ToolRegistry:
             "risk_level": tool.risk_level,
             "approval_required": tool.approval_required,
             "sandbox_enabled": tool.sandbox_enabled,
+            "available_when": tool.available_when,
+            "plugin_name": None,
+            "mcp_server": tool.mcp_server,
             "parameters": tool.parameters,
             "returns": tool.returns,
         }
+
+    def can_execute_sandbox(self, name: str) -> bool:
+        """Whether this tool has a built-in container execution path."""
+        return name == "execute_code" and callable(getattr(self._builtin, "execute_sandbox", None))
+
+    async def execute_sandbox(self, name: str, args: dict[str, Any], context: dict[str, Any] | None = None) -> Any:
+        """Execute exclusively through the built-in container backend."""
+        if not self.can_execute_sandbox(name):
+            raise RuntimeError("sandbox execution is unavailable for this tool")
+        return await self._builtin.execute_sandbox(args, context)
 
     async def execute(
         self,

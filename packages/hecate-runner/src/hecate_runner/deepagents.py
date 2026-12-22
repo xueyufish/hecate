@@ -878,28 +878,23 @@ def assemble_adapter(
 def _gateway_policy(engine: Any, state: Any) -> Any:
     """The runner's pre-commit authorization callback.
 
-    Approval-declared tools ask (the gateway parks on the durable wait);
-    everything else passes the engine's local governance judgment — a
-    denial marks the run denied and withholds the proposal before any
-    decision commits.
+    The local governance checks precede the durable wait for tools that
+    declare approval. A denial withholds the proposal before any decision
+    commits.
     """
 
-    async def policy(tool: str, arguments: dict, step_id: str) -> str:  # noqa: ARG001
-        from hecate_durable.contracts.tools import ToolSideEffectClass
-
+    async def policy(tool: str, arguments: dict, execution_id: str) -> str:
         if state.task_deadline_at is not None and datetime.now(UTC) >= state.task_deadline_at:
             state.limit_stop_category = "controller_deadline"
             raise TaskDeadlineExceededError("controller deadline exceeded")
-        if tool in engine._approval_tools:
+        context: dict[str, Any] = {"invocation_id": execution_id}
+        try:
+            await engine._pre_approval_governance(state, tool, arguments, context)
+        except PermissionError:
+            return "deny"
+        if tool in engine._approval_tools or context.get("governance_requires_approval"):
             return "ask"
-        effect = engine._side_effects.get(tool, ToolSideEffectClass.UNKNOWN)
-        refusal = await engine._governance_refusal(state, tool, arguments, effect)
-        if refusal is None:
-            return "allow"
-        if refusal.get("status") == "awaiting_approval":
-            return "ask"
-        state.dispatch_denied = True
-        return "deny"
+        return "allow"
 
     return policy
 
@@ -915,7 +910,7 @@ def _gateway_approval_gate(engine: Any, state: Any) -> Any:
 
     async def approval_gate(action_view: dict[str, Any]) -> str:
         tool = str(action_view.get("tool") or "")
-        if tool not in engine._approval_tools:
+        if tool not in engine._approval_tools and action_view.get("policy") != "ask":
             return "approved"
         digest = str(action_view.get("arguments_digest") or "")
         arguments = dict(action_view.get("arguments") or {})

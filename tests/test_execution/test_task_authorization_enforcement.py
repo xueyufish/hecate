@@ -490,7 +490,7 @@ class TestFrozenBasis:
 
 
 class TestFrozenSurfaceEnforcement:
-    def test_dispatch_enforces_the_frozen_surface_not_the_live_config(self, harness, authorized_agent):
+    async def test_dispatch_enforces_the_frozen_surface_not_the_live_config(self, harness, authorized_agent):
         """Changing the live principal metadata after admission cannot
         reinterpret the frozen limits: the dispatch wrapper is built from
         the surface frozen with the snapshot, and the enforcement denies
@@ -523,7 +523,7 @@ class TestFrozenSurfaceEnforcement:
                     None,
                 )
 
-        wrapper = asyncio.run(scenario())
+        wrapper = await scenario()
         assert isinstance(wrapper, TaskAuthorizedAccessPolicy)
         assert wrapper._surface.to_dict() == SURFACE_DICT, "the wrapper carries the frozen surface"
         assert wrapper._snapshot.max_grantable_scope == ("docs:read",), "the wrapper carries the frozen limits"

@@ -748,8 +748,15 @@ async def _resume_harness_entry(
             "actor": str(context.user_id) if context.user_id else f"agent:{context.agent_id}",
             "agent_principal": str(context.agent_id),
             "task_scope": str(context.task_id),
+            "task_ref": str(context.task_id),
+            "run_deployment_id": getattr(latest, "deployment_id", None),
+            "run_ref": str(latest.id),
         },
     )
+
+    async def record_wait(wait: dict[str, Any]) -> None:
+        record_waits.append(dict(wait))
+
     assembled = assemble_platform_harness(
         port=port,
         model_config={"model": frozen.get("model") or "", **model_options},
@@ -765,7 +772,10 @@ async def _resume_harness_entry(
         lease=lease,
         policy=policy,
         approval_gate=approval_gate,
-        record_wait=lambda wait: record_waits.append(dict(wait)),
+        record_wait=record_wait,
+        pre_approval_check=self._pre_approval_check_for(port),
+        preflight=self._preflight_for(port),
+        tool_policy_rules=list(bundle.rules or ()) if bundle is not None else None,
         thread_files=bool(frozen.get("thread_files")),
         offload_enabled=bool(frozen.get("offload_sink")),
         correction_should_cancel=lambda: self._controller_should_cancel(task_ref, context),

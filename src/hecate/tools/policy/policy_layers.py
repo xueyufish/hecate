@@ -6,6 +6,13 @@ Five layers in evaluation order:
 2. VisibilityLayer — available_when expression evaluation (wraps ToolGateEvaluator)
 3. SecurityLayer — wraps existing ToolAccessPolicy (5-layer security evaluation)
 4. ModeLayer — PermissionMode override (DEFAULT/RESTRICTED/AUDIT)
+
+Every layer explains its judgment (:meth:`judge`): the reason, the stable
+rule identifier and whether a denial is an enterprise hard ban. A hard ban
+is bypass-immune — later layers and permission modes can only narrow, never
+widen, what the earlier layers allowed — and the pipeline judges the
+hard-ban-capable layer (Security) before the environment layers so an
+enterprise hard ban is never reported as a mere environment refusal.
 """
 
 from __future__ import annotations
@@ -18,6 +25,7 @@ from hecate_runtime.tool_access import AccessDecision, ToolAccessPolicy
 from hecate_runtime.tool_gate import ToolGateEvaluator
 
 from hecate.tools.policy.policy_pipeline import (
+    LayerVerdict,
     PermissionMode,
     PolicyContext,
     PolicyDecision,
@@ -48,21 +56,37 @@ class PluginAvailabilityLayer(PolicyLayer):
     def name(self) -> str:
         return "plugin_availability"
 
+    @property
+    def uses_availability_provider(self) -> bool:
+        """Whether evaluating may consult live plugin or server availability."""
+        return self._plugin_status_fn is not None or self._mcp_server_fn is not None
+
     def evaluate(self, tool: ToolInfo, context: PolicyContext) -> PolicyDecision:
+        return self.judge(tool, context).decision
+
+    def judge(self, tool: ToolInfo, context: PolicyContext) -> LayerVerdict:
         if tool.source == "builtin":
-            return PolicyDecision.ALLOW
+            return LayerVerdict(PolicyDecision.ALLOW, "builtin tool")
 
         if tool.source == "mcp" and tool.mcp_server:
             if self._mcp_server_fn and not self._mcp_server_fn(tool.mcp_server):
                 logger.debug("PluginAvailability: MCP server '%s' not registered", tool.mcp_server)
-                return PolicyDecision.DENY
-            return PolicyDecision.ALLOW
+                return LayerVerdict(
+                    PolicyDecision.DENY,
+                    f"MCP server '{tool.mcp_server}' is not registered",
+                    f"plugin_availability:mcp_server:{tool.mcp_server}",
+                )
+            return LayerVerdict(PolicyDecision.ALLOW, "MCP server registered")
 
         if tool.plugin_name and self._plugin_status_fn and not self._plugin_status_fn(tool.plugin_name):
             logger.debug("PluginAvailability: plugin '%s' disabled", tool.plugin_name)
-            return PolicyDecision.DENY
+            return LayerVerdict(
+                PolicyDecision.DENY,
+                f"plugin '{tool.plugin_name}' is disabled",
+                f"plugin_availability:plugin:{tool.plugin_name}",
+            )
 
-        return PolicyDecision.ALLOW
+        return LayerVerdict(PolicyDecision.ALLOW, "no availability constraint")
 
 
 class ProfileLayer(PolicyLayer):
@@ -83,8 +107,11 @@ class ProfileLayer(PolicyLayer):
         self._rules = rules
 
     def evaluate(self, tool: ToolInfo, context: PolicyContext) -> PolicyDecision:
+        return self.judge(tool, context).decision
+
+    def judge(self, tool: ToolInfo, context: PolicyContext) -> LayerVerdict:
         if not self._rules:
-            return PolicyDecision.PASSTHROUGH
+            return LayerVerdict(PolicyDecision.PASSTHROUGH, "no declarative rules")
 
         for action in ("deny", "ask", "allow"):
             tier = [r for r in self._rules if r.get("action") == action]
@@ -96,13 +123,16 @@ class ProfileLayer(PolicyLayer):
                 conditions = rule.get("arg_conditions")
                 if conditions and not self._match_conditions(context.arguments, conditions):
                     continue
+                rule_id = f"profile:{action}:{pattern}:{rule.get('priority', 0)}"
                 if action == "deny":
-                    return PolicyDecision.DENY
+                    return LayerVerdict(PolicyDecision.DENY, f"declarative rule denies '{pattern}'", rule_id)
                 if action == "ask":
-                    return PolicyDecision.REQUIRE_APPROVAL
-                return PolicyDecision.ALLOW
+                    return LayerVerdict(
+                        PolicyDecision.REQUIRE_APPROVAL, f"declarative rule asks for '{pattern}'", rule_id
+                    )
+                return LayerVerdict(PolicyDecision.ALLOW, f"declarative rule allows '{pattern}'", rule_id)
 
-        return PolicyDecision.PASSTHROUGH
+        return LayerVerdict(PolicyDecision.PASSTHROUGH, "no declarative rule matched")
 
     def _match_conditions(
         self,
@@ -136,28 +166,41 @@ class VisibilityLayer(PolicyLayer):
         return "visibility"
 
     def evaluate(self, tool: ToolInfo, context: PolicyContext) -> PolicyDecision:
+        return self.judge(tool, context).decision
+
+    def judge(self, tool: ToolInfo, context: PolicyContext) -> LayerVerdict:
         if tool.available_when is None:
-            return PolicyDecision.ALLOW
+            return LayerVerdict(PolicyDecision.ALLOW, "no availability constraint")
 
         eval_context: dict[str, Any] = {}
         eval_context.update(context.execution_context)
         eval_context.update(context.channel_snapshot)
 
         if not self._evaluator.evaluate(tool.available_when, eval_context):
-            return PolicyDecision.HIDE
+            return LayerVerdict(
+                PolicyDecision.HIDE,
+                f"available_when '{tool.available_when}' is not satisfied",
+                f"visibility:{tool.name}:{tool.available_when}",
+            )
 
-        return PolicyDecision.ALLOW
+        return LayerVerdict(PolicyDecision.ALLOW, "available_when satisfied")
 
 
 class SecurityLayer(PolicyLayer):
     """Layer 3: Wraps existing ToolAccessPolicy.
 
     Maps AccessDecision to PolicyDecision. Internal ToolAccessPolicy logic
-    is unchanged — this layer only adapts the interface.
+    is unchanged — this layer only adapts the interface and surfaces the
+    access policy's explanation (which sub-layer decided, whether it is
+    a bypass-immune dangerous-pattern ban, and whether a non-deny verdict
+    must dispatch in the sandbox). As the only layer that issues enterprise
+    hard bans it judges before every other layer.
 
     Args:
         policy: ToolAccessPolicy instance.
     """
+
+    hard_deny_capable = True
 
     def __init__(self, policy: ToolAccessPolicy | None = None) -> None:
         self._policy = policy or ToolAccessPolicy()
@@ -167,6 +210,9 @@ class SecurityLayer(PolicyLayer):
         return "security"
 
     def evaluate(self, tool: ToolInfo, context: PolicyContext) -> PolicyDecision:
+        return self.judge(tool, context).decision
+
+    def judge(self, tool: ToolInfo, context: PolicyContext) -> LayerVerdict:
         tool_meta: dict[str, Any] = {
             "name": tool.name,
             "risk_level": tool.risk_level,
@@ -177,7 +223,7 @@ class SecurityLayer(PolicyLayer):
         if context.workspace_root:
             eval_context["workspace_root"] = context.workspace_root
 
-        access_decision = self._policy.evaluate(
+        access = self._policy.explain(
             tool_meta=tool_meta,
             rules=context.rules,
             context=eval_context,
@@ -190,11 +236,22 @@ class SecurityLayer(PolicyLayer):
             AccessDecision.REQUIRE_APPROVAL: PolicyDecision.REQUIRE_APPROVAL,
             AccessDecision.DENY: PolicyDecision.DENY,
         }
-        return mapping.get(access_decision, PolicyDecision.ALLOW)
+        decision = mapping.get(access.decision, PolicyDecision.ALLOW)
+        return LayerVerdict(
+            decision,
+            access.reason,
+            f"security:{access.sub_layer}:{access.rule_id}" if access.rule_id else f"security:{access.sub_layer}",
+            access.hard_deny,
+            access.sandbox,
+        )
 
 
 class ModeLayer(PolicyLayer):
     """Layer 4: PermissionMode override.
+
+    The mode can only narrow: RESTRICTED denies tools outside its allowlist.
+    No mode widens a denial an earlier layer issued, and no mode is consulted
+    once a hard ban decided.
 
     Args:
         mode: Current PermissionMode.
@@ -219,8 +276,15 @@ class ModeLayer(PolicyLayer):
             self._allowlist = set(allowlist)
 
     def evaluate(self, tool: ToolInfo, context: PolicyContext) -> PolicyDecision:
+        return self.judge(tool, context).decision
+
+    def judge(self, tool: ToolInfo, context: PolicyContext) -> LayerVerdict:
         if self._mode == PermissionMode.RESTRICTED and tool.name not in self._allowlist:
             logger.debug("ModeLayer RESTRICTED: tool '%s' not in allowlist", tool.name)
-            return PolicyDecision.DENY
+            return LayerVerdict(
+                PolicyDecision.DENY,
+                f"permission mode 'restricted' does not allow '{tool.name}'",
+                "mode:restricted_allowlist",
+            )
 
-        return PolicyDecision.PASSTHROUGH
+        return LayerVerdict(PolicyDecision.PASSTHROUGH, f"permission mode '{self._mode.value}'")
