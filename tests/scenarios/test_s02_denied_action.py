@@ -1,8 +1,10 @@
 """S02 — denied action: policy deny blocks the protected write with evidence.
 
 Manifest: S02 (P06). A workspace deny rule on the ticket tool rejects the call
-inside the real access-policy pipeline (before execution). The evidence is the
-actual tool result fed back into the loop; the stub records zero invocations.
+inside the authoritative action chain (before any approval and before
+execution). The evidence is the actual tool result fed back into the loop:
+the real policy denial naming the denying rule; the stub records zero
+invocations.
 """
 
 from __future__ import annotations
@@ -51,7 +53,10 @@ async def test_s02_denied_action(
     data = response.json()
     assert "denied" in data["choices"][0]["message"]["content"].lower()
 
-    assert seen_tool_results == ["Tool denied by access policy"], (
-        "the loop must receive the real policy denial as the tool result"
-    )
+    # M2-T3: the workspace deny rule is judged by the authoritative chain
+    # before the executor's local access check, so the loop receives that
+    # chain's refusal — the real policy denial, naming the rule that decided.
+    [denial] = seen_tool_results
+    assert denial.startswith("Tool denied"), "the loop must receive the real policy denial as the tool result"
+    assert "access rule denies" in denial and SCENARIO_TOOL in denial, denial
     assert ticket_service.side_effect_count == 0, "denied actions must never reach the backend"

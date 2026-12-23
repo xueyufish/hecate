@@ -773,6 +773,10 @@ class BuiltInToolExecutor:
             raise ValueError(f"Not a directory: {rel_path}")
         return sorted(entry.name for entry in path.iterdir())
 
+    async def execute_sandbox(self, args: dict[str, Any], context: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Execute code exclusively with the configured container backend."""
+        return await self._execute_code(args, context)
+
     async def _execute_code(
         self,
         args: dict[str, Any],

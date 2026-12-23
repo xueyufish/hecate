@@ -210,12 +210,15 @@ class HarnessEntryEngine:
     def _build_executor(self) -> Any:
         from hecate_runtime.tool_call_executor import ToolCallExecutor
 
+        from hecate.execution.controller_entry import port_pre_approval_check
+
         return ToolCallExecutor(
             port=self._port,
             pre_tool_hook=getattr(self._state, "_pre_tool_hook", None),
             post_tool_hook=getattr(self._state, "_post_tool_hook", None),
             access_policy=self._access_policy,
             approval_callback=self._approval_callback,
+            pre_approval_check=port_pre_approval_check(self._port),
             tool_rules=self._tool_policy_rules,
             middleware_chains=self._middleware_chains,
             denial_tracker=self._denial_tracker,
@@ -749,6 +752,7 @@ class HarnessEntryEngine:
         from sqlalchemy import select
 
         from hecate.core.composition.harness import configure_harness_accounting, task_has_committed_decisions
+        from hecate.execution.controller_entry import port_pre_approval_check, port_preflight
         from hecate.execution.harness_migration import (
             PlatformHarnessActionGateway,
             load_harness_binding,
@@ -907,9 +911,7 @@ class HarnessEntryEngine:
                     {**policy_context, "tool_name": tool, "action_key": action_key},
                     arguments,
                 )
-                if decision in (AccessDecision.DENY, AccessDecision.EXECUTE_SANDBOX):
-                    # The durable gateway uses the normal business port. Refuse
-                    # a sandbox-only decision until a sandbox dispatch is wired.
+                if decision == AccessDecision.DENY:
                     return "deny"
                 if decision is AccessDecision.REQUIRE_APPROVAL:
                     return "ask"
@@ -961,6 +963,13 @@ class HarnessEntryEngine:
                 lease=lease,
                 policy=policy,
                 approval_gate=approval_gate,
+                # M2-T3: the boundary's authoritative pre-approval evaluation
+                # is consulted before the approval gate so an input request,
+                # provenance refusal or any hard denial never asks a human to
+                # approve it.
+                pre_approval_check=port_pre_approval_check(self._port),
+                preflight=port_preflight(self._port),
+                tool_policy_rules=list(self._tool_policy_rules or ()),
                 # The gateway journals every wait payload before pausing; the
                 # paused drain reads the authoritative payload (tool and raw
                 # arguments included) from the run record's detail and turns

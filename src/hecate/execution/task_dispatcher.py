@@ -650,6 +650,10 @@ class PlatformTaskDispatcher:
         the surface FROZEN WITH THE SNAPSHOT at admission — the live
         principal configuration can never reinterpret the frozen limits.
         Runs without a snapshot are returned unchanged.
+
+        M2-T3: this is the executor's pre-filter. The same frozen ceiling is
+        bound to the authoritative boundary (``_governance_with_task_ceiling``)
+        so a dispatch that reaches the port without the executor is covered.
         """
         stored = (snapshot or {}).get("authorization_snapshot")
         if stored is None:
@@ -669,6 +673,53 @@ class PlatformTaskDispatcher:
         except (TypeError, ValueError) as exc:
             raise ValueError(f"task authorization surface is invalid: {exc}") from exc
         return TaskAuthorizedAccessPolicy(inner, TaskAuthorizationSnapshot.from_dict(stored), surface)
+
+    def _governance_with_task_ceiling(
+        self,
+        governance: Any,
+        db: AsyncSession,
+        context: _DispatchContext,
+        snapshot: dict[str, Any] | None,
+        agent_id: Any,
+    ) -> Any:
+        """Bind the run's frozen task authorization ceiling to the boundary (M2-T3).
+
+        Runs without a snapshot keep ``governance`` exactly as given; a run
+        with one never dispatches through a facade that lacks the ceiling.
+        """
+        stored = (snapshot or {}).get("authorization_snapshot")
+        if stored is None:
+            return governance
+        from hecate.contracts.execution.request import TaskAuthorizationSnapshot
+        from hecate.core.composition.governance import build_platform_governance
+        from hecate.execution.task_authorization import TaskAuthorizationSurface
+
+        if governance is None:
+            governance = build_platform_governance(db, agent_id=agent_id, workspace_id=context.workspace_id)
+        return governance.with_task_authorization(
+            TaskAuthorizationSnapshot.from_dict(stored),
+            TaskAuthorizationSurface.from_dict((snapshot or {}).get("authorization_surface") or {}),
+        )
+
+    @staticmethod
+    def _pre_approval_check_for(port: Any) -> Any:
+        """The port's bound governance pre-approval evaluation, when the port carries one.
+
+        M2-T3: the executor's hook is the port's bound facade
+        (``PlatformGovernance.pre_approval_check``), so the same chain that
+        judges at dispatch — on the same trusted registry metadata — runs
+        before any approval callback.
+        """
+        from hecate.execution.controller_entry import port_pre_approval_check
+
+        return port_pre_approval_check(port)
+
+    @staticmethod
+    def _preflight_for(port: Any) -> Any:
+        """The port's bound governance preflight (receipt re-checks on recovery)."""
+        from hecate.execution.controller_entry import port_preflight
+
+        return port_preflight(port)
 
     @staticmethod
     def _context_of(task_ref: BackendRef, payload: dict[str, Any]) -> _DispatchContext:
@@ -1034,7 +1085,8 @@ class PlatformTaskDispatcher:
         if field_provenance is not None:
             # The guard is bound to this dispatch's trusted Task and Run
             # identities and consulted by the governed execution boundary
-            # itself, after permission, approval and the ledger claim.
+            # itself — at layer 3 of the fixed-order chain, before any
+            # approval is requested or consumed (M2-T3).
             from hecate.core.composition.governance import build_platform_governance
             from hecate.execution.field_provenance import ControllerFieldProvenanceGuard
 
@@ -1058,6 +1110,10 @@ class PlatformTaskDispatcher:
                     db, agent_id=agent.id, workspace_id=context.workspace_id
                 )
             governance_for_port = governance_for_port.with_rest_write_guard(rest_executor)
+        # M2-T3: the run's frozen task authorization ceiling is bound to the
+        # authoritative boundary as layer 2 as well as to the executor's
+        # pre-filter, so a direct port dispatch cannot bypass it.
+        governance_for_port = self._governance_with_task_ceiling(governance_for_port, db, context, snapshot, agent.id)
         await self._wire_approval_backend(db, context, bundle, resume_interrupted=resume_interrupted)
 
         # The slice gate and the field provenance guard ride an explicit
@@ -1079,6 +1135,10 @@ class PlatformTaskDispatcher:
                 "task_scope": str(context.task_id) if context.approval_wait else None,
                 # M1-T5a S07: live retrieval grant for evidence reads.
                 "resolve_source_scopes": controller_allowed_scopes,
+                # M2-T3: Task/Run correlation of the boundary's decision evidence.
+                "task_ref": str(context.task_id) if context.task_id else None,
+                "run_deployment_id": getattr(run, "deployment_id", None),
+                "run_ref": str(context.platform_run_id) if context.platform_run_id else None,
             },
             **port_kwargs,
         )
@@ -1198,6 +1258,12 @@ class PlatformTaskDispatcher:
                 db, context, snapshot, bundle.access_policy if bundle else None
             ),
             approval_callback=bundle.approval_callback if bundle else None,
+            # M2-T3: the port's bound governance facade runs the whole
+            # authoritative chain — hard deny, ceiling, parameters and
+            # provenance on the registry's trusted metadata, sandbox
+            # feasibility — before the approval callback, so no human is
+            # asked to approve an action any layer is going to refuse.
+            pre_approval_check=self._pre_approval_check_for(port),
             tool_rules=bundle.rules if bundle else None,
             middleware_chains=bundle.middleware_chains if bundle else None,
             denial_tracker=bundle.denial_tracker if bundle else None,
@@ -2059,6 +2125,10 @@ class PlatformTaskDispatcher:
                     db, agent_id=agent.id, workspace_id=context.workspace_id
                 )
             governance_for_port = governance_for_port.with_rest_write_guard(rest_executor)
+        # M2-T3: the frozen task ceiling rides the authoritative boundary,
+        # and the gateway consults the boundary's layer-3 gate before its
+        # approval gate (same fixed order as the controller executor).
+        governance_for_port = self._governance_with_task_ceiling(governance_for_port, db, context, snapshot, agent.id)
 
         # -- the governed tool executor port (business dispatch behind the
         # gateway; the identity carries the actor, the live retrieval grant
@@ -2073,8 +2143,12 @@ class PlatformTaskDispatcher:
             identity={
                 "actor": str(context.user_id) if context.user_id else f"agent:{agent.id}",
                 "agent_principal": str(agent.id),
-                "task_scope": str(context.task_id) if context.approval_wait else None,
+                "task_scope": str(context.task_id),
                 "resolve_source_scopes": scoped_resolver,
+                # M2-T3: Task/Run correlation of the boundary's decision evidence.
+                "task_ref": str(context.task_id) if context.task_id else None,
+                "run_deployment_id": getattr(run, "deployment_id", None),
+                "run_ref": str(context.platform_run_id) if context.platform_run_id else None,
             },
             **port_kwargs,
         )
@@ -2198,6 +2272,12 @@ class PlatformTaskDispatcher:
             deadline=context.controller_deadline,
             allow_timer_wait=allow_timer_wait,
             field_guard=field_guard,
+            # M2-T3: the port's bound governance facade is the gateway's
+            # authoritative pre-approval evaluation — consulted before the
+            # approval gate and before any durable approval is consumed.
+            pre_approval_check=self._pre_approval_check_for(port),
+            preflight=self._preflight_for(port),
+            tool_policy_rules=list(bundle.rules or ()) if bundle is not None else None,
             no_progress=no_progress,
             continuation_digest=continuation_policy.sha256 if continuation_policy is not None else None,
             acceptance_digest=acceptance.sha256 if acceptance is not None else None,
@@ -2404,8 +2484,7 @@ class PlatformTaskDispatcher:
                 {**evaluation_context, "tool_name": tool, "action_key": action_key},
                 arguments,
             )
-            if decision in (AccessDecision.DENY, AccessDecision.EXECUTE_SANDBOX):
-                # This gateway dispatches through the business port, which cannot execute in the sandbox.
+            if decision == AccessDecision.DENY:
                 verdict = "deny"
             elif decision is AccessDecision.REQUIRE_APPROVAL:
                 verdict = "ask"
@@ -2416,7 +2495,7 @@ class PlatformTaskDispatcher:
 
         async def gate(action_view: dict[str, Any]) -> str:
             verdict = verdicts.get((str(action_view.get("tool") or ""), str(action_view.get("arguments_digest") or "")))
-            if verdict == "ask":
+            if verdict == "ask" or action_view.get("policy") == "ask":
                 record_waits.append({"pending": dict(action_view)})
                 return "pending"
             return "approved"

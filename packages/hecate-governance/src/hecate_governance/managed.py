@@ -26,12 +26,12 @@ keeps expiry and trusted-time enforcement.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from hecate_governance.action import ActionDecision
-from hecate_governance.approval import ActionRequest, ApprovalGate, ApprovalLedger, ConsumeStatus
+from hecate_governance.approval import ActionRequest, ApprovalGate, ApprovalLedger, BindingCheck
 from hecate_governance.clock import TimeAnchor, TrustedClock
 from hecate_governance.policy import PolicyContext, PolicyOutcome, PolicyProfile, RevocationView
 from hecate_governance.principal import ActionPrincipal, PrincipalSource
@@ -133,7 +133,11 @@ class ManagedLeaseProfile(PolicyProfile):
         outcome = await self._inner.evaluate(context)
         # Record the composite version on gate-adjudicated outcomes: both the
         # lease gate and the inner rules participated in this judgment.
-        return PolicyOutcome(outcome.decision, self.version, outcome.reason, outcome.tool_scope)
+        # A lease exception needs the original binding at dispatch. Never
+        # spend it while merely evaluating a proposal or a later-refused action.
+        if not verdict.ok and outcome.decision is ActionDecision.ALLOW:
+            outcome = replace(outcome, decision=ActionDecision.REQUIRE_APPROVAL, reason="lease requires approval")
+        return replace(outcome, policy_version=self.version)
 
     async def _approval_allows(self, context: PolicyContext) -> bool:
         facts = self._facts_provider()
@@ -157,8 +161,8 @@ class ManagedLeaseProfile(PolicyProfile):
             task_scope=context.task_ref,
             deployment_id=context.deployment_id,
         )
-        outcome = await self._approvals.consume(context.approval_ref, request, now=datetime.now(UTC), clock=self._clock)
-        return outcome.status in (ConsumeStatus.CONSUMED, ConsumeStatus.SAME_ACTION_REBOUND)
+        check = await self._approvals.authorize(context.approval_ref, request, now=datetime.now(UTC), clock=self._clock)
+        return check.check is BindingCheck.OK
 
     def _judge_lease(self) -> ManagedLeaseVerdict:
         facts = self._facts_provider()

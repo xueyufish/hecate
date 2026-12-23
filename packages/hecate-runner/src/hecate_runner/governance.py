@@ -13,10 +13,18 @@ profile's ``governance`` block:
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 from hecate_governance.action import ActionDecision
-from hecate_governance.policy import PolicyContext, PolicyOutcome, PolicyProfile, RevocationView
+from hecate_governance.policy import (
+    DecisionLayer,
+    PolicyContext,
+    PolicyOutcome,
+    PolicyProfile,
+    RevocationView,
+    policy_digest,
+)
 from hecate_governance.principal import ActionPrincipal
 
 
@@ -42,6 +50,22 @@ class LocalPolicyProfile(PolicyProfile):
             self._rules = tuple(current.rules)
             self._write_enablement = current.write_enablement
             self._write_attestation = current.write_attestation
+        outcome = self._judge(context)
+        digest = policy_digest(
+            {
+                "rules": self._rules,
+                "write_enablement": self._write_enablement,
+                "write_attestation": self._write_attestation,
+            }
+        )
+        return replace(
+            outcome,
+            policy_digest=digest,
+            rule_ids=(f"runner:{context.tool_name}:{outcome.decision.value}",),
+            layer=DecisionLayer.TASK_CEILING if outcome.decision is ActionDecision.DENY else outcome.layer,
+        )
+
+    def _judge(self, context: PolicyContext) -> PolicyOutcome:
         if context.principal is None:
             return PolicyOutcome(ActionDecision.DENY, self.version, "identity missing")
         write_classes = {"idempotent_write", "non_idempotent_write", "external_side_effect"}
@@ -96,7 +120,13 @@ class LocalPolicyProfile(PolicyProfile):
 
 
 class LocalRevocationView(RevocationView):
-    """Known-revocation view over the profile's local revocation list."""
+    """Known-revocation view over the profile's local revocation list.
+
+    The standalone host has no workspace/agent/deployment freeze service, so
+    its ``check_action`` is exactly the principal lifecycle: a principal on
+    the profile's revocation list stops every new action at the hard-deny
+    layer, before the ceiling, parameter and approval layers run.
+    """
 
     def __init__(self, governance: Any) -> None:
         self._source = governance

@@ -795,6 +795,12 @@ class ExecutionEngine:
         approval_ref = await self._approval_finder(request)
         if approval_ref is None:
             return False
+        try:
+            await self._pre_approval_governance(
+                state, tool_name, arguments, {"invocation_id": request.invocation_id}, approval_ref=approval_ref
+            )
+        except PermissionError:
+            return False
         if self._approval_gate is None or not await self._approval_gate(approval_ref, request):
             return False
         state.local_approval_refs[request.invocation_id] = approval_ref
@@ -890,7 +896,101 @@ class ExecutionEngine:
             return None
         from datetime import UTC, datetime
 
-        from hecate_governance.action import ActionDecision, target_resources_for
+        from hecate_governance.policy import FloorViolation
+
+        gov_context, approval_ref = self._governance_context(
+            state, tool_name, arguments, effect, invocation_id=invocation_id
+        )
+        decision = await self._governance_service.authorize(
+            gov_context,
+            approval_ref=approval_ref,
+            now=datetime.now(UTC),
+            parameter_check=self._check_governed_arguments,
+        )
+        needs_binding = decision.violation is FloorViolation.APPROVAL_BINDING_INVALID
+        self._record_policy_decision(state, gov_context, decision, ask=needs_binding and not approval_ref)
+        if decision.allowed:
+            return None
+        if decision.violation is FloorViolation.PARAMETER_INVALID:
+            return {"status": "schema_invalid", "detail": decision.reason}
+        if needs_binding and not approval_ref:
+            state.wait_request = {
+                "wake_kind": "resume",
+                "contract_ref": {
+                    "tool": tool_name,
+                    "arguments_digest": tool_arguments_digest(arguments),
+                    "kind": "approval",
+                },
+            }
+            return {"status": "awaiting_approval", "detail": decision.reason}
+        self._record_policy_denial(state, tool_name, decision.reason)
+        return {
+            "status": "authorization",
+            "detail": f"local policy denied: {decision.reason}",
+        }
+
+    async def _check_governed_arguments(self, context: Any) -> Any:
+        from hecate_governance.policy import ParameterVerdict
+
+        if self._input_schema_violation(context.tool_name, dict(context.arguments)) is not None:
+            return ParameterVerdict(False, "invalid tool arguments", "schema:invalid")
+        return None
+
+    def _record_policy_decision(self, state: RunState, context: Any, decision: Any, *, ask: bool) -> None:
+        """Keep only redacted facts. A missing receipt cannot authorize dispatch."""
+        outcome = decision.policy_outcome
+        verdict = "ask" if ask else "allow" if decision.allowed else "deny"
+        rule_ids = list(outcome.rule_ids) if outcome else []
+        if decision.rule_id:
+            rule_ids.append(decision.rule_id)
+        if not rule_ids:
+            rule_ids.append(f"runner:{context.tool_name}:{decision.violation or verdict}")
+        self._evidence.append(
+            "policy_decision",
+            state.principal,
+            state.run_id,
+            verdict,
+            {
+                "tool": context.tool_name,
+                "task_ref": context.task_ref,
+                "run_ref": state.run_id,
+                "action_ref": context.invocation_id,
+                "policy_version": outcome.policy_version if outcome else self._governance_service.profile.version,
+                "policy_digest": outcome.policy_digest if outcome else "",
+                "rule_ids": rule_ids,
+                "layer": "approval" if ask else decision.layer.value,
+                "domains": list(state.domains),
+                "arguments_digest": context.arguments_digest,
+                "argument_keys": sorted(context.arguments),
+            },
+        )
+
+    def _record_policy_denial(self, state: RunState, tool_name: str, reason: str) -> None:
+        try:
+            self._evidence.append(
+                "policy_denial",
+                state.principal,
+                state.run_id,
+                "denied",
+                {
+                    "tool": tool_name,
+                    "reason": "policy evaluation failed" if reason.startswith("policy evaluation failed:") else reason,
+                },
+            )
+        except Exception:  # noqa: BLE001 — evidence failure must not mask the denial
+            logger.debug("policy denial evidence failed", exc_info=True)
+
+    def _governance_context(
+        self,
+        state: RunState,
+        tool_name: str,
+        arguments: dict,
+        effect: ToolSideEffectClass,
+        *,
+        invocation_id: str | None = None,
+    ) -> tuple[Any, str | None]:
+        """The verified governance envelope of one dispatch and its approval reference."""
+        from hecate_governance.action import target_resources_for
         from hecate_governance.policy import PolicyContext as GovContext
         from hecate_governance.principal import ActionPrincipal, PrincipalSource
 
@@ -917,35 +1017,51 @@ class ExecutionEngine:
             managed_execution=state.managed,
             approval_ref=approval_ref,
         )
-        decision = await self._governance_service.authorize(
-            gov_context, approval_ref=approval_ref, now=datetime.now(UTC), evidence_writable=True
-        )
-        if decision.allowed:
+        return gov_context, approval_ref
+
+    async def _pre_approval_governance(
+        self,
+        state: RunState,
+        tool_name: str,
+        arguments: dict,
+        context: dict | None = None,
+        *,
+        approval_ref: str | None = None,
+    ) -> dict | None:
+        """M2-T3 executor pre-filter: hard deny and ceiling run before approval.
+
+        The executor's approval callback must never park a revoked
+        principal, a frozen deployment or a locally unauthorized tool. This
+        gate evaluates the shared chain up to (never into) the approval
+        layer; a denial raises, an allowed or approval-needed action returns
+        ``None`` so the callback — and then the authoritative
+        ``_governance_refusal`` — proceed exactly as before.
+        """
+        if self._governance_service is None:
             return None
-        if decision.policy_outcome is not None and decision.policy_outcome.decision is ActionDecision.REQUIRE_APPROVAL:
-            state.wait_request = {
-                "wake_kind": "resume",
-                "contract_ref": {
-                    "tool": tool_name,
-                    "arguments_digest": tool_arguments_digest(arguments),
-                    "kind": "approval",
-                },
-            }
-            return {"status": "awaiting_approval", "detail": decision.reason}
-        try:
-            self._evidence.append(
-                "policy_denial",
-                state.principal,
-                state.run_id,
-                "denied",
-                {"tool": tool_name, "reason": decision.reason},
-            )
-        except Exception:  # noqa: BLE001 — evidence failure must not mask the denial
-            logger.debug("policy denial evidence failed", exc_info=True)
-        return {
-            "status": "authorization",
-            "detail": f"local policy denied: {decision.reason}",
-        }
+        from datetime import UTC, datetime
+
+        effect = self._side_effects.get(tool_name, ToolSideEffectClass.UNKNOWN)
+        gov_context, _approval_ref = self._governance_context(
+            state, tool_name, arguments, effect, invocation_id=(context or {}).get("invocation_id")
+        )
+        if approval_ref:
+            gov_context = replace(gov_context, approval_ref=approval_ref)
+        refusal = self._trust_refusal(state, f"tool:{tool_name}")
+        if refusal is not None:
+            raise PermissionError(refusal["detail"])
+        decision = await self._governance_service.evaluate(
+            gov_context, now=datetime.now(UTC), parameter_check=self._check_governed_arguments
+        )
+        ask = decision.violation is None and (decision.awaiting_approval or tool_name in self._approval_tools)
+        self._record_policy_decision(state, gov_context, decision, ask=ask)
+        if decision.violation is None:
+            if context is not None:
+                context["governance_requires_approval"] = ask
+            return None
+        state.dispatch_denied = True
+        self._record_policy_denial(state, tool_name, decision.reason)
+        raise PermissionError(f"local policy denied: {decision.reason}")
 
     def _model_reservation_units(self) -> int:
         return 4096 if self._profile.config.model_backend == "endpoint" else 1
@@ -1789,8 +1905,12 @@ class ExecutionEngine:
                 action_hook=hook,
                 access_policy=_ControllerApprovalPolicy(self),
                 approval_callback=_ControllerApprovalCallback(self, state),
+                # M2-T3: the shared chain's hard-deny and ceiling layers run
+                # before the approval callback — a revoked principal or a
+                # locally unauthorized tool never parks for approval.
+                pre_approval_check=lambda name, args, ctx: self._pre_approval_governance(state, name, args, ctx),
             )
-            if self._approval_tools
+            if self._approval_tools or self._governance_service is not None
             else ToolCallExecutor(port=port, action_hook=hook)
         )
         # Per-turn harness pipeline: the shared context processor chain's

@@ -16,7 +16,7 @@ from hecate_runtime.ports import RuntimePort, SpanContext
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from hecate.core.composition.agent_execution_port import AgentExecutionPort
-from hecate.core.composition.governance import BudgetRefusedError, PlatformGovernance
+from hecate.core.composition.governance import BudgetRefusedError, PlatformGovernance, supports_sandbox_dispatch
 from hecate.ops.span_adapter import (
     create_otel_span,
     end_otel_span,
@@ -94,10 +94,27 @@ class _ProductionRuntimePort(RuntimePort):
         self._post_hook = post_hook
         self._context_engine = context_engine
         self._governance = governance
+        # M2-T3: the port's governance facade reads the registry's trusted
+        # tool facts before any layer judges (also at the executor's
+        # pre-approval evaluation, which runs before the port is reached),
+        # and its dispatches can enter the kernel's sandbox route.
+        if isinstance(governance, PlatformGovernance):
+            describe = getattr(tool_registry, "describe", None)
+            if governance.metadata_lookup is None and callable(describe):
+                governance = governance.with_metadata_lookup(describe)
+            self._governance = governance.with_sandbox_route(
+                lambda name: supports_sandbox_dispatch(tool_registry, name)
+            )
         # M1-T5a: the verified entry identity rides the port so reads at
         # this boundary (evidence_query) can filter by the caller's
         # currently granted source scopes.
         self._identity = identity
+
+    async def tool_execute_sandbox(self, name: str, args: dict, context: dict[str, Any] | None = None) -> Any:
+        """Authorize and dispatch using the registry's concrete sandbox outlet."""
+        if self._tool_registry is None or not isinstance(self._governance, PlatformGovernance):
+            raise RuntimeError("sandbox dispatch requires platform governance and a tool registry")
+        return await self._governance.execute_tool(self._tool_registry, name, args, context, sandbox_only=True)
 
     async def llm_invoke(self, messages: list[dict], config: dict) -> AsyncGenerator[str, None]:
         """Invoke LLM via LLMService in streaming mode.

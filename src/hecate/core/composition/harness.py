@@ -191,6 +191,9 @@ def assemble_platform_harness(
     deadline: str | None = None,
     allow_timer_wait: bool = False,
     field_guard: Any | None = None,
+    pre_approval_check: Any | None = None,
+    tool_policy_rules: list[Any] | None = None,
+    preflight: Any | None = None,
     no_progress: Any | None = None,
     continuation_digest: str | None = None,
     acceptance_digest: str | None = None,
@@ -276,6 +279,9 @@ def assemble_platform_harness(
         acknowledged_execution_ids=acknowledged_execution_ids,
         allow_timer_wait=allow_timer_wait,
         field_guard=field_guard,
+        pre_approval_check=pre_approval_check,
+        tool_policy_rules=tool_policy_rules,
+        preflight=preflight,
     )
     checkpoint_store = attach_harness_checkpoint_store(store)
     run_record_store = attach_harness_run_record_store(store)
