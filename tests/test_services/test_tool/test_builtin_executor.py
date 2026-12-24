@@ -96,11 +96,54 @@ class TestListFiles:
 
 
 class TestExecuteCode:
-    async def test_sandbox_unavailable(self, executor: BuiltInToolExecutor) -> None:
-        with patch.dict("sys.modules", {"hecate_sandbox.sandbox.executor": None}):
+    @pytest.mark.parametrize("network_policy,module", [("deny_all", "controlled"), ("allow_all", "executor")])
+    async def test_sandbox_unavailable(
+        self, executor: BuiltInToolExecutor, monkeypatch: pytest.MonkeyPatch, network_policy: str, module: str
+    ) -> None:
+        monkeypatch.setattr("hecate.core.config.settings.AGENT_ENV_NETWORK_POLICY", network_policy)
+        monkeypatch.setattr("hecate.core.config.settings.AGENT_ENV_SANDBOX_ENFORCEMENT", False)
+        with patch.dict("sys.modules", {f"hecate_sandbox.sandbox.{module}": None}):
             result = await executor.execute("execute_code", {"code": "print(1)"})
-            assert result["exit_code"] == -1
-            assert "unavailable" in result["stderr"].lower()
+        assert result["exit_code"] == -1
+        assert "unavailable" in result["stderr"].lower()
+
+    @pytest.mark.parametrize("failure", ["docker_missing", "create_failed"])
+    async def test_controlled_sandbox_unavailable(
+        self, executor: BuiltInToolExecutor, monkeypatch: pytest.MonkeyPatch, failure: str
+    ) -> None:
+        from hecate_sandbox.sandbox import controlled
+
+        commands = []
+
+        async def docker(command, *arguments, **kwargs):
+            commands.append(command)
+            if failure == "docker_missing":
+                raise FileNotFoundError("docker")
+            return (1 if command == "create" else 0), b"", b""
+
+        monkeypatch.setattr("hecate.core.config.settings.AGENT_ENV_NETWORK_POLICY", "deny_all")
+        monkeypatch.setattr(controlled, "_docker", docker)
+        result = await executor.execute("execute_code", {"code": "print(1)"})
+
+        assert result == {
+            "stdout": "",
+            "stderr": "Sandbox unavailable: Docker is not configured",
+            "exit_code": -1,
+            "timed_out": False,
+        }
+        assert commands == (["create"] if failure == "docker_missing" else ["create", "rm"])
+
+    async def test_unknown_sandbox_outcome_propagates(
+        self, executor: BuiltInToolExecutor, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from hecate_sandbox.sandbox import controlled
+
+        async def execute(source):
+            raise RuntimeError("controlled sandbox process outcome is unknown")
+
+        monkeypatch.setattr(controlled, "execute_controlled_python", execute)
+        with pytest.raises(RuntimeError, match="outcome is unknown"):
+            await executor.execute_sandbox({"code": "print(1)"})
 
 
 class TestUnknownTool:

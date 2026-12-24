@@ -175,12 +175,14 @@ class LocalEnvironment(AgentEnvironment):
     Args:
         agent_id: The agent identifier.
         root: Root directory path (default: settings.WORKSPACE_ROOT).
+        managed: Apply platform isolation requirements to shell execution.
     """
 
     SUBDIRS = ("sessions", "files", "memory", "skills")
 
-    def __init__(self, agent_id: str, root: str | None = None) -> None:
+    def __init__(self, agent_id: str, root: str | None = None, *, managed: bool = False) -> None:
         self._agent_id = agent_id
+        self._managed = managed
         self._root = Path(root or settings.WORKSPACE_ROOT) / agent_id
 
     @property
@@ -241,6 +243,12 @@ class LocalEnvironment(AgentEnvironment):
         cwd: str | None = None,
         timeout: float | None = None,
     ) -> ExecResult:
+        if self._managed and (
+            settings.AGENT_ENV_NETWORK_POLICY != "allow_all"
+            or settings.AGENT_ENV_CREDENTIAL_SCOPING
+            or settings.AGENT_ENV_SANDBOX_ENFORCEMENT
+        ):
+            raise RuntimeError("LocalEnvironment cannot enforce the configured shell isolation")
         if not command:
             return ExecResult(exit_code=-1, stdout=b"", stderr=b"empty command")
 
@@ -280,6 +288,6 @@ class LocalEnvironment(AgentEnvironment):
         stays within the environment root.
         """
         resolved = (self._root / path).resolve()
-        if not str(resolved).startswith(str(self._root.resolve())):
+        if not resolved.is_relative_to(self._root.resolve()):
             raise ValueError(f"Path traversal detected: {path}")
         return resolved

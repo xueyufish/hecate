@@ -75,16 +75,7 @@ class EnvironmentManager:
                 credential_scope=credential_scope,
             )
 
-        if settings.AGENT_ENV_NETWORK_POLICY == "deny_all":
-            logger.warning(
-                "Network egress control not available on LocalEnvironment (AGENT_ENV_NETWORK_POLICY=deny_all ignored)",
-            )
-        if settings.AGENT_ENV_CREDENTIAL_SCOPING:
-            logger.warning(
-                "Credential scoping not available on LocalEnvironment (AGENT_ENV_CREDENTIAL_SCOPING ignored)",
-            )
-
-        return LocalEnvironment(agent_id, self._root)
+        return LocalEnvironment(agent_id, self._root, managed=True)
 
     @staticmethod
     def _compute_security_config_hash() -> str:

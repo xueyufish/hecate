@@ -65,6 +65,19 @@ class ModelBudgetAdmissionRefusedError(BudgetRefusedError):
     """The actual budget reservation failed before dispatch; no provider request was issued."""
 
 
+class _SkillSandboxDispatch:
+    def __init__(self, registry: Any) -> None:
+        self._registry = registry
+        self.executed = False
+
+    async def describe(self, name: str) -> dict:
+        return await self._registry.describe(name)
+
+    async def execute_sandbox(self, name: str, arguments: dict, context: dict | None = None) -> Any:
+        self.executed = True
+        return await self._registry.execute_sandbox(name, arguments, context)
+
+
 class _ProductionRuntimePort(RuntimePort):
     """Production RuntimePort adapter wiring engine calls to actual services.
 
@@ -114,6 +127,35 @@ class _ProductionRuntimePort(RuntimePort):
         """Authorize and dispatch using the registry's concrete sandbox outlet."""
         if self._tool_registry is None or not isinstance(self._governance, PlatformGovernance):
             raise RuntimeError("sandbox dispatch requires platform governance and a tool registry")
+        if name == "execute_skill_script":
+            from hecate_sandbox.sandbox.skill import ApprovedSkillBundle
+
+            context = dict(context or {})
+            context.pop("_skill_gateway", None)
+            governance = self._governance
+            sequence = 0
+
+            async def skill_gateway(tool_name: str, arguments: dict, parent: dict) -> Any:
+                # A nested read owns a separate action. Carry only server-owned
+                # scope inputs, never the parent's dispatch or approval authority.
+                child = {
+                    key: parent[key]
+                    for key in ("task_id", "run_id", "session_id", "log_session_id", "tool_policy_rules")
+                    if key in parent
+                }
+                nonlocal sequence
+                sequence += 1
+                child["invocation_id"] = f"{parent['invocation_id']}:skill:{sequence}"
+                return await self._execute_controlled_read(governance, tool_name, arguments, child)
+
+            context["_skill_gateway"] = skill_gateway
+            bundle = context.get("_approved_skill_bundle")
+            if isinstance(bundle, ApprovedSkillBundle) and bundle.gateway_tools:
+                dispatch = _SkillSandboxDispatch(self._tool_registry)
+                result = await governance.execute_tool(dispatch, name, args, context, sandbox_only=True)
+                if not dispatch.executed:
+                    raise PermissionError("Previously released Gateway data cannot be replayed as Skill output")
+                return result
         return await self._governance.execute_tool(self._tool_registry, name, args, context, sandbox_only=True)
 
     async def llm_invoke(self, messages: list[dict], config: dict) -> AsyncGenerator[str, None]:
@@ -406,7 +448,13 @@ class _ProductionRuntimePort(RuntimePort):
             resolver = self._identity.get("resolve_source_scopes")
             if callable(resolver):
                 context = {**(context or {}), "resolve_source_scopes": resolver}
+        if name == "execute_skill_script":
+            return await self.tool_execute_sandbox(name, args, context)
         if isinstance(self._governance, PlatformGovernance):
+            from hecate.tools.gateway.connector import is_controlled_connector
+
+            if is_controlled_connector(name):
+                return await self._execute_controlled_read(self._governance, name, args, context)
             return await self._governance.execute_tool(self._tool_registry, name, args, context)
         decision = await self._governance.authorize_tool_call(name=name, arguments=args, context=context)
         if not decision.allowed:
@@ -414,6 +462,88 @@ class _ProductionRuntimePort(RuntimePort):
 
             raise GovernanceDeniedError(decision.reason)
         return await self._tool_registry.execute(name, args, context)
+
+    async def _execute_controlled_read(
+        self, governance: PlatformGovernance, name: str, arguments: dict, context: dict | None
+    ) -> Any:
+        from fnmatch import fnmatchcase
+
+        from hecate.contracts.execution.request import TaskAuthorizationSnapshot
+        from hecate.core.database import async_session_factory
+        from hecate.execution.task_authorization import TaskAuthorizationSurface, check_task_action_authorization
+        from hecate.tools.api.mcp import get_mcp_manager
+        from hecate.tools.gateway.authz import CallerIdentity
+        from hecate.tools.gateway.connector import ConnectorDispatch, connector_grant, identity_headers
+        from hecate.tools.gateway.federation import FederatedCatalog
+        from hecate.tools.policy.environment import SERVER_ENVIRONMENT, EnvironmentTier
+
+        if self._workspace_id is None or self._identity is None or not self._identity.get("actor"):
+            raise PermissionError("Controlled connector requires a bound runtime principal")
+        task_ceiling = governance.task_ceiling_basis()
+        if (
+            task_ceiling is None
+            or governance.evidence_writer is None
+            or governance._environment.tier is not EnvironmentTier.SERVER
+        ):
+            raise PermissionError("Controlled connector requires task authorization and authoritative evidence")
+
+        principal = governance.claim_principal()
+        workspace = str(self._workspace_id)
+        identity = CallerIdentity(
+            workspace_id=workspace,
+            scope="workspace",
+            authenticated=True,
+            actor=principal.actor,
+            agent_principal=principal.agent_principal,
+            on_behalf_of=principal.on_behalf_of,
+            delegation_id=principal.delegation_id,
+            deployment_id=principal.deployment_id,
+            data_domains=principal.domains,
+        )
+        grant = connector_grant(name, arguments, identity, SERVER_ENVIRONMENT)
+        if grant is None or grant.action != "read" or grant.token_exchange is not None:
+            raise PermissionError("Runtime connectors require a task-bound T0 read grant without token exchange")
+        surface = TaskAuthorizationSurface.from_dict(
+            {
+                "scope_tool_patterns": task_ceiling["scope_tool_patterns"],
+                "destination_arg_keys": ["destination"],
+            }
+        )
+        if not any(
+            fnmatchcase(name, pattern) for patterns in surface.scope_tool_patterns.values() for pattern in patterns
+        ):
+            raise PermissionError("Connector operation is missing from the task authorization surface")
+        snapshot = TaskAuthorizationSnapshot.from_dict(
+            {
+                "max_grantable_scope": task_ceiling["max_grantable_scope"],
+                "source_scopes": task_ceiling["source_scopes"],
+                "egress_policy": task_ceiling["egress_policy"],
+            }
+        )
+        denial = check_task_action_authorization(snapshot, surface, name, {"destination": grant.destination})
+        if denial is not None:
+            raise PermissionError(denial.reason)
+        catalog = FederatedCatalog(async_session_factory, get_mcp_manager())
+        await catalog.verify_connector_target(name, grant)
+
+        async def dispatch(tool_name: str, args: dict, _context: dict | None) -> Any:
+            if connector_grant(tool_name, args, identity, SERVER_ENVIRONMENT) != grant:
+                raise PermissionError("Connector grant changed before runtime dispatch")
+            return await catalog.call_federated_tool(
+                tool_name, args, workspace, False, identity_headers(identity), grant=grant
+            )
+
+        metadata = await self._tool_registry.describe(name)
+        result = await governance.execute_tool(
+            ConnectorDispatch(dispatch),
+            name,
+            arguments,
+            {**(context or {}), "tool_metadata": metadata, "tool_side_effect": "read"},
+        )
+        if connector_grant(name, arguments, identity, SERVER_ENVIRONMENT) != grant:
+            raise PermissionError("Connector grant changed before runtime release")
+        await catalog.verify_connector_target(name, grant)
+        return grant.release(result)
 
     async def knowledge_query(self, query: str, kb_ids: list[UUID]) -> list[dict]:
         """Query knowledge bases via knowledge_base_service.
