@@ -13,6 +13,7 @@ import pytest
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
 
+from hecate.core.config import settings
 from hecate.models.gateway_target import GatewayTargetCreateSchema, GatewayTargetKind
 from hecate.tools.gateway.authz import CallerIdentity, GatewayAuthorizer
 from hecate.tools.gateway.converter import project_target_tools
@@ -129,6 +130,8 @@ async def rest_target(db_session, upstreams):
 
 def _gateway(monkeypatch, executor, *, deny_other_account: bool = False):
     from tests.conftest import test_session_factory
+
+    monkeypatch.setattr(settings, "GATEWAY_NARROW_TOOLS", {str(WORKSPACE): ["crm__read", "crm__redirect"]})
 
     async def identity(self):
         return CallerIdentity(

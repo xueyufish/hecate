@@ -9,7 +9,9 @@ exceptions fail closed.
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import ssl
 from dataclasses import dataclass
 from typing import Any
 
@@ -22,6 +24,7 @@ from hecate.tools.policy import (
     PolicyDecision,
     ToolPolicyPipeline,
 )
+from hecate.tools.policy.environment import EnvironmentCeiling, EnvironmentTier
 from hecate.tools.policy.policy_layers import (
     PluginAvailabilityLayer,
     ProfileLayer,
@@ -63,6 +66,36 @@ class CallerIdentity:
 
 
 _PLATFORM_IDENTITY = CallerIdentity(workspace_id=None, scope="platform", authenticated=True, actor="platform")
+
+
+def gateway_environment(identity: CallerIdentity, tls: dict[str, Any] | None) -> EnvironmentCeiling:
+    """Bind a verified workspace API key to its operator-approved mTLS devices.
+
+    Only the server's ASGI TLS extension can supply the verified leaf.
+    Proxy headers, MCP arguments and client-provided tier labels are ignored.
+    """
+    workspace = identity.workspace_id
+    if not identity.authenticated or identity.scope != "workspace" or not workspace or not identity.actor:
+        return EnvironmentCeiling()
+    tier = EnvironmentTier.UNVERIFIED
+    if identity.actor.startswith("apikey:") and isinstance(tls, dict) and tls.get("client_cert_error") is None:
+        key_id = identity.actor.removeprefix("apikey:")
+        pins = settings.GATEWAY_MANAGED_CLIENTS.get(workspace, {}).get(key_id, ())
+        chain = tls.get("client_cert_chain")
+        if pins and isinstance(chain, (tuple, list)) and chain and isinstance(chain[0], str):
+            try:
+                leaf = ssl.PEM_cert_to_DER_cert(chain[0])
+            except ValueError:
+                leaf = b""
+            if leaf and hashlib.sha256(leaf).hexdigest() in pins:
+                tier = EnvironmentTier.MANAGED
+    return EnvironmentCeiling(
+        tier=tier,
+        workspace_id=workspace,
+        actor=identity.actor,
+        narrow_tools=frozenset(settings.GATEWAY_NARROW_TOOLS.get(workspace, ())),
+        managed_tools=frozenset(settings.GATEWAY_MANAGED_TOOLS.get(workspace, ())),
+    )
 
 
 async def resolve_caller_identity(

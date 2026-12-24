@@ -23,6 +23,7 @@ from typing import Any
 import pytest
 from hecate_governance.action import target_resources_for, tool_arguments_digest
 from hecate_governance.approval import ApprovalBinding
+from hecate_governance.claims import OutcomeUnknownError
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -36,7 +37,9 @@ from hecate.core.composition.governance import (
 )
 from hecate.core.database import Base
 from hecate.enterprise.governance_ledgers import SqlActionClaimLedger, SqlApprovalLedger
-from hecate.ops.tool_decisions import SqlDecisionEvidenceWriter
+from hecate.models.tool_decision import ToolDecisionQuerySchema
+from hecate.ops.tool_decisions import SqlDecisionEvidenceWriter, ToolDecisionService
+from hecate.tools.policy.environment import EnvironmentCeiling, EnvironmentTier
 from hecate.tools.policy.governance_adapter import PipelinePolicyProfile
 
 POSTGRES_URL = os.environ.get("DURABLE_TEST_POSTGRES_URL", "")
@@ -154,6 +157,101 @@ async def pg() -> Any:
         yield harness
     finally:
         await harness.dispose()
+
+
+@pytest.mark.parametrize("needs_input", [False, True], ids=["two-approvals", "input-required"])
+async def test_late_claim_cannot_consume_or_replace_the_winning_decision(
+    pg: _PostgresHarness, needs_input: bool
+) -> None:
+    """Pause the second request after its empty read until the first has committed."""
+    read_done = asyncio.Event()
+    resume = asyncio.Event()
+
+    class PausedRegistry(_Registry):
+        async def describe(self, name: str) -> dict[str, Any]:
+            read_done.set()
+            await resume.wait()
+            return await super().describe(name)
+
+    class InputGuard:
+        async def check(self, name, arguments, context):
+            return {"status": "input_required", "contract": {"fields": ["order_ref"]}}
+
+    args = {"sku": "42"}
+    await pg.approved_binding(args, "approval-a")
+    await pg.approved_binding(args, "approval-b")
+    environment = EnvironmentCeiling(EnvironmentTier.MANAGED, "ws", "agent:7", managed_tools=frozenset({WRITE}))
+    rules = [ALLOW_RULE] if needs_input else [ASK_RULE]
+    winner = pg.governance(rules, workspace_id="ws", environment=environment)
+    other = pg.governance(rules, workspace_id="ws", environment=environment)
+    if needs_input:
+        other = other.with_field_guard(InputGuard())
+    first, second = _Registry(), PausedRegistry()
+    context = {"invocation_id": "same-external-action"}
+    async with asyncio.TaskGroup() as group:
+        late = group.create_task(other.execute_tool(second, WRITE, args, {**context, "approval_ref": "approval-b"}))
+        await asyncio.wait_for(read_done.wait(), timeout=10)
+        result = await winner.execute_tool(first, WRITE, args, {**context, "approval_ref": "approval-a"})
+        resume.set()
+    assert late.result() == result == {"status": "ok"}
+    assert (first.calls, second.calls) == (1, 0)
+    key = winner._claim_key(WRITE, args, context)
+    approvals = SqlApprovalLedger(None, session_factory=pg.factory)
+    a, b = await approvals.get("approval-a"), await approvals.get("approval-b")
+    assert a is not None and a.consumed_by_invocation_id == (None if needs_input else key)
+    assert b is not None and b.consumed_by_invocation_id is None
+    service = ToolDecisionService(session_factory=pg.factory)
+    original = await service.reverify(key, PipelinePolicyProfile(rules=rules))
+    assert original.original_decision == "allow"
+    rows, count = await service.query(ToolDecisionQuerySchema(action_ref=key))
+    assert count == 3
+    assert {row.evidence_origin: row.decision for row in rows} == {
+        "platform-boundary": "allow",
+        "platform-claim-attempt": "input_required" if needs_input else "require_approval",
+        "platform-receipt-release": "allow",
+    }
+
+
+async def test_in_flight_claim_does_not_spend_the_losing_approval(pg: _PostgresHarness) -> None:
+    """Both requests see an empty ledger. The owner is still dispatching when the other claims."""
+    other_read = asyncio.Event()
+    dispatching = asyncio.Event()
+    finish = asyncio.Event()
+
+    class OwnerRegistry(_Registry):
+        async def execute(self, name, args, context=None):
+            dispatching.set()
+            await finish.wait()
+            return await super().execute(name, args, context)
+
+    class OtherRegistry(_Registry):
+        async def describe(self, name):
+            other_read.set()
+            await dispatching.wait()
+            return await super().describe(name)
+
+    args = {"sku": "42"}
+    await pg.approved_binding(args, "first")
+    await pg.approved_binding(args, "second")
+    first, second = OwnerRegistry(), OtherRegistry()
+    owner, other = pg.governance([ASK_RULE]), pg.governance([ASK_RULE])
+    context = {"invocation_id": "in-flight"}
+
+    async def contend() -> None:
+        with pytest.raises(OutcomeUnknownError):
+            await other.execute_tool(second, WRITE, args, {**context, "approval_ref": "second"})
+
+    async with asyncio.timeout(15), asyncio.TaskGroup() as group:
+        loser = group.create_task(contend())
+        await other_read.wait()
+        winner = group.create_task(owner.execute_tool(first, WRITE, args, {**context, "approval_ref": "first"}))
+        await loser
+        finish.set()
+    assert winner.result() == {"status": "ok"}
+    assert (first.calls, second.calls) == (1, 0)
+    ledger = SqlApprovalLedger(None, session_factory=pg.factory)
+    binding = await ledger.get("second")
+    assert binding is not None and binding.consumed_by_invocation_id is None
 
 
 async def test_racing_dispatches_consume_one_approval_and_record_every_judgment(pg: _PostgresHarness) -> None:

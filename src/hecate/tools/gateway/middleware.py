@@ -21,12 +21,12 @@ from dataclasses import asdict
 from typing import Any
 
 from fastmcp.exceptions import ToolError
-from fastmcp.server.dependencies import get_http_headers
+from fastmcp.server.dependencies import get_http_headers, get_http_request
 from fastmcp.server.middleware import Middleware
 from fastmcp.tools import Tool, ToolResult
 
 from hecate.core.database import async_session_factory
-from hecate.tools.gateway.authz import CallerIdentity, GatewayAuthorizer, resolve_caller_identity
+from hecate.tools.gateway.authz import CallerIdentity, GatewayAuthorizer, gateway_environment, resolve_caller_identity
 from hecate.tools.gateway.errors import GatewayError
 from hecate.tools.gateway.federation import FederatedCatalog
 
@@ -151,11 +151,16 @@ class GatewayMiddleware(Middleware):
         output_schema = metadata.pop("returns", None)
         envelope = asdict(identity)
         workspace = uuid.UUID(identity.workspace_id) if identity.workspace_id else None
+        try:
+            tls = get_http_request().scope.get("extensions", {}).get("tls")
+        except RuntimeError:
+            tls = None  # No verified transport evidence on non-HTTP transports.
         async with self._catalog.session_factory() as db:
             governance = build_platform_governance(
                 db,
                 workspace_id=workspace,
                 identity=envelope,
+                environment=gateway_environment(identity, tls),
                 profile=PipelinePolicyProfile(self._authorizer.pipeline, allow_sandbox=False),
             )
             headers = get_http_headers()
