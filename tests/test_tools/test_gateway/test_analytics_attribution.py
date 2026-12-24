@@ -10,6 +10,7 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
+from hecate.core.config import settings
 from hecate.tools.gateway.authz import CallerIdentity, GatewayAuthorizer
 from hecate.tools.gateway.federation import FederatedCatalog
 from hecate.tools.gateway.middleware import GatewayMiddleware
@@ -31,6 +32,7 @@ async def test_federated_call_emits_attributed_span(monkeypatch) -> None:
     monkeypatch.setattr("hecate.tools.gateway.middleware._get_tracer", lambda: tracer)
 
     ws = uuid.uuid4()
+    monkeypatch.setattr(settings, "GATEWAY_NARROW_TOOLS", {str(ws): ["github__create_issue"]})
     from hecate.models.gateway_target import GatewayTargetCreateSchema, GatewayTargetKind
     from hecate.tools.gateway.targets import GatewayTargetService
     from tests.conftest import test_session_factory as factory

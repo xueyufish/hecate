@@ -341,6 +341,11 @@ class Settings(BaseSettings):
     MCP_CIRCUIT_BREAKER_RECOVERY_TIMEOUT: int = 30
     # MCP Gateway (5.4a) — federated tool catalog on /mcp
     GATEWAY_ENABLED: bool = False
+    # Workspace -> approved API key id -> managed device certificate SHA-256 pins.
+    GATEWAY_MANAGED_CLIENTS: dict[str, dict[str, list[str]]] = Field(default_factory=dict)
+    # Workspace -> exact tool names. Unlisted actions stay server-side.
+    GATEWAY_MANAGED_TOOLS: dict[str, list[str]] = Field(default_factory=dict)
+    GATEWAY_NARROW_TOOLS: dict[str, list[str]] = Field(default_factory=dict)
 
     TOOL_CACHE_ENABLED: bool = True
     TOOL_CACHE_DEFAULT_TTL: int = 300

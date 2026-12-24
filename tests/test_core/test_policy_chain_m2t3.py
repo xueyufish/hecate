@@ -44,6 +44,7 @@ from hecate.models.tool_decision import ToolDecisionModel, ToolDecisionQuerySche
 from hecate.ops.tool_decisions import SqlDecisionEvidenceWriter, ToolDecisionService
 from hecate.tools.policy import ToolPolicyPipeline
 from hecate.tools.policy.decision_evidence import DecisionEvidence, reverify_historical
+from hecate.tools.policy.environment import SERVER_ENVIRONMENT, EnvironmentCeiling, EnvironmentTier
 from hecate.tools.policy.governance_adapter import PipelinePolicyProfile
 from hecate.tools.policy.policy_layers import (
     ModeLayer,
@@ -290,6 +291,200 @@ def _ceiling_governance(governance: PlatformGovernance, *, granted: list[str]) -
 
 
 class TestTaskCeiling:
+    @pytest.mark.parametrize(
+        ("tier", "permitted"),
+        [
+            (EnvironmentTier.SERVER, {"internal", "managed", "summary"}),
+            (EnvironmentTier.MANAGED, {"managed", "summary"}),
+            (EnvironmentTier.UNVERIFIED, {"summary"}),
+        ],
+    )
+    async def test_release_is_bound_to_the_server_environment(self, tier, permitted) -> None:
+        environment = EnvironmentCeiling(
+            tier=tier,
+            actor="agent:7",
+            workspace_id="ws",
+            narrow_tools=frozenset({"summary"}),
+            managed_tools=frozenset({"managed"}),
+        )
+        governance = build_platform_governance(
+            None,
+            identity=IDENTITY,
+            workspace_id="ws",
+            environment=environment,
+            profile=_AllowProfile(),
+            revocation=StubKillSwitch(),
+        )
+        registry = _Registry()
+        for name in ("internal", "managed", "summary"):
+            context = {"environment": "T0", "tool_metadata": {"tier": "T0", "narrow": True}}
+            if name in permitted:
+                await governance.execute_tool(registry, name, {}, context)
+            else:
+                with pytest.raises(GovernanceDeniedError) as denied:
+                    await governance.execute_tool(registry, name, {}, context)
+                assert denied.value.layer is DecisionLayer.TASK_CEILING
+                assert governance.last_evidence.rule_ids == (f"environment:{tier.value}:denied",)
+            assert governance.last_evidence.scope_basis["environment"] == tier.value
+        assert {name for name, _ in registry.calls} == permitted
+
+    async def test_environment_short_circuits_before_parameters_ask_and_claim(self) -> None:
+        claims = MemoryActionClaimLedger()
+        ledger = MemoryApprovalLedger()
+        await _approved_binding(ledger, arguments={"sku": "42"})
+        guard = _Guard({"status": "forged"})
+        governance = PlatformGovernance(
+            GovernanceService(PipelinePolicyProfile(rules=[ASK_RULE]), approval_ledger=ledger),
+            identity=IDENTITY,
+            action_claims=claims,
+            environment=EnvironmentCeiling(),
+            field_guard=guard,
+        )
+        args = {"sku": "42"}
+        context = _dispatch(approval_ref="appr-1", environment="T0")
+        verdict = await governance.preflight(WRITE, args, context)
+        assert not verdict.allowed and not verdict.requires_approval
+        assert verdict.violation is FloorViolation.TASK_CEILING_EXCEEDED
+        registry = _Registry()
+        with pytest.raises(GovernanceDeniedError, match="environment ceiling"):
+            await governance.execute_tool(registry, WRITE, args, context)
+        assert guard.checked == registry.calls == []
+        assert await claims.resolve(governance._claim_key(WRITE, args, context)) is None
+        binding = await ledger.get("appr-1")
+        assert binding is not None and binding.consumed_by_invocation_id is None
+        assert (await reverify_historical(governance.last_evidence, _AllowProfile())).missing == ("decision_facts",)
+
+    async def test_environment_cannot_expand_a_task_or_override_a_freeze(self) -> None:
+        environment = EnvironmentCeiling(
+            tier=EnvironmentTier.MANAGED,
+            workspace_id="ws",
+            actor="agent:7",
+            managed_tools=frozenset({"finance_transfer"}),
+        )
+        governance = build_platform_governance(
+            None,
+            identity=IDENTITY,
+            workspace_id="ws",
+            profile=_AllowProfile(),
+            environment=environment,
+            revocation=StubKillSwitch(),
+        )
+        limited = _ceiling_governance(governance, granted=["docs:read"])
+        with pytest.raises(GovernanceDeniedError, match="scope_exceeds_max_grantable_scope"):
+            await limited.execute_tool(_Registry(), "finance_transfer", {}, {})
+        for rebound in (governance.with_identity(IDENTITY, "other"), governance.with_identity({"actor": "other"})):
+            with pytest.raises(GovernanceDeniedError, match="environment ceiling"):
+                await rebound.execute_tool(_Registry(), "finance_transfer", {}, {})
+        frozen = build_platform_governance(
+            None,
+            identity=IDENTITY,
+            environment=EnvironmentCeiling(),
+            revocation=StubKillSwitch("kill_switch_workspace"),
+        )
+        verdict = await frozen.preflight(WRITE, {})
+        assert verdict.layer is DecisionLayer.HARD_DENY
+        assert verdict.violation is FloorViolation.KILL_SWITCH_WORKSPACE
+
+    async def test_downgraded_environment_cannot_retrieve_a_completed_receipt(self) -> None:
+        claims = MemoryActionClaimLedger()
+        registry = _Registry()
+        writer = _RecordingWriter()
+        context = {"invocation_id": "external-1"}
+        for environment in (SERVER_ENVIRONMENT, EnvironmentCeiling()):
+            governance = PlatformGovernance(
+                GovernanceService(_AllowProfile()),
+                identity=IDENTITY,
+                action_claims=claims,
+                environment=environment,
+                evidence_writer=writer,
+            )
+            if environment is SERVER_ENVIRONMENT:
+                await governance.execute_tool(registry, WRITE, {}, context)
+            else:
+                with pytest.raises(GovernanceDeniedError, match="environment ceiling"):
+                    await governance.execute_tool(registry, WRITE, {}, context)
+        assert registry.calls == [(WRITE, {})]
+        dispatch, refusal = writer.events
+        assert dispatch["action_ref"] == refusal["action_ref"]
+        assert refusal["evidence_origin"] == "platform-receipt-release"
+
+    async def test_external_receipt_never_reconsumes_approval_or_repeats_the_effect(self) -> None:
+        class CountingLedger(MemoryApprovalLedger):
+            calls = 0
+
+            async def consume(self, *args, **kwargs):
+                self.calls += 1
+                return await super().consume(*args, **kwargs)
+
+        ledger = CountingLedger()
+        await _approved_binding(ledger, arguments={"sku": "42"})
+        writer = _RecordingWriter()
+        claims = MemoryActionClaimLedger()
+        registry = _Registry()
+        environment = EnvironmentCeiling(EnvironmentTier.MANAGED, "ws", "agent:7", managed_tools=frozenset({WRITE}))
+        governance = PlatformGovernance(
+            GovernanceService(PipelinePolicyProfile(rules=[ASK_RULE]), approval_ledger=ledger),
+            identity=IDENTITY,
+            workspace_id="ws",
+            action_claims=claims,
+            environment=environment,
+            evidence_writer=writer,
+        )
+        context = {"invocation_id": "external-2", "approval_ref": "appr-1"}
+        first = await governance.execute_tool(registry, WRITE, {"sku": "42"}, context)
+        for _ in range(2):
+            assert await governance.execute_tool(registry, WRITE, {"sku": "42"}, context) == first
+        assert ledger.calls == len(registry.calls) == 1
+        assert [event["evidence_origin"] for event in writer.events] == [
+            "platform-boundary",
+            "platform-receipt-release",
+            "platform-receipt-release",
+        ]
+        assert all(
+            event["decision"] == "allow" and event["policy_decision"] == "require_approval" for event in writer.events
+        )
+        assert len({event["action_ref"] for event in writer.events}) == 1
+        unavailable = PlatformGovernance(
+            GovernanceService(_AllowProfile()),
+            identity=IDENTITY,
+            workspace_id="ws",
+            action_claims=claims,
+            environment=environment,
+        )
+        with pytest.raises(GovernanceDeniedError) as denied:
+            await unavailable.execute_tool(registry, WRITE, {"sku": "42"}, context)
+        assert denied.value.violation is FloorViolation.EVIDENCE_UNWRITABLE
+        assert len(registry.calls) == 1
+
+    @pytest.mark.parametrize("blocked", [False, True])
+    async def test_receipt_completed_between_lookup_and_claim_also_requires_audit(self, blocked) -> None:
+        class RacingClaims(MemoryActionClaimLedger):
+            async def resolve(self, invocation_id):
+                # The initial read precedes the concurrent completion seen at claim.
+                return None
+
+        claims = RacingClaims()
+        registry = _Registry()
+        writer = _RecordingWriter()
+        governance = PlatformGovernance(
+            GovernanceService(_AllowProfile()),
+            identity=IDENTITY,
+            workspace_id="ws",
+            action_claims=claims,
+            environment=EnvironmentCeiling(workspace_id="ws", actor="agent:7", narrow_tools=frozenset({"summary"})),
+            evidence_writer=writer,
+        )
+        context = {"invocation_id": "external-race"}
+        result = await governance.execute_tool(registry, "summary", {}, context)
+        if blocked:
+            governance = governance.with_field_guard(_Guard({"status": "input_required", "contract": {}}))
+        assert await governance.execute_tool(registry, "summary", {}, context) == result
+        assert len(registry.calls) == 1
+        assert writer.events[-1]["evidence_origin"] == "platform-receipt-release"
+        assert writer.events[-1]["action_ref"] == writer.events[0]["action_ref"]
+        assert writer.events[-2]["evidence_origin"] == "platform-claim-attempt"
+        assert writer.events[-2]["decision"] == ("input_required" if blocked else "allow")
+
     async def test_an_over_scope_action_is_denied_before_approval_and_dispatch(self) -> None:
         ledger = MemoryApprovalLedger()
         governance = _ceiling_governance(_governance([ASK_RULE], ledger=ledger), granted=["docs:read"])
@@ -487,6 +682,44 @@ class TestSandboxApproval:
 
 
 class TestApprovalBinding:
+    @pytest.mark.parametrize("failure", ["invalid", "audit", "freeze"])
+    async def test_pre_dispatch_failure_keeps_the_claim_retryable(self, failure) -> None:
+        class FreezeAfterClaim(StubKillSwitch):
+            async def check_action(self, context):
+                self.calls += 1
+                return "kill_switch_workspace" if self.calls == 2 and failure == "freeze" else None
+
+        ledger = MemoryApprovalLedger()
+        claims = MemoryActionClaimLedger()
+        writer = _RecordingWriter(fail=failure == "audit")
+        registry = _Registry()
+        args = {"sku": "42"}
+        await _approved_binding(ledger, arguments=args)
+        governance = _governance(
+            [ASK_RULE], claims=claims, ledger=ledger, writer=writer, revocation=FreezeAfterClaim(None)
+        )
+        context = {"invocation_id": "retry-1", "approval_ref": "missing" if failure == "invalid" else "appr-1"}
+        with pytest.raises(GovernanceDeniedError) as denied:
+            await governance.execute_tool(registry, WRITE, args, context)
+        assert (
+            denied.value.violation
+            is {
+                "invalid": FloorViolation.APPROVAL_BINDING_INVALID,
+                "audit": FloorViolation.EVIDENCE_UNWRITABLE,
+                "freeze": FloorViolation.KILL_SWITCH_WORKSPACE,
+            }[failure]
+        )
+        key = governance._claim_key(WRITE, args, context)
+        record = await claims.resolve(key)
+        assert record is not None and record.completed and record.succeeded is False
+        binding = await ledger.get("appr-1")
+        assert binding is not None and binding.consumed_by_invocation_id == (key if failure == "audit" else None)
+        assert registry.calls == []
+        writer.fail = False
+        context["approval_ref"] = "appr-1"
+        assert await governance.execute_tool(registry, WRITE, args, context) == {"status": "ok"}
+        assert len(registry.calls) == 1
+
     async def test_ask_without_a_binding_is_denied_and_recorded_as_ask(self) -> None:
         writer = _RecordingWriter()
         registry = _Registry()
@@ -820,6 +1053,79 @@ def _sample_event() -> dict[str, Any]:
 
 
 class TestReverification:
+    async def test_owner_precedes_later_preclaim_denial_and_preflight(self, db_session) -> None:
+        from tests.conftest import test_session_factory
+
+        service = ToolDecisionService(session_factory=test_session_factory)
+        for origin in ("platform-boundary", "platform-preflight", "platform-preclaim-denial"):
+            decision = "allow" if origin == "platform-boundary" else "deny"
+            await service.persist_required(
+                DecisionEvidence(
+                    tool_name=WRITE,
+                    decision=decision,
+                    policy_decision=decision,
+                    layer="dispatch" if decision == "allow" else "hard_deny",
+                    action_ref="tool:original",
+                    origin=origin,
+                ).as_event()
+            )
+        verified = await service.reverify("tool:original", _AllowProfile(), session=db_session)
+        assert verified.original_decision == "allow"
+
+    @pytest.mark.parametrize("origin", ["platform-receipt-release", "platform-claim-attempt"])
+    async def test_non_owner_cannot_replace_expired_action_evidence(self, db_session, origin) -> None:
+        from tests.conftest import test_session_factory
+
+        service = ToolDecisionService(session_factory=test_session_factory)
+        await service.persist_required(
+            DecisionEvidence(
+                tool_name=WRITE,
+                decision="allow",
+                policy_decision="allow",
+                layer="dispatch",
+                action_ref="tool:receipt-only",
+                origin=origin,
+            ).as_event()
+        )
+        rows, count = await service.query(ToolDecisionQuerySchema(action_ref="tool:receipt-only"), session=db_session)
+        assert count == len(rows) == 1
+        with pytest.raises(KeyError, match="no retained decision evidence"):
+            await service.reverify("tool:receipt-only", _AllowProfile())
+
+    async def test_external_task_ceiling_is_not_reported_as_reproduced(self) -> None:
+        governance = _ceiling_governance(_governance([ALLOW_RULE]), granted=["docs:read"])
+        registry = _Registry()
+        with pytest.raises(GovernanceDeniedError):
+            await governance.execute_tool(registry, "finance_transfer", {"amount": 1}, {"agent_id": "7"})
+        assert registry.calls == []
+        record = governance.last_evidence
+        assert record is not None
+        assert (record.decision, record.policy_decision, record.violation) == ("deny", "allow", "task_ceiling_exceeded")
+        offline = PipelinePolicyProfile(pipeline=ToolPolicyPipeline(layers=[ProfileLayer(rules=[ALLOW_RULE])]))
+        result = await reverify_historical(record, offline)
+        assert result.outcome == "historical_input_insufficient"
+        assert result.original_decision == "deny" and not result.new_decision
+        assert result.missing == ("decision_facts",)
+
+    async def test_approval_outcomes_cannot_be_reproduced_by_an_ask_rule(self) -> None:
+        ledger = MemoryApprovalLedger()
+        governance = _governance([ASK_RULE], ledger=ledger)
+        offline = PipelinePolicyProfile(pipeline=ToolPolicyPipeline(layers=[ProfileLayer(rules=[ASK_RULE])]))
+        await governance.preflight(name=WRITE, arguments={"sku": "42"}, context=_dispatch())
+        assert (await reverify_historical(governance.last_evidence, offline)).outcome == "reproduced"
+        with pytest.raises(GovernanceDeniedError):
+            await governance.execute_tool(_Registry(), WRITE, {"sku": "42"}, _dispatch())
+        assert (await reverify_historical(governance.last_evidence, offline)).missing == ("decision_facts",)
+        await _approved_binding(ledger, arguments={"sku": "42"})
+        await governance.execute_tool(_Registry(), WRITE, {"sku": "42"}, _dispatch(approval_ref="appr-1"))
+        assert (await reverify_historical(governance.last_evidence, offline)).missing == ("decision_facts",)
+
+    async def test_a_profile_denial_can_still_be_reproduced(self) -> None:
+        record = await self._record([CEILING_RULE])
+        offline = PipelinePolicyProfile(pipeline=ToolPolicyPipeline(layers=[ProfileLayer(rules=[CEILING_RULE])]))
+        result = await reverify_historical(record, offline)
+        assert result.outcome == "reproduced" and result.original_decision == result.new_decision == "deny"
+
     async def _record(self, rules: list[dict[str, Any]]) -> DecisionEvidence:
         governance = _governance(rules, ledger=MemoryApprovalLedger())
         with contextlib.suppress(GovernanceDeniedError):

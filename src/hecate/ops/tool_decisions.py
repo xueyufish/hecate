@@ -142,7 +142,8 @@ class ToolDecisionService(DecisionSink):
         )
         self._drain_task: asyncio.Task[None] | None = None
         self._cleanup_task: asyncio.Task[None] | None = None
-        self._writer = SqlDecisionEvidenceWriter(session_factory)
+        self._session_factory = session_factory or async_session_factory
+        self._writer = SqlDecisionEvidenceWriter(self._session_factory)
 
     # ------------------------------------------------------------------
     # DecisionSink implementation (called from engine, must be non-blocking)
@@ -276,7 +277,7 @@ class ToolDecisionService(DecisionSink):
         """
         if session is not None:
             return await self._query_with_session(session, params)
-        async with async_session_factory() as sess:
+        async with self._session_factory() as sess:
             return await self._query_with_session(sess, params)
 
     async def _query_with_session(
@@ -332,23 +333,40 @@ class ToolDecisionService(DecisionSink):
         runtime_rules: tuple[Any, ...] | None = None,
         session: AsyncSession | None = None,
     ) -> Any:
-        """Judge the newest retained evidence of one action under a newer policy.
+        """Judge the business decision, excluding failed claims and receipt releases.
 
         Offline by construction: only the stored record and the caller's
         retained original facts are read — never the live principal, policy
         or freeze state. ``runtime_rules`` must be the rule set recorded as
         in force (``()`` when none was); a mismatch is insufficient input.
         """
-        from hecate.tools.policy.decision_evidence import DecisionEvidence, reverify_historical
-
-        records, _ = await self.query(
-            ToolDecisionQuerySchema(action_ref=action_ref, limit=1),
-            session=session,
+        from hecate.tools.policy.decision_evidence import (
+            CLAIM_ATTEMPT_ORIGIN,
+            EVIDENCE_ORIGIN,
+            RECEIPT_ORIGIN,
+            DecisionEvidence,
+            reverify_historical,
         )
-        if not records:
-            raise KeyError(f"no retained decision evidence for action {action_ref!r}")
+
+        stmt = (
+            select(ToolDecisionModel)
+            .where(
+                ToolDecisionModel.action_ref == action_ref,
+                ToolDecisionModel.deleted.is_(False),
+                ToolDecisionModel.evidence_origin.not_in((RECEIPT_ORIGIN, CLAIM_ATTEMPT_ORIGIN)),
+            )
+            # A later preflight or refusal before claim acquisition cannot
+            # supersede the owner's judgment. Keep them for actions with no owner.
+            .order_by((ToolDecisionModel.evidence_origin == EVIDENCE_ORIGIN).desc(), ToolDecisionModel.timestamp.desc())
+            .limit(1)
+        )
+        async with contextlib.nullcontext(session) if session is not None else self._session_factory() as db:
+            row = await db.scalar(stmt)
+            if row is None:
+                raise KeyError(f"no retained decision evidence for action {action_ref!r}")
+            evidence = DecisionEvidence.from_event(ToolDecisionReadSchema.model_validate(row).model_dump(mode="json"))
         return await reverify_historical(
-            DecisionEvidence.from_event(records[0].model_dump(mode="json")),
+            evidence,
             profile,
             retained_arguments=retained_arguments,
             retained_tool_metadata=retained_tool_metadata,

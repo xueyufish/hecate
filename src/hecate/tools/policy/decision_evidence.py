@@ -33,7 +33,10 @@ from hecate_governance.policy import PolicyContext, PolicyProfile, policy_digest
 EVIDENCE_SCHEMA_VERSION = 2
 EVIDENCE_ORIGIN = "platform-boundary"
 PREFLIGHT_ORIGIN = "platform-preflight"
-EVIDENCE_ORIGINS = (EVIDENCE_ORIGIN, PREFLIGHT_ORIGIN)
+RECEIPT_ORIGIN = "platform-receipt-release"
+CLAIM_ATTEMPT_ORIGIN = "platform-claim-attempt"
+PRECLAIM_DENIAL_ORIGIN = "platform-preclaim-denial"
+EVIDENCE_ORIGINS = (EVIDENCE_ORIGIN, PREFLIGHT_ORIGIN, RECEIPT_ORIGIN, CLAIM_ATTEMPT_ORIGIN, PRECLAIM_DENIAL_ORIGIN)
 
 ALLOW = "allow"
 DENY = "deny"
@@ -175,6 +178,7 @@ def redact_scope_basis(
     deployment_id: str | None,
     workspace_id: str | None,
     task_ref: str | None,
+    environment: str,
     call_context: Mapping[str, Any],
     task_ceiling: Mapping[str, Any] | None,
     runtime_rules: Sequence[Any] = (),
@@ -200,7 +204,7 @@ def redact_scope_basis(
         "approval_required": bool(call_context.get("approval_required", False)),
         "sandbox_enabled": bool(call_context.get("sandbox_enabled", False)),
         "tool_side_effect": call_context.get("tool_side_effect"),
-        "environment": call_context.get("environment"),
+        "environment": environment,
         "runtime_rules": {
             "digest": runtime_rules_digest(runtime_rules),
             "rule_ids": [str(getattr(rule, "rule_id", None) or repr(rule)) for rule in runtime_rules],
@@ -286,12 +290,26 @@ async def reverify_historical(
             reason="the decision depended on revocation, freeze or budget state that is not recomputed",
             layer=evidence.layer,
         )
-    if evidence.layer in _PARAMETER_LAYERS or evidence.violation in _PARAMETER_LAYERS:
+    if original == INPUT_REQUIRED or evidence.layer in _PARAMETER_LAYERS or evidence.violation in _PARAMETER_LAYERS:
         return ReverificationResult(
             "historical_input_insufficient",
             original,
             missing=("parameter_facts",),
             reason="the decision depended on parameter or provenance facts that are not policy inputs",
+            layer=evidence.layer,
+        )
+    # A profile can reproduce its own judgment, but cannot replay a later
+    # ceiling, sandbox route, approval consumption or a failed evaluation.
+    if (
+        original not in {ALLOW, DENY, REQUIRE_APPROVAL}
+        or evidence.policy_decision != original
+        or evidence.violation not in {"", "policy_hard_deny"}
+    ):
+        return ReverificationResult(
+            "historical_input_insufficient",
+            original,
+            missing=("decision_facts",),
+            reason="the retained profile judgment does not establish the final decision",
             layer=evidence.layer,
         )
     if retained_arguments is not None and tool_arguments_digest(dict(retained_arguments)) != evidence.arguments_hash:
@@ -341,16 +359,7 @@ async def reverify_historical(
     )
     outcome = await profile.evaluate(context)
     new_decision = _policy_decision_value(outcome.decision)
-    compared = evidence.policy_decision or original
-    if compared == INPUT_REQUIRED:
-        return ReverificationResult(
-            "historical_input_insufficient",
-            original,
-            missing=("parameter_facts",),
-            reason="the decision depended on parameter or provenance facts that are not policy inputs",
-            layer=evidence.layer,
-        )
-    reproduced = new_decision == compared
+    reproduced = new_decision == original
     return ReverificationResult(
         "reproduced" if reproduced else "diverges",
         original,
@@ -426,13 +435,16 @@ def runtime_rules_digest(rules: Sequence[Any]) -> str:
 
 __all__ = [
     "ALLOW",
+    "CLAIM_ATTEMPT_ORIGIN",
     "DENY",
     "DecisionEvidence",
     "EVIDENCE_ORIGIN",
     "EVIDENCE_ORIGINS",
     "EVIDENCE_SCHEMA_VERSION",
     "INPUT_REQUIRED",
+    "PRECLAIM_DENIAL_ORIGIN",
     "PREFLIGHT_ORIGIN",
+    "RECEIPT_ORIGIN",
     "REQUIRE_APPROVAL",
     "ReverificationOutcome",
     "ReverificationResult",

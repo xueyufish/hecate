@@ -31,6 +31,7 @@ at an entry leaves zero asks, zero consumption and zero dispatch.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
@@ -69,16 +70,20 @@ from hecate.execution.governance_revocation import PrincipalLifecycleRevocation
 from hecate.execution.rest_write import RestWriteRefusedError
 from hecate.tools.policy.decision_evidence import (
     ALLOW,
+    CLAIM_ATTEMPT_ORIGIN,
     DENY,
     EVIDENCE_ORIGIN,
     INPUT_REQUIRED,
+    PRECLAIM_DENIAL_ORIGIN,
     PREFLIGHT_ORIGIN,
+    RECEIPT_ORIGIN,
     REQUIRE_APPROVAL,
     DecisionEvidence,
     redact_input_attributes,
     redact_scope_basis,
     runtime_rule_identities,
 )
+from hecate.tools.policy.environment import SERVER_ENVIRONMENT, EnvironmentCeiling, EnvironmentTier
 from hecate.tools.policy.governance_adapter import PipelinePolicyProfile
 
 if TYPE_CHECKING:
@@ -168,9 +173,6 @@ class _Prepared:
     policy_digest: str
 
 
-_UNSET: Any = object()
-
-
 class PlatformGovernance:
     """Composition-owned facade over ``GovernanceService``.
 
@@ -199,7 +201,9 @@ class PlatformGovernance:
         require_durable_evidence: bool = False,
         metadata_lookup: MetadataLookup | None = None,
         sandbox_route: Callable[[str], bool] | None = None,
+        environment: EnvironmentCeiling = SERVER_ENVIRONMENT,
     ) -> None:
+        self._environment = environment
         self._identity = dict(identity or {})
         self._workspace_id = workspace_id
         self._service = service
@@ -323,6 +327,7 @@ class PlatformGovernance:
         parameter layer (the policy may still deny it earlier by name).
         """
         call_context = dict(context or {})
+        call_context["environment"] = self._environment.tier.value
         call_identity = dict(self._identity if identity is None else identity)
         principal = self.build_principal(call_context, call_identity)
         lookup = metadata_lookup or self._metadata_lookup
@@ -354,26 +359,17 @@ class PlatformGovernance:
             ),
         )
 
-    async def _judge(
+    async def _evaluate(
         self,
         prepared: _Prepared,
         *,
         registry: Any = None,
-        consume_approval: bool = False,
-        approval_ref: Any = _UNSET,
         origin: str = EVIDENCE_ORIGIN,
         sandbox_only: bool = False,
         receipt_only: bool = False,
     ) -> GovernanceDecision:
-        """Run the fixed-order chain once and record its evidence.
-
-        Layers 1–3 run inside ``GovernanceService.evaluate``; then the
-        sandbox feasibility (an action the policy bounds to the sandbox is
-        refused before anyone is asked when no sandbox can dispatch it);
-        then — only for the dispatch boundary — the approval binding.
-        """
+        """Evaluate layers 1–3 and sandbox feasibility without consuming an approval."""
         call_context = prepared.call_context
-        gov_context = prepared.gov_context
 
         async def _ceiling_check(_context: PolicyContext) -> CeilingVerdict | None:
             return self._ceiling_verdict(
@@ -385,7 +381,8 @@ class PlatformGovernance:
                 return None
             return await self._parameter_verdict(prepared.name, prepared.arguments, call_context)
 
-        evidence_writable = self._evidence_writer is not None or not self._require_durable_evidence
+        require_evidence = self._require_durable_evidence or origin == RECEIPT_ORIGIN
+        evidence_writable = self._evidence_writer is not None or not require_evidence
         # Evaluate revocation against the original server-owned run. Approval
         # bindings keep the scope they were minted with (including legacy sessions).
         decision = await self._service.evaluate(
@@ -396,25 +393,45 @@ class PlatformGovernance:
             parameter_check=_parameter_check,
         )
         if receipt_only and decision.violation is None:
-            return decision
-        if decision.violation is None and decision.parameter is None:
+            if origin != RECEIPT_ORIGIN:
+                return decision
+            # An ask governs the original effect. A settled receipt needs
+            # current release authorization, never another approval consumption.
+            decision = GovernanceDecision(
+                True, "settled receipt release allowed", policy_outcome=decision.policy_outcome
+            )
+        elif decision.violation is None and decision.parameter is None:
             unavailable = self._sandbox_unavailable(
                 decision.policy_outcome, prepared.name, registry, sandbox_only=sandbox_only
             )
             if unavailable is not None:
                 decision = unavailable
-            elif consume_approval and decision.awaiting_approval:
-                ref = approval_ref if approval_ref is not _UNSET else call_context.get("approval_ref")
-                binding = await self._service.check_approval(gov_context, ref, datetime.now(UTC))
-                allowed = binding.check is BindingCheck.OK
-                decision = GovernanceDecision(
-                    allowed,
-                    "" if allowed else f"approval binding invalid: {binding.detail}",
-                    None if allowed else FloorViolation.APPROVAL_BINDING_INVALID,
-                    decision.policy_outcome,
-                    binding,
-                    DecisionLayer.DISPATCH if allowed else DecisionLayer.APPROVAL,
-                )
+        return decision
+
+    async def _authorize_dispatch(
+        self,
+        prepared: _Prepared,
+        decision: GovernanceDecision,
+        *,
+        approval_ref: str | None = None,
+    ) -> GovernanceDecision:
+        """Consume the execution owner's approval and persist its final judgment."""
+        if decision.awaiting_approval:
+            ref = approval_ref if approval_ref is not None else prepared.call_context.get("approval_ref")
+            binding = await self._service.check_approval(prepared.gov_context, ref, datetime.now(UTC))
+            allowed = binding.check is BindingCheck.OK
+            decision = GovernanceDecision(
+                allowed,
+                "" if allowed else f"approval binding invalid: {binding.detail}",
+                None if allowed else FloorViolation.APPROVAL_BINDING_INVALID,
+                decision.policy_outcome,
+                binding,
+                DecisionLayer.DISPATCH if allowed else DecisionLayer.APPROVAL,
+            )
+        return await self._audit(prepared, decision, EVIDENCE_ORIGIN)
+
+    async def _audit(self, prepared: _Prepared, decision: GovernanceDecision, origin: str) -> GovernanceDecision:
+        """Persist a judgment without advancing the action or spending an approval."""
         decision = await self._record_evidence(decision, prepared, origin)
         self._log_decision(prepared.name, prepared.principal, decision)
         return decision
@@ -471,9 +488,8 @@ class PlatformGovernance:
         )
         # An omitted explicit reference defers to the call context's
         # ``approval_ref`` (the executor passes the approved binding there).
-        return await self._judge(
-            prepared, consume_approval=True, approval_ref=_UNSET if approval_ref is None else approval_ref
-        )
+        decision = await self._evaluate(prepared)
+        return await self._authorize_dispatch(prepared, decision, approval_ref=approval_ref)
 
     async def preflight(
         self,
@@ -496,7 +512,9 @@ class PlatformGovernance:
         prepared = await self._prepare(
             name=name, arguments=arguments, context=context, identity=None, invocation_id=None
         )
-        decision = await self._judge(prepared, origin=PREFLIGHT_ORIGIN, receipt_only=receipt_only)
+        decision = await self._evaluate(prepared, origin=PREFLIGHT_ORIGIN, receipt_only=receipt_only)
+        if not receipt_only or decision.violation is not None:
+            decision = await self._audit(prepared, decision, PREFLIGHT_ORIGIN)
         parameter = decision.parameter
         governed = parameter.outcome if parameter is not None else None
         return PreflightVerdict(
@@ -644,6 +662,12 @@ class PlatformGovernance:
         call_context: dict[str, Any],
     ) -> CeilingVerdict | None:
         """Every ceiling the action must stay within; the first violation wins."""
+        if not self._environment.permits(
+            name, workspace_id=str(self._workspace_id) if self._workspace_id else None, actor=principal.actor
+        ):
+            return CeilingVerdict(
+                "tool exceeds the execution environment ceiling", f"environment:{self._environment.tier.value}:denied"
+            )
         if call_context.get("proposal_policy_refused") is True:
             return CeilingVerdict("proposal refused by the task access policy", "proposal:policy_denied")
         delegation_reason = self._delegation_check(call_identity, principal)
@@ -713,6 +737,23 @@ class PlatformGovernance:
             return _provenance_verdict(await self._field_guard.check(name, arguments, call_context))
         return None
 
+    async def _release_receipt(self, key: str, name: str, arguments: dict, context: dict, result: Any) -> Any:
+        """Authorize and audit external release under the already normalized claim key."""
+        if self._environment.tier is EnvironmentTier.SERVER:
+            return result
+        prepared = await self._prepare(
+            name=name,
+            arguments=arguments,
+            context={**context, "invocation_id": key},
+            identity=None,
+            invocation_id=key,
+        )
+        decision = await self._evaluate(prepared, origin=RECEIPT_ORIGIN, receipt_only=True)
+        decision = await self._audit(prepared, decision, RECEIPT_ORIGIN)
+        if not decision.allowed:
+            raise GovernanceDeniedError(decision.reason, violation=decision.violation, layer=decision.layer)
+        return result
+
     async def completed_result(self, name: str, arguments: dict, context: dict) -> tuple[bool, Any]:
         """Read a decided receipt before applying authorization for new effects."""
         from hecate_governance.claims import OutcomeUnknownError
@@ -732,7 +773,7 @@ class PlatformGovernance:
         ):
             raise GovernanceDeniedError("invocation identity or arguments conflict")
         if existing.completed and existing.succeeded:
-            return True, existing.result
+            return True, await self._release_receipt(key, name, arguments, context, existing.result)
         if not existing.completed:
             raise OutcomeUnknownError("invocation already claimed; reconciliation required before retry")
         return False, None
@@ -748,11 +789,9 @@ class PlatformGovernance:
     ) -> Any:
         """Authorize, claim, dispatch and persist one logical tool action.
 
-        This is the platform's single authoritative boundary. The chain runs
-        inside ``authorize_tool_call``; a layer-3 governed outcome is settled
-        as the action's recorded result (no approval, no business call), a
-        denial raises before any claim, and only an allowed action reaches
-        the claim, the business dispatch and the receipt.
+        Evaluate the hard limits before taking the claim. Only the claim
+        owner can consume an approval or record a new business decision.
+        An external ledger already owns its action when it enters here.
         """
         import json as _json
 
@@ -776,7 +815,7 @@ class PlatformGovernance:
         key = self._claim_key(name, arguments, call_context)
         principal = self.claim_principal(call_context)
         call_context["invocation_id"] = key
-        owns_claim = not call_context.get("ledger_owned")
+        local_claim = self._claims is not None and not call_context.get("ledger_owned")
         describe = getattr(registry, "describe", None)
         prepared = await self._prepare(
             name=name,
@@ -787,35 +826,48 @@ class PlatformGovernance:
             metadata_lookup=describe if callable(describe) else None,
         )
         call_context = prepared.call_context
-        decision = await self._judge(prepared, registry=registry, consume_approval=True, sandbox_only=sandbox_only)
-        parameter = decision.parameter
-        if parameter is not None and parameter.outcome is not None:
-            # A governed layer-3 outcome is the action's recorded result:
-            # the claim carries it so a replay returns it unchanged.
-            return await self._settle_blocked(
-                key, name, arguments, principal, parameter.outcome, owns_claim, call_context
-            )
-        if not decision.allowed:
+        decision = await self._evaluate(prepared, registry=registry, sandbox_only=sandbox_only)
+        governed_result = decision.parameter.outcome if decision.parameter is not None else None
+        if not decision.allowed and not decision.awaiting_approval and governed_result is None:
+            origin = PRECLAIM_DENIAL_ORIGIN if local_claim else EVIDENCE_ORIGIN
+            decision = await self._audit(prepared, decision, origin)
             raise GovernanceDeniedError(decision.reason, violation=decision.violation, layer=decision.layer)
-        if owns_claim:
+        if local_claim:
             claim = await self.begin_claim(key, tool_name=name, arguments=arguments, principal=principal)
-            if claim.status is ClaimStatus.COMPLETED_REPLAY:
-                return claim.record.result
-            if claim.status is ClaimStatus.CONFLICT:
+            if claim.status is not ClaimStatus.CLAIMED:
+                attempt = await self._audit(prepared, decision, CLAIM_ATTEMPT_ORIGIN)
+                if claim.status is ClaimStatus.DUPLICATE_IN_FLIGHT:
+                    raise OutcomeUnknownError(claim.detail or "invocation already claimed")
+                if attempt.violation is FloorViolation.EVIDENCE_UNWRITABLE:
+                    raise GovernanceDeniedError(attempt.reason, violation=attempt.violation, layer=attempt.layer)
+                if claim.status is ClaimStatus.COMPLETED_REPLAY and claim.record is not None:
+                    return await self._release_receipt(key, name, arguments, call_context, claim.record.result)
                 raise GovernanceDeniedError(claim.detail or "invocation conflict")
-            if claim.status is ClaimStatus.DUPLICATE_IN_FLIGHT:
-                raise OutcomeUnknownError(claim.detail or "invocation already claimed")
+        try:
+            # Claim acquisition can wait on another transaction. Recheck
+            # revocation before spending a binding, then again before dispatch.
+            if local_claim and decision.awaiting_approval:
+                denied = await self._service.check_revocation(self._revocation_context(prepared))
+                if denied is not None:
+                    decision = denied
+            decision = await self._authorize_dispatch(prepared, decision)
+            if not decision.allowed and (decision.parameter is None or decision.parameter.outcome is None):
+                raise GovernanceDeniedError(decision.reason, violation=decision.violation, layer=decision.layer)
+            if decision.allowed:
+                denied = await self._service.check_revocation(self._revocation_context(prepared))
+                if denied is not None:
+                    denied = await self._audit(prepared, denied, EVIDENCE_ORIGIN)
+                    raise GovernanceDeniedError(denied.reason, violation=denied.violation, layer=denied.layer)
+        except (Exception, asyncio.CancelledError):
+            # Before crossing the business boundary a failed owner is safe
+            # to retry. Never clear another request's or an unknown claim.
+            if local_claim:
+                await self.finish_claim(key, succeeded=False)
+            raise
+        if governed_result is not None:
+            return await self._settle_blocked(key, name, arguments, governed_result, local_claim, call_context)
         metadata = call_context.get("tool_metadata") or {}
         sandbox_required = sandbox_only or bool(decision.policy_outcome and decision.policy_outcome.sandbox_required)
-        # The claim and evidence writes can yield while an operator freezes
-        # the scope. Re-read before the business boundary, without consuming
-        # the same approval again.
-        denied = await self._service.check_revocation(self._revocation_context(prepared))
-        if denied is not None:
-            denied = await self._record_evidence(denied, prepared, "platform-boundary")
-            if owns_claim:
-                await self.finish_claim(key, succeeded=False)
-            raise GovernanceDeniedError(denied.reason, violation=denied.violation, layer=denied.layer)
         # Exceptions after entering the executor do not establish absence of effects.
         try:
             result = await self._dispatch(registry, name, arguments, call_context, sandbox_required)
@@ -829,7 +881,7 @@ class PlatformGovernance:
                 raise OutcomeUnknownError("tool result violates output schema; reconcile the claimed action")
             if self._field_guard is not None:
                 result = self._field_guard.prepare_business_result(result)
-        if owns_claim:
+        if local_claim:
             try:
                 await self.finish_claim(key, succeeded=True, result=result)
             except Exception as exc:
@@ -866,7 +918,6 @@ class PlatformGovernance:
         key: str,
         name: str,
         arguments: dict[str, Any],
-        principal: ActionPrincipal,
         outcome: Any,
         owns_claim: bool,
         call_context: dict[str, Any],
@@ -875,13 +926,6 @@ class PlatformGovernance:
         from hecate_governance.claims import OutcomeUnknownError
 
         if owns_claim:
-            claim = await self.begin_claim(key, tool_name=name, arguments=arguments, principal=principal)
-            if claim.status is ClaimStatus.COMPLETED_REPLAY:
-                return claim.record.result
-            if claim.status is ClaimStatus.CONFLICT:
-                raise GovernanceDeniedError(claim.detail or "invocation conflict")
-            if claim.status is ClaimStatus.DUPLICATE_IN_FLIGHT:
-                raise OutcomeUnknownError(claim.detail or "invocation already claimed")
             try:
                 await self.finish_claim(key, succeeded=True, result=outcome)
             except Exception as exc:
@@ -970,6 +1014,7 @@ class PlatformGovernance:
                 deployment_id=_first_text(call_identity.get("run_deployment_id"), gov_context.deployment_id),
                 workspace_id=gov_context.workspace_id,
                 task_ref=_first_text(call_identity.get("task_ref"), gov_context.task_ref),
+                environment=self._environment.tier.value,
                 call_context=call_context,
                 task_ceiling=self.task_ceiling_basis(),
                 runtime_rules=gov_context.runtime_rules,
@@ -1260,8 +1305,9 @@ def build_platform_governance(
     task_authorization: tuple[TaskAuthorizationSnapshot, TaskAuthorizationSurface] | None = None,
     evidence_writer: DecisionEvidenceWriter | None = None,
     metadata_lookup: MetadataLookup | None = None,
+    environment: EnvironmentCeiling = SERVER_ENVIRONMENT,
 ) -> PlatformGovernance:
-    """Assemble the platform governance facade (composition entry point).
+    """Assemble a server execution facade. External adapters must bind their release ceiling.
 
     ``override_model_budget`` with an explicit ``model_budget`` replaces the
     default workspace-quota gate for one dispatch (the durable Agent child
@@ -1323,6 +1369,7 @@ def build_platform_governance(
         task_authorization=task_authorization,
         evidence_writer=evidence_writer,
         metadata_lookup=metadata_lookup,
+        environment=environment,
     )
 
 
