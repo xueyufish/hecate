@@ -116,10 +116,17 @@ class AgentExecutor(TaskExecutor):
         if triggered_at is not None:
             if workspace_id is None:
                 return {"status": "failed", "error": "Scheduled agent trigger has no workspace"}
+            from hecate.execution.task_control import KillSwitchRefusedError
+
             try:
                 return await self._submit_trigger(task_id, workspace_id, resolved_agent_id, message, triggered_at)
             except _AgentScheduleAdmissionError as exc:
                 return {"status": "failed", "error": str(exc), "admission_blocked": str(exc)}
+            except KillSwitchRefusedError as exc:
+                # M2-T4: the fire is refused, recorded honestly and NOT a
+                # schedule-level admission problem — the schedule stays
+                # enabled and its next fire after the release is admitted.
+                return {"status": "failed", "error": str(exc), "reason": exc.reason, "frozen": True}
             except Exception as exc:  # noqa: BLE001 — report scheduler failure
                 logger.error("AgentExecutor submission failed for task %s: %s", task_id, exc)
                 return {"status": "failed", "error": str(exc)}
@@ -410,9 +417,22 @@ class WorkflowExecutor(TaskExecutor):
                 "handler_binding": recorded,
             }
         try:
+            from hecate.execution.task_control import KillSwitchRefusedError
+
             outcome = await self._submit_fixed_process_trigger(
                 task_id, workspace, resolved_agent, declared, recorded, triggered_at
             )
+        except KillSwitchRefusedError as exc:
+            # M2-T4: refused fire, recorded honestly; the schedule stays
+            # enabled and retries at its next fire after the release.
+            logger.warning("WorkflowExecutor fire for task %s refused by kill switch: %s", task_id, exc.reason)
+            return {
+                "status": "failed",
+                "error": str(exc),
+                "reason": exc.reason,
+                "frozen": True,
+                "handler_binding": recorded,
+            }
         except Exception as e:
             logger.error("WorkflowExecutor failed for task %s: %s", task_id, e)
             return {"status": "failed", "error": str(e), "handler_binding": recorded}

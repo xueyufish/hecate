@@ -27,6 +27,9 @@ from hecate.channel.api.tasks import (
     commands_router as task_commands_router,
 )
 from hecate.channel.api.tasks import (
+    kill_switch_router as task_kill_switch_router,
+)
+from hecate.channel.api.tasks import (
     reconciliation_router as task_reconciliation_router,
 )
 from hecate.channel.api.tasks import router as task_control_router
@@ -421,6 +424,7 @@ app.include_router(managed_router, prefix="/api", tags=["managed"])
 app.include_router(task_runs_router, prefix="/api", tags=["tasks"])
 app.include_router(task_commands_router, prefix="/api", tags=["tasks"])
 app.include_router(task_reconciliation_router, prefix="/api", tags=["tasks"])
+app.include_router(task_kill_switch_router, prefix="/api", tags=["tasks"])
 app.include_router(tool_decisions_router, prefix="/api", tags=["security"])
 app.include_router(security_findings_router, prefix="/api", tags=["security"])
 app.include_router(schedules_router, prefix="/api", tags=["schedules"])

@@ -104,6 +104,52 @@ class DecisionReference:
 
 
 @dataclass(frozen=True)
+class PrincipalReference:
+    """The server-recorded identity the run's actions were performed under.
+
+    This is the principal entitled to query the downstream system about
+    the action (M2-T4 reconciliation view): the human initiator, the agent
+    principal, the admitted deployment and the workload, exactly as frozen
+    on the run at creation. ``not_recorded`` is a first-class answer for a
+    run whose identity chain no longer parses.
+    """
+
+    status: Literal["recorded", "not_recorded"]
+    initiator: str | None = None
+    principal_id: str | None = None
+    deployment_ref: dict[str, Any] | None = None
+    workload_id: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return the whitelisted principal reference."""
+        return {
+            "status": self.status,
+            "initiator": self.initiator,
+            "principal_id": self.principal_id,
+            "deployment_ref": self.deployment_ref,
+            "workload_id": self.workload_id,
+        }
+
+
+def principal_reference(identity_chain: Any) -> PrincipalReference:
+    """Project a run's frozen identity chain into the whitelisted reference."""
+
+    from hecate.contracts.execution.identity import IdentityChain
+
+    try:
+        chain = IdentityChain.from_dict(identity_chain)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return PrincipalReference("not_recorded")
+    return PrincipalReference(
+        "recorded",
+        initiator=chain.initiator,
+        principal_id=chain.principal_id,
+        deployment_ref=chain.workload.deployment.to_dict(),
+        workload_id=chain.workload.workload_id,
+    )
+
+
+@dataclass(frozen=True)
 class ActionEvidenceReceipt:
     """One action's evidence receipt, whitelisted field by field."""
 
@@ -126,6 +172,7 @@ class ActionEvidenceReceipt:
     decision_ref: DecisionReference
     read_at: str
     ledger_source: str
+    principal: PrincipalReference | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return the receipt as the API's whitelisted payload."""
@@ -149,6 +196,7 @@ class ActionEvidenceReceipt:
             "decision_ref": self.decision_ref.to_dict(),
             "read_at": self.read_at,
             "ledger_source": self.ledger_source,
+            **({"principal": self.principal.to_dict()} if self.principal is not None else {}),
         }
 
 
@@ -247,12 +295,15 @@ async def read_action_evidence(
     task_ref: BackendRef,
     action_key: str,
     ledger_source: str,
+    identity_chain: Any = None,
 ) -> ActionEvidenceReceipt | None:
     """Read one action's evidence receipt from the recorded facts.
 
     Returns ``None`` when the run has no such action — a foreign action is
     indistinguishable from an absent one. The read never writes: no
-    ledger row, event, model call or tool call is touched.
+    ledger row, event, model call or tool call is touched. ``identity_chain``
+    is the run's frozen identity; when supplied the receipt carries the
+    whitelisted principal reference entitled to query the downstream.
     """
     action_row = await asyncio.to_thread(store.get_run_action, run_ref, action_key)
     if action_row is None:
@@ -317,4 +368,5 @@ async def read_action_evidence(
         decision_ref=decision_ref,
         read_at=datetime.now(UTC).isoformat(),
         ledger_source=ledger_source,
+        principal=principal_reference(identity_chain) if identity_chain is not None else None,
     )

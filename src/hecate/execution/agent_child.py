@@ -904,6 +904,17 @@ class AgentChildDelegateTool:
         if target_accepted + self.accepted_this_dispatch >= target_bound:
             return refusal(f"target {alias!r} has reached its declared call bound")
 
+        # M2-T4: a freeze on the parent's or the target's workspace, agent
+        # or deployment refuses the new Child Run before any budget is
+        # reserved. The refusal is structured model-visible data; no child
+        # task is created and existing children keep their receipts.
+        frozen = await self._freeze_reason(target)
+        if frozen is not None:
+            return refusal(
+                f"agent child call refused: {frozen} kill switch is active; "
+                "new child runs are blocked until the freeze is released"
+            )
+
         input_obj = args.get("input")
         problem = child_input_ok(input_obj, target.get("input_schema"))
         if problem is not None:
@@ -1131,6 +1142,56 @@ class AgentChildDelegateTool:
         import uuid as _uuid
 
         return _uuid.UUID(self._workspace_id)
+
+    async def _freeze_reason(self, target: dict[str, Any]) -> str | None:
+        """The active kill switch covering the parent or the target, if any (M2-T4).
+
+        Scope identities are the host's own: the policy workspace, the
+        frozen parent agent, the parent's admitted deployment and the
+        target agent's default deployment. An unreadable freeze state
+        reads as ``revocation_unverified`` so the call fails closed.
+        """
+
+        from sqlalchemy import select
+
+        from hecate.execution.governance_revocation import (
+            KillSwitchStateUnavailableError,
+            read_freeze_verdict,
+            uuid_or_none,
+        )
+        from hecate.models.agent_deployment import AgentDeploymentModel
+
+        workspace_id = self._policy_workspace()
+        parent_agent = uuid_or_none(self._parent_agent_id)
+        target_agent = self._target_agent(target)
+        parent_deployment = uuid_or_none((await self._parent_payload()).get("deployment_id"))
+        async with self._session_factory() as db:
+            try:
+                verdict = await read_freeze_verdict(
+                    db, workspace_id=workspace_id, agent_id=parent_agent, deployment_id=parent_deployment
+                )
+                if verdict.frozen:
+                    return verdict.reason
+                target_deployment = (
+                    (
+                        await db.execute(
+                            select(AgentDeploymentModel.id).where(
+                                AgentDeploymentModel.agent_id == target_agent,
+                                AgentDeploymentModel.workspace_id == workspace_id,
+                                AgentDeploymentModel.is_default.is_(True),
+                                ~AgentDeploymentModel.deleted,
+                            )
+                        )
+                    )
+                    .scalars()
+                    .first()
+                )
+                verdict = await read_freeze_verdict(
+                    db, workspace_id=workspace_id, agent_id=target_agent, deployment_id=target_deployment
+                )
+            except KillSwitchStateUnavailableError:
+                return "revocation_unverified"
+        return verdict.reason
 
     def _initiator_user(self) -> Any:
         if self._initiator_user_id is None:

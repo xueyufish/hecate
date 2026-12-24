@@ -266,6 +266,52 @@ class EntryExecutionService:
             )
         return True
 
+    async def _kill_switch_admission(
+        self, correlation: CorrelationInput, *, registration: AsyncSession | None = None, deployment: Any = None
+    ) -> ExecutionStoppedError | None:
+        """The typed stop for an execution whose scope is frozen, or ``None``.
+
+        The checked scopes are the entry's server-resolved workspace, agent
+        and default deployment. An unreadable freeze state refuses as
+        ``kill_switch_unverified`` (fail closed). Entries without a
+        workspace carry nothing this admission can judge.
+        """
+
+        if self._db is None or correlation.workspace_id is None:
+            return None
+        from hecate.execution.governance_revocation import read_freeze_verdict
+        from hecate.models.workspace import WorkspaceModel
+
+        try:
+            if registration is None:
+                deployment = await self._default_deployment(correlation)
+            else:
+                # Order registration and activation on the same workspace row.
+                # The registry transaction owns this lock through Task/Run creation.
+                await registration.execute(
+                    select(WorkspaceModel.id)
+                    .where(WorkspaceModel.id == correlation.workspace_id)
+                    .with_for_update(read=True)
+                )
+            verdict = await read_freeze_verdict(
+                registration if registration is not None else self._db,
+                workspace_id=correlation.workspace_id,
+                agent_id=correlation.agent_id,
+                deployment_id=deployment.id if deployment is not None else None,
+            )
+        except Exception:  # noqa: BLE001 — a failed lock or lookup must not enter fail-open correlation
+            logger.warning("Entry %s execution refused: kill switch state unreadable", self._entry_name)
+            return ExecutionStoppedError(
+                "kill_switch_unverified", "execution refused: the kill switch state could not be verified"
+            )
+        if not verdict.frozen:
+            return None
+        return ExecutionStoppedError(
+            "kill_switch_frozen",
+            f"execution refused: {verdict.reason} is active "
+            f"(active scopes: {', '.join(verdict.scopes)}); new tasks are blocked until the freeze is released",
+        )
+
     async def execute(
         self,
         *,
@@ -304,6 +350,14 @@ class EntryExecutionService:
         correlation = replace(correlation, session_id=session_id)
 
         workspace_id = correlation.workspace_id
+        # M2-T4 admission: a frozen workspace, agent or deployment refuses the
+        # execution BEFORE any Task/Run is registered, so a frozen scope
+        # creates no new tasks from this entry (chat sync/SSE, A2A, IM, MCP,
+        # schedule). The refusal is the entry's typed stop, rendered by each
+        # protocol adapter like every other execution stop.
+        kill_switch = await self._kill_switch_admission(correlation)
+        if kill_switch is not None:
+            raise kill_switch
         admission_error: Exception | None = None
         if self._db is not None and has_supplied_session_id and execute_kwargs.get("agent_mode", "chat") == "chat":
             from hecate.execution.entry_routing import SessionPathAccessError, require_verified_chat_history
@@ -803,6 +857,9 @@ class EntryExecutionService:
                 if correlation.existing_task_id is not None:
                     return await self._correlate_shared_task(registry, correlation)
                 return await self._correlate_per_request(registry, correlation, session_id=session_id)
+        except ExecutionStoppedError:
+            # Admission is mandatory even when correlation is best effort.
+            raise
         except TaskRunRegistryError as exc:
             logger.warning(
                 "Entry %s correlation failed: %s",
@@ -831,6 +888,9 @@ class EntryExecutionService:
     ) -> CorrelationResult:
         goal = correlation.goal or f"{self._entry_name} execution"
         deployment = await self._default_deployment(correlation)
+        stopped = await self._kill_switch_admission(correlation, registration=registry.session, deployment=deployment)
+        if stopped is not None:
+            raise stopped
         chain = await self._identity_chain(correlation, deployment)
         task = await registry.create_task(
             goal=goal,

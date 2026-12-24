@@ -186,7 +186,7 @@ async def test_receipt_over_real_service_dependency(api_records):
     response = await records["client"].get(f"/api/runs/{old.id}/action-evidence?action_key={key}")
     assert response.status_code == 200, response.text
     body = response.json()
-    assert set(body) == {"run_id", "task_id", "supported", "ledger_source", "receipt"}
+    assert set(body) == {"run_id", "task_id", "supported", "ledger_source", "receipt", "kill_switch"}
     assert body["supported"] is True
     assert body["ledger_source"] == "core"
     receipt = body["receipt"]
@@ -197,6 +197,23 @@ async def test_receipt_over_real_service_dependency(api_records):
     assert receipt["result_state"] == "recorded"
     assert receipt["result_verification"]["status"] == "verified"
     assert receipt["decision_ref"]["status"] == "not_recorded"
+    # M2-T4: the principal entitled to query downstream (the run's frozen
+    # identity chain, whitelisted) and the task scope's freeze state ride
+    # the receipt; neither widens the whitelist below.
+    assert set(receipt["principal"]) == {"status", "initiator", "principal_id", "deployment_ref", "workload_id"}
+    assert receipt["principal"]["status"] == "recorded"
+    assert set(body["kill_switch"]) == {
+        "workspace_id",
+        "agent_id",
+        "deployment_id",
+        "frozen",
+        "reason",
+        "active_scopes",
+        "new_tasks_blocked",
+        "new_actions_blocked",
+        "unverified",
+    }
+    assert body["kill_switch"]["frozen"] is False and body["kill_switch"]["unverified"] is False
     for secret in ("sk-PRIVATE", "full result", "session-sensitive"):
         assert secret not in response.text
     assert not _keys(body) & {"claim_token", "result_payload", "result_ref", "session_id", "arguments"}

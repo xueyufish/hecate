@@ -18,6 +18,7 @@ import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -370,10 +371,11 @@ class _Host:
     def __init__(
         self,
         profile_dir: Path,
-        transport: httpx.ASGITransport,
+        transport: httpx.AsyncBaseTransport,
         *,
         api: _BusinessApi,
         clock=None,
+        live_revocation: bool = False,
     ) -> None:
         self.profile = load_profile(profile_dir)
         assert self.profile.config.durable is not None
@@ -406,6 +408,32 @@ class _Host:
             transport=transport,
             clock=clock,
         )
+        governance = None
+        if live_revocation:
+            from hecate_governance.managed import ManagedLeasePolicyConfig, ManagedLeaseProfile, ManagedRevocationView
+            from hecate_governance.policy import GovernanceService
+            from hecate_runner.governance import LocalPolicyProfile, LocalRevocationView
+
+            config = SimpleNamespace(
+                write_enablement="experimental",
+                write_attestation="test business boundary",
+                rules=[
+                    {"tool": tool, "domains": ["domain_a"], "approval_required": False}
+                    for tool in ("query_inventory", "submit_inventory_update")
+                ],
+            )
+            governance = GovernanceService(
+                ManagedLeaseProfile(
+                    LocalPolicyProfile(config),
+                    ManagedLeasePolicyConfig(expected_policy_version=None),
+                    facts_provider=self.gate.facts,
+                    anchor_provider=self.gate.anchor,
+                ),
+                revocation=ManagedRevocationView(
+                    LocalRevocationView(config),
+                    live_check=lambda context: self.channel.check_action_revocation(context.task_ref),
+                ),
+            )
         self.engine = ExecutionEngine(
             self.profile,
             self.evidence,
@@ -413,6 +441,7 @@ class _Host:
             durable=self.durable,
             managed_identity=ManagedIdentity(principal=managed_principal_for(cp.trust_root), domains=cp.data_domains),
             lease_gate=self.gate,
+            governance_service=governance,
         )
         self.scheduler = ManagedExecutionScheduler(store=self.store, engine=self.engine, poll_interval_seconds=0.05)
 
@@ -477,6 +506,65 @@ async def test_scoped_lease_authorizes_protected_dispatch(platform, tmp_path: Pa
         assert api.count("submit_inventory_update") == 1
         assert api.count("query_inventory") == 1
         assert all(call["principal"] == managed_principal_for(ROOT_NAME) for call in api.calls)
+    finally:
+        host.close()
+
+
+@pytest.mark.parametrize("stop", [None, "workspace", "agent", "deployment", "offline"])
+async def test_kill_switch_rechecks_managed_action_during_run(platform, tmp_path: Path, stop) -> None:
+    """A live action check stops writes after a freeze or disconnect with a still-valid lease."""
+    from hecate.execution.kill_switch import KillSwitchService
+    from hecate.models.agent_deployment import AgentDeploymentModel
+
+    await platform["admit"]()
+    profile_dir = _write_auth_profile(tmp_path, f"sqlite:///{tmp_path / 'host.db'}", data_domains=("domain_a",))
+    offline = False
+
+    async def send(request: httpx.Request) -> httpx.Response:
+        if offline:
+            raise httpx.ConnectError("platform unavailable", request=request)
+        return await platform["transport"].handle_async_request(request)
+
+    class BusinessApi(_BusinessApi):
+        async def __call__(self, tool_name, arguments, principal, domains):
+            nonlocal offline
+            outcome = await super().__call__(tool_name, arguments, principal, domains)
+            if tool_name == "query_inventory" and stop == "offline":
+                offline = True
+            elif tool_name == "query_inventory" and stop is not None:
+                async with test_session_factory() as db:
+                    deployment = (await db.execute(select(AgentDeploymentModel))).scalars().one()
+                    target = {
+                        "workspace": {},
+                        "agent": {"agent_id": deployment.agent_id},
+                        "deployment": {"deployment_id": deployment.id},
+                    }[stop]
+                    receipt = await KillSwitchService(db).activate(
+                        workspace_id=WS,
+                        actor_id=ADMIN,
+                        scope=stop,
+                        reason="test freeze during a run",
+                        operation_id="managed-live-freeze",
+                        **target,
+                    )
+                    assert receipt.outcome == "activated"
+            return outcome
+
+    api = BusinessApi()
+    host = _Host(profile_dir, httpx.MockTransport(send), api=api, live_revocation=True)
+    try:
+        assert await host.channel.register() is True
+        await platform["opt_in"](managed_scope=["domain_a"])
+        delivery_id = await _accept(platform, host, _input())
+        assert await host.scheduler.drain_once() is True
+        await _wait_terminal(host.store, managed_task_ref(delivery_id))
+        assert api.count("query_inventory") == 1
+        assert api.count("submit_inventory_update") == int(stop is None)
+        if stop is not None:
+            expected = f"kill_switch_{stop}" if stop != "offline" else "revocation_unverified"
+            assert await host.channel.check_action_revocation(managed_task_ref(delivery_id).id) == expected
+        else:
+            assert await host.channel.check_action_revocation("unmapped") == "revocation_unverified"
     finally:
         host.close()
 

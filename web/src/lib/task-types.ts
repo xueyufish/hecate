@@ -254,6 +254,9 @@ export interface TaskDetail {
   /** Server-owned live-supplement composer capability; absent = the task
    * carries no live-input surface at all (non-controller or legacy). */
   live_input?: TaskLiveInputCapability;
+  /** M2-T4: the effective kill switch state of this task's workspace, agent
+   * and deployment; absent = the server did not report it. */
+  kill_switch?: KillSwitchState;
 }
 
 /** Server-owned capability for the running-task supplement composer. The
@@ -283,6 +286,8 @@ export interface RunActionsResponse {
   actions: RunActionItem[];
   ledger_source: string;
   supported: boolean;
+  /** M2-T4: the freeze state of the run's scope; absent = not reported. */
+  kill_switch?: KillSwitchState;
 }
 
 /**
@@ -326,6 +331,114 @@ export interface ActionEvidenceReceipt {
   decision_ref: DecisionReference;
   read_at: string;
   ledger_source: string;
+  /**
+   * M2-T4: the server-recorded identity the run's actions were performed
+   * under — the principal entitled to query the downstream about this
+   * action (frozen on the run at creation). `not_recorded` is a real
+   * answer for a run whose identity chain no longer parses.
+   */
+  principal?: PrincipalReference;
+}
+
+export interface PrincipalReference {
+  status: "recorded" | "not_recorded";
+  initiator: string | null;
+  principal_id: string | null;
+  deployment_ref: Record<string, unknown> | null;
+  workload_id: string | null;
+}
+
+export type KillSwitchScope = "workspace" | "agent" | "deployment";
+export type KillSwitchReason =
+  | "kill_switch_workspace"
+  | "kill_switch_agent"
+  | "kill_switch_deployment"
+  | "revocation_unverified";
+
+/**
+ * M2-T4: the effective kill switch state of one scope triple, as the server
+ * computed it. `frozen` means new tasks, Child Runs and wakes of this scope
+ * are refused and its queued work is held; reads and receipts stay
+ * available. `unverified` marks a state the server could not read — never
+ * render it as "not frozen".
+ */
+export interface KillSwitchState {
+  workspace_id: string | null;
+  agent_id: string | null;
+  deployment_id: string | null;
+  frozen: boolean | null;
+  reason: KillSwitchReason | null;
+  active_scopes: string[];
+  new_tasks_blocked: boolean | null;
+  /** Null when the current state could not be verified. */
+  new_actions_blocked: boolean | null;
+  unverified: boolean;
+}
+
+/** One active freeze row of the workspace (management status view). */
+export interface KillSwitchFreeze {
+  scope: KillSwitchScope;
+  agent_id: string | null;
+  deployment_id: string | null;
+  reason: string;
+  activated_by: string;
+  activated_at: string | null;
+  activation_id: string;
+  released_at: string | null;
+  released_by: string | null;
+  release_reason: string | null;
+  release_id: string | null;
+  activation_count: number;
+}
+
+export interface KillSwitchStatus extends KillSwitchState {
+  /** Every active freeze row of the workspace, newest first. */
+  freezes: KillSwitchFreeze[];
+}
+
+export type KillSwitchOutcome = "activated" | "already_active" | "released" | "not_frozen";
+
+/** One management operation's receipt: what was asked, what changed, by whom. */
+export interface KillSwitchReceipt {
+  operation: "activate" | "release";
+  operation_id: string;
+  scope: KillSwitchScope;
+  agent_id: string | null;
+  deployment_id: string | null;
+  outcome: KillSwitchOutcome;
+  actor_id: string;
+  reason: string;
+  performed_at: string;
+  /** The same operation id replays the recorded receipt. */
+  replayed: boolean;
+  freeze: KillSwitchFreeze | null;
+}
+
+export interface KillSwitchAuditItem {
+  operation_id: string;
+  operation: "activate" | "release";
+  scope: KillSwitchScope;
+  target: string;
+  agent_id: string | null;
+  deployment_id: string | null;
+  outcome: KillSwitchOutcome;
+  actor_id: string;
+  reason: string;
+  performed_at: string | null;
+}
+
+export interface KillSwitchAuditResponse {
+  items: KillSwitchAuditItem[];
+  total: number;
+}
+
+export interface KillSwitchOperateRequest {
+  scope: KillSwitchScope;
+  reason: string;
+  /** The caller's idempotency identity; one operation, one id. */
+  operation_id: string;
+  agent_id?: string | null;
+  deployment_id?: string | null;
 }
 
 export interface RunActionEvidenceResponse {
@@ -334,6 +447,8 @@ export interface RunActionEvidenceResponse {
   supported: boolean;
   ledger_source: string;
   receipt?: ActionEvidenceReceipt;
+  /** M2-T4: the freeze state of the action's own scope at read time. */
+  kill_switch?: KillSwitchState;
 }
 
 export const TASK_LIST_PAGE_SIZE = 20;
@@ -358,6 +473,24 @@ export const taskApi = {
   getActionEvidence(runId: string, actionKey: string) {
     const params = new URLSearchParams({ action_key: actionKey });
     return api.get<RunActionEvidenceResponse>(`/api/runs/${runId}/action-evidence?${params.toString()}`);
+  },
+  /** M2-T4: the workspace's freeze state (workspace ADMIN only; 403 otherwise). */
+  getKillSwitch(agentId?: string | null, deploymentId?: string | null) {
+    const params = new URLSearchParams();
+    if (agentId) params.set("agent_id", agentId);
+    if (deploymentId) params.set("deployment_id", deploymentId);
+    const query = params.toString();
+    return api.get<KillSwitchStatus>(`/api/kill-switch${query ? `?${query}` : ""}`);
+  },
+  getKillSwitchAudit(limit = 20, offset = 0) {
+    const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+    return api.get<KillSwitchAuditResponse>(`/api/kill-switch/audit?${params.toString()}`);
+  },
+  activateKillSwitch(body: KillSwitchOperateRequest) {
+    return api.post<KillSwitchReceipt>("/api/kill-switch/activate", body);
+  },
+  releaseKillSwitch(body: KillSwitchOperateRequest) {
+    return api.post<KillSwitchReceipt>("/api/kill-switch/release", body);
   },
 };
 
@@ -452,4 +585,45 @@ export function checkStatusLabel(status: string | null | undefined): string {
 export function digestPreview(digest: string | null | undefined): string {
   if (!digest) return "未记录";
   return digest.length > 16 ? `${digest.slice(0, 16)}…` : digest;
+}
+
+// ---------------------------------------------------------------------------
+// Kill switch wording (M2-T4). A freeze is a server fact; the page never
+// derives "not frozen" from an absent or unverified answer.
+// ---------------------------------------------------------------------------
+
+export const KILL_SWITCH_SCOPE_LABELS: Record<KillSwitchScope, string> = {
+  workspace: "工作区",
+  agent: "Agent",
+  deployment: "部署",
+};
+
+export const KILL_SWITCH_OUTCOME_LABELS: Record<KillSwitchOutcome, string> = {
+  activated: "已冻结",
+  already_active: "此前已冻结（未变更）",
+  released: "已解除",
+  not_frozen: "此前未冻结（未变更）",
+};
+
+const KILL_SWITCH_REASON_LABELS: Record<string, string> = {
+  kill_switch_workspace: "工作区紧急停止已生效",
+  kill_switch_agent: "Agent 紧急停止已生效",
+  kill_switch_deployment: "部署紧急停止已生效",
+  revocation_unverified: "紧急停止状态无法核实（按冻结处理）",
+};
+
+export function killSwitchReasonLabel(reason: string | null | undefined): string {
+  if (!reason) return "未冻结";
+  return KILL_SWITCH_REASON_LABELS[reason] ?? reason;
+}
+
+/** Summarize verified stops and the status of action enforcement. */
+export function killSwitchBlockNote(state: KillSwitchState | null | undefined): string | null {
+  if (!state) return null;
+  if (state.unverified) return "紧急停止状态无法核实。";
+  if (state.frozen !== true) return null;
+  if (state.new_actions_blocked !== true) {
+    return `新任务与新的子任务已被阻断（${killSwitchReasonLabel(state.reason)}）。受控动作的阻断状态待核实。`;
+  }
+  return `后续新的受控动作与新的子任务已被阻断（${killSwitchReasonLabel(state.reason)}）。已记录的回执保持不变。`;
 }

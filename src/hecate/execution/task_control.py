@@ -61,6 +61,12 @@ from hecate.execution.backend import EventPage
 from hecate.execution.delivery_acceptance_view import read_acceptance_view
 from hecate.execution.durable import ControlCommandRecorder, DurableTaskStore
 from hecate.execution.governance_events import RUN_TERMINAL, PlatformEventService
+from hecate.execution.governance_revocation import (
+    FreezeVerdict,
+    KillSwitchStateUnavailableError,
+    read_freeze_verdict,
+    uuid_or_none,
+)
 from hecate.execution.task_authorization import (
     PrincipalTaskAuthorizationPolicy,
     TaskAuthorizationPolicy,
@@ -83,6 +89,7 @@ from hecate.models.agent_deployment import AgentDeploymentModel
 from hecate.models.agent_principal import AgentPrincipalModel
 from hecate.models.run import RunModel
 from hecate.models.task import TaskModel
+from hecate.models.workspace import WorkspaceModel
 
 logger = logging.getLogger(__name__)
 
@@ -119,6 +126,31 @@ class TaskControlValidationError(TaskControlError):
 
 class SubmissionConflictError(TaskControlError):
     """Same idempotency key replayed with a different request digest (409)."""
+
+
+class KillSwitchRefusedError(TaskControlError):
+    """A kill switch freeze refused a new task, Child Run or wake (423 semantics).
+
+    ``reason`` is the broadest active freeze (``kill_switch_workspace``,
+    ``kill_switch_agent``, ``kill_switch_deployment``) or
+    ``revocation_unverified`` when the freeze state could not be read;
+    ``frozen_scopes`` lists every active granularity. Nothing was recorded
+    or consumed: the request can be replayed once the freeze is released.
+    Management-operation errors live in :mod:`hecate.execution.kill_switch`.
+    """
+
+    def __init__(self, reason: str, detail: str, *, frozen_scopes: tuple[str, ...] = ()) -> None:
+        super().__init__(detail)
+        self.reason = reason
+        self.frozen_scopes = frozen_scopes
+
+
+def _refusal_detail(verdict: FreezeVerdict, what: str) -> str:
+    scope = (verdict.reason or "kill_switch").removeprefix("kill_switch_")
+    return (
+        f"{what} refused: {scope} kill switch is active "
+        f"(active scopes: {', '.join(verdict.scopes) or scope}); release the freeze to continue"
+    )
 
 
 def _utc_now_iso() -> str:
@@ -675,6 +707,19 @@ class TaskControlService:
             workspace=str(workspace_id),
             request_digest=digest,
         )
+        # M2-T4 admission: the kill switch is checked as late as possible
+        # before the durable row is created, against the submission's own
+        # scope and its parent's. A frozen scope refuses NEW tasks; an
+        # already-registered idempotency key still falls through so the
+        # original submission stays readable (200) and a different request
+        # under that key still conflicts (409).
+        freeze = await self._admission_freeze(workspace_id, agent_id, deployment.id, input)
+        if freeze.frozen and not await self._replayable(idempotency_key, user_id, workspace_id):
+            raise KillSwitchRefusedError(
+                freeze.reason or "kill_switch",
+                _refusal_detail(freeze, "task submission"),
+                frozen_scopes=freeze.scopes,
+            )
         try:
             association: SubmissionAssociation = await asyncio.to_thread(
                 self._store.submit_task,
@@ -764,10 +809,20 @@ class TaskControlService:
         if hasattr(self._store, "engine") and self._dispatcher is not None:
             from hecate_durable.worker import DurableWorker
 
+            from hecate.execution.kill_switch import KillSwitchDispatchGate
+
             async def inline_dispatch(task_ref, record, lease) -> None:
                 await self._dispatcher(task_ref, record, lease, db=active_db)
 
-            worker = DurableWorker(self._store, inline_dispatch, leases=self._store.leases)
+            gate_factory = self._session_factory or async_sessionmaker(
+                active_db.bind, class_=AsyncSession, expire_on_commit=False
+            )
+            worker = DurableWorker(
+                self._store,
+                inline_dispatch,
+                leases=self._store.leases,
+                claim_gate=KillSwitchDispatchGate(self._store, gate_factory),
+            )
             await worker.dispatch_once(t_ref)
             await self._pump_events()
             return
@@ -907,6 +962,10 @@ class TaskControlService:
             # the page derive permission locally.
             detail["live_input"] = live_capability
         task_input = await asyncio.to_thread(self._store.get_task_input, t_ref) or {}
+        # M2-T4: the effective kill switch state of the task's bound scopes.
+        # Read-only like the rest of this GET — a frozen task stays fully
+        # observable (queries, receipts and idempotent reads stay available).
+        detail["kill_switch"] = await self.task_kill_switch_state(workspace_id, t_ref)
         if isinstance(task_input.get("agent_child_parent"), dict):
             # The child side: the durable delegation stamp it was accepted
             # under — read-only identity facts, never a command surface.
@@ -1256,6 +1315,7 @@ class TaskControlService:
             "actions": actions,
             "ledger_source": self._ledger_source,
             "supported": True,
+            "kill_switch": await self.task_kill_switch_state(workspace_id, task_ref_of(run.task_id)),
         }
 
     async def get_run_action_evidence(
@@ -1292,6 +1352,7 @@ class TaskControlService:
                 task_ref=BackendRef(RefKind.TASK, task.issuer_domain, str(task.id)),
                 action_key=action_key,
                 ledger_source=self._ledger_source,
+                identity_chain=run.identity_chain,
             )
         except Exception as exc:
             # Driver exceptions may contain URLs, SQL parameters or result
@@ -1306,6 +1367,9 @@ class TaskControlService:
             "supported": True,
             "ledger_source": self._ledger_source,
             "receipt": receipt.to_dict(),
+            # M2-T4: the freeze state of the action's own scope, so the
+            # operator sees "new actions blocked" next to the recorded facts.
+            "kill_switch": await self.task_kill_switch_state(workspace_id, task_ref_of(run.task_id)),
         }
 
     @staticmethod
@@ -1539,6 +1603,20 @@ class TaskControlService:
                         detail="idempotent replay of a settled command",
                         delivery=delivery.get(existing.command_id),
                     )
+        if kind in (ControlCommandKind.PROVIDE_INPUT, ControlCommandKind.RESUME):
+            # M2-T4: a wake re-queues a task for execution. While any scope
+            # the task is bound to is frozen the wake is refused and NOTHING
+            # is recorded — the deterministic resume and callback command ids
+            # stay unregistered, so the existing recovery consumers re-issue
+            # them after the release through the normal authorization,
+            # approval and lease gates. Cancellation stays available.
+            freeze = await self._task_freeze(workspace_id, t_ref)
+            if freeze.frozen:
+                raise KillSwitchRefusedError(
+                    freeze.reason or "kill_switch",
+                    _refusal_detail(freeze, f"{kind.value} wake"),
+                    frozen_scopes=freeze.scopes,
+                )
         runs = await self._registry.list_runs_for_task(task.id, workspace_id)
         latest_run = runs[-1] if runs else None
         record = existing or ControlCommandRecord(
@@ -3529,6 +3607,135 @@ class TaskControlService:
             )
         )
         return row.scalar_one_or_none()
+
+    # ------------------------------------------------------------------
+    # kill switch admission (M2-T4)
+    # ------------------------------------------------------------------
+
+    async def _admission_freeze(
+        self,
+        workspace_id: uuid.UUID,
+        agent_id: uuid.UUID,
+        deployment_id: uuid.UUID,
+        input: dict[str, Any],
+    ) -> FreezeVerdict:
+        """The effective freeze for a submission's own scope and its parent's.
+
+        A Child Run (agent child or workflow step) is admitted under the
+        intersection of its own scope and the parent task's: freezing
+        either side refuses the child. The parent identity comes from the
+        durable parent stamp the host adapter wrote, never from request
+        fields the caller could forge. An unreadable state is reported as
+        ``revocation_unverified`` so the caller fails closed.
+        """
+        parent_agent: uuid.UUID | None = None
+        parent_deployment: uuid.UUID | None = None
+        stamp = input.get("agent_child_parent") or input.get("workflow_parent")
+        try:
+            if isinstance(stamp, dict):
+                # The parent's original deployment can be frozen after delegation
+                # preflight. Resolve it from the durable binding, not today's default.
+                parent_ref = BackendRef.from_dict(stamp["task_ref"])
+                parent_input = await asyncio.to_thread(self._store.get_task_input, parent_ref) or {}
+                parent_agent = uuid_or_none(parent_input.get("agent_id"))
+                parent_deployment = uuid_or_none(parent_input.get("deployment_id"))
+                if (
+                    uuid_or_none(parent_input.get("workspace_id")) != workspace_id
+                    or parent_agent is None
+                    or parent_deployment is None
+                    or ("parent_agent_id" in stamp and uuid_or_none(stamp["parent_agent_id"]) != parent_agent)
+                ):
+                    raise ValueError("unverifiable parent task binding")
+            # Serialize this admission with management on PostgreSQL. Shared
+            # locks allow parallel submissions and survive the durable write.
+            await self._db.execute(
+                select(WorkspaceModel.id).where(WorkspaceModel.id == workspace_id).with_for_update(read=True)
+            )
+            verdict = await read_freeze_verdict(
+                self._db, workspace_id=workspace_id, agent_id=agent_id, deployment_id=deployment_id
+            )
+            if verdict.frozen or (parent_agent is None and parent_deployment is None):
+                return verdict
+            return await read_freeze_verdict(
+                self._db, workspace_id=workspace_id, agent_id=parent_agent, deployment_id=parent_deployment
+            )
+        except Exception as exc:  # noqa: BLE001 — uncertain admission must hold
+            logger.warning("task admission refused: kill switch state unreadable (%s)", type(exc).__name__)
+            return FreezeVerdict(
+                workspace_id, agent_id, deployment_id, "revocation_unverified", ("revocation_unverified",)
+            )
+
+    async def _replayable(
+        self, idempotency_key: str | None, user_id: uuid.UUID | None, workspace_id: uuid.UUID
+    ) -> bool:
+        """Whether a frozen submission still names an already-registered idempotency key.
+
+        Only the caller's own registration counts (same subject and
+        workspace); the durable store then either replays the original
+        association or raises the digest conflict itself.
+        """
+
+        if not idempotency_key:
+            return False
+        lookup = getattr(self._store, "submission_for_key", None)
+        if not callable(lookup):
+            return False
+        association = await asyncio.to_thread(lookup, idempotency_key)
+        key = getattr(association, "key", None)
+        if association is None or key is None:
+            return False
+        subject = str(user_id) if user_id is not None else "anonymous"
+        return key.subject == subject and key.workspace == str(workspace_id)
+
+    async def _task_freeze(
+        self,
+        workspace_id: uuid.UUID,
+        t_ref: BackendRef,
+        *,
+        agent_id: uuid.UUID | None = None,
+        deployment_id: uuid.UUID | None = None,
+    ) -> FreezeVerdict:
+        """The effective freeze for one existing task's bound scopes.
+
+        Scope identities come from the durable submission the task was
+        admitted under and from its run rows; an unreadable state is
+        ``revocation_unverified`` (fail closed).
+        """
+
+        payload = await asyncio.to_thread(self._store.get_task_input, t_ref) or {}
+        resolved_agent = agent_id or uuid_or_none(payload.get("agent_id"))
+        resolved_deployment = deployment_id or uuid_or_none(payload.get("deployment_id"))
+        if resolved_agent is None or resolved_deployment is None:
+            runs = await self._registry.list_runs_for_task(uuid.UUID(t_ref.id), workspace_id)
+            if runs:
+                resolved_deployment = resolved_deployment or runs[-1].deployment_id
+                if resolved_agent is None:
+                    resolved_agent = await self._db.scalar(
+                        select(AgentDeploymentModel.agent_id).where(AgentDeploymentModel.id == runs[-1].deployment_id)
+                    )
+        try:
+            return await read_freeze_verdict(
+                self._db,
+                workspace_id=workspace_id,
+                agent_id=resolved_agent,
+                deployment_id=resolved_deployment,
+            )
+        except KillSwitchStateUnavailableError:
+            logger.warning("kill switch state for task %s unreadable; treated as unverified", t_ref.id)
+            return FreezeVerdict(
+                workspace_id, resolved_agent, resolved_deployment, "revocation_unverified", ("revocation_unverified",)
+            )
+
+    async def task_kill_switch_state(self, workspace_id: uuid.UUID, t_ref: BackendRef) -> dict[str, Any]:
+        """The kill switch projection one task detail carries (read-only)."""
+
+        verdict = await self._task_freeze(workspace_id, t_ref)
+        return {
+            **verdict.to_dict(),
+            "new_tasks_blocked": verdict.frozen,
+            "new_actions_blocked": verdict.frozen,
+            "unverified": verdict.reason == "revocation_unverified",
+        }
 
     async def _identity_chain(
         self,

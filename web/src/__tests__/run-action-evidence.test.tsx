@@ -3,9 +3,12 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { StrictMode } from "react";
 
+import { KillSwitchPanel } from "@/components/tasks/kill-switch-panel";
 import { RunActionsPanel } from "@/components/tasks/run-actions-panel";
 import type {
   ActionEvidenceReceipt,
+  KillSwitchState,
+  TaskDetail,
   RunActionEvidenceResponse,
   RunActionsResponse,
 } from "@/lib/task-types";
@@ -15,6 +18,10 @@ const taskApiMock = vi.hoisted(() => ({
   get: vi.fn(),
   getActions: vi.fn(),
   getActionEvidence: vi.fn(),
+  getKillSwitch: vi.fn(),
+  getKillSwitchAudit: vi.fn(),
+  activateKillSwitch: vi.fn(),
+  releaseKillSwitch: vi.fn(),
 }));
 
 vi.mock("@/lib/task-types", async () => {
@@ -102,6 +109,10 @@ beforeEach(() => {
   taskApiMock.get.mockReset();
   taskApiMock.getActions.mockReset();
   taskApiMock.getActionEvidence.mockReset();
+  taskApiMock.getKillSwitch.mockReset();
+  taskApiMock.getKillSwitchAudit.mockReset();
+  taskApiMock.activateKillSwitch.mockReset();
+  taskApiMock.releaseKillSwitch.mockReset();
   taskApiMock.getActions.mockResolvedValue(actionsResponse(["a-1", "a-2"]));
 });
 
@@ -317,5 +328,137 @@ describe("action evidence receipt", () => {
     await userEvent.click(screen.getByRole("button", { name: "刷新" }));
     expect(await screen.findByTestId("evidence-error")).toHaveTextContent("FORBIDDEN");
     expect(screen.queryByTestId("evidence-ready")).not.toBeInTheDocument();
+  });
+});
+
+
+const frozen: KillSwitchState = {
+  workspace_id: "workspace-1",
+  agent_id: "agent-1",
+  deployment_id: "deployment-1",
+  frozen: true,
+  reason: "kill_switch_agent",
+  active_scopes: ["kill_switch_agent", "kill_switch_deployment"],
+  new_tasks_blocked: true,
+  new_actions_blocked: true,
+  unverified: false,
+};
+
+const frozenDetail: TaskDetail = {
+  task_id: "task-1",
+  workspace_id: "workspace-1",
+  goal: "reconcile",
+  issuer_domain: "hecate",
+  lifecycle_state: "running",
+  revision: 1,
+  created_at: null,
+  runs: [],
+  kill_switch: frozen,
+};
+
+describe("kill switch and reconciliation", () => {
+  it("keeps the ledger and downstream principal visible during a freeze", async () => {
+    const list = actionsResponse(["a-1", "a-2"]);
+    list.actions[0].pending_reconciliation = true;
+    list.actions[0].outcome = "unknown";
+    taskApiMock.getActions.mockResolvedValue({ ...list, kill_switch: frozen });
+    taskApiMock.getActionEvidence.mockResolvedValue(evidenceResponse({
+      kill_switch: frozen,
+      receipt: receipt({
+        outcome: "unknown",
+        result_state: "unknown",
+        result_digest: null,
+        pending_reconciliation: true,
+        principal: {
+          status: "recorded",
+          initiator: "user-1",
+          principal_id: "agent-principal-1",
+          deployment_ref: { id: "deployment-1" },
+          workload_id: "workload-1",
+        },
+      }),
+    }));
+    render(<RunActionsPanel runId="run-1" />);
+    expect(await screen.findByTestId("actions-kill-switch")).toHaveTextContent("新的受控动作");
+    expect(screen.getByTestId("pending-flag")).toHaveTextContent("待对账");
+    expect(screen.getAllByTestId("action-row")[1]).toHaveTextContent("a-2");
+    await openEvidence();
+    expect(await screen.findByTestId("evidence-principal-id")).toHaveTextContent("agent-principal-1");
+    expect(screen.getByTestId("evidence-arguments-digest")).toHaveTextContent("arg-digest");
+    expect(screen.getByTestId("evidence-result-state")).toHaveTextContent("结果未知");
+    expect(screen.getByTestId("evidence-reconciliation")).toHaveTextContent("是");
+  });
+
+  it("shows scope status without management controls for a non-admin", async () => {
+    taskApiMock.getKillSwitch.mockRejectedValue({ detail: { error: { code: "FORBIDDEN" } } });
+    taskApiMock.getKillSwitchAudit.mockResolvedValue({ items: [], total: 0 });
+    render(<KillSwitchPanel detail={{ ...frozenDetail, kill_switch: { ...frozen, new_actions_blocked: null } }} />);
+    expect(await screen.findByTestId("kill-switch-readonly")).toBeInTheDocument();
+    expect(screen.getByTestId("kill-switch-scopes")).toHaveTextContent("工作区未冻结Agent已冻结部署已冻结");
+    expect(screen.getByTestId("kill-switch-block-note")).toHaveTextContent("受控动作的阻断状态待核实");
+    expect(screen.queryByTestId("kill-switch-manage")).toBeNull();
+  });
+
+  it("does not present an old all-clear after a failed status refresh", async () => {
+    taskApiMock.getKillSwitch.mockRejectedValue(new Error("status unavailable"));
+    taskApiMock.getKillSwitchAudit.mockResolvedValue({ items: [], total: 0 });
+    const clear = { ...frozen, frozen: false, reason: null, active_scopes: [], new_actions_blocked: false,
+      new_tasks_blocked: false };
+    render(<KillSwitchPanel detail={{ ...frozenDetail, kill_switch: clear }} />);
+    expect(await screen.findByTestId("kill-switch-error")).toBeInTheDocument();
+    expect(screen.queryByTestId("kill-switch-clear")).toBeNull();
+  });
+
+  it("does not report an empty freeze list when the status cannot be verified", async () => {
+    taskApiMock.getKillSwitch.mockResolvedValue({
+      ...frozen, frozen: null, reason: "revocation_unverified", active_scopes: [],
+      new_actions_blocked: null, new_tasks_blocked: null, freezes: [], unverified: true,
+    });
+    taskApiMock.getKillSwitchAudit.mockResolvedValue({ items: [], total: 0 });
+    render(<KillSwitchPanel detail={frozenDetail} />);
+    expect(await screen.findByTestId("kill-switch-unverified")).toBeInTheDocument();
+    expect(screen.getByTestId("kill-switch-freezes")).toHaveTextContent("待核实");
+    expect(screen.queryByTestId("kill-switch-clear")).toBeNull();
+  });
+
+  it("retries a release with its original operation id and shows the recorded audit", async () => {
+    const deploymentOnly: KillSwitchState = {
+      ...frozen, reason: "kill_switch_deployment", active_scopes: ["kill_switch_deployment"],
+    };
+    taskApiMock.getKillSwitch
+      .mockResolvedValueOnce({ ...frozen, freezes: [] })
+      .mockResolvedValueOnce({ ...frozen, freezes: [] })
+      .mockResolvedValue({ ...deploymentOnly, freezes: [] });
+    taskApiMock.getKillSwitchAudit.mockResolvedValue({
+      items: [{
+        operation_id: "audit-release",
+        operation: "release",
+        scope: "agent",
+        target: "agent-1",
+        agent_id: "agent-1",
+        deployment_id: null,
+        outcome: "released",
+        actor_id: "admin-1",
+        reason: "已复核",
+        performed_at: null,
+      }],
+      total: 1,
+    });
+    taskApiMock.releaseKillSwitch.mockRejectedValueOnce(new Error("connection interrupted"))
+      .mockImplementation(async (body) => ({ ...body, operation: "release", outcome: "released", replayed: true }));
+    const onChanged = vi.fn();
+    render(<KillSwitchPanel detail={frozenDetail} onChanged={onChanged} />);
+    expect(await screen.findByTestId("kill-switch-audit-row")).toHaveTextContent("admin-1");
+    await userEvent.type(screen.getByTestId("kill-switch-reason"), "已复核");
+    await userEvent.click(screen.getByTestId("kill-switch-release"));
+    await userEvent.click(screen.getByTestId("kill-switch-confirm-accept"));
+    await userEvent.click(await screen.findByTestId("kill-switch-retry"));
+    await userEvent.click(screen.getByTestId("kill-switch-confirm-accept"));
+    expect(await screen.findByTestId("kill-switch-receipt-outcome")).toHaveTextContent("幂等重放");
+    expect(screen.getByTestId("kill-switch-frozen-reason")).toHaveTextContent("部署紧急停止");
+    expect(taskApiMock.releaseKillSwitch).toHaveBeenCalledTimes(2);
+    expect(taskApiMock.releaseKillSwitch.mock.calls[1]).toEqual(taskApiMock.releaseKillSwitch.mock.calls[0]);
+    expect(taskApiMock.activateKillSwitch).not.toHaveBeenCalled();
+    expect(onChanged).toHaveBeenCalledTimes(1);
   });
 });

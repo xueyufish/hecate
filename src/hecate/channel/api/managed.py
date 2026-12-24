@@ -81,10 +81,16 @@ def _host_error(exc: ManagedChannelError) -> HTTPException:
         CredentialAuthenticationError,
         DeliveryConflictError,
         EnrollmentNotActiveError,
+        KillSwitchFrozenError,
     )
 
     if isinstance(exc, CredentialAuthenticationError):
         return HTTPException(status_code=401, detail={"error": {"code": "unauthenticated", "message": str(exc)}})
+    if isinstance(exc, KillSwitchFrozenError):
+        # M2-T4: the kill switch closes new work for the host; a 403 with
+        # its own code so the host records the revocation and keeps
+        # uploading evidence.
+        return HTTPException(status_code=403, detail={"error": {"code": "kill-switch-frozen", "message": str(exc)}})
     if isinstance(exc, EnrollmentNotActiveError):
         return HTTPException(status_code=403, detail={"error": {"code": "enrollment-inactive", "message": str(exc)}})
     if isinstance(exc, DeliveryConflictError):
@@ -138,6 +144,11 @@ class EventsUploadRequest(BaseModel):
 class AttemptAssociationRequest(BaseModel):
     local_task_ref: dict[str, Any]
     local_run_ref: dict[str, Any]
+
+
+class ActionRevocationRequest(BaseModel):
+    local_task_ref: dict[str, Any]
+    config_fingerprint: str | None = None
 
 
 class CommandEffectRequest(BaseModel):
@@ -376,6 +387,7 @@ async def host_pull(
 
     from hecate.execution.managed_channel import (
         ConfigDriftError,
+        KillSwitchFrozenError,
         ManagedDeliveryService,
         issue_lease_for,
         verify_expected_config,
@@ -383,7 +395,7 @@ async def host_pull(
 
     try:
         await verify_expected_config(host, db, reported_fingerprint=config_fingerprint)
-    except ConfigDriftError as exc:
+    except (ConfigDriftError, KillSwitchFrozenError) as exc:
         raise _host_error(exc) from exc
 
     service = ManagedDeliveryService(db)
@@ -431,6 +443,7 @@ async def host_accept(
     from hecate.execution.managed_channel import (
         ConfigDriftError,
         DeliveryConflictError,
+        KillSwitchFrozenError,
         ManagedChannelError,
         ManagedDeliveryService,
         verify_expected_config,
@@ -438,7 +451,7 @@ async def host_accept(
 
     try:
         await verify_expected_config(host, db, reported_fingerprint=body.config_fingerprint)
-    except ConfigDriftError as exc:
+    except (ConfigDriftError, KillSwitchFrozenError) as exc:
         raise _host_error(exc) from exc
 
     service = ManagedDeliveryService(db)
@@ -449,11 +462,29 @@ async def host_accept(
             local_run_ref=body.local_run_ref,
         )
         await db.commit()
-    except DeliveryConflictError as exc:
+    except (DeliveryConflictError, KillSwitchFrozenError) as exc:
         raise _host_error(exc) from exc
     except ManagedChannelError as exc:
         raise _host_error(exc) from exc
     return {"delivery_row_id": row.id, "state": row.state}
+
+
+@router.post("/host/action-revocation")
+async def host_action_revocation(
+    body: ActionRevocationRequest,
+    db: Annotated[AsyncSession, Depends(get_db)],
+    host: HostDep,
+) -> dict[str, str | None]:
+    """Read live revocation for a task already accepted by this host."""
+    from hecate.execution.managed_channel import ManagedDeliveryService, verify_expected_config
+
+    try:
+        reason = await ManagedDeliveryService(db).action_revocation(host, body.local_task_ref)
+        if reason is None:
+            await verify_expected_config(host, db, reported_fingerprint=body.config_fingerprint)
+    except ManagedChannelError as exc:
+        raise _host_error(exc) from exc
+    return {"reason": reason}
 
 
 @router.post("/host/attempts")
@@ -472,6 +503,7 @@ async def host_associate_attempt(
             host,
             local_task_ref=body.local_task_ref,
             local_run_ref=body.local_run_ref,
+            starting_execution=True,
         )
         await db.commit()
     except ManagedChannelError as exc:

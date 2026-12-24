@@ -283,7 +283,7 @@ def _run_profile(profile: Profile, args: argparse.Namespace, *, trust_guard: Any
         revocation=(
             ManagedRevocationView(
                 LocalRevocationView(current_governance),
-                trust_revoked_provider=lambda: channel.authorization_revoked if channel is not None else False,
+                live_check=lambda context: channel.check_action_revocation(context.task_ref),
             )
             if channel is not None
             else LocalRevocationView(current_governance)

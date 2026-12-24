@@ -113,6 +113,8 @@ class DeploymentRegistry:
                 success=False,
             )
             raise DeploymentRegistryError(f"agent {agent_id} principal is revoked; new deployments are refused")
+        # M2-T4: a frozen agent takes no new deployment registration.
+        await self.assert_not_frozen(workspace_id, agent_id=agent_id, actor=registered_by)
 
         version_id = agent_version_id or await self._resolve_version(agent)
         version = await self._session.get(AgentVersionModel, version_id)
@@ -193,6 +195,8 @@ class DeploymentRegistry:
         deployment = await self.get_for_workspace(deployment_id, workspace_id)
         if deployment.agent_id != agent_id:
             raise DeploymentValidationError(f"deployment {deployment_id} does not belong to agent {agent_id}")
+        # M2-T4: a frozen deployment or agent is never promoted to default.
+        await self.assert_not_frozen(workspace_id, agent_id=agent_id, deployment_id=deployment_id, actor=actor_id)
         await self._session.execute(
             update(AgentDeploymentModel)
             .where(AgentDeploymentModel.agent_id == agent_id, AgentDeploymentModel.is_default.is_(True))
@@ -214,6 +218,52 @@ class DeploymentRegistry:
         if deployment is None or deployment.deleted or deployment.workspace_id != workspace_id:
             raise DeploymentNotFoundError(f"deployment {deployment_id} not found in workspace")
         return deployment
+
+    async def freeze_reason(
+        self,
+        workspace_id: uuid.UUID,
+        *,
+        agent_id: uuid.UUID | None = None,
+        deployment_id: uuid.UUID | None = None,
+    ) -> str | None:
+        """The active kill switch covering the workspace, agent or deployment (M2-T4).
+
+        ``None`` means no freeze applies. An unreadable freeze state reads
+        as ``revocation_unverified`` so every caller fails closed.
+        """
+
+        from hecate.execution.governance_revocation import KillSwitchStateUnavailableError, read_freeze_verdict
+
+        try:
+            verdict = await read_freeze_verdict(
+                self._session, workspace_id=workspace_id, agent_id=agent_id, deployment_id=deployment_id
+            )
+        except KillSwitchStateUnavailableError:
+            return "revocation_unverified"
+        return verdict.reason
+
+    async def assert_not_frozen(
+        self,
+        workspace_id: uuid.UUID,
+        *,
+        agent_id: uuid.UUID | None = None,
+        deployment_id: uuid.UUID | None = None,
+        actor: uuid.UUID | None = None,
+    ) -> None:
+        """Refuse a registration write on a frozen scope and audit the rejection."""
+
+        reason = await self.freeze_reason(workspace_id, agent_id=agent_id, deployment_id=deployment_id)
+        if reason is None:
+            return
+        await self._audit(
+            workspace_id=workspace_id,
+            actor=actor,
+            action="AGENT_DEPLOYMENT_REJECTED",
+            resource_id=deployment_id or agent_id,
+            detail={"reason": f"kill switch active: {reason}"},
+            success=False,
+        )
+        raise DeploymentRegistryError(f"kill switch active ({reason}); deployment changes are refused")
 
     async def list_for_agent(self, agent_id: uuid.UUID, workspace_id: uuid.UUID) -> list[AgentDeploymentModel]:
         """All live deployments of an agent inside one workspace."""

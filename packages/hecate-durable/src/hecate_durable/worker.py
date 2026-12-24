@@ -92,6 +92,20 @@ class WorkerStore(Protocol):
     def apply_task_state(self, task_ref: BackendRef, target: TaskLifecycleState, **kwargs: Any) -> TaskStateRecord: ...
 
 
+class ClaimGate(Protocol):
+    """Optional pre-claim admission injected by the platform (e.g. a kill switch).
+
+    The worker asks the gate for every due ``queued`` task BEFORE it claims
+    the dispatch lease. ``False`` leaves the task queued untouched — no
+    lease, no ``dispatch_starts`` increment, no retry budget spent — so the
+    next cycle re-asks once the platform admits it again. The gate must
+    fail closed (answer ``False``) when it cannot decide; it never counts as
+    a dispatch failure.
+    """
+
+    async def __call__(self, record: TaskStateRecord) -> bool: ...
+
+
 class DurableWorker:
     """Lease-claimed durable dispatch with reconciliation and bounded retry."""
 
@@ -109,6 +123,7 @@ class DurableWorker:
         batch: int = 32,
         clock: Callable[[], datetime] | None = None,
         wait_reconciler: Callable[[], Awaitable[int]] | None = None,
+        claim_gate: ClaimGate | None = None,
     ) -> None:
         self._store = store
         self._dispatcher = dispatcher
@@ -123,6 +138,8 @@ class DurableWorker:
         # Named consumer: the platform's approval-wait expirer. Unset by
         # default — a bare durable worker keeps its exact prior behavior.
         self._wait_reconciler = wait_reconciler
+        # Optional platform admission before the claim (unset = no gate).
+        self._claim_gate = claim_gate
         self._draining = False
         self._inflight: set[str] = set()
         self._heartbeat_tasks: set[asyncio.Task[None]] = set()
@@ -136,14 +153,21 @@ class DurableWorker:
         revision also fences a superseded executor), and invokes the
         dispatcher. Failures count against the bounded retry budget; a
         task that moved on (cancelled, terminal, waiting) is skipped
-        honestly rather than forced.
+        honestly rather than forced. A task the injected claim gate holds
+        back stays queued and is not an attempt.
         """
 
+        return await self._try_dispatch(task_ref) is True
+
+    async def _try_dispatch(self, task_ref: BackendRef) -> bool | None:
+        """Return None only for a gate hold, which takes no dispatch slot."""
         if self._draining or self._lease_key(task_ref) in self._inflight:
             return False
         record = await asyncio.to_thread(self._store.get_task_state, task_ref)
         if record is None or record.lifecycle_state is not TaskLifecycleState.QUEUED or not self._due(record):
             return False
+        if not await self._claim_allowed(record):
+            return None
         key = self._lease_key(task_ref)
         handle = await asyncio.to_thread(self._leases.acquire, key, self._claim_holder(), self._lease_ttl)
         if handle is None:
@@ -158,6 +182,11 @@ class DurableWorker:
             ):
                 await self._release(handle)
                 return False  # moved on concurrently, or the lease was taken over
+            # Taking the lease can wait behind another owner. Re-read the gate
+            # at the dispatch boundary before changing the task or using an attempt.
+            if not await self._claim_allowed(record):
+                await self._release(handle)
+                return None
             await asyncio.to_thread(
                 self._store.apply_task_state,
                 task_ref,
@@ -199,16 +228,31 @@ class DurableWorker:
             except Exception:  # noqa: BLE001 — lease expiry clears it regardless
                 logger.exception("lease release failed for task %s", task_ref.id)
 
+    async def _claim_allowed(self, record: TaskStateRecord) -> bool:
+        if self._claim_gate is None:
+            return True
+        try:
+            return await self._claim_gate(record)
+        except Exception:  # noqa: BLE001 — an undecided gate holds the task; never an attempt
+            logger.warning("claim gate failed for task %s; held queued", record.task_ref.id)
+            return False
+
     async def reconcile(self) -> int:
         """One reconciliation pass: due queued tasks + stale running tasks."""
 
         dispatched = 0
         queued = await asyncio.to_thread(self._store.list_tasks, {TaskLifecycleState.QUEUED})
-        due = [record for record in queued if self._due(record)]
-        for record in due[: self._batch]:
-            if self._draining:
+        remaining = self._batch
+        for record in queued:
+            if self._draining or remaining <= 0:
                 break
-            if await self.dispatch_once(record.task_ref):
+            if not self._due(record):
+                continue
+            result = await self._try_dispatch(record.task_ref)
+            if result is None:
+                continue
+            remaining -= 1
+            if result:
                 dispatched += 1
         running = await asyncio.to_thread(self._store.list_tasks, {TaskLifecycleState.RUNNING})
         recovered = 0

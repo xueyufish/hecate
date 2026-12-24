@@ -42,6 +42,7 @@ from hecate.models import (  # noqa: F401
     im_identity_binding,
     inference_endpoint,
     intent_package,
+    kill_switch,
     knowledge,
     managed_delivery,
     memory,

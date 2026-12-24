@@ -25,7 +25,7 @@ keeps expiry and trusted-time enforcement.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -223,9 +223,11 @@ class ManagedRevocationView(RevocationView):
         inner: RevocationView,
         *,
         trust_revoked_provider: Callable[[], bool] | None = None,
+        live_check: Callable[[PolicyContext], Awaitable[str | None]] | None = None,
     ) -> None:
         self._inner = inner
         self._trust_revoked_provider = trust_revoked_provider
+        self._live_check = live_check
 
     async def is_revoked(self, principal: ActionPrincipal) -> bool:
         if await self._inner.is_revoked(principal):
@@ -235,6 +237,16 @@ class ManagedRevocationView(RevocationView):
             and self._trust_revoked_provider is not None
             and self._trust_revoked_provider()
         )
+
+    async def check_action(self, context: PolicyContext) -> str | None:
+        """For managed actions, prefer a current verdict over the last poll's state."""
+        principal = context.principal
+        if principal is None or principal.source is not PrincipalSource.MANAGED_DELIVERY or self._live_check is None:
+            return await super().check_action(context)
+        local_reason = await self._inner.check_action(context)
+        if local_reason is not None:
+            return local_reason
+        return await self._live_check(context)
 
 
 def facts_from_claims(claims: Any) -> ManagedLeaseFacts:

@@ -477,6 +477,7 @@ async def start_durable_worker(app: FastAPI) -> None:
     from hecate.execution.approval_wait_expiration import ApprovalWaitExpirer
     from hecate.execution.event_relay import PlatformOutboxProjector
     from hecate.execution.input_wait_expiration import InputWaitExpirer
+    from hecate.execution.kill_switch import KillSwitchDispatchGate
     from hecate.execution.task_dispatcher import PlatformTaskDispatcher
     from hecate.execution.timer_wait_wake import TimerWaitWaker
 
@@ -515,6 +516,9 @@ async def start_durable_worker(app: FastAPI) -> None:
         dispatcher,
         leases=store.leases,
         wait_reconciler=_platform_wait_reconcilers,
+        # M2-T4: tasks bound to a frozen scope stay queued until the kill
+        # switch is released; the gate is consulted before every claim.
+        claim_gate=KillSwitchDispatchGate(store, async_session_factory),
     )
     decision_recovery = ApprovalResumeRecovery(store, async_session_factory, worker=worker)
     relay = OutboxRelay(

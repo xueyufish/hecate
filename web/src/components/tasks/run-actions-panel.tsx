@@ -8,16 +8,16 @@ import {
   Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
 } from "@/components/ui/table";
 import {
-  taskApi, taskErrorCode, taskErrorMessage, type ActionEvidenceReceipt,
-  type DigestVerification, type RunActionItem,
+  killSwitchBlockNote, taskApi, taskErrorCode, taskErrorMessage, type ActionEvidenceReceipt,
+  type DigestVerification, type KillSwitchState, type RunActionItem,
 } from "@/lib/task-types";
 
 type PanelState =
   | { kind: "loading" }
-  | { kind: "unsupported" }
+  | { kind: "unsupported"; killSwitch?: KillSwitchState }
   | { kind: "error"; code: string | null; message: string }
-  | { kind: "empty" }
-  | { kind: "ready"; taskId: string; actions: RunActionItem[] };
+  | { kind: "empty"; killSwitch?: KillSwitchState }
+  | { kind: "ready"; taskId: string; actions: RunActionItem[]; killSwitch?: KillSwitchState };
 
 type ReceiptState =
   | { kind: "loading" }
@@ -42,7 +42,7 @@ const RESULT_STATE_LABELS: Record<string, string> = {
   unknown: "结果未知",
 };
 
-export function RunActionsPanel({ runId }: { runId: string }) {
+export function RunActionsPanel({ runId, refreshSignal }: { runId: string; refreshSignal?: number }) {
   const [response, setResponse] = useState<{ runId: string; state: PanelState }>({
     runId, state: { kind: "loading" },
   });
@@ -68,10 +68,10 @@ export function RunActionsPanel({ runId }: { runId: string }) {
         const body = await taskApi.getActions(runId);
         if (!active) return;
         const next: PanelState = !body.supported
-          ? { kind: "unsupported" }
+          ? { kind: "unsupported", killSwitch: body.kill_switch }
           : body.actions.length === 0
-            ? { kind: "empty" }
-            : { kind: "ready", taskId: body.task_id, actions: body.actions };
+            ? { kind: "empty", killSwitch: body.kill_switch }
+            : { kind: "ready", taskId: body.task_id, actions: body.actions, killSwitch: body.kill_switch };
         setResponse({ runId, state: next });
       } catch (err) {
         if (active) {
@@ -83,7 +83,7 @@ export function RunActionsPanel({ runId }: { runId: string }) {
     }
     void fetchActions();
     return () => { active = false; };
-  }, [runId, reloadTick]);
+  }, [runId, reloadTick, refreshSignal]);
 
   // A different Run invalidates the selection: the previous action may not
   // even exist in the new Run.
@@ -128,7 +128,7 @@ export function RunActionsPanel({ runId }: { runId: string }) {
     }
     void fetchReceipt();
     return () => { active = false; };
-  }, [selection, receiptTick, runId]);
+  }, [selection, receiptTick, runId, refreshSignal]);
 
   const selectedKey = selection?.runId === runId ? selection.actionKey : null;
   const receiptState: ReceiptState | null =
@@ -161,8 +161,11 @@ export function RunActionsPanel({ runId }: { runId: string }) {
     }
   }
 
+  const freezeNote = "killSwitch" in state ? killSwitchBlockNote(state.killSwitch) : null;
+
   return (
     <div className="space-y-2" aria-live="polite">
+      {freezeNote && <p className="text-sm font-medium text-destructive" data-testid="actions-kill-switch">{freezeNote}</p>}
       <div className="flex justify-end">
         <Button variant="outline" size="sm" disabled={state.kind === "loading"}
           onClick={() => { setReloadTick((t) => t + 1); setReceiptTick((t) => t + 1); }}>
@@ -301,7 +304,7 @@ function EvidenceReceiptView({ receipt }: { receipt: ActionEvidenceReceipt }) {
           testId="evidence-result-state"
         />
         <ReceiptFact label="结果记录时间" value={receipt.outcome_recorded_at} testId="evidence-recorded-at" />
-        <ReceiptFact label="参数摘要" value={receipt.arguments_digest} testId="evidence-arguments-digest" />
+        <ReceiptFact label="已记录参数摘要" value={receipt.arguments_digest} testId="evidence-arguments-digest" />
         <ReceiptFact label="结果摘要" value={receipt.result_digest} testId="evidence-result-digest" />
         <ReceiptFact
           label="决策引用"
@@ -313,6 +316,13 @@ function EvidenceReceiptView({ receipt }: { receipt: ActionEvidenceReceipt }) {
           testId="evidence-decision-ref"
         />
         <ReceiptFact label="读取时间" value={receipt.read_at} testId="evidence-read-at" />
+        <ReceiptFact label="下游查询主体" value={receipt.principal?.principal_id ?? null} testId="evidence-principal-id" />
+        {receipt.principal?.status === "recorded" && (
+          <>
+            <ReceiptFact label="发起方" value={receipt.principal.initiator} testId="evidence-initiator" />
+            <ReceiptFact label="工作负载" value={receipt.principal.workload_id} testId="evidence-workload-id" />
+          </>
+        )}
       </dl>
       <div className="space-y-1 text-xs">
         <VerificationFact
