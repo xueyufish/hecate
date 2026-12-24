@@ -531,8 +531,9 @@ async def test_check_action_fails_closed_when_state_cannot_be_read(db_session):
     assert await broken.check_action(_context()) == REVOCATION_UNVERIFIED
     with pytest.raises(KillSwitchStateUnavailableError):
         await read_freeze_verdict(_Broken(), workspace_id=DEFAULT_WORKSPACE_ID, agent_id=None, deployment_id=None)
-    # A session-less view cannot verify an action.
-    assert await PrincipalLifecycleRevocation(None, None).check_action(_context()) == REVOCATION_UNVERIFIED
+    # A session-less view has no state source: it defers to the compatible
+    # ``is_revoked`` contract (the db-less composition semantics).
+    assert await PrincipalLifecycleRevocation(None, None).check_action(_context()) is None
     assert await view.check_action(_context(workspace_id=None)) is None
 
 

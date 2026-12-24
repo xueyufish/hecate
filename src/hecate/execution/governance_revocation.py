@@ -10,7 +10,10 @@ contract for platform tool calls:
   binding) is checked against the persisted kill switch state. A freeze on
   any bound scope denies; a freeze state that cannot be read denies as
   ``revocation_unverified``; an action bound to no tenant scope at all is
-  left to the next policy layer.
+  left to the next policy layer. A view constructed without a session has
+  no state source: it judges only the compatible ``is_revoked`` contract —
+  exactly what the composition did before the freeze contract existed —
+  and defers scope verification to assemblies that wire one.
 
 Scope identities come only from server-verified facts: the ``PolicyContext``
 built by the composition root (workspace, deployment, principal), the agent
@@ -222,7 +225,9 @@ class PrincipalLifecycleRevocation(RevocationView):
         task's runs were admitted under. Every bound scope must be
         readable; a lookup failure is ``revocation_unverified``. An action
         bound to no tenant scope at all carries nothing this view can judge
-        and passes to the next policy layer.
+        and passes to the next policy layer. A view without a session
+        consults nothing: it defers to the compatible ``is_revoked``
+        contract so db-less assemblies keep their pre-freeze semantics.
         """
         principal = context.principal
         principal_agent = principal.agent_principal if principal else None
@@ -241,7 +246,10 @@ class PrincipalLifecycleRevocation(RevocationView):
         if principal_deployment and uuid_or_none(principal_deployment) != deployment_id:
             return REVOCATION_UNVERIFIED
         if self._db is None:
-            return REVOCATION_UNVERIFIED
+            # No state source: judge only the compatible ``is_revoked``
+            # contract, as the db-less composition always has, and leave the
+            # scope checks to assemblies that wire a readable session.
+            return await super().check_action(context)
         try:
             binding = await self._task_binding(context.task_ref)
             if binding is not None:
