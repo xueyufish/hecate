@@ -95,7 +95,7 @@ Record exact commands and observed results in the change's verification record o
 
 ## Push, review and merge
 
-Push requires explicit user confirmation in chat, including when using the wrapper:
+Follow the [commit and push rules in AGENTS.md](../../AGENTS.md#git-与交付) for both direct Git commands and the wrapper. By default, agents may commit task changes and push the topic branch to `origin` without asking for confirmation each time. Before pushing, verify that an independent reviewer approved the exact Git tree. If a rebase changes the tree, repeat the affected checks and obtain fresh approval.
 
 ```bash
 ./scripts/opsx-flow.sh push <change-name>
@@ -109,4 +109,4 @@ Ordinary development has nothing to archive. For a manually selected OpenSpec ch
 
 Archive does not certify CI, review, or merge success; report pending states and failed or skipped checks truthfully. Resolve incomplete tasks, failed required checks, or sync conflicts within scope; exceptional archival needs the user's explicit decision. Subsequent review fixes update the relevant records and rerun affected verification.
 
-Push requires explicit chat confirmation. OpenSpec activation or archival does not authorize push, merge, publishing, or worktree deletion. After all work has merged and its state is preserved, `opsx-flow.sh delete <change-name>` is available for requested cleanup; review local changes first. Never edit or commit directly on main.
+OpenSpec activation and archival leave the [repository authorization rules](../../AGENTS.md#git-与交付) in effect. The user merges the PR. Obtain separate authorization for releases and worktree deletion. After all work has merged and its state is preserved, `opsx-flow.sh delete <change-name>` is available for requested cleanup. Review local changes first. Never edit or commit directly on main.
