@@ -27,6 +27,7 @@ from hecate_runtime.tool_access import RuleAction, ToolRule
 from sqlalchemy import func, select
 
 from hecate.execution.approval_decision import ApprovalDecisionService
+from hecate.execution.kill_switch import KillSwitchService
 from hecate.execution.task_control import TaskControlService, task_ref_of
 from hecate.models.agent_deployment import AgentDeploymentModel
 from hecate.models.agent_principal import AgentPrincipalModel, PrincipalLifecycle
@@ -36,6 +37,7 @@ from hecate.models.run import RunModel
 from hecate.models.tool import ToolModel
 from hecate.models.tool_decision import ToolDecisionModel
 from hecate.models.user import UserModel
+from hecate.models.workspace_member import WorkspaceMemberModel, WorkspaceRole
 from tests.test_execution.conftest import HARNESS_OWNER as OWNER
 from tests.test_execution.conftest import HARNESS_WS as WS
 from tests.test_execution.test_harness_platform_migration import OWNER as HOWNER
@@ -64,6 +66,12 @@ class ScriptedLLM:
     def __init__(self) -> None:
         self.arguments = INVALID_ARGS
         self.calls: list[list[dict]] = []
+        self.before_proposal = None
+
+    async def _before_proposal(self) -> None:
+        if self.before_proposal is not None:
+            callback, self.before_proposal = self.before_proposal, None
+            await callback()
 
     def _tool_call(self) -> dict[str, Any]:
         return {
@@ -86,6 +94,7 @@ class ScriptedLLM:
                 finish_reason="stop",
                 usage={"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
             )
+        await self._before_proposal()
         return SimpleNamespace(
             content="",
             model=model or "stub-model",
@@ -100,6 +109,7 @@ class ScriptedLLM:
             yield {"content": "done", "tool_calls": None}
             yield {"content": "", "finish_reason": "stop", "tool_calls": None}
             return
+        await self._before_proposal()
         call = self._tool_call()
         yield {
             "content": "",
@@ -236,6 +246,20 @@ async def _declare(session_factory, agent_id, workspace_id, *, version_no: int) 
         )
         deployment.agent_version_id = version.id
         await db.commit()
+
+
+async def _activate_workspace(session_factory, workspace_id, owner_id) -> None:
+    async with session_factory() as db:
+        db.add(WorkspaceMemberModel(workspace_id=workspace_id, user_id=owner_id, role=WorkspaceRole.ADMIN))
+        await db.commit()
+        receipt = await KillSwitchService(db).activate(
+            workspace_id=workspace_id,
+            actor_id=owner_id,
+            scope="workspace",
+            reason="integration test",
+            operation_id="t4-policy-freeze",
+        )
+        assert receipt.outcome == "activated"
 
 
 async def _set_lifecycle(session_factory, agent_id, lifecycle: PrincipalLifecycle) -> None:
@@ -384,10 +408,16 @@ async def test_controller_refuses_before_asking_through_the_real_chain(
     """Schema, revocation and kill-switch refusals never reach the approval callback."""
     await _declare(harness["session_factory"], harness["agent_id"], WS, version_no=2)
     result = await _controller_submit(harness, f"t3 controller {case}")
-    if case != "schema":
+    if case == "principal_revoked":
         seen = _freeze(monkeypatch, violation)
+    elif case == "kill_switch":
+
+        async def activate_before_tool():
+            await _activate_workspace(harness["session_factory"], WS, OWNER)
+
+        llm_stub.before_proposal = activate_before_tool
     state = await _controller_run_once(harness, result.task_ref)
-    if case != "schema":
+    if case == "principal_revoked":
         await _assert_verified_scope(harness, uuid.UUID(result.task_ref.id), WS, seen)
     assert state.lifecycle_state.value != "waiting_approval", state.extra
     _assert_refused_before_approval(
@@ -515,18 +545,16 @@ async def _harness_worker(env):
     ],
 )
 async def test_harness_withholds_before_the_approval_gate_through_the_real_chain(
-    harness_real, llm_stub, monkeypatch, case, layer, violation
+    harness_real, llm_stub, case, layer, violation
 ) -> None:
     """The gateway withholds a refused action: no gate consultation, no durable approval, no dispatch."""
     env = harness_real
-    if case == "kill_switch":
-        seen = _freeze(monkeypatch, "kill_switch_workspace")
     worker = await _harness_worker(env)
     task_uuid = await _harness_submit(env, worker)
+    if case == "kill_switch":
+        await _activate_workspace(env["session_factory"], HWS, HOWNER)
     await worker.dispatch_once(task_ref_of(task_uuid))
     record = await _wait_terminal(env, task_uuid, waiting_ok=True)
-    if case == "kill_switch":
-        await _assert_verified_scope(env, task_uuid, HWS, seen)
     # Never an approval wait: the task finishes on the withheld receipt.
     assert record.lifecycle_state is TaskLifecycleState.SUCCEEDED, record.extra
     assert all(name != T3_TOOL for name, _ in env["business"].calls)
@@ -540,8 +568,8 @@ async def test_harness_withholds_before_the_approval_gate_through_the_real_chain
     )
 
 
-@pytest.mark.parametrize("revoked", [False, True])
-async def test_harness_asks_once_and_rechecks_approval_on_resume(harness_real, llm_stub, revoked) -> None:
+@pytest.mark.parametrize("revocation", [None, "principal_revoked", "kill_switch_workspace"])
+async def test_harness_asks_once_and_rechecks_approval_on_resume(harness_real, llm_stub, revocation) -> None:
     """Admissible: one park with a PENDING approval and zero dispatch. Revoked
     before the resume, the approved action is neither consumed nor dispatched:
     the platform records a denial against the original action identity."""
@@ -571,7 +599,7 @@ async def test_harness_asks_once_and_rechecks_approval_on_resume(harness_real, l
         expected_revision=record.revision,
         decided_by=str(approver),
     )
-    if not revoked:
+    if revocation is None:
         await worker.dispatch_once(task_ref_of(task_uuid))
         record = await _wait_terminal(env, task_uuid)
         rows = await _evidence(env["session_factory"], "platform-boundary")
@@ -585,7 +613,10 @@ async def test_harness_asks_once_and_rechecks_approval_on_resume(harness_real, l
         return
 
     # The principal is revoked while the approved action waits for its resume.
-    await _set_lifecycle(env["session_factory"], env["agent_id"], PrincipalLifecycle.REVOKED)
+    if revocation == "kill_switch_workspace":
+        await _activate_workspace(env["session_factory"], HWS, HOWNER)
+    else:
+        await _set_lifecycle(env["session_factory"], env["agent_id"], PrincipalLifecycle.REVOKED)
     await worker.dispatch_once(task_ref_of(task_uuid))
     record = await _wait_terminal(env, task_uuid)
     assert record.lifecycle_state is not TaskLifecycleState.WAITING_APPROVAL, record.extra
@@ -602,10 +633,11 @@ async def test_harness_asks_once_and_rechecks_approval_on_resume(harness_real, l
         assert (denial.decision, denial.decision_layer, denial.violation) == (
             "deny",
             "hard_deny",
-            "principal_revoked",
+            revocation,
         )
         assert denial.action_ref == ask.action_ref
     else:
+        assert revocation == "principal_revoked"
         assert record.lifecycle_state is TaskLifecycleState.RECONCILIATION_REQUIRED, (
             record.extra,
             [(row.decision, row.decision_layer, row.violation, row.action_ref) for row in rows],

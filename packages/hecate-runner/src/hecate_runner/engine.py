@@ -491,7 +491,6 @@ class ExecutionEngine:
                 self._mark_reconciliation(state, blocked)
                 self.record_tool_result(state, tool_name, blocked)
                 return blocked
-        self._evidence.append("tool_dispatch", state.principal, state.run_id, "started", {"tool": tool_name})
         schema_detail = self._input_schema_violation(tool_name, arguments)
         if schema_detail is not None:
             # step7 2.5: schema mismatch is rejected BEFORE the business call
@@ -500,7 +499,12 @@ class ExecutionEngine:
             outcome = {"status": "schema_invalid", "detail": schema_detail}
             self.record_tool_result(state, tool_name, outcome)
             return outcome
-        trust_refusal = self._trust_refusal(state, f"tool:{tool_name}")
+        revocation_refusal = await self._managed_dispatch_revocation(
+            state, tool_name, arguments, effect, invocation_id=invocation_id
+        )
+        trust_refusal = revocation_refusal or self._trust_refusal(state, f"tool:{tool_name}")
+        if trust_refusal is None:
+            self._evidence.append("tool_dispatch", state.principal, state.run_id, "started", {"tool": tool_name})
         if trust_refusal is not None:
             # Runtime revocation: refused after ledger arbitration (a decided
             # action still replays from the ledger above, never re-executes)
@@ -554,7 +558,9 @@ class ExecutionEngine:
                 if effect is not ToolSideEffectClass.READONLY:
                     state.needs_reconciliation = True
                 raise
-        output_detail = self._output_schema_violation(tool_name, outcome)
+        # A pre-dispatch refusal has no business output to validate. Preserve
+        # the denial rather than recording an unknown external effect.
+        output_detail = None if trust_refusal is not None else self._output_schema_violation(tool_name, outcome)
         if output_detail is not None:
             # step7 2.5: an off-contract result is not consumed as success —
             # the side effect already happened, so the outcome is unknown and
@@ -765,8 +771,9 @@ class ExecutionEngine:
         action request (subject, tool, parameter digest); the approval gate
         is the authority — it re-validates the binding under trusted time
         and consumes it atomically. Authorization is evidenced with its
-        source (``local_approval``); the lease nonce is not consumed, so
-        this path bridges disconnects without spending lease validity.
+        source (``local_approval``). The approval can bridge lease expiry
+        without spending the lease nonce. Managed revocation still requires
+        a current response from the control plane.
         """
 
         if self._approval_finder is None or self._lease_gate is None:
@@ -928,6 +935,24 @@ class ExecutionEngine:
             "status": "authorization",
             "detail": f"local policy denied: {decision.reason}",
         }
+
+    async def _managed_dispatch_revocation(
+        self,
+        state: RunState,
+        tool_name: str,
+        arguments: dict,
+        effect: ToolSideEffectClass,
+        *,
+        invocation_id: str | None,
+    ) -> dict | None:
+        if not state.managed or self._governance_service is None:
+            return None
+        context, _ = self._governance_context(state, tool_name, arguments, effect, invocation_id=invocation_id)
+        denial = await self._governance_service.check_revocation(context)
+        if denial is None:
+            return None
+        self._record_policy_decision(state, context, denial, ask=False)
+        return {"status": "authorization", "detail": denial.reason}
 
     async def _check_governed_arguments(self, context: Any) -> Any:
         from hecate_governance.policy import ParameterVerdict

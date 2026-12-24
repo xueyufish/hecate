@@ -276,6 +276,21 @@ class GovernanceDecision:
     rule_id: str = ""
 
 
+_REVOCATION_DENIALS: dict[str, tuple[FloorViolation, str]] = {
+    RevocationReason.PRINCIPAL_REVOKED: (FloorViolation.PRINCIPAL_REVOKED, "principal authorization has been revoked"),
+    RevocationReason.KILL_SWITCH_WORKSPACE: (
+        FloorViolation.KILL_SWITCH_WORKSPACE,
+        "kill switch active: workspace is frozen",
+    ),
+    RevocationReason.KILL_SWITCH_AGENT: (FloorViolation.KILL_SWITCH_AGENT, "kill switch active: agent is frozen"),
+    RevocationReason.KILL_SWITCH_DEPLOYMENT: (
+        FloorViolation.KILL_SWITCH_DEPLOYMENT,
+        "kill switch active: deployment is frozen",
+    ),
+    RevocationReason.UNVERIFIED: (FloorViolation.REVOCATION_UNVERIFIED, "revocation state could not be verified"),
+}
+
+
 class GovernanceService:
     """Applies the safety floor and one policy profile to action requests.
 
@@ -346,23 +361,9 @@ class GovernanceService:
                 FloorViolation.EVIDENCE_UNWRITABLE,
                 layer=DecisionLayer.HARD_DENY,
             )
-        if self._revocation is not None:
-            verdict = await self._revocation_verdict(self._revocation, context)
-            if verdict is not None:
-                violation, reason = verdict
-                rule_id = (
-                    f"revocation:{violation.value}"
-                    if violation
-                    in (
-                        FloorViolation.PRINCIPAL_REVOKED,
-                        FloorViolation.KILL_SWITCH_WORKSPACE,
-                        FloorViolation.KILL_SWITCH_AGENT,
-                        FloorViolation.KILL_SWITCH_DEPLOYMENT,
-                        FloorViolation.REVOCATION_UNVERIFIED,
-                    )
-                    else ""
-                )
-                return GovernanceDecision(False, reason, violation, layer=DecisionLayer.HARD_DENY, rule_id=rule_id)
+        revocation = await self.check_revocation(context)
+        if revocation is not None:
+            return revocation
         try:
             outcome = await self._profile.evaluate(context)
         except Exception as error:  # noqa: BLE001 - fail-closed by contract
@@ -495,29 +496,23 @@ class GovernanceService:
         """Backward-compatible alias of :meth:`check_approval`."""
         return await self.check_approval(context, approval_ref, now)
 
-    @staticmethod
-    async def _revocation_verdict(view: RevocationView, context: PolicyContext) -> tuple[FloorViolation, str] | None:
-        """Layer 1 revocation: any verdict or query failure stops the action.
-
-        An unrecognized verdict is treated as unverifiable — never as a pass.
-        """
+    async def check_revocation(self, context: PolicyContext) -> GovernanceDecision | None:
+        """Return the current hard denial, including at the last dispatch boundary."""
+        if self._revocation is None:
+            return None
         try:
-            reason = await view.check_action(context)
+            reason = await self._revocation.check_action(context)
         except Exception:  # noqa: BLE001 - an unverifiable revocation state fails closed
             reason = RevocationReason.UNVERIFIED
         if reason is None:
             return None
-        if reason == RevocationReason.PRINCIPAL_REVOKED:
-            return FloorViolation.PRINCIPAL_REVOKED, "principal authorization has been revoked"
-        if reason == RevocationReason.KILL_SWITCH_WORKSPACE:
-            return FloorViolation.KILL_SWITCH_WORKSPACE, "kill switch active: workspace is frozen"
-        if reason == RevocationReason.KILL_SWITCH_AGENT:
-            return FloorViolation.KILL_SWITCH_AGENT, "kill switch active: agent is frozen"
-        if reason == RevocationReason.KILL_SWITCH_DEPLOYMENT:
-            return FloorViolation.KILL_SWITCH_DEPLOYMENT, "kill switch active: deployment is frozen"
-        if reason == RevocationReason.UNVERIFIED:
-            return FloorViolation.REVOCATION_UNVERIFIED, "revocation state could not be verified"
-        return FloorViolation.REVOCATION_UNVERIFIED, "revocation state is unrecognized"
+        violation, message = _REVOCATION_DENIALS.get(
+            reason if isinstance(reason, str) else RevocationReason.UNVERIFIED,
+            _REVOCATION_DENIALS[RevocationReason.UNVERIFIED],
+        )
+        return GovernanceDecision(
+            False, message, violation, layer=DecisionLayer.HARD_DENY, rule_id=f"revocation:{violation.value}"
+        )
 
     async def _check_parameters(self, check: ParameterCheck, context: PolicyContext) -> ParameterVerdict | None:
         """Layer 3: a raising check is a refusal, never a pass."""

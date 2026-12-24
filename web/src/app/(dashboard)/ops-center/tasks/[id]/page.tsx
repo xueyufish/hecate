@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { useParams } from "next/navigation";
 import Link from "next/link";
 
+import { KillSwitchPanel } from "@/components/tasks/kill-switch-panel";
 import { TaskApprovalPanel } from "@/components/tasks/task-approval-panel";
 import { TaskChildObservationPanel } from "@/components/tasks/task-child-observation-panel";
 import { TaskContinuationPanel } from "@/components/tasks/task-continuation-panel";
@@ -149,6 +150,10 @@ export default function TaskDetailPage() {
         </div>
       )}
 
+      {detail.kill_switch && (
+        <KillSwitchPanel detail={detail} onChanged={refreshAfterCommand} refreshSignal={reloadTick} />
+      )}
+
       <div className="space-y-2" data-testid="task-approval-section">
         <h2 className="font-medium">审批决定</h2>
         <TaskApprovalPanel taskId={taskId} detail={detail} onIssued={refreshAfterCommand} />
@@ -224,7 +229,7 @@ export default function TaskDetailPage() {
       <div className="space-y-2">
         <h2 className="font-medium">动作记录</h2>
         {selectedRunId ? (
-          <RunActionsPanel runId={selectedRunId} />
+          <RunActionsPanel runId={selectedRunId} refreshSignal={reloadTick} />
         ) : (
           <p data-testid="actions-no-run">暂无 Run，无动作可查</p>
         )}

@@ -23,10 +23,9 @@ Responsibilities:
   across: the stream is held at the gap for reconciliation and the range is
   reported. Upload happens before new deliveries are requested (projection
   first).
-- **Disconnect semantics** — every channel failure degrades to "keep
-  serving locally, retry later". The lease expiring stops NEW protected
-  actions (the lease gate); it never switches the host to local
-  self-authorization, and local evidence retention is unaffected.
+- **Disconnect semantics** — a failed authority poll closes new protected
+  work until a successful pull. Lease expiry independently closes new
+  protected actions. Evidence uploads retry without changing authorization.
 
 The channel speaks plain HTTP/JSON against the platform's ``/managed``
 API — no platform imports, keeping the runner wheel closure clean.
@@ -905,6 +904,32 @@ class ManagedChannel:
             return
         self._recorded_gaps.add(marker)
 
+    async def check_action_revocation(self, task_id: str | None) -> str | None:
+        """Fetch the current revocation verdict for this host's accepted task."""
+        from hecate_governance.policy import RevocationReason
+
+        if not task_id:
+            return RevocationReason.UNVERIFIED
+        task_ref = BackendRef(RefKind.TASK, MANAGED_ISSUER, task_id)
+        try:
+            async with asyncio.timeout(30):
+                response = await self._request(
+                    "POST",
+                    "/managed/host/action-revocation",
+                    payload={"local_task_ref": task_ref.to_dict(), **self._reported_fingerprint()},
+                )
+        except TimeoutError:
+            return RevocationReason.UNVERIFIED
+        if response is None or "reason" not in response:
+            return RevocationReason.UNVERIFIED
+        reason = response["reason"]
+        if reason is None:
+            return None
+        try:
+            return RevocationReason(reason)
+        except (TypeError, ValueError):
+            return RevocationReason.UNVERIFIED
+
     async def associate_attempt(self, task_ref: BackendRef, run_ref: BackendRef) -> dict[str, Any] | None:
         """Register a host-local attempt before execution facts are projected."""
 
@@ -979,11 +1004,15 @@ class ManagedChannel:
 
         import httpx
 
+        route = path.split("?", 1)[0]
+        is_pull = route == "/managed/host/pull"
         headers: dict[str, str] = {}
         if auth:
             if self._credential is None:
                 credential = await self._exchange_credential()
                 if credential is None:
+                    if is_pull:
+                        self.authorization_revoked = True
                     return None
             headers["Authorization"] = "ManagedBearer " + json.dumps(self._credential)
         url = self._base_url + path
@@ -995,16 +1024,25 @@ class ManagedChannel:
             async with client:
                 response = await client.request(method, url, json=payload, headers=headers, timeout=30.0)
         except httpx.HTTPError as exc:
+            if is_pull:
+                self.authorization_revoked = True
             logger.warning("managed channel %s %s failed: %s", method, path, exc)
             return None
         if response.is_error:
+            if is_pull:
+                self.authorization_revoked = True
             try:
                 detail = response.json().get("detail")
             except (ValueError, AttributeError):
                 detail = None
             error = detail.get("error") if isinstance(detail, dict) else None
             if isinstance(error, dict):
-                if response.status_code == 403 and error.get("code") == "enrollment-inactive":
+                if response.status_code == 403 and error.get("code") in ("enrollment-inactive", "kill-switch-frozen"):
+                    # Both codes close new work for this host: the platform's
+                    # enrollment gate and its kill switch (M2-T4) are observed
+                    # through the same channel surface, so the managed
+                    # revocation view refuses protected actions until a later
+                    # successful pull clears the flag below.
                     self.authorization_revoked = True
                 if self._record_config_drift(error) is not None:
                     return None
@@ -1017,16 +1055,18 @@ class ManagedChannel:
             logger.warning("managed channel %s %s returned %d", method, path, response.status_code)
             return None
         try:
-            payload = response.json() if response.content else {}
+            payload = response.json() if response.content or is_pull else {}
         except ValueError:
             payload = None
         if not isinstance(payload, dict):
+            if is_pull:
+                self.authorization_revoked = True
             # A success status with an unreadable body confirms nothing.
             logger.warning(
                 "managed channel %s %s answered %d without a JSON object", method, path, response.status_code
             )
             return None
-        if path.split("?", 1)[0] in ("/managed/host/pull", "/managed/host/accept"):
+        if is_pull:
             self.last_config_drift = None
             self.authorization_revoked = False
         return payload

@@ -37,6 +37,14 @@ Task lifecycle surface over :class:`TaskControlService`:
 - ``GET /api/tasks/{id}/commands`` — read-only paged receipts of one
   task's commands, recorded states verbatim (no lazy expiry here).
 - ``GET /api/reconciliation/pending`` — the pending-reconciliation view.
+- ``GET /api/kill-switch`` / ``POST /api/kill-switch/activate`` /
+  ``POST /api/kill-switch/release`` / ``GET /api/kill-switch/audit`` —
+  the three-level kill switch (workspace / agent / deployment): current
+  freeze state, idempotent freeze and release with one audit receipt per
+  operation, and the management receipt page. Workspace ADMIN only; a
+  foreign or missing target is a 404. A freeze refuses new tasks, Child
+  Runs and wakes with ``423 KILL_SWITCH_REFUSED`` while every read, receipt
+  and idempotent replay of already-registered work stays available.
 
 This module is protocol adaptation only (auth context, request/response
 shapes, error mapping); all semantics live in the service.
@@ -77,6 +85,7 @@ router = APIRouter(prefix="/tasks", tags=["tasks"])
 runs_router = APIRouter(prefix="/runs", tags=["tasks"])
 commands_router = APIRouter(prefix="/commands", tags=["tasks"])
 reconciliation_router = APIRouter(prefix="/reconciliation", tags=["tasks"])
+kill_switch_router = APIRouter(prefix="/kill-switch", tags=["tasks"])
 
 
 class TaskSubmitRequest(BaseModel):
@@ -156,6 +165,26 @@ class ApprovalDecisionRequest(BaseModel):
     expected_revision: int = Field(ge=0)
 
 
+class KillSwitchOperateRequest(BaseModel):
+    """One kill switch management operation (activate or release).
+
+    ``scope`` selects the granularity; ``agent_id`` is required for the
+    agent scope and ``deployment_id`` for the deployment scope (the service
+    rejects any other combination). ``operation_id`` is the caller's
+    idempotency identity and ``reason`` the recorded operator reason. The
+    acting identity never travels in the body: it comes from the
+    AuthContext only.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    scope: Literal["workspace", "agent", "deployment"]
+    reason: str = Field(min_length=1, max_length=1024)
+    operation_id: str = Field(min_length=1, max_length=128)
+    agent_id: uuid.UUID | None = None
+    deployment_id: uuid.UUID | None = None
+
+
 def get_task_control_service(
     db: Annotated[AsyncSession, Depends(get_db)],
 ) -> TaskControlService:
@@ -211,7 +240,14 @@ def _error(code: str, message: str, http_status: int, details: Any = None) -> HT
 
 
 def _map_service_error(exc: Exception) -> HTTPException:
+    from hecate.execution.kill_switch import (
+        KillSwitchAuthorizationError,
+        KillSwitchConflictError,
+        KillSwitchError,
+        KillSwitchTargetNotFoundError,
+    )
     from hecate.execution.task_control import (
+        KillSwitchRefusedError,
         SubmissionConflictError,
         TaskControlError,
         TaskControlNotFoundError,
@@ -220,10 +256,28 @@ def _map_service_error(exc: Exception) -> HTTPException:
 
     if isinstance(exc, TaskControlNotFoundError):
         return _error("NOT_FOUND", str(exc), status.HTTP_404_NOT_FOUND)
+    if isinstance(exc, KillSwitchTargetNotFoundError):
+        # A foreign or missing freeze target is indistinguishable from a
+        # missing one.
+        return _error("NOT_FOUND", str(exc), status.HTTP_404_NOT_FOUND)
+    if isinstance(exc, KillSwitchAuthorizationError):
+        return _error("FORBIDDEN", str(exc), status.HTTP_403_FORBIDDEN)
     if isinstance(exc, SubmissionConflictError):
         return _error("IDEMPOTENCY_CONFLICT", str(exc), status.HTTP_409_CONFLICT)
+    if isinstance(exc, KillSwitchConflictError):
+        return _error("OPERATION_CONFLICT", str(exc), status.HTTP_409_CONFLICT)
     if isinstance(exc, TaskControlValidationError):
         return _error("INVALID_REQUEST", str(exc), status.HTTP_422_UNPROCESSABLE_ENTITY)
+    if isinstance(exc, KillSwitchRefusedError):
+        # The freeze refused the request; nothing was recorded or consumed.
+        return _error(
+            "KILL_SWITCH_REFUSED",
+            str(exc),
+            status.HTTP_423_LOCKED,
+            details={"reason": exc.reason, "frozen_scopes": list(exc.frozen_scopes)},
+        )
+    if isinstance(exc, KillSwitchError):
+        return _error("KILL_SWITCH_ERROR", str(exc), status.HTTP_500_INTERNAL_SERVER_ERROR)
     if isinstance(exc, TaskControlError):
         return _error("TASK_CONTROL_ERROR", str(exc), status.HTTP_500_INTERNAL_SERVER_ERROR)
     raise exc
@@ -901,5 +955,134 @@ async def pending_reconciliation(service: ServiceDep, ctx: AuthDep) -> dict[str,
         raise _error("FORBIDDEN", exc.message, status.HTTP_403_FORBIDDEN) from exc
     try:
         return await service.pending_reconciliation(workspace_id)
+    except Exception as exc:  # noqa: BLE001 — narrowed by _map_service_error
+        raise _map_service_error(exc) from exc
+
+
+# --- kill switch management (M2-T4) ------------------------------------------
+
+
+def _kill_switch_admin(ctx: AuthContext, db: AsyncSession) -> tuple[uuid.UUID, uuid.UUID]:
+    """Gate for every management entry: workspace, then the server-side ADMIN floor.
+
+    The acting identity is the AuthContext's user; a system-scoped or
+    anonymous identity never operates the switch. The persisted workspace
+    administrator membership is verified again inside the service.
+    """
+
+    workspace_id = _workspace_id(ctx)
+    try:
+        ensure_workspace_role(ctx, WorkspaceRole.ADMIN)
+    except WorkspaceRoleRequiredError as exc:
+        raise _error("FORBIDDEN", exc.message, status.HTTP_403_FORBIDDEN) from exc
+    if ctx.is_system_scope or ctx.user_id is None:
+        raise _error("FORBIDDEN", "a workspace ADMIN human identity is required", status.HTTP_403_FORBIDDEN)
+    del db  # the service reads on the request session bound to the task service
+    return workspace_id, ctx.user_id
+
+
+@kill_switch_router.get("")
+async def get_kill_switch_status(
+    service: ServiceDep,
+    ctx: AuthDep,
+    db: Annotated[AsyncSession, Depends(get_db)],
+    agent_id: Annotated[uuid.UUID | None, Query()] = None,
+    deployment_id: Annotated[uuid.UUID | None, Query()] = None,
+) -> dict[str, Any]:
+    """The current freeze state of the workspace (and of one agent/deployment)."""
+    from hecate.execution.kill_switch import KillSwitchService
+
+    workspace_id, _actor = _kill_switch_admin(ctx, db)
+    try:
+        return await KillSwitchService(service._db).status(  # noqa: SLF001 — the bound request session
+            workspace_id, agent_id=agent_id, deployment_id=deployment_id
+        )
+    except Exception as exc:  # noqa: BLE001 — narrowed by _map_service_error
+        raise _map_service_error(exc) from exc
+
+
+async def _operate_kill_switch(
+    operation: Literal["activate", "release"],
+    body: KillSwitchOperateRequest,
+    service: Any,
+    ctx: AuthContext,
+    db: AsyncSession,
+    response: Response,
+) -> dict[str, Any]:
+    from hecate.execution.kill_switch import KillSwitchService
+
+    workspace_id, actor_id = _kill_switch_admin(ctx, db)
+    try:
+        manage = KillSwitchService(service._db)  # noqa: SLF001 — the bound request session
+        receipt = await getattr(manage, operation)(
+            workspace_id=workspace_id,
+            actor_id=actor_id,
+            scope=body.scope,
+            reason=body.reason,
+            operation_id=body.operation_id,
+            agent_id=body.agent_id,
+            deployment_id=body.deployment_id,
+        )
+    except Exception as exc:  # noqa: BLE001 — narrowed by _map_service_error
+        raise _map_service_error(exc) from exc
+    payload = receipt.to_dict()
+    if operation == "activate" and payload["outcome"] == "activated" and not payload["replayed"]:
+        # A newly effective freeze is a new state; replays and no-ops are 200.
+        response.status_code = status.HTTP_201_CREATED
+    return payload
+
+
+@kill_switch_router.post("/activate")
+async def activate_kill_switch(
+    body: KillSwitchOperateRequest,
+    service: ServiceDep,
+    ctx: AuthDep,
+    db: Annotated[AsyncSession, Depends(get_db)],
+    response: Response,
+) -> dict[str, Any]:
+    """Freeze the workspace, one agent or one deployment.
+
+    Idempotent per ``operation_id``: the same operation replays its
+    receipt, a freeze already active is the recorded no-op
+    ``already_active``, and the response reports the freeze state as it
+    stands now. Once effective, new tasks, Child Runs and wakes of the
+    scope are refused and its queued work is held.
+    """
+    return await _operate_kill_switch("activate", body, service, ctx, db, response)
+
+
+@kill_switch_router.post("/release")
+async def release_kill_switch(
+    body: KillSwitchOperateRequest,
+    service: ServiceDep,
+    ctx: AuthDep,
+    db: Annotated[AsyncSession, Depends(get_db)],
+    response: Response,
+) -> dict[str, Any]:
+    """Release one freeze; other active freezes on the scope stay in effect.
+
+    Idempotent per ``operation_id``; releasing an unfrozen scope is the
+    recorded no-op ``not_frozen``. Held work resumes through the normal
+    recovery gates (authorization, approval, lease) — nothing is replayed.
+    """
+    return await _operate_kill_switch("release", body, service, ctx, db, response)
+
+
+@kill_switch_router.get("/audit")
+async def list_kill_switch_audit(
+    service: ServiceDep,
+    ctx: AuthDep,
+    db: Annotated[AsyncSession, Depends(get_db)],
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> dict[str, Any]:
+    """Read-only page of management receipts (activate/release), newest first."""
+    from hecate.execution.kill_switch import KillSwitchService
+
+    workspace_id, _actor = _kill_switch_admin(ctx, db)
+    try:
+        return await KillSwitchService(service._db).audit_log(  # noqa: SLF001 — the bound request session
+            workspace_id, limit=limit, offset=offset
+        )
     except Exception as exc:  # noqa: BLE001 — narrowed by _map_service_error
         raise _map_service_error(exc) from exc

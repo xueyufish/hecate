@@ -215,6 +215,17 @@ class InMemoryDurableTaskStore(DurableTaskStore):
                 extra={**current.extra, "workspace_id": str(workspace_id)},
             )
 
+    def submission_for_key(self, key: str) -> SubmissionAssociation | None:
+        """Mirror of ``SqlDurableStore.submission_for_key``: the committed association for a key."""
+
+        with self._lock:
+            existing = self._submissions.get(key)
+            return (
+                SubmissionAssociation(key=existing.key, task_ref=existing.task_ref, run_ref=existing.run_ref)
+                if existing
+                else None
+            )
+
     def get_task_input(self, task_ref: BackendRef) -> dict | None:
         """Replay input stored via ``apply_task_state(input_payload=...)``."""
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import httpx
 import pytest
@@ -16,7 +17,7 @@ from hecate_governance.principal import ActionPrincipal, PrincipalSource
 from hecate_runner import __main__ as cli
 from hecate_runner.engine import RunState
 from hecate_runner.local_approvals import DurableLocalApprovalLedger
-from hecate_runner.managed import ManagedChannel
+from hecate_runner.managed import ManagedChannel, managed_task_ref
 
 
 @pytest.mark.parametrize(
@@ -26,6 +27,8 @@ from hecate_runner.managed import ManagedChannel
         "missing",
         "revoked",
         "trust_revoked",
+        "offline",
+        "late_freeze",
         "hard_deny",
         "scope",
         "standalone",
@@ -45,6 +48,8 @@ async def test_cli_authorization_chain(case, tmp_path, monkeypatch):
     )
     config_path = directory / "runner.json"
     config = json.loads(config_path.read_text())
+    if case == "late_freeze":
+        config["tool_output_schemas"] = {"submit_inventory_update": {"type": "object"}}
     config["governance"] = {
         "write_enablement": "disabled" if case == "hard_deny" else "experimental",
         "write_attestation": "business-api-enforces-final-authorization",
@@ -70,13 +75,27 @@ async def test_cli_authorization_chain(case, tmp_path, monkeypatch):
         "lease_policy": {"policy_version": "v1", "max_staleness_seconds": 10},
     }
     config_path.write_text(json.dumps(config))
-    captured = {}
+    captured: dict[str, Any] = {}
     original_channel = cli.ManagedChannel
 
+    task_ref = managed_task_ref("test-delivery") if case != "standalone" else None
+    check_calls = 0
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal check_calls
+        assert request.url.path == "/managed/host/action-revocation"
+        assert json.loads(request.content)["local_task_ref"] == task_ref.to_dict()
+        check_calls += 1
+        if case == "offline":
+            raise httpx.ConnectError("control plane offline", request=request)
+        if case == "trust_revoked":
+            return httpx.Response(403, json={"detail": {"error": {"code": "enrollment-inactive"}}})
+        reason = "kill_switch_deployment" if case == "late_freeze" and check_calls == 3 else None
+        return httpx.Response(200, json={"reason": reason})
+
     def capture_channel(**kwargs):
-        channel = original_channel(**kwargs)
-        channel.authorization_revoked = case == "trust_revoked"
-        captured["channel"] = channel
+        channel = original_channel(**kwargs, transport=httpx.MockTransport(respond))
+        channel._credential = {"test": "verified-by-transport"}
         return channel
 
     monkeypatch.setattr(cli, "ManagedChannel", capture_channel)
@@ -118,7 +137,7 @@ async def test_cli_authorization_chain(case, tmp_path, monkeypatch):
                 expires_at=datetime.now(UTC) + timedelta(minutes=-1 if case == "expired_approval" else 10),
                 judgment="approved",
                 decided_by="other" if case == "unregistered_signer" else "approver",
-                task_scope="another-task" if case == "wrong_task" else None,
+                task_scope="another-task" if case == "wrong_task" else task_ref.id if task_ref else None,
             )
         )
         if case == "approved":
@@ -150,16 +169,22 @@ async def test_cli_authorization_chain(case, tmp_path, monkeypatch):
     wall[0] += timedelta(seconds=30)
     mono[0] += 30
     try:
-        state = RunState("r1", "running", "reader", principal.domains, managed=case != "standalone")
+        state = RunState("r1", "running", "reader", principal.domains, managed=case != "standalone", task_ref=task_ref)
         result = await engine._dispatch_tool(state, "submit_inventory_update", arguments)
         assert len(calls) == (1 if case in ("approved", "standalone") else 0)
         assert result["status"] == ("ok" if calls else "authorization")
         assert nonce not in gate._consumed
+        if case == "late_freeze":
+            assert state.dispatch_denied and not state.needs_reconciliation
+            assert check_calls == 3
+            assert "deployment is frozen" in result["detail"]
+        if case == "standalone":
+            assert check_calls == 0
         if case == "approved":
             binding = await authority.get("approved-action")
             assert binding.consumed_by_invocation_id is not None
             # Another logical action cannot reuse the approval.
-            second = RunState("r2", "running", "reader", principal.domains, managed=True)
+            second = RunState("r2", "running", "reader", principal.domains, managed=True, task_ref=task_ref)
             assert (await engine._dispatch_tool(second, "submit_inventory_update", arguments))[
                 "status"
             ] == "authorization"

@@ -73,6 +73,20 @@ class DeliveryConflictError(ManagedChannelError):
     """An accept maps a delivery to different local references (409 semantics)."""
 
 
+class KillSwitchFrozenError(ManagedChannelError):
+    """A kill switch freeze stops new work for this host (403 semantics).
+
+    Raised at the work-delivery boundary (pull and accept) and at delivery
+    queueing: no lease is issued, no delivery is handed over and no accept
+    is recorded while the workspace, the delivery's agent or its deployment
+    is frozen. Evidence upload stays open. An offline host converges through
+    its lease expiry: the lease it last pulled is single-use per protected
+    action and bounded by the lease TTL / staleness window, so after at most
+    one already-issued lease the managed profile refuses every further
+    protected action until a pull succeeds again.
+    """
+
+
 @dataclass(frozen=True)
 class HostContext:
     """The verified host identity behind one channel request.
@@ -198,17 +212,41 @@ def issue_lease_for(host: HostContext, secret: bytes, *, ttl_seconds: float) -> 
     return lease
 
 
+async def assert_host_not_frozen(host: HostContext, db: AsyncSession) -> None:
+    """Kill switch gate for the host's workspace (M2-T4 work-delivery boundary).
+
+    The host credential names the tenant; a workspace freeze therefore
+    stops every delivery, command and lease for the host. An unreadable
+    freeze state refuses as well (fail closed).
+    """
+
+    from hecate.execution.governance_revocation import KillSwitchStateUnavailableError, read_freeze_verdict
+
+    try:
+        verdict = await read_freeze_verdict(db, workspace_id=host.workspace_id, agent_id=None, deployment_id=None)
+    except KillSwitchStateUnavailableError as exc:
+        raise KillSwitchFrozenError("kill switch state could not be verified; new work is refused") from exc
+    if verdict.frozen:
+        raise KillSwitchFrozenError(
+            f"{verdict.reason} is active; deliveries, commands and leases are refused until the freeze is released"
+        )
+
+
 async def verify_expected_config(
     host: HostContext,
     db: AsyncSession,
     *,
     reported_fingerprint: str | None,
 ) -> None:
-    """Work-delivery boundary gate (pull/accept): the host's reported
-    configuration fingerprint must match the operator expectation armed on
-    its trust root. A mismatch refuses new deliveries/commands/leases —
-    evidence upload routes do not call this gate and stay open.
+    """Work-delivery boundary gate (pull/accept): kill switch, then configuration.
+
+    Two refusals, both closing new work: a kill switch freeze on the host's
+    workspace (:func:`assert_host_not_frozen`), and a configuration
+    fingerprint that fails the operator expectation armed on the trust
+    root. Neither gates evidence upload routes.
     """
+
+    await assert_host_not_frozen(host, db)
 
     from hecate.execution.trust_roots import TrustRootRegistry
 
@@ -258,6 +296,10 @@ class ManagedDeliveryService:
         run_ref: dict[str, Any],
         input_payload: dict[str, Any],
     ) -> ManagedDeliveryModel:
+        # M2-T4: a frozen scope queues no dispatch intent. The workspace
+        # gate runs first; the input payload's agent/deployment (server
+        # written on the platform side) decides the finer scopes.
+        await self.assert_scope_not_frozen(workspace_id, input_payload=input_payload)
         row = ManagedDeliveryModel(
             enrollment_id=enrollment_id,
             workspace_id=workspace_id,
@@ -296,15 +338,24 @@ class ManagedDeliveryService:
         # remain deliverable even after response loss or a late DB commit.
         if cursor and cursor != "0":
             _parse_cursor(cursor)
-        return list(
-            (
-                await self._session.execute(
-                    stmt.order_by(ManagedDeliveryModel.created_at, ManagedDeliveryModel.id).limit(limit)
-                )
-            )
-            .scalars()
-            .all()
+        # Count only eligible deliveries. A frozen prefix remains pending and
+        # must not starve unrelated agents sharing this host.
+        if limit <= 0:
+            return []
+        rows: list[ManagedDeliveryModel] = []
+        pending = await self._session.stream_scalars(
+            stmt.order_by(ManagedDeliveryModel.created_at, ManagedDeliveryModel.id).execution_options(yield_per=limit)
         )
+        try:
+            async for row in pending:
+                if await self._delivery_frozen(row):
+                    continue
+                rows.append(row)
+                if len(rows) == limit:
+                    break
+        finally:
+            await pending.close()
+        return rows
 
     async def accept(
         self,
@@ -330,6 +381,12 @@ class ManagedDeliveryService:
                     f"delivery {delivery_row_id} is already accepted with different local references"
                 )
             return row
+        # M2-T4: a frozen agent or deployment takes no new accept; the
+        # pending intent stays pending for redelivery after the release.
+        if await self._delivery_frozen(row):
+            raise KillSwitchFrozenError(
+                f"delivery {delivery_row_id} is held: its agent or deployment kill switch is active"
+            )
         row.state = DELIVERY_DELIVERED
         row.accepted_refs = {"task_ref": dict(local_task_ref), "run_ref": dict(local_run_ref)}
         row.accepted_at = _utc_now()
@@ -362,18 +419,53 @@ class ManagedDeliveryService:
             raise ManagedChannelError("platform task is assigned to multiple managed enrollments")
         return matches[0] if matches else None
 
+    async def action_revocation(self, host: HostContext, local_task_ref: dict[str, Any]) -> str | None:
+        """Resolve action scope from a host's accepted platform Run binding."""
+        from hecate_governance.policy import PolicyContext
+
+        from hecate.execution.governance_revocation import (
+            REVOCATION_UNVERIFIED,
+            PrincipalLifecycleRevocation,
+            uuid_or_none,
+        )
+        from hecate.models.run import RunModel
+
+        delivery = await self._find_host_delivery(host, local_task_ref)
+        if delivery is None:
+            return REVOCATION_UNVERIFIED
+        run_id = uuid_or_none(delivery.run_ref.get("id"))
+        run = await self._session.get(RunModel, run_id) if run_id is not None else None
+        if run is None or run.deleted or run.workspace_id != host.workspace_id:
+            return REVOCATION_UNVERIFIED
+        return await PrincipalLifecycleRevocation(self._session).check_action(
+            PolicyContext(
+                principal=None,
+                tool_name="",
+                arguments={},
+                arguments_digest="",
+                workspace_id=str(run.workspace_id),
+                task_ref=str(run.task_id),
+                deployment_id=str(run.deployment_id),
+            )
+        )
+
     async def associate_attempt(
         self,
         host: HostContext,
         *,
         local_task_ref: dict[str, Any],
         local_run_ref: dict[str, Any],
+        starting_execution: bool = False,
     ) -> dict[str, Any]:
         """Persist the platform mapping for a host attempt before execution facts arrive."""
 
         delivery = await self._find_host_delivery(host, local_task_ref)
         if delivery is None or delivery.accepted_refs is None:
             raise ManagedChannelError("no accepted delivery maps the host's local task reference")
+        if starting_execution:
+            await assert_host_not_frozen(host, self._session)
+            if await self._delivery_frozen(delivery):
+                raise KillSwitchFrozenError("the accepted delivery is frozen; managed execution is held")
         accepted = dict(delivery.accepted_refs)
         if accepted.get("task_ref") != local_task_ref:
             raise ManagedChannelError("attempt task reference does not match the accepted delivery")
@@ -468,17 +560,100 @@ class ManagedDeliveryService:
             and mapped["local_run_ref"] == local_run_ref
         )
 
+    async def assert_scope_not_frozen(
+        self, workspace_id: uuid.UUID, *, input_payload: dict[str, Any] | None = None
+    ) -> None:
+        """Refuse a dispatch intent for a frozen workspace, agent or deployment (M2-T4).
+
+        The agent and deployment come from the platform-written input
+        payload (``agent_id`` / ``deployment_id``); an unreadable freeze
+        state refuses as well.
+        """
+
+        from hecate.execution.governance_revocation import (
+            KillSwitchStateUnavailableError,
+            read_freeze_verdict,
+            uuid_or_none,
+        )
+
+        payload = input_payload or {}
+        try:
+            verdict = await read_freeze_verdict(
+                self._session,
+                workspace_id=workspace_id,
+                agent_id=uuid_or_none(payload.get("agent_id")),
+                deployment_id=uuid_or_none(payload.get("deployment_id")),
+            )
+        except KillSwitchStateUnavailableError as exc:
+            raise KillSwitchFrozenError("kill switch state could not be verified; delivery refused") from exc
+        if verdict.frozen:
+            raise KillSwitchFrozenError(f"{verdict.reason} is active; delivery refused until the freeze is released")
+
+    async def _delivery_frozen(self, row: ManagedDeliveryModel) -> bool:
+        """Whether the delivery's agent or deployment is frozen (M2-T4).
+
+        The scope is the platform-written ``input_payload`` the delivery
+        was queued with (``agent_id`` / ``deployment_id``); when it lacks
+        them, the platform run's admitted deployment supplies both. A
+        delivery carrying no agent/deployment identity is governed by the
+        workspace freeze alone (the pull/accept gate). An unreadable freeze
+        state holds the delivery.
+        """
+
+        from hecate.execution.governance_revocation import (
+            KillSwitchStateUnavailableError,
+            read_freeze_verdict,
+            uuid_or_none,
+        )
+        from hecate.models.agent_deployment import AgentDeploymentModel
+        from hecate.models.run import RunModel
+
+        payload = row.input_payload or {}
+        agent_id = uuid_or_none(payload.get("agent_id"))
+        deployment_id = uuid_or_none(payload.get("deployment_id"))
+        if deployment_id is None:
+            run_id = uuid_or_none((row.run_ref or {}).get("id"))
+            resolved = (
+                await self._session.execute(
+                    select(RunModel.deployment_id).where(
+                        RunModel.id == run_id, RunModel.workspace_id == row.workspace_id, RunModel.deleted.is_(False)
+                    )
+                )
+            ).scalar_one_or_none()
+            deployment_id = resolved
+        if agent_id is None and deployment_id is not None:
+            agent_id = (
+                await self._session.execute(
+                    select(AgentDeploymentModel.agent_id).where(
+                        AgentDeploymentModel.id == deployment_id, AgentDeploymentModel.deleted.is_(False)
+                    )
+                )
+            ).scalar_one_or_none()
+        if agent_id is None and deployment_id is None:
+            return False
+        try:
+            verdict = await read_freeze_verdict(
+                self._session, workspace_id=row.workspace_id, agent_id=agent_id, deployment_id=deployment_id
+            )
+        except KillSwitchStateUnavailableError:
+            return True
+        return verdict.frozen
+
     async def _find_host_delivery(
         self,
         host: HostContext,
         local_task_ref: dict[str, Any],
     ) -> ManagedDeliveryModel | None:
+        local_id = local_task_ref.get("id")
+        if not isinstance(local_id, str) or not local_id:
+            return None
         rows = (
             (
                 await self._session.execute(
                     select(ManagedDeliveryModel).where(
                         ManagedDeliveryModel.enrollment_id == host.enrollment_id,
                         ManagedDeliveryModel.workspace_id == host.workspace_id,
+                        ManagedDeliveryModel.accepted_refs["task_ref"]["id"].as_string() == local_id,
                         ManagedDeliveryModel.deleted.is_(False),
                     )
                 )

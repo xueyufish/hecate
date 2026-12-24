@@ -492,3 +492,64 @@ async def test_current_lease_token_does_not_wait_for_sqlite_writer(tmp_path) -> 
             assert await asyncio.to_thread(store.leases.current_token, handle.lease_key) == handle.fencing_token
     finally:
         store.dispose()
+
+
+@pytest.mark.asyncio
+async def test_claim_gate_holds_a_task_queued_without_an_attempt(suite) -> None:
+    """The injected pre-claim gate (platform kill switch) is not a dispatch failure."""
+    store, leases, clock = suite
+    held = submit_task(store, "held-by-gate")
+    free = submit_task(store, "admitted-by-gate")
+    dispatcher = RecordingDispatcher()
+    dispatcher.bind(store)
+    admitted: set[str] = set()
+
+    async def gate(record) -> bool:
+        return record.task_ref.id in admitted or record.task_ref.id == free.id
+
+    # A held task at the front must not consume the entire dispatch batch.
+    worker = make_worker(store, leases, clock, dispatcher, claim_gate=gate, batch=1)
+    assert await worker.dispatch_once(held) is False
+    assert await worker.reconcile() == 1  # only the admitted task dispatched
+    state = store.get_task_state(held)
+    assert state.lifecycle_state is TaskLifecycleState.QUEUED
+    assert "dispatch_starts" not in state.extra and "dispatch_attempts" not in state.extra
+    assert store.get_task_state(free).lifecycle_state is TaskLifecycleState.SUCCEEDED
+
+    # The gate is asked again every cycle; once it admits, the task dispatches normally.
+    admitted.add(held.id)
+    assert await worker.reconcile() == 1
+    assert store.get_task_state(held).lifecycle_state is TaskLifecycleState.SUCCEEDED
+    assert sorted(dispatcher.calls) == sorted([held.id, free.id])
+
+    # A gate that cannot decide fails closed: the task stays queued, not failed.
+    stuck = submit_task(store, "undecidable")
+
+    async def broken(record) -> bool:
+        raise RuntimeError("kill switch state unreadable")
+
+    worker = make_worker(store, leases, clock, dispatcher, claim_gate=broken)
+    assert await worker.dispatch_once(stuck) is False
+    assert store.get_task_state(stuck).lifecycle_state is TaskLifecycleState.QUEUED
+    assert "dispatch_attempts" not in store.get_task_state(stuck).extra
+
+
+@pytest.mark.asyncio
+async def test_gate_closes_while_taking_the_dispatch_lease(suite) -> None:
+    store, leases, clock = suite
+    task_ref = submit_task(store, "freeze-during-lease")
+    dispatcher = RecordingDispatcher()
+    dispatcher.bind(store)
+    decisions = iter([True, False, True, True])
+
+    async def gate(_record) -> bool:
+        return next(decisions)
+
+    worker = make_worker(store, leases, clock, dispatcher, claim_gate=gate)
+    assert not await worker.dispatch_once(task_ref)
+    state = store.get_task_state(task_ref)
+    assert state.lifecycle_state is TaskLifecycleState.QUEUED
+    assert "dispatch_starts" not in state.extra
+    assert dispatcher.calls == []
+    assert await worker.dispatch_once(task_ref)
+    assert dispatcher.calls == [task_ref.id]

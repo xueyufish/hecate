@@ -389,11 +389,7 @@ class PlatformGovernance:
         # Evaluate revocation against the original server-owned run. Approval
         # bindings keep the scope they were minted with (including legacy sessions).
         decision = await self._service.evaluate(
-            replace(
-                gov_context,
-                task_ref=_first_text(prepared.call_identity.get("task_ref"), gov_context.task_ref),
-                deployment_id=_first_text(prepared.call_identity.get("run_deployment_id"), gov_context.deployment_id),
-            ),
+            self._revocation_context(prepared),
             now=datetime.now(UTC),
             evidence_writable=evidence_writable,
             ceiling_check=_ceiling_check,
@@ -422,6 +418,15 @@ class PlatformGovernance:
         decision = await self._record_evidence(decision, prepared, origin)
         self._log_decision(prepared.name, prepared.principal, decision)
         return decision
+
+    @staticmethod
+    def _revocation_context(prepared: _Prepared) -> PolicyContext:
+        context = prepared.gov_context
+        return replace(
+            context,
+            task_ref=_first_text(prepared.call_identity.get("task_ref"), context.task_ref),
+            deployment_id=_first_text(prepared.call_identity.get("run_deployment_id"), context.deployment_id),
+        )
 
     def _sandbox_unavailable(
         self, outcome: PolicyOutcome | None, name: str, registry: Any, *, sandbox_only: bool
@@ -802,6 +807,15 @@ class PlatformGovernance:
                 raise OutcomeUnknownError(claim.detail or "invocation already claimed")
         metadata = call_context.get("tool_metadata") or {}
         sandbox_required = sandbox_only or bool(decision.policy_outcome and decision.policy_outcome.sandbox_required)
+        # The claim and evidence writes can yield while an operator freezes
+        # the scope. Re-read before the business boundary, without consuming
+        # the same approval again.
+        denied = await self._service.check_revocation(self._revocation_context(prepared))
+        if denied is not None:
+            denied = await self._record_evidence(denied, prepared, "platform-boundary")
+            if owns_claim:
+                await self.finish_claim(key, succeeded=False)
+            raise GovernanceDeniedError(denied.reason, violation=denied.violation, layer=denied.layer)
         # Exceptions after entering the executor do not establish absence of effects.
         try:
             result = await self._dispatch(registry, name, arguments, call_context, sandbox_required)

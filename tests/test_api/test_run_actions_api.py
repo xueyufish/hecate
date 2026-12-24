@@ -161,7 +161,8 @@ async def test_sql_history_and_whitelist_through_real_service_dependency(api_rec
     response = await records["client"].get(f"/api/runs/{old.id}/actions?workspace_id={uuid.uuid4()}")
     assert response.status_code == 200, response.text
     body = response.json()
-    assert set(body) == {"run_id", "task_id", "actions", "ledger_source", "supported"}
+    assert set(body) == {"run_id", "task_id", "actions", "ledger_source", "supported", "kill_switch"}
+    assert body["kill_switch"]["frozen"] is False
     assert body["run_id"] == str(old.id)
     assert body["task_id"] == str(records["task"].id)
     assert body["supported"] is True

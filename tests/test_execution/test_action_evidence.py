@@ -67,6 +67,7 @@ RECEIPT_FIELDS = {
     "decision_ref",
     "read_at",
     "ledger_source",
+    "principal",
 }
 
 

@@ -416,12 +416,15 @@ async def test_replayed_call_id_resolves_receipt_instead_of_writing_twice(harnes
 # --- approval park + resume against the recorded decision -----------------------
 
 
-async def test_fixed_process_preflight_refuses_before_parking(harness) -> None:
-    """A workspace ask rule cannot park an action that fails the trusted schema."""
+@pytest.mark.parametrize("freeze", [False, True])
+async def test_fixed_process_preflight_refuses_before_parking(harness, monkeypatch, freeze) -> None:
+    """The real fixed-process boundary checks a freeze before parking or dispatch."""
     from sqlalchemy import select
 
+    from hecate.execution.kill_switch import KillSwitchService
     from hecate.models.tool import ToolModel
     from hecate.models.tool_decision import ToolDecisionModel
+    from hecate.models.workspace_member import WorkspaceMemberModel, WorkspaceRole
 
     async with harness["session_factory"]() as db:
         db.add(
@@ -434,6 +437,8 @@ async def test_fixed_process_preflight_refuses_before_parking(harness) -> None:
                 approval_required=True,
             )
         )
+        if freeze:
+            db.add(WorkspaceMemberModel(workspace_id=WS, user_id=OWNER, role=WorkspaceRole.ADMIN))
         await db.commit()
 
     async def handler(inputs: dict[str, Any], context: Any) -> dict[str, Any]:
@@ -442,9 +447,19 @@ async def test_fixed_process_preflight_refuses_before_parking(harness) -> None:
 
     name = f"fp-preflight-{uuid.uuid4().hex}"
     binding = _register(name, 1, handler)
+    monkeypatch.setattr("hecate.execution.task_control._spawn_background", lambda coro: coro.close())
     task_id, ref, worker = await _submit_fixed(
         harness, handler={"name": name, "version": 1, "digest": binding.digest}, approval_wait=True
     )
+    if freeze:
+        async with harness["session_factory"]() as db:
+            await KillSwitchService(db).activate(
+                workspace_id=WS,
+                actor_id=OWNER,
+                scope="workspace",
+                reason="integration test",
+                operation_id="fixed-freeze",
+            )
     record = await _wait_for_state(harness, ref, "succeeded", "failed", "waiting_approval", worker=worker)
     assert record.lifecycle_state is TaskLifecycleState.SUCCEEDED
     async with harness["session_factory"]() as db:
@@ -456,7 +471,8 @@ async def test_fixed_process_preflight_refuses_before_parking(harness) -> None:
                 )
             )
         ).scalar_one()
-        assert (row.decision, row.rule_id) == ("deny", "schema:invalid")
+        expected_rule = "revocation:kill_switch_workspace" if freeze else "schema:invalid"
+        assert (row.decision, row.rule_id) == ("deny", expected_rule)
         assert row.action_ref and row.run_ref
 
 

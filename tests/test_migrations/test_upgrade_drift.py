@@ -185,7 +185,7 @@ def test_single_head_and_upgrade_twice_is_idempotent(monkeypatch: pytest.MonkeyP
     cfg = _make_config(monkeypatch)
     try:
         heads = ScriptDirectory.from_config(cfg).get_heads()
-        assert heads == ["004_tool_decision_evidence"], f"expected exactly one head, got {heads}"
+        assert heads == ["005_kill_switch"], f"expected exactly one head, got {heads}"
 
         command.upgrade(cfg, "head")
         # The second run must be a clean no-op: bookkeeping is stable and no
