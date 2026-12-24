@@ -27,7 +27,6 @@ from fastmcp.server.middleware import Middleware
 from fastmcp.tools import Tool, ToolResult
 
 from hecate.core.database import async_session_factory
-from hecate.enterprise.governance_ledgers import SqlActionClaimLedger, SqlApprovalLedger
 from hecate.tools.gateway.authz import CallerIdentity, GatewayAuthorizer, gateway_environment, resolve_caller_identity
 from hecate.tools.gateway.connector import ConnectorDispatch, connector_grant
 from hecate.tools.gateway.connector import identity_headers as _identity_headers
@@ -116,6 +115,7 @@ class GatewayMiddleware(Middleware):
     async def on_call_tool(self, context, call_next):
         """Dispatch first-party and federated calls through the shared authority."""
         from hecate.core.composition.governance import build_platform_governance
+        from hecate.enterprise.governance_ledgers import SqlActionClaimLedger, SqlApprovalLedger
         from hecate.tools.policy.governance_adapter import PipelinePolicyProfile
 
         identity = await self._identity()

@@ -22,6 +22,10 @@ _BOOTSTRAP = 'import json, sys; exec(compile(json.loads(sys.stdin.buffer.readlin
 GatewayCall = Callable[[str, dict[str, Any]], Awaitable[Any]]
 
 
+class ControlledSandboxUnavailableError(RuntimeError):
+    """The Docker sandbox could not be provisioned before executing any code."""
+
+
 async def _serve_gateway_frame(frame: bytes, gateway: GatewayCall, writer: asyncio.StreamWriter) -> None:
     try:
         request = json.loads(frame)
@@ -147,6 +151,7 @@ async def execute_controlled_python(source: str, *, gateway: GatewayCall | None 
     if len(payload) > 1024 * 1024:
         raise ValueError("controlled Python source exceeds the input limit")
     created = False
+    docker_missing = False
     try:
         async with asyncio.timeout(_TIMEOUT):
             code, _, _ = await _docker(
@@ -185,7 +190,7 @@ async def execute_controlled_python(source: str, *, gateway: GatewayCall | None 
                 *command,
             )
             if code:
-                raise RuntimeError("controlled sandbox could not be created")
+                raise ControlledSandboxUnavailableError("controlled sandbox could not be created")
             created = True
             code, raw, _ = await _docker("inspect", "--type", "container", name)
             if code:
@@ -218,10 +223,16 @@ async def execute_controlled_python(source: str, *, gateway: GatewayCall | None 
             if state.get("Status") != "exited" or type(state.get("ExitCode")) is not int or state.get("Error"):
                 raise RuntimeError("controlled sandbox process outcome is unknown")
             return SandboxResult(state["ExitCode"], stdout.decode(errors="replace"), stderr.decode(errors="replace"))
+    except FileNotFoundError as exc:
+        if created:
+            raise
+        docker_missing = True
+        raise ControlledSandboxUnavailableError("Docker executable is unavailable") from exc
     except TimeoutError:
         return SandboxResult(-1, "", "Execution timed out", timed_out=True)
     finally:
-        async with asyncio.timeout(10):
-            code, _, _ = await _docker("rm", "-f", name)
-            if created and code:
-                raise RuntimeError("controlled sandbox cleanup failed")
+        if not docker_missing:
+            async with asyncio.timeout(10):
+                code, _, _ = await _docker("rm", "-f", name)
+                if created and code:
+                    raise RuntimeError("controlled sandbox cleanup failed")

@@ -779,14 +779,32 @@ class BuiltInToolExecutor:
 
     async def execute_sandbox(self, args: dict[str, Any], context: dict[str, Any] | None = None) -> dict[str, Any]:
         """Execute code exclusively with the configured container backend."""
-        from hecate_sandbox.sandbox.controlled import execute_controlled_python
+        try:
+            from hecate_sandbox.sandbox.controlled import (
+                ControlledSandboxUnavailableError,
+                execute_controlled_python,
+            )
+        except ImportError:
+            return self._sandbox_unavailable()
 
-        result = await execute_controlled_python(args["code"])
+        try:
+            result = await execute_controlled_python(args["code"])
+        except ControlledSandboxUnavailableError:
+            return self._sandbox_unavailable()
         return {
             "stdout": result.stdout,
             "stderr": result.stderr,
             "exit_code": result.exit_code,
             "timed_out": result.timed_out,
+        }
+
+    @staticmethod
+    def _sandbox_unavailable() -> dict[str, Any]:
+        return {
+            "stdout": "",
+            "stderr": "Sandbox unavailable: Docker is not configured",
+            "exit_code": -1,
+            "timed_out": False,
         }
 
     async def _execute_code(
@@ -799,12 +817,7 @@ class BuiltInToolExecutor:
         try:
             from hecate_sandbox.sandbox.executor import SandboxConfig, SandboxExecutor
         except ImportError:
-            return {
-                "stdout": "",
-                "stderr": "Sandbox unavailable: Docker is not configured",
-                "exit_code": -1,
-                "timed_out": False,
-            }
+            return self._sandbox_unavailable()
 
         volumes: dict[str, str] = {}
         if context:
