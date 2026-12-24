@@ -184,7 +184,7 @@ class GatewayMiddleware(Middleware):
 
             reconcile_requested = headers.get("x-hecate-reconcile") == "true"
             scope = write_scope(grant) if grant is not None and grant.action == "write" else None
-            claims = SqlActionClaimLedger(db)
+            claims = SqlActionClaimLedger(db, session_factory=self._catalog.session_factory)
             claim_key = governance._claim_key(name, arguments, call_context) if scope else None
 
             async def lookup_receipt(key: str) -> dict:
@@ -221,7 +221,11 @@ class GatewayMiddleware(Middleware):
                             raise GatewayError("Connector authority changed during token exchange")
                     if dispatch_grant is not None and dispatch_grant.action == "write":
                         approval_ref = tool_context.get("approval_ref")
-                        binding = await SqlApprovalLedger(db).get(approval_ref) if approval_ref else None
+                        binding = (
+                            await SqlApprovalLedger(db, session_factory=self._catalog.session_factory).get(approval_ref)
+                            if approval_ref
+                            else None
+                        )
                         if (
                             binding is None
                             or not binding.one_time
@@ -236,10 +240,8 @@ class GatewayMiddleware(Middleware):
                             raise GatewayError("Connector write has no consumed matching approval")
                         if scope is None or claim_key != tool_context["invocation_id"]:
                             raise GatewayError("Connector write has no bound resource scope")
-                        async with self._catalog.session_factory() as ledger_db:
-                            if not await SqlActionClaimLedger(ledger_db).bind_open_scope(claim_key, scope):
-                                raise GatewayError("Connector write resource scope could not be bound")
-                            await ledger_db.commit()
+                        if not await claims.bind_open_scope(claim_key, scope):
+                            raise GatewayError("Connector write resource scope could not be bound")
                         recheck = await governance.preflight(name, tool_arguments, tool_context, receipt_only=True)
                         if not recheck.allowed or connector_grant(name, tool_arguments, identity, environment) != grant:
                             raise GatewayError("Connector authority changed before write dispatch")
