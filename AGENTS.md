@@ -53,9 +53,9 @@ Phase R 之后采用模块化单体架构。领域目录包括 `runtime/`、`too
 - **Python 环境**使用 uv 和 Python 3.12，虚拟环境位于 `.venv/`。用 `bash scripts/dev.sh sync` 安装仓库声明的开发环境，包依赖写入 `pyproject.toml`。
 - **Git** 采用 GitHub Flow，所有改动通过 PR 进入主线。**`main` 是受保护分支，禁止直接编辑、提交、amend 或推送。** 写入前运行 `git rev-parse --abbrev-ref HEAD`。如果结果是 `main`，先用 `git checkout -b <branch>` 创建主题分支，使用 `feat/`、`fix/`、`docs/` 或 `chore/` 前缀。如果已经误改 `main`，依次执行 `git stash push -u -m "..."`、`git checkout -b <topic>`、`git stash pop`。禁止在 `main` 上执行 `git reset --hard`。推送和面向 `main` 的 PR 会触发 CI，发布标签打在 `main` 的提交上。
 - **仓库禁用合并提交。** GitHub 只允许「Rebase and merge」和「Squash and merge」。本地优先用 `git rebase origin/main` 保持主线历史线性。
-- **推送授权。** 每次推送前都要在对话中取得用户明确确认，除非用户已明确为该任务或交付流程授予持续授权。持续授权可涵盖将本任务的特性分支普通推送到 `origin`，并为该分支创建或更新目标为 `main` 的 PR。发布前须由实现者之外的评审者批准待发布的具体 Git 树。只有用户已明确指定某个启动操作代表授权时，执行该操作才会触发持续授权。
+- **提交与推送授权。** 默认允许智能体自动提交本任务的改动，以普通方式将本任务的主题分支推送到 `origin`，并为该分支创建或更新目标为 `main` 的 PR。提交和推送前无需逐次征求用户确认。推送前须由实现者之外的评审者批准待推送的具体 Git 树。
   - 发布前核对任务、仓库、分支和获批的 Git 树，保留所有 Git hooks。如需 rebase，先在推送前完成。获批的 Git 树发生变化时，重新提交评审。如果推送流程可能在缺少该核对的情况下自动发布改写后的 Git 树，停止并报告阻塞原因。
-  - 用户明确要求暂停或逐次确认时，优先遵循该要求。强制推送（含 `--force-with-lease`）、向受保护分支推送以及合入 PR 不在持续授权范围内。PR 由用户合入。
+  - 用户明确要求暂停或逐次确认时，优先遵循该要求。强制推送（含 `--force-with-lease`）须事先取得用户明确授权。禁止向受保护分支推送。PR 由用户合入。
 - **Git hooks** 用 `bash scripts/dev.sh hooks install` 安装。使用 `--replace` 迁移已安装的 hooks 并保留备份。共享分发脚本调用当前 worktree 中纳入 Git 的脚本和该 worktree 的解释器。用 `hooks check` 检查安装状态。pre-push 会先 rebase 到 `origin/main`，再运行共享类型检查。完整 pytest 套件由 CI 运行。
 
 ## 项目约定
