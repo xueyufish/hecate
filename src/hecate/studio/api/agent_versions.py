@@ -39,6 +39,7 @@ from hecate.models.agent_version import (
 )
 from hecate.studio.agents.versioning import (
     AgentPublishEvaluationGateBlockedError,
+    AgentSkillGovernanceError,
     AgentVersionService,
 )
 
@@ -91,6 +92,11 @@ async def commit_agent_version(
             actor_user_id=ctx.user_id,
             auth_context=ctx,
         )
+    except AgentSkillGovernanceError as exc:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"error": {"code": "SKILL_GOVERNANCE_BLOCKED", "message": str(exc), "details": None}},
+        ) from exc
     except ValueError as e:
         raise _not_found(e) from e
     except WorkspaceRoleRequiredError as e:
@@ -273,6 +279,11 @@ async def publish_agent_version(
         ) from exc
     except WorkspaceRoleRequiredError as e:
         raise _forbidden(e) from e
+    except AgentSkillGovernanceError as exc:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"error": {"code": "SKILL_GOVERNANCE_BLOCKED", "message": str(exc), "details": None}},
+        ) from exc
     except ValueError as e:
         raise _not_found(e) from e
 
@@ -314,6 +325,11 @@ async def rollback_agent_version(
         return await AgentVersionService(db).rollback_to_version(
             agent_id, version, actor_user_id=ctx.user_id, auth_context=ctx
         )
+    except AgentSkillGovernanceError as exc:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"error": {"code": "SKILL_GOVERNANCE_BLOCKED", "message": str(exc), "details": None}},
+        ) from exc
     except ValueError as e:
         raise _not_found(e) from e
     except WorkspaceRoleRequiredError as e:

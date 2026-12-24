@@ -194,6 +194,20 @@ class AgentExecutionPort(RuntimePort):
                 handoff_desc = context.get("handoff_description")
             tools = inject_handoff_tools_from_targets(tools, handoff_targets, source_description=handoff_desc)
 
+        from hecate.tools.skill.governance import check_agent_surface
+
+        knowledge_ids = (
+            version_definition.knowledge_base_ids if version_definition else (agent.knowledge_base_ids or [])
+        )
+        if version_definition is not None:
+            await check_agent_surface(
+                self._db,
+                workspace_id=agent.workspace_id,
+                config={"tools": tools, "knowledge_base_ids": knowledge_ids},
+                manifest=version_definition.ref_manifest,
+            )
+        await loader.check_governance(agent.workspace_id, tools, knowledge_ids)
+
         # Query agent's knowledge bases and inject as context
         kb_ids = (
             version_definition.knowledge_base_ids

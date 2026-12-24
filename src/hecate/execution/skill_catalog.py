@@ -18,8 +18,19 @@ from hecate.models.plugin import PluginModel
 from hecate.models.skill import ControllerSkillCatalogModel, SkillModel
 from hecate.models.skill_version import SkillVersionModel
 from hecate.models.task import TaskModel
+from hecate.tools.skill.governance import (
+    CONFIDENTIAL,
+    PACKAGE_ERRORS,
+    UNTRUSTED,
+    Capability,
+    SkillGovernanceError,
+    check_agent_surface,
+    check_rule_of_two,
+    tool_capabilities,
+    tool_names,
+)
 from hecate.tools.skill.loader import CHARS_PER_TOKEN, SkillLoader, SkillNotAdvertisedError, SkillPinResolutionError
-from hecate.tools.skill.versioning import snapshot_skill
+from hecate.tools.skill.versioning import SkillVersionService, snapshot_skill
 
 DEFAULT_CONTROLLER_TOTAL_BUDGET = 4000
 DEFAULT_CONTROLLER_CATALOG_BUDGET = 2000
@@ -128,6 +139,7 @@ async def freeze_controller_skill_catalog(
         raise SkillCatalogFreezeError("Invalid frozen AgentVersion Skill membership")
     manifest = agent_version_snapshot.get("ref_manifest") or []
     try:
+        await check_agent_surface(db, workspace_id=workspace_id, config=agent_version_snapshot, manifest=manifest)
         loader = SkillLoader(db, ref_manifest=manifest, explicit_skill_names=names, strict_pins=True)
         rendered = await loader.format_skills(
             agent_id,
@@ -151,7 +163,7 @@ async def freeze_controller_skill_catalog(
                 "provider": skill.provider,
                 "plugin_id": str(skill.plugin_id) if skill.plugin_id else None,
                 "discovered": skill.name in loader.catalog_discovered,
-                "auto_load": bool(skill.auto_load),
+                "auto_load": bool(skill.auto_load and skill.name not in loader._managed_packages),
                 "content": snapshot_skill(skill),
                 "rendered": text,
             }
@@ -167,7 +179,11 @@ async def freeze_controller_skill_catalog(
                         )
                     )
                 ).scalar_one()
-                item.update(version=pin[1], version_sha256=_digest(version.config_snapshot))
+                item.update(
+                    version=pin[1],
+                    version_sha256=_digest(version.config_snapshot),
+                    package_sha256=version.package_sha256,
+                )
                 pins[skill.name] = item
             else:
                 # Even a live row with published versions needs a snapshot if
@@ -229,13 +245,22 @@ def _verify_identity(
 class ControllerSkillLoader(SkillLoader):
     """Serve exact frozen L2 bytes while checking the resource's live governance."""
 
-    def __init__(self, db: AsyncSession, catalog: ControllerSkillCatalogModel) -> None:
+    def __init__(
+        self,
+        db: AsyncSession,
+        catalog: ControllerSkillCatalogModel,
+        *,
+        tools: list[Any] | None = None,
+        knowledge_base_ids: list[Any] | None = None,
+    ) -> None:
         super().__init__(db)
         verify_catalog(catalog)
         self._task_id = catalog.task_id
         self._workspace_id = catalog.workspace_id
         self._agent_id = catalog.agent_id
         self._expected_digest = catalog.content_sha256
+        self._tool_names = tool_names(tools)
+        self._has_knowledge = bool(knowledge_base_ids)
 
     async def load_skill_content(
         self,
@@ -256,6 +281,10 @@ class ControllerSkillLoader(SkillLoader):
         if skill_name not in row.advertised_names:
             raise SkillNotAdvertisedError(f"Skill '{skill_name}' is not advertised by this Task")
         item = copy.deepcopy(row.pins.get(skill_name) or row.unversioned_snapshots[skill_name])
+        try:
+            await self._check_effective(row, include=skill_name)
+        except SkillGovernanceError as exc:
+            raise SkillNotAdvertisedError(str(exc)) from exc
         live = await self._validate_member(skill_name, item, workspace_id, agent_id)
         await self._record_usage(
             workspace_id=workspace_id,
@@ -266,7 +295,7 @@ class ControllerSkillLoader(SkillLoader):
         )
         return item["rendered"]
 
-    async def validate_resources(self) -> None:
+    async def validate_resources(self, tools: list[Any] | None = None) -> None:
         """Recheck live governance before fresh model exposure, including auto-load."""
         row = await _existing(self._db, self._task_id)
         if row is None:
@@ -274,9 +303,29 @@ class ControllerSkillLoader(SkillLoader):
         verify_catalog(row)
         if row.content_sha256 != self._expected_digest:
             raise SkillNotAdvertisedError("Frozen Skill catalog changed")
+        await self._check_effective(row, additional_tools=tool_names(tools))
         for name in row.advertised_names:
             item = row.pins.get(name) or row.unversioned_snapshots[name]
             await self._validate_member(name, item, self._workspace_id, self._agent_id)
+
+    async def _check_effective(
+        self,
+        row: ControllerSkillCatalogModel,
+        *,
+        include: str | None = None,
+        additional_tools: set[str] | None = None,
+    ) -> None:
+        names = self._tool_names | (additional_tools or set())
+        capabilities = await tool_capabilities(self._db, self._workspace_id, names)
+        if self._has_knowledge:
+            capabilities |= CONFIDENTIAL
+        for name in row.advertised_names:
+            item = row.pins.get(name) or row.unversioned_snapshots[name]
+            # Activated instructions can persist across turns and checkpoint restores.
+            if name == include or item["auto_load"] or "load_skill" in names:
+                capabilities |= UNTRUSTED
+                break
+        check_rule_of_two(capabilities)
 
     async def _validate_member(
         self,
@@ -358,7 +407,39 @@ class ControllerSkillLoader(SkillLoader):
                 or _digest(version.config_snapshot) != item["version_sha256"]
             ):
                 raise SkillNotAdvertisedError("Frozen Skill version is missing or corrupt")
+            if "package_sha256" in item and version.package_sha256 != item["package_sha256"]:
+                raise SkillNotAdvertisedError("Frozen Skill package binding changed")
+            try:
+                await SkillVersionService(self._db).verify_package_record(version, workspace_id=workspace_id)
+            except PACKAGE_ERRORS + (ValueError,) as exc:
+                raise SkillNotAdvertisedError("Frozen Skill package is unavailable or corrupt") from exc
         return live
+
+
+async def validate_skill_dispatch(
+    db: AsyncSession,
+    workspace_id: uuid.UUID,
+    config: dict[str, Any],
+    snapshot: dict[str, Any],
+    tools: list[Any],
+    skill_loader: ControllerSkillLoader | None,
+    *,
+    child_input: bool,
+) -> str | None:
+    """Verify the actual dispatch surface before initial execution or takeover."""
+    try:
+        await check_agent_surface(
+            db,
+            workspace_id=workspace_id,
+            config={**config, "tools": tools},
+            manifest=snapshot.get("ref_manifest") or [],
+            extra=UNTRUSTED if child_input else Capability.NONE,
+        )
+        if skill_loader is not None:
+            await skill_loader.validate_resources(tools)
+    except (SkillGovernanceError, SkillCatalogFreezeError, SkillNotAdvertisedError) as exc:
+        return str(exc)
+    return None
 
 
 class SkillHarnessTurnPipeline(HarnessTurnPipeline):
@@ -371,7 +452,7 @@ class SkillHarnessTurnPipeline(HarnessTurnPipeline):
     async def prepare(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> PreparedModelCall:
         """Keep historical replay intact and refuse fresh exposure after withdrawal."""
         try:
-            await self._skill_loader.validate_resources()
-        except (SkillNotAdvertisedError, SkillCatalogFreezeError) as exc:
+            await self._skill_loader.validate_resources(tools)
+        except (SkillNotAdvertisedError, SkillCatalogFreezeError, SkillGovernanceError) as exc:
             raise ModelCallRejectedError("pre_llm", str(exc)) from exc
         return await super().prepare(messages, tools)

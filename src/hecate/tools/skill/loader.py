@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from typing import Any
 from uuid import UUID
 
 from sqlalchemy import func, or_, select
@@ -114,13 +115,15 @@ class SkillLoader:
         if strict_pins:
             self._validate_strict_manifest(ref_manifest or [])
         self._manifest = {
-            entry.get("resource_id") or entry.get("name"): entry
+            name: entry
             for entry in (ref_manifest or [])
-            if strict_pins
-            if isinstance(entry, dict) and entry.get("resource_type") == "skill"
+            if isinstance(entry, dict)
+            and entry.get("resource_type") == "skill"
+            and isinstance(name := entry.get("resource_id") or entry.get("name"), str)
         }
         self._pins_by_name = self._extract_pins(ref_manifest)
         self._strict_pins = strict_pins
+        self._managed_packages: set[str] = set()
         self._catalog_members: dict[str, SkillModel] = {}
         self._catalog_discovered: set[str] = set()
         self._explicit_skill_names = list(explicit_skill_names) if explicit_skill_names is not None else None
@@ -209,7 +212,7 @@ class SkillLoader:
         self._catalog_members = {}
         self._catalog_discovered = set()
         agent = await self._load_agent(agent_id)
-        if agent is None:
+        if agent is None or agent.workspace_id not in (workspace_id, UUID(int=0)):
             logger.warning("Agent %s not found for skill loading", agent_id)
             return ""
 
@@ -217,6 +220,15 @@ class SkillLoader:
             explicit_skill_names = self._explicit_skill_names
         explicit_names: list[str] = (
             list(explicit_skill_names) if explicit_skill_names is not None else (agent.skills or [])
+        )
+
+        explicit_names = list(
+            dict.fromkeys(
+                [
+                    *explicit_names,
+                    *(name for name, entry in self._manifest.items() if entry.get("implicit") is True),
+                ]
+            )
         )
 
         # Query auto_load skills in workspace
@@ -261,6 +273,18 @@ class SkillLoader:
             )
             usage_counts = await self._load_usage_counts(workspace_id)
             discovery_skills.sort(key=lambda s: self._discovery_sort_key(s, usage_counts))
+            discovered_by_name = {skill.name: skill for skill in discovery_skills}
+            await self._pin_managed_packages(discovered_by_name, workspace_id)
+            if self._strict_pins:
+                discovery_skills = await self._load_strict_content(
+                    discovered_by_name, list(discovered_by_name), workspace_id
+                )
+            else:
+                discovery_skills = list(
+                    (
+                        await self._apply_pinned_content(discovered_by_name, list(discovered_by_name), workspace_id)
+                    ).values()
+                )
 
         if not skills and not discovery_skills:
             return ""
@@ -271,7 +295,7 @@ class SkillLoader:
         auto_blocks: list[tuple[str, str]] = []
         for name in auto_load_names:
             skill = skills_by_name.get(name)
-            if skill is None:
+            if skill is None or name in self._managed_packages:
                 continue
             if not skill.model_invocable:
                 logger.warning(
@@ -287,11 +311,11 @@ class SkillLoader:
         auto_loaded = {name for name, _ in auto_blocks}
 
         catalog_entries: list[tuple[str, str]] = []
-        for name in explicit_names:
+        for name in dict.fromkeys([*explicit_names, *sorted(self._managed_packages & set(auto_load_names))]):
             if name in auto_loaded:
                 continue
             skill = skills_by_name.get(name)
-            if skill is None or skill.auto_load:
+            if skill is None or (skill.auto_load and name not in self._managed_packages):
                 continue
             if not skill.model_invocable:
                 logger.warning(
@@ -356,10 +380,11 @@ class SkillLoader:
                 owning plugin is disabled.
         """
         agent = await self._load_agent(agent_id)
-        if agent is None:
+        if agent is None or agent.workspace_id not in (workspace_id, UUID(int=0)):
             raise SkillNotAdvertisedError(f"Agent {agent_id} not found")
 
         bound_names = self._explicit_skill_names if self._explicit_skill_names is not None else (agent.skills or [])
+        bound_names = list(dict.fromkeys([*bound_names, *self._manifest]))
         discovered = False
         if skill_name not in bound_names:
             discovery_policy = await self._resolve_discovery_policy(agent, workspace_id)
@@ -389,6 +414,18 @@ class SkillLoader:
                 f"Skill '{skill_name}' is not model-invocable and cannot be loaded by the model"
             )
 
+        from hecate.tools.skill.governance import SkillGovernanceError
+
+        try:
+            await self.check_governance(
+                workspace_id,
+                list(agent.tools or []),
+                list(agent.knowledge_base_ids or []),
+                [skill],
+            )
+        except SkillGovernanceError as exc:
+            raise SkillNotAdvertisedError(str(exc)) from exc
+
         text = self._format_single_skill(skill)
         if len(text) // CHARS_PER_TOKEN > skill.max_tokens:
             text = self._truncate_to_tokens(text, skill.max_tokens)
@@ -409,6 +446,31 @@ class SkillLoader:
                 session_id=session_id,
             )
         return text
+
+    async def check_governance(
+        self,
+        workspace_id: UUID,
+        tools: list[Any],
+        knowledge_base_ids: list[Any],
+        skills: list[SkillModel] | None = None,
+    ) -> None:
+        """Check the model-visible capabilities, including use of catalog entries."""
+        from hecate.tools.skill.governance import (
+            CONFIDENTIAL,
+            UNTRUSTED,
+            check_rule_of_two,
+            tool_capabilities,
+            tool_names,
+        )
+
+        names = tool_names(tools)
+        capabilities = await tool_capabilities(self._db, workspace_id, names)
+        if knowledge_base_ids:
+            capabilities |= CONFIDENTIAL
+        reachable = self.catalog_members if skills is None else skills
+        if reachable:
+            capabilities |= UNTRUSTED
+        check_rule_of_two(capabilities)
 
     async def _resolve_discovery_policy(self, agent: AgentModel, workspace_id: UUID) -> DiscoveryPolicy:
         """Resolve the effective discovery policy for this agent (cached).
@@ -576,6 +638,10 @@ class SkillLoader:
                     skill.name,
                 )
                 continue
+            if skill.name in self._managed_packages:
+                description = skill.description[:DESCRIPTION_CHAR_BUDGET]
+                truncated.append((skill.name, f'<skill name="{skill.name}" description="{description}"/>'))
+                continue
             text = self._format_single_skill(skill)
             est_tokens = len(text) // CHARS_PER_TOKEN
             if est_tokens > skill.max_tokens:
@@ -658,10 +724,63 @@ class SkillLoader:
             )
         )
         winners = resolve_precedence_map(list(result.scalars().all()))
+        await self._pin_managed_packages(winners, workspace_id)
         if self._strict_pins:
             return await self._load_strict_content(winners, names, workspace_id)
-        merged = await self._apply_pinned_content(winners)
+        merged = await self._apply_pinned_content(winners, names, workspace_id)
         return list(merged.values())
+
+    async def _pin_managed_packages(self, winners: dict[str, SkillModel], workspace_id: UUID) -> None:
+        from hecate.models.skill_version import SkillVersionModel
+
+        candidates = {skill.id: skill for name, skill in winners.items() if name not in self._manifest}
+        if not candidates:
+            return
+        records = await self._db.execute(
+            select(SkillVersionModel)
+            .where(
+                SkillVersionModel.skill_id.in_(candidates),
+                SkillVersionModel.workspace_id.in_((workspace_id, UUID(int=0))),
+                ~SkillVersionModel.deleted,
+            )
+            .order_by(SkillVersionModel.version.desc())
+        )
+        seen = set()
+        for record in records.scalars():
+            if record.skill_id in seen:
+                continue
+            seen.add(record.skill_id)
+            skill = candidates[record.skill_id]
+            if record.workspace_id != skill.workspace_id or "package_members" not in record.config_snapshot:
+                continue
+            if skill.workspace_id != workspace_id:
+                winners.pop(skill.name, None)
+                continue
+            self._manifest[skill.name] = {
+                "resource_type": "skill",
+                "skill_id": str(skill.id),
+                "version": record.version,
+                "package_sha256": record.package_sha256,
+                "content_hash": record.content_hash,
+                "provider": skill.provider,
+            }
+            self._pins_by_name[skill.name] = (skill.id, record.version)
+
+    async def _verify_package(self, record: Any, name: str, workspace_id: UUID) -> None:
+        from hecate.tools.skill.governance import PACKAGE_ERRORS
+        from hecate.tools.skill.versioning import SkillVersionService
+
+        entry = self._manifest.get(name, {})
+        if "package_sha256" in entry and entry["package_sha256"] != record.package_sha256:
+            raise SkillPinResolutionError(f"Pinned skill '{name}' package binding changed")
+        if record.package_sha256 is None and "package_members" not in record.config_snapshot:
+            return
+        try:
+            await SkillVersionService(self._db).verify_package_record(record, workspace_id=workspace_id)
+        except PACKAGE_ERRORS + (ValueError,) as exc:
+            raise SkillPinResolutionError(f"Pinned skill '{name}' package is unavailable or corrupt") from exc
+        if "package_members" in record.config_snapshot:
+            self._managed_packages.add(name)
 
     async def _load_strict_content(
         self,
@@ -710,6 +829,7 @@ class SkillLoader:
                 ).scalar_one_or_none()
                 if record is None or record.schema_version != 1:
                     raise SkillPinResolutionError(f"Pinned skill '{name}' version {version} is unavailable")
+                await self._verify_package(record, name, workspace_id)
                 content = record.config_snapshot
                 actual = canonical_hash(
                     {
@@ -748,7 +868,9 @@ class SkillLoader:
             )
         return list(resolved.values())
 
-    async def _apply_pinned_content(self, winners: dict[str, SkillModel]) -> dict[str, SkillModel]:
+    async def _apply_pinned_content(
+        self, winners: dict[str, SkillModel], names: list[str], workspace_id: UUID
+    ) -> dict[str, SkillModel]:
         """Overlay pinned snapshot content onto the resolved live rows.
 
         Governance fields (``model_invocable`` / ``auto_load`` / budget
@@ -774,8 +896,12 @@ class SkillLoader:
 
         merged = dict(winners)
         for name, (skill_id, version) in self._pins_by_name.items():
+            if name not in names:
+                continue
             record = by_key.get((skill_id, version))
             if record is None:
+                if self._manifest.get(name, {}).get("package_sha256") is not None:
+                    raise SkillPinResolutionError(f"Pinned skill '{name}' package version is unavailable")
                 logger.warning(
                     "Pinned skill '%s' version %s not found; falling back to live resolution",
                     name,
@@ -784,6 +910,13 @@ class SkillLoader:
                 continue
             snap = record.config_snapshot or {}
             base = winners.get(name)
+            if record.workspace_id not in (workspace_id, UUID(int=0)):
+                raise SkillPinResolutionError(f"Pinned skill '{name}' is outside this workspace")
+            if (record.package_sha256 is not None or "package_members" in snap) and (
+                base is None or base.id != record.skill_id
+            ):
+                raise SkillPinResolutionError(f"Pinned skill '{name}' is unavailable")
+            await self._verify_package(record, name, workspace_id)
             if base is not None:
                 overlay = SkillModel(
                     id=base.id,
@@ -798,6 +931,7 @@ class SkillLoader:
                     max_tokens=snap.get("max_tokens", base.max_tokens),
                     auto_load=base.auto_load,
                     provider=base.provider,
+                    source=base.source,
                     plugin_id=base.plugin_id,
                     trust_tier=base.trust_tier,
                     model_invocable=base.model_invocable,

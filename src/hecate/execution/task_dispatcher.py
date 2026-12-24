@@ -939,7 +939,10 @@ class PlatformTaskDispatcher:
         # verbatim, so recovery and wakes never silently swap the surface.
         skill_catalog_row = None
         skill_loader = None
-        if context.skill_catalog:
+        if context.skill_catalog or any(
+            entry.get("resource_type") == "skill" and entry.get("package_sha256")
+            for entry in snapshot.get("ref_manifest") or []
+        ):
             from hecate.execution.skill_catalog import (
                 ControllerSkillLoader,
                 SkillCatalogFreezeError,
@@ -990,6 +993,8 @@ class PlatformTaskDispatcher:
                 session_factory=self._db,
                 store=self._store,
                 engine_backed=hasattr(self._store, "engine"),
+                parent_config=config,
+                parent_manifest=snapshot.get("ref_manifest"),
             )
             agent_child_tool_map = {DELEGATE_AGENT_TOOL_NAME: delegate_tool}
         if tool_refs or skill_catalog_row is not None or agent_child_tool_map is not None:
@@ -998,7 +1003,12 @@ class PlatformTaskDispatcher:
             # a delegating task needs the registry to route its host tool.
             rest_options = {"rest_executor": rest_executor} if rest_executor is not None else {}
             if skill_catalog_row is not None:
-                skill_loader = ControllerSkillLoader(db, skill_catalog_row)
+                skill_loader = ControllerSkillLoader(
+                    db,
+                    skill_catalog_row,
+                    tools=[*tool_refs, "load_skill"],
+                    knowledge_base_ids=config.get("knowledge_base_ids"),
+                )
                 tool_registry = build_tool_registry(
                     db,
                     skill_loader=skill_loader,
@@ -1183,6 +1193,19 @@ class PlatformTaskDispatcher:
             converted = format_tools_for_llm([{"name": "load_skill", **BUILTIN_TOOL_DEFINITIONS["load_skill"]}])
             if converted:
                 tool_definitions["load_skill"] = converted[0]
+        from hecate.execution.skill_catalog import validate_skill_dispatch
+
+        error = await validate_skill_dispatch(
+            db,
+            context.workspace_id,
+            config,
+            snapshot,
+            list(tool_definitions.values()),
+            skill_loader,
+            child_input=context.agent_child_parent is not None,
+        )
+        if error is not None:
+            return {"status": "failed", "content": "", "error": error, "error_category": "skill_governance_blocked"}
         base_refs = {
             "task": str(context.task_id),
             "agent_version": str(version.id),
@@ -1914,7 +1937,10 @@ class PlatformTaskDispatcher:
         effective_tools: list[dict[str, Any]] = []
         skill_catalog_row = None
         skill_loader = None
-        if context.skill_catalog:
+        if context.skill_catalog or any(
+            entry.get("resource_type") == "skill" and entry.get("package_sha256")
+            for entry in snapshot.get("ref_manifest") or []
+        ):
             from hecate.execution.skill_catalog import (
                 ControllerSkillLoader,
                 SkillCatalogFreezeError,
@@ -1957,6 +1983,8 @@ class PlatformTaskDispatcher:
                 session_factory=self._db,
                 store=self._store,
                 engine_backed=hasattr(self._store, "engine"),
+                parent_config=config,
+                parent_manifest=snapshot.get("ref_manifest"),
             )
             agent_child_tool_map = {DELEGATE_AGENT_TOOL_NAME: delegate_tool}
 
@@ -1994,7 +2022,12 @@ class PlatformTaskDispatcher:
             if host_reader_tool is not None:
                 host_tools["read_offloaded_result"] = host_reader_tool
             if skill_catalog_row is not None:
-                skill_loader = ControllerSkillLoader(db, skill_catalog_row)
+                skill_loader = ControllerSkillLoader(
+                    db,
+                    skill_catalog_row,
+                    tools=[*tool_refs, "load_skill"],
+                    knowledge_base_ids=config.get("knowledge_base_ids"),
+                )
                 tool_registry = build_tool_registry(
                     db,
                     skill_loader=skill_loader,
@@ -2057,6 +2090,19 @@ class PlatformTaskDispatcher:
             converted = format_tools_for_llm([{"name": "load_skill", **BUILTIN_TOOL_DEFINITIONS["load_skill"]}])
             if converted:
                 effective_tools.append(converted[0])
+        from hecate.execution.skill_catalog import validate_skill_dispatch
+
+        error = await validate_skill_dispatch(
+            db,
+            context.workspace_id,
+            config,
+            snapshot,
+            effective_tools,
+            skill_loader,
+            child_input=context.agent_child_parent is not None,
+        )
+        if error is not None:
+            return {"status": "failed", "content": "", "error": error, "error_category": "skill_governance_blocked"}
         if agent_child_tool_map is not None:
             await agent_child_tool_map[DELEGATE_AGENT_TOOL_NAME].recover_submission_receipts(run_ref, lease)
 
