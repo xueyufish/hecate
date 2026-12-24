@@ -41,6 +41,7 @@ from hecate.models.skill_version import (
 )
 from hecate.tools.skill.versioning import (
     SkillNotVersionableError,
+    SkillPackageBindingError,
     SkillRollbackConflictError,
     SkillVersionNotFoundError,
     SkillVersionPinnedError,
@@ -97,6 +98,8 @@ async def commit_skill_version(
         raise _err("NOT_FOUND", str(e), status.HTTP_404_NOT_FOUND) from e
     except SkillNotVersionableError as e:
         raise _err("NOT_VERSIONABLE", str(e), status.HTTP_409_CONFLICT) from e
+    except SkillPackageBindingError as e:
+        raise _err("PACKAGE_REQUIRED", str(e), status.HTTP_409_CONFLICT) from e
 
 
 @router.get(

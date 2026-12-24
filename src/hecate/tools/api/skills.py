@@ -698,70 +698,44 @@ async def import_skill(
     file: Annotated[UploadFile, File(...)],
     db: Annotated[AsyncSession, Depends(get_db)],
     ctx: Annotated[AuthContext, Depends(get_auth_context)],
+    skill_id: uuid.UUID | None = None,
 ) -> dict:
-    """Import a skill from a SKILL.md file.
-
-    Accepts a multipart file upload containing a SKILL.md file with
-    YAML frontmatter and Markdown body.
-
-    Args:
-        file: The uploaded SKILL.md file.
-        db: The async database session.
-        ctx: The authenticated context.
-
-    Returns:
-        dict: The created skill data.
-
-    Raises:
-        HTTPException: 422 for invalid format, 413 for file too large.
-    """
+    """Import SKILL.md or archive a complete ZIP as a frozen Skill version."""
+    from hecate.tools.skill.package import MAX_PACKAGE_BYTES, MAX_SKILL_MD_BYTES, parse_skill_package
     from hecate.tools.skill.parser import parse_skill_md
 
-    # File size check (100KB limit)
-    max_file_size = 100 * 1024
+    is_package = bool(file.filename and file.filename.lower().endswith(".zip"))
+    if is_package:
+        from hecate.core.deps_workspace import require_workspace_editor
 
-    content_bytes = await file.read()
+        await require_workspace_editor(ctx)
+        if ctx.workspace_id in (None, uuid.UUID(int=0)):
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "Skill archives require a tenant workspace")
+    max_file_size = MAX_PACKAGE_BYTES if is_package else MAX_SKILL_MD_BYTES
+    content_bytes = await file.read(max_file_size + 1)
     if len(content_bytes) > max_file_size:
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail={
-                "error": {
-                    "code": "FILE_TOO_LARGE",
-                    "message": f"File exceeds {max_file_size // 1024}KB limit",
-                    "details": None,
-                }
-            },
-        )
-
-    # Decode content
+        raise HTTPException(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, "Skill upload exceeds size limit")
     try:
-        content = content_bytes.decode("utf-8")
-    except UnicodeDecodeError:
+        package = parse_skill_package(content_bytes) if is_package else None
+        parsed = package.metadata if package else parse_skill_md(content_bytes.decode("utf-8-sig"))
+    except UnicodeDecodeError as exc:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"error": {"code": "INVALID_ENCODING", "message": "File must be UTF-8 encoded", "details": None}},
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail={
                 "error": {
-                    "code": "INVALID_ENCODING",
-                    "message": "File must be UTF-8 encoded",
+                    "code": "INVALID_SKILL_PACKAGE" if is_package else "INVALID_SKILL_MD",
+                    "message": str(exc),
                     "details": None,
                 }
             },
-        ) from None
-
-    # Parse SKILL.md
-    try:
-        parsed = parse_skill_md(content)
-    except ValueError as e:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail={
-                "error": {
-                    "code": "INVALID_SKILL_MD",
-                    "message": str(e),
-                    "details": None,
-                }
-            },
-        ) from None
+        ) from exc
+    if skill_id is not None and package is None:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "A new packaged version requires a ZIP archive")
 
     workspace_id = ctx.workspace_id or uuid.UUID(int=0)
     # Imports create user-origin skills; collide only with the same provider.
@@ -782,9 +756,12 @@ async def import_skill(
             ~SkillModel.deleted,
         )
     )
-    if existing.scalar_one_or_none() is not None:
+    skill = existing.scalar_one_or_none()
+    if skill_id is not None and (skill is None or skill.id != skill_id):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Package name and workspace must match the target Skill")
+    if skill is not None and skill_id is None:
         raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
+            status.HTTP_409_CONFLICT,
             detail={
                 "error": {
                     "code": "DUPLICATE_NAME",
@@ -794,20 +771,39 @@ async def import_skill(
             },
         )
 
-    skill = SkillModel(
-        workspace_id=workspace_id,
-        name=parsed["name"],
-        description=parsed["description"],
-        source=parsed.get("source", "user"),
-        instructions=parsed.get("instructions", ""),
-        metadata_=parsed.get("metadata", {}),
-        provider=provider,
-        trust_tier=_derive_trust_tier(provider),
-        requires=import_requires,
-    )
-    db.add(skill)
-    await db.flush()
-    skill.content_hash = _compute_content_hash(skill)
-    await db.flush()
-    await db.refresh(skill)
+    async with db.begin_nested():
+        if skill is None:
+            skill = SkillModel(
+                workspace_id=workspace_id,
+                name=parsed["name"],
+                source=parsed["source"],
+                provider=provider,
+                trust_tier=_derive_trust_tier(provider),
+            )
+            db.add(skill)
+        skill.description = parsed["description"]
+        skill.instructions = parsed["instructions"]
+        skill.metadata_ = parsed.get("metadata", {})
+        skill.requires = import_requires
+        skill.allowed_tools = parsed.get("allowed_tools", [])
+        skill.scripts = list(package.scripts) if package else []
+        skill.references = list(package.references) if package else []
+        await db.flush()
+        skill.content_hash = _compute_content_hash(skill)
+        if package:
+            from hecate.tools.skill.package import SkillArchiveUnavailableError, archive_skill_package
+            from hecate.tools.skill.versioning import SkillVersionService
+
+            try:
+                reference = await archive_skill_package(package, workspace_id=workspace_id, skill_id=skill.id)
+            except SkillArchiveUnavailableError as exc:
+                raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
+            await SkillVersionService(db).commit(
+                skill.id,
+                package=reference,
+                package_manifest=package.members,
+                actor_user_id=ctx.user_id,
+            )
+        await db.flush()
+        await db.refresh(skill)
     return SkillReadSchema.model_validate(skill).model_dump()

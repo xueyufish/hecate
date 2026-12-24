@@ -45,9 +45,9 @@ def _make_tool(name: str, description: str = "A tool") -> ToolModel:
 @pytest.mark.asyncio
 async def test_agent_execute_loads_tools(db_session):
     """AgentExecutionPort loads agent tools and passes them to LLM."""
-    agent = _make_agent(tools=["web_search", "read_file"])
+    agent = _make_agent(tools=["list_files", "read_file"])
     db_session.add(agent)
-    tool1 = _make_tool("web_search", "Search the web")
+    tool1 = _make_tool("list_files", "List files")
     tool2 = _make_tool("read_file", "Read a file")
     db_session.add(tool1)
     db_session.add(tool2)
@@ -77,7 +77,7 @@ async def test_agent_execute_loads_tools(db_session):
     tools_arg = call_kwargs.kwargs.get("tools") or call_kwargs[1].get("tools")
     assert tools_arg is not None
     tool_names = [t["name"] for t in tools_arg]
-    assert "web_search" in tool_names
+    assert "list_files" in tool_names
     assert "read_file" in tool_names
 
 

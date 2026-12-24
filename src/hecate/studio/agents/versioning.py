@@ -113,6 +113,10 @@ def _tool_contract_snapshot_error(name: str, snapshot: Any) -> str | None:
     return None
 
 
+class AgentSkillGovernanceError(ValueError):
+    """A frozen Agent definition violates Skill capability governance."""
+
+
 class AgentPublishEvaluationGateBlockedError(Exception):
     """Raised when a require-mode gate rejects an agent publish (1.3.20).
 
@@ -527,6 +531,7 @@ class AgentVersionService:
                         "provider": skill.provider,
                         "version": latest.version,
                         "content_hash": latest.content_hash,
+                        "package_sha256": latest.package_sha256,
                     }
                 )
             else:
@@ -604,10 +609,30 @@ class AgentVersionService:
                     "provider": resolved.provider,
                     "version": resolved.version,
                     "content_hash": resolved.content_hash,
+                    "package_sha256": resolved.package_sha256,
                     "implicit": True,  # 5.9e: marks closure-only deps
                 }
             )
         return implicit_entries
+
+    async def _check_skill_governance(
+        self, agent: AgentModel, config: dict[str, Any], manifest: list[dict[str, Any]]
+    ) -> None:
+        from hecate.tools.skill.governance import SkillGovernanceError, check_agent_surface
+        from hecate.tools.skill.versioning import SkillVersionService
+
+        service = SkillVersionService(self.db)
+        try:
+            for entry in manifest:
+                if entry.get("resource_type") != "skill" or entry.get("version") is None:
+                    continue
+                if "package_sha256" not in entry:
+                    record = await service.get_version_content(uuid.UUID(entry["skill_id"]), entry["version"])
+                    if record is not None:
+                        entry["package_sha256"] = record.package_sha256
+            await check_agent_surface(self.db, workspace_id=agent.workspace_id, config=config, manifest=manifest)
+        except SkillGovernanceError as exc:
+            raise AgentSkillGovernanceError(str(exc)) from exc
 
     # --- lifecycle ---------------------------------------------------------
 
@@ -633,6 +658,7 @@ class AgentVersionService:
         config = snapshot_own_config(agent)
         pinned_refs = await self._build_pinned_refs(agent)
         ref_manifest = await self._build_ref_manifest(agent)
+        await self._check_skill_governance(agent, config, ref_manifest)
         publish_warnings = await self._model_publish_warnings(agent)
 
         latest = await self.db.execute(
@@ -754,6 +780,8 @@ class AgentVersionService:
         record = await self._get_version(agent.id, version)
         if record is None:
             raise ValueError(f"Version {version} not found for agent {agent_id}")
+
+        await self._check_skill_governance(agent, record.config_snapshot, copy.deepcopy(record.ref_manifest))
 
         gate_result = None
         gate_blocking = False
@@ -897,6 +925,9 @@ class AgentVersionService:
         if target is None:
             raise ValueError(f"Version {target_version} not found for agent {agent_id}")
 
+        manifest = copy.deepcopy(target.ref_manifest)
+        await self._check_skill_governance(agent, target.config_snapshot, manifest)
+
         latest = await self.db.execute(
             select(func.max(AgentVersionModel.version)).where(
                 AgentVersionModel.agent_id == agent.id,
@@ -912,7 +943,7 @@ class AgentVersionService:
             change_summary=f"Rollback to version {target_version}",
             config_snapshot=target.config_snapshot,
             pinned_refs=target.pinned_refs,
-            ref_manifest=target.ref_manifest,
+            ref_manifest=manifest,
             schema_version=target.schema_version,
             content_hash=target.content_hash,
             created_by=actor_user_id,
@@ -1098,7 +1129,11 @@ class AgentVersionService:
                 continue
             key = (entry["resource_type"], str(entry["resource_id"]))
             live = live_by_key.get(key)
-            if live is None or live.get("content_hash") != entry.get("content_hash"):
+            if (
+                live is None
+                or live.get("content_hash") != entry.get("content_hash")
+                or ("package_sha256" in entry and live.get("package_sha256") != entry["package_sha256"])
+            ):
                 drifted.append(
                     {
                         "resource_type": entry["resource_type"],
@@ -1233,9 +1268,9 @@ class AgentVersionService:
                 changes.append({"change": "removed", "resource_type": key[0], "resource_id": key[1]})
             elif o is None and n is not None:
                 changes.append({"change": "added", "resource_type": key[0], "resource_id": key[1]})
-            elif (o or {}).get("content_hash") != (n or {}).get("content_hash") or (o or {}).get("version") != (
-                n or {}
-            ).get("version"):
+            elif any(
+                (o or {}).get(field) != (n or {}).get(field) for field in ("content_hash", "version", "package_sha256")
+            ):
                 changes.append(
                     {
                         "change": "content_changed",

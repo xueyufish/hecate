@@ -518,6 +518,10 @@ async def test_recovery_case_compaction_offload_and_revocation(tmp_path: Path) -
     the capability absence for the same plan."""
 
     pack = cli.demo_pack()
+    # Recovery reads a confidential offload. External search is unrelated
+    # to this flow and would expose those contents to an egress route.
+    pack["fixed"]["tools"].remove("web_search")
+    pack["fixed"]["tool_schemas"].pop("web_search")
     for sample_id, revoked in (("C08-recovery", False), ("C09-recovery-revoked", True)):
         case = next(candidate for candidate in pack["cases"] if candidate["sample_id"] == sample_id)
         records = [

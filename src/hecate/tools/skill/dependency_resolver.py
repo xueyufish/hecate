@@ -60,6 +60,7 @@ class ResolvedSkill:
         content_hash: Pin-friendly hash — the version-snapshot hash if
             the skill has committed versions, otherwise the live row
             hash so drift detection still works.
+        package_sha256: Digest of the exact archive bound by the latest version.
     """
 
     skill_id: uuid.UUID
@@ -67,6 +68,7 @@ class ResolvedSkill:
     provider: str | None
     version: int | None
     content_hash: str | None
+    package_sha256: str | None = None
 
 
 class ClosureError(Exception):
@@ -244,7 +246,9 @@ async def resolve_closure(
 
         # Append transitive requires to the queue. These entries are
         # NOT seeds; missing them hard-fails per the 5.9e contract.
-        nested = _coerce_requires(winner.requires)
+        latest = (await _load_latest_versions(db, [winner.id])).get(winner.id)
+        requires = winner.requires if latest is None else latest.config_snapshot.get("requires", winner.requires)
+        nested = _coerce_requires(requires)
         for entry in nested:
             nested_name = entry.get("name")
             if not isinstance(nested_name, str) or nested_name == "":
@@ -311,6 +315,7 @@ async def resolve_closure(
                     provider=winner.provider,
                     version=version_row.version,
                     content_hash=version_row.content_hash,
+                    package_sha256=version_row.package_sha256,
                 )
             )
         else:
