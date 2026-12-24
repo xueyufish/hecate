@@ -18,6 +18,7 @@ import json
 import logging
 import uuid
 from dataclasses import asdict
+from datetime import UTC, datetime
 from typing import Any
 
 from fastmcp.exceptions import ToolError
@@ -26,32 +27,15 @@ from fastmcp.server.middleware import Middleware
 from fastmcp.tools import Tool, ToolResult
 
 from hecate.core.database import async_session_factory
+from hecate.enterprise.governance_ledgers import SqlApprovalLedger
 from hecate.tools.gateway.authz import CallerIdentity, GatewayAuthorizer, gateway_environment, resolve_caller_identity
+from hecate.tools.gateway.connector import ConnectorDispatch, connector_grant
+from hecate.tools.gateway.connector import identity_headers as _identity_headers
 from hecate.tools.gateway.errors import GatewayError
 from hecate.tools.gateway.federation import FederatedCatalog
+from hecate.tools.gateway.token_exchange import exchange_token
 
 logger = logging.getLogger(__name__)
-
-_IDENTITY_HEADER_MAP = {
-    "actor": "x-hecate-actor",
-    "on_behalf_of": "x-hecate-on-behalf-of",
-    "delegation_id": "x-hecate-delegation-id",
-    "deployment_id": "x-hecate-deployment",
-}
-
-
-def _identity_headers(identity: CallerIdentity) -> dict[str, str]:
-    """Verified service-identity headers for proxied business calls.
-
-    Built exclusively from the server-verified envelope; request-asserted
-    values never reach these headers.
-    """
-    headers: dict[str, str] = {}
-    for field, header in _IDENTITY_HEADER_MAP.items():
-        value = getattr(identity, field, None)
-        if value:
-            headers[header] = str(value)
-    return headers
 
 
 def _get_tracer() -> Any:
@@ -155,24 +139,76 @@ class GatewayMiddleware(Middleware):
             tls = get_http_request().scope.get("extensions", {}).get("tls")
         except RuntimeError:
             tls = None  # No verified transport evidence on non-HTTP transports.
+        environment = gateway_environment(identity, tls)
+        try:
+            grant = connector_grant(name, arguments, identity, environment)
+            if (
+                grant is None
+                and federated
+                and await self._catalog.protected_tool(name, identity.workspace_id, identity.include_platform_federated)
+            ):
+                raise GatewayError("Connector requires a verified resource grant")
+            if grant is not None:
+                if not federated:
+                    raise GatewayError("Controlled connector is unavailable")
+                await self._catalog.verify_connector_target(name, grant)
+                if grant.action == "write":
+                    metadata["approval_required"] = True
+        except GatewayError as exc:
+            raise ToolError(str(exc)) from exc
         async with self._catalog.session_factory() as db:
             governance = build_platform_governance(
                 db,
                 workspace_id=workspace,
                 identity=envelope,
-                environment=gateway_environment(identity, tls),
+                environment=environment,
                 profile=PipelinePolicyProfile(self._authorizer.pipeline, allow_sandbox=False),
             )
+            if grant is not None and governance.evidence_writer is None:
+                raise ToolError("Controlled connector requires authoritative decision evidence")
             headers = get_http_headers()
-            request_id = headers.get("x-hecate-invocation-id") or str(uuid.uuid4())
+            request_id = headers.get("x-hecate-invocation-id")
+            if grant is not None and grant.action == "write" and not request_id:
+                raise ToolError("Connector write requires a stable invocation identifier")
+            request_id = request_id or str(uuid.uuid4())
+            if grant is not None:
+                request_id = f"resource:{grant.target_id}:{request_id}"
             call_context = {
                 "invocation_id": f"gateway:{identity.actor}:{identity.workspace_id}:{request_id}",
                 "tool_metadata": metadata,
                 "approval_ref": headers.get("x-hecate-approval-ref"),
+                "tool_side_effect": grant.action if grant is not None else None,
             }
 
             async def dispatch(tool_name, tool_arguments, tool_context):
                 if federated:
+                    dispatch_grant = connector_grant(name, tool_arguments, identity, environment)
+                    if dispatch_grant != grant:
+                        raise GatewayError("Connector grant changed before dispatch")
+                    token = None
+                    if dispatch_grant is not None and dispatch_grant.token_exchange is not None:
+                        token = await exchange_token(dispatch_grant.token_exchange)
+                        current_grant = connector_grant(name, tool_arguments, identity, environment)
+                        if current_grant != dispatch_grant:
+                            raise GatewayError("Connector grant changed during token exchange")
+                        recheck = await governance.preflight(name, tool_arguments, tool_context, receipt_only=True)
+                        if not recheck.allowed:
+                            raise GatewayError("Connector authority changed during token exchange")
+                    if dispatch_grant is not None and dispatch_grant.action == "write":
+                        approval_ref = tool_context.get("approval_ref")
+                        binding = await SqlApprovalLedger(db).get(approval_ref) if approval_ref else None
+                        if (
+                            binding is None
+                            or not binding.one_time
+                            or binding.revoked
+                            or binding.expires_at is None
+                            or binding.expires_at <= datetime.now(UTC)
+                            or binding.consumed_by_invocation_id != tool_context["invocation_id"]
+                            or binding.tool_name != name
+                            or binding.arguments_digest != dispatch_grant.arguments_digest
+                            or binding.principal_fingerprint != governance.claim_principal(tool_context).fingerprint()
+                        ):
+                            raise GatewayError("Connector write has no consumed matching approval")
                     tracer = _get_tracer()
                     cm = tracer.start_as_current_span("gateway.tool_call") if tracer is not None else _NullSpan()
                     try:
@@ -192,9 +228,16 @@ class GatewayMiddleware(Middleware):
                                 identity.workspace_id,
                                 identity.include_platform_federated,
                                 identity_headers=_identity_headers(identity),
+                                grant=dispatch_grant,
+                                bearer_token=token,
+                                action_key=tool_context["invocation_id"]
+                                if dispatch_grant is not None and dispatch_grant.action == "write"
+                                else None,
                             )
                     except GatewayError as exc:
                         raise ToolError(str(exc)) from exc
+                    if grant is not None:
+                        return result
                     if output_schema:
                         from hecate_governance.claims import OutcomeUnknownError
                         from jsonschema import Draft202012Validator
@@ -207,9 +250,19 @@ class GatewayMiddleware(Middleware):
                 result = await call_next(context)
                 return result.model_dump(mode="json")
 
-            registry = _GatewayDispatch(dispatch)
+            registry = ConnectorDispatch(dispatch)
             try:
                 result = await governance.execute_tool(registry, name, arguments, call_context)
+                if grant is not None:
+                    current_grant = connector_grant(name, arguments, identity, environment)
+                    if current_grant != grant:
+                        raise GatewayError("Connector grant changed before result release")
+                    await self._catalog.verify_connector_target(name, grant)
+                    return ToolResult(content=json.dumps(grant.release(result)))
+                if federated and await self._catalog.protected_tool(
+                    name, identity.workspace_id, identity.include_platform_federated
+                ):
+                    raise GatewayError("Connector requires a verified resource grant")
             except Exception as exc:
                 raise ToolError(str(exc)) from exc
         from mcp.types import CallToolResult
@@ -222,11 +275,3 @@ class GatewayMiddleware(Middleware):
                 _meta=result.get("meta"),
             )
         )
-
-
-class _GatewayDispatch:
-    def __init__(self, dispatch: Any) -> None:
-        self._dispatch = dispatch
-
-    async def execute(self, name: str, arguments: dict, context: dict | None = None) -> Any:
-        return await self._dispatch(name, arguments, context)

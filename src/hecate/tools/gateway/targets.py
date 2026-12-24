@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
 from hecate.models.gateway_target import (
     GatewayTargetCreateSchema,
+    GatewayTargetKind,
     GatewayTargetModel,
     GatewayTargetUpdateSchema,
 )
@@ -35,6 +36,16 @@ from hecate.tools.gateway.errors import (
 logger = logging.getLogger(__name__)
 
 _NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+
+
+GATEWAY_MCP_PREFIX = "gateway-target-"
+
+
+def mcp_registration_name(target: GatewayTargetModel) -> str:
+    """Isolate protected target sessions from the shared MCP name space."""
+    if target.kind == GatewayTargetKind.MCP and (target.spec or {}).get("x-hecate-controlled"):
+        return f"{GATEWAY_MCP_PREFIX}{target.id}"
+    return target.name
 
 
 def validate_base_url(base_url: str) -> None:
@@ -112,6 +123,8 @@ class GatewayTargetService:
             DuplicateTargetError: If the name is taken in the workspace.
         """
         validate_base_url(payload.base_url)
+        if payload.name.startswith(GATEWAY_MCP_PREFIX):
+            raise EgressPolicyError("Target name uses the reserved Gateway MCP prefix")
         existing = await self._find_by_name(payload.name, payload.workspace_id)
         if existing is not None:
             raise DuplicateTargetError(f"Target '{payload.name}' already exists in this workspace")
@@ -194,6 +207,7 @@ class GatewayTargetService:
         relevant fields change on an ``mcp`` target.
         """
         target = await self.get_target(target_id)
+        previous_registration = mcp_registration_name(target)
         connectivity_changed = False
         if payload.base_url is not None:
             validate_base_url(payload.base_url)
@@ -201,7 +215,10 @@ class GatewayTargetService:
                 target.base_url = payload.base_url
                 connectivity_changed = True
         if payload.spec is not None:
+            if (target.spec or {}).get("x-hecate-controlled") and not payload.spec.get("x-hecate-controlled"):
+                raise EgressPolicyError("A protected target must retain its resource grant requirement")
             target.spec = payload.spec
+            connectivity_changed |= mcp_registration_name(target) != previous_registration
         if payload.credentials is not None:
             target.credentials = payload.credentials
             connectivity_changed = True
@@ -212,6 +229,11 @@ class GatewayTargetService:
         await self._db.refresh(target)
         if target.kind == "mcp":
             if target.is_active and connectivity_changed:
+                if self._mcp_manager is not None and (
+                    previous_registration != mcp_registration_name(target)
+                    or previous_registration.startswith(GATEWAY_MCP_PREFIX)
+                ):
+                    self._mcp_manager.unregister_server(previous_registration)
                 self._register_with_mcp_manager(target, replace=True)
             elif not target.is_active:
                 self._unregister_from_mcp_manager(target)
@@ -243,11 +265,12 @@ class GatewayTargetService:
         """Register an ``mcp`` target with the connection manager (lazy connect)."""
         if self._mcp_manager is None or target.kind != "mcp":
             return
-        if replace:
-            self._mcp_manager.registry.unregister(target.name)
+        registration = mcp_registration_name(target)
+        if replace and registration == target.name:
+            self._mcp_manager.registry.unregister(registration)
         headers = target.credentials.get("headers") if isinstance(target.credentials, dict) else None
         self._mcp_manager.register_server(
-            name=target.name,
+            name=registration,
             endpoint=target.base_url,
             transport="http",
             workspace_id=str(target.workspace_id) if target.workspace_id else None,
@@ -257,4 +280,8 @@ class GatewayTargetService:
     def _unregister_from_mcp_manager(self, target: GatewayTargetModel) -> None:
         if self._mcp_manager is None or target.kind != "mcp":
             return
-        self._mcp_manager.registry.unregister(target.name)
+        registration = mcp_registration_name(target)
+        if registration != target.name:
+            self._mcp_manager.unregister_server(registration)
+        else:
+            self._mcp_manager.registry.unregister(registration)

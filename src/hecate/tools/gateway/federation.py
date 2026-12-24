@@ -10,18 +10,22 @@ computed at presentation time.
 
 from __future__ import annotations
 
+import json
 import logging
 import uuid
 from collections.abc import Callable
 from typing import Any
 
+from pydantic import SecretStr
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from hecate.models.gateway_target import GatewayTargetKind, GatewayTargetModel
 from hecate.models.tool import ToolModel
+from hecate.tools.gateway.connector import ConnectorGrant, is_controlled_connector, requires_resource_grant
 from hecate.tools.gateway.errors import GatewayError
-from hecate.tools.gateway.executor import RestToolExecutor
+from hecate.tools.gateway.executor import RestToolExecutor, gateway_meta
+from hecate.tools.gateway.targets import mcp_registration_name
 
 logger = logging.getLogger(__name__)
 
@@ -145,7 +149,9 @@ class FederatedCatalog:
                     if target.kind != GatewayTargetKind.MCP:
                         continue
                     try:
-                        upstream = await self._mcp_manager.discover_tools(target.name)
+                        if mcp_registration_name(target) != target.name:
+                            self._verify_mcp_registration(target)
+                        upstream = await self._mcp_manager.discover_tools(mcp_registration_name(target))
                     except Exception as exc:  # noqa: BLE001 — listing must stay resilient
                         logger.warning("Federated listing skipped for target '%s': %s", target.name, exc)
                         continue
@@ -162,6 +168,101 @@ class FederatedCatalog:
         tools.sort(key=lambda t: t["name"])
         return tools[:_MAX_CATALOG]
 
+    @staticmethod
+    def _verify_target(target: GatewayTargetModel, grant: ConnectorGrant, operation: str) -> None:
+        if (
+            target.id != grant.target_id
+            or target.workspace_id != grant.workspace_id
+            or target.base_url != grant.destination
+            or operation != grant.operation
+            or not (target.spec or {}).get("x-hecate-controlled")
+            or target.credentials
+        ):
+            raise GatewayError("Connector target does not match the active resource grant")
+
+    @staticmethod
+    def _verify_rest_projection(row: ToolModel, target: GatewayTargetModel, grant: ConnectorGrant) -> None:
+        route = gateway_meta(row)
+        method = route["method"]
+        if row.workspace_id != target.workspace_id or (method == "GET") != (grant.action == "read"):
+            raise GatewayError("Connector projection is outside the approved action scope")
+        if (grant.token_exchange is not None or grant.action == "write") and not target.base_url.startswith("https://"):
+            raise GatewayError("Connector credentials and writes require HTTPS")
+        FederatedCatalog._verify_target(target, grant, f"{method} {route['path']}")
+
+    def _verify_mcp_registration(self, target: GatewayTargetModel) -> None:
+        registration = mcp_registration_name(target)
+        if registration == target.name:
+            raise GatewayError("Controlled MCP connector requires an isolated registration")
+        server = self._mcp_manager.get_server_info(registration)
+        if (
+            server is None
+            or server.workspace_id != str(target.workspace_id)
+            or server.endpoint != target.base_url
+            or server.transport != "http"
+            or server.headers
+        ):
+            raise GatewayError("MCP registration does not match the active connector target")
+
+    async def protected_tool(self, name: str, workspace_id: str | None, include_platform: bool) -> bool:
+        """Check the target's protection marker before governance can replay a result."""
+        if is_controlled_connector(name):
+            return True
+        async with self._session_factory() as db:
+            targets = await self._visible_targets(db, workspace_id, include_platform)
+            protected = [target for target in targets if requires_resource_grant(target, name)]
+            if resolve_federated_name(
+                name, [target.name for target in protected if target.kind == GatewayTargetKind.MCP]
+            ):
+                return True
+            rest_ids = [target.id for target in protected if target.kind == GatewayTargetKind.REST]
+            if not rest_ids:
+                return False
+            return bool(
+                await db.scalar(
+                    select(ToolModel.id)
+                    .where(
+                        ToolModel.target_id.in_(rest_ids),
+                        ToolModel.name == name,
+                        ToolModel.source == "rest",
+                        ~ToolModel.deleted,
+                    )
+                    .limit(1)
+                )
+            )
+
+    async def verify_connector_target(self, name: str, grant: ConnectorGrant) -> None:
+        """Verify a current target before release, including release of a stored result."""
+        async with self._session_factory() as db:
+            target = await db.get(GatewayTargetModel, grant.target_id)
+            if target is None or target.deleted or not target.is_active:
+                raise GatewayError("Connector target is unavailable")
+            if target.kind == GatewayTargetKind.REST:
+                row = (
+                    await db.execute(
+                        select(ToolModel).where(
+                            ToolModel.target_id == target.id,
+                            ToolModel.workspace_id == target.workspace_id,
+                            ToolModel.name == name,
+                            ToolModel.source == "rest",
+                            ~ToolModel.deleted,
+                        )
+                    )
+                ).scalar_one_or_none()
+                if row is None:
+                    raise GatewayError("Connector projection is unavailable")
+                self._verify_rest_projection(row, target, grant)
+            elif target.kind == GatewayTargetKind.MCP and self._mcp_manager is not None:
+                if grant.token_exchange is not None or grant.action != "read":
+                    raise GatewayError("MCP connector requires a read grant without token exchange")
+                resolved = resolve_federated_name(name, [target.name])
+                if resolved is None:
+                    raise GatewayError("MCP connector operation is unavailable")
+                self._verify_target(target, grant, resolved[1])
+                self._verify_mcp_registration(target)
+            else:
+                raise GatewayError("Connector transport is unavailable")
+
     async def call_federated_tool(
         self,
         name: str,
@@ -169,6 +270,10 @@ class FederatedCatalog:
         workspace_id: str | None,
         include_platform: bool,
         identity_headers: dict[str, str] | None = None,
+        *,
+        grant: ConnectorGrant | None = None,
+        bearer_token: SecretStr | None = None,
+        action_key: str | None = None,
     ) -> Any:
         """Execute a federated tool call after resolving it for the caller.
 
@@ -176,12 +281,17 @@ class FederatedCatalog:
             GatewayError: If the name resolves to no federated tool visible
                 to the caller.
         """
+        if is_controlled_connector(name) and grant is None:
+            raise GatewayError("Controlled connector requires a verified resource grant")
         async with self._session_factory() as db:
             targets = await self._visible_targets(db, workspace_id, include_platform)
             row = (
                 await db.execute(
                     select(ToolModel).where(
                         ToolModel.name == name,
+                        ToolModel.target_id.in_(
+                            [target.id for target in targets if target.kind == GatewayTargetKind.REST]
+                        ),
                         ToolModel.source == "rest",
                         ~ToolModel.deleted,
                     )
@@ -190,14 +300,51 @@ class FederatedCatalog:
             if row is not None and row.target_id is not None:
                 target = await db.get(GatewayTargetModel, row.target_id)
                 if target is not None and target in targets:
-                    return await self._executor.execute(row, target, arguments or {}, identity_headers)
+                    if requires_resource_grant(target, name) and grant is None:
+                        raise GatewayError("REST connector requires a verified resource grant")
+                    if grant is None:
+                        return await self._executor.execute(row, target, arguments or {}, identity_headers)
+                    self._verify_rest_projection(row, target, grant)
+                    if (bearer_token is None) != (grant.token_exchange is None):
+                        raise GatewayError("REST connector credential scope is unavailable")
+                    if grant.action == "write" and not action_key:
+                        raise GatewayError("REST connector write requires an authoritative action key")
+                    result = await self._executor.execute_controlled(
+                        row,
+                        target,
+                        arguments or {},
+                        identity_headers,
+                        bearer_token=bearer_token,
+                        action_key=action_key,
+                    )
+                    if grant.action == "write" and action_key is not None:
+                        grant.verify_write_receipt(result, action_key)
+                    return grant.release(result)
 
         if self._mcp_manager is not None:
             mcp_targets = [t for t in targets if t.kind == GatewayTargetKind.MCP]
             resolved = resolve_federated_name(name, [t.name for t in mcp_targets])
             if resolved is not None:
                 target_name, upstream_tool = resolved
-                return await self._mcp_manager.call_tool(target_name, upstream_tool, arguments or {})
+                target = next(target for target in mcp_targets if target.name == target_name)
+                if requires_resource_grant(target, name) and grant is None:
+                    raise GatewayError("MCP connector requires a verified resource grant")
+                if grant is not None:
+                    if grant.token_exchange is not None or grant.action != "read":
+                        raise GatewayError("MCP connector requires a read grant without token exchange")
+                    self._verify_target(target, grant, upstream_tool)
+                    self._verify_mcp_registration(target)
+                result = await self._mcp_manager.call_tool(
+                    mcp_registration_name(target), upstream_tool, arguments or {}
+                )
+                if grant is None:
+                    return result
+                if isinstance(result, str):
+                    try:
+                        result = json.loads(result)
+                    except json.JSONDecodeError:
+                        raise GatewayError("MCP connector returned an invalid response") from None
+                return grant.release(result)
 
         raise GatewayError(f"Unknown federated tool '{name}'")
 
@@ -209,21 +356,23 @@ class FederatedCatalog:
     ) -> bool:
         """Whether ``name`` resolves to a federated tool visible to the caller."""
         async with self._session_factory() as db:
-            target_ref = (
-                await db.execute(
-                    select(ToolModel.target_id).where(
+            targets = await self._visible_targets(db, workspace_id, include_platform)
+            rest_ids = [target.id for target in targets if target.kind == GatewayTargetKind.REST]
+            if (
+                rest_ids
+                and await db.scalar(
+                    select(ToolModel.id)
+                    .where(
                         ToolModel.name == name,
                         ToolModel.source == "rest",
                         ~ToolModel.deleted,
-                        ToolModel.target_id.is_not(None),
+                        ToolModel.target_id.in_(rest_ids),
                     )
+                    .limit(1)
                 )
-            ).scalar_one_or_none()
-            targets = await self._visible_targets(db, workspace_id, include_platform)
-            if target_ref is not None:
-                rest_ids = {t.id for t in targets if t.kind == GatewayTargetKind.REST}
-                if target_ref in rest_ids:
-                    return True
+                is not None
+            ):
+                return True
             mcp_names = [t.name for t in targets if t.kind == GatewayTargetKind.MCP]
             return resolve_federated_name(name, mcp_names) is not None
 

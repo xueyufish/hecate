@@ -17,12 +17,14 @@ produce structured failures.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from typing import Any
 from urllib.parse import quote, unquote, urlsplit
 
 import httpx
+from pydantic import SecretStr
 
 from hecate.models.gateway_target import GatewayTargetModel
 from hecate.models.tool import ToolModel
@@ -130,7 +132,7 @@ class RestToolExecutor:
         trust_env: Allow environment settings on clients created here.
     """
 
-    def __init__(self, timeout: int = 30, client: httpx.AsyncClient | None = None, *, trust_env: bool = True) -> None:
+    def __init__(self, timeout: int = 30, client: httpx.AsyncClient | None = None, *, trust_env: bool = False) -> None:
         self._timeout = timeout
         self._client = client
         self._trust_env = trust_env
@@ -154,8 +156,47 @@ class RestToolExecutor:
             RestExecutionError: On upstream errors (non-2xx, redirects) or
                 connection failures. Never includes credentials.
         """
+        return await self._execute(tool, target, arguments, identity_headers)
+
+    async def execute_controlled(
+        self,
+        tool: ToolModel,
+        target: GatewayTargetModel,
+        arguments: dict[str, Any],
+        identity_headers: dict[str, str] | None,
+        *,
+        bearer_token: SecretStr | None = None,
+        action_key: str | None = None,
+    ) -> Any:
+        """Dispatch a resource-authorized call with request-scoped credentials."""
+        return await self._execute(
+            tool,
+            target,
+            arguments,
+            identity_headers,
+            controlled=True,
+            bearer_token=bearer_token,
+            action_key=action_key,
+        )
+
+    async def _execute(
+        self,
+        tool: ToolModel,
+        target: GatewayTargetModel,
+        arguments: dict[str, Any],
+        identity_headers: dict[str, str] | None,
+        *,
+        controlled: bool = False,
+        bearer_token: SecretStr | None = None,
+        action_key: str | None = None,
+    ) -> Any:
         meta = gateway_meta(tool)
         arguments = arguments or {}
+        accepted = (
+            set(meta.get("path_params", ())) | set(meta.get("query_params", ())) | set(meta.get("body_params", ()))
+        )
+        if controlled and arguments.keys() - accepted:
+            raise GatewayError("REST connector received parameters outside the registered projection")
         base_url = _validate_target(target)
 
         path: str = meta["path"]
@@ -208,7 +249,17 @@ class RestToolExecutor:
                     }
                 )
                 request.headers["host"] = url.netloc.decode("ascii")
-                response = await client.send(request, follow_redirects=False)
+                if controlled:
+                    request.headers.pop("authorization", None)
+                    request.headers.pop("cookie", None)
+                    request.headers.pop("idempotency-key", None)
+                    if action_key is not None:
+                        request.headers["idempotency-key"] = action_key
+                    if bearer_token is not None:
+                        request.headers["authorization"] = f"Bearer {bearer_token.get_secret_value()}"
+                    response = await client.send(request, auth=None, follow_redirects=False)
+                else:
+                    response = await client.send(request, follow_redirects=False)
             except (httpx.RequestError, httpx.InvalidURL, UnicodeError, ValueError) as exc:
                 logger.warning("Gateway target '%s' connection failure: %s", target.name, type(exc).__name__)
                 raise RestExecutionError(
@@ -238,6 +289,7 @@ class RestToolExecutor:
             )
 
         content_type = response.headers.get("content-type", "")
-        if "application/json" in content_type:
-            return response.json()
-        return response.text
+        result = response.json() if "application/json" in content_type else response.text
+        if bearer_token is not None and bearer_token.get_secret_value() in json.dumps(result):
+            raise GatewayError("Connector response contained protected credential data")
+        return result

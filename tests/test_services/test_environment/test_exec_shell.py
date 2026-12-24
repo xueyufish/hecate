@@ -28,7 +28,7 @@ async def test_local_exec_shell_basic() -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
         env = LocalEnvironment("test-agent", tmpdir)
         await env.ensure_dirs()
-        result = await env.exec_shell(["echo", "hello"])
+        result = await env.exec_shell([sys.executable, "-c", "print('hello')"])
         assert result.exit_code == 0
         assert result.stdout.strip() == b"hello"
         assert result.stderr == b""
@@ -39,7 +39,9 @@ async def test_local_exec_shell_with_cwd() -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
         env = LocalEnvironment("test-agent", tmpdir)
         await env.ensure_dirs()
-        result = await env.exec_shell(["pwd"], cwd="files")
+        result = await env.exec_shell(
+            [sys.executable, "-c", "from pathlib import Path; print(Path.cwd())"], cwd="files"
+        )
         assert result.exit_code == 0
         assert b"files" in result.stdout
 
@@ -49,7 +51,7 @@ async def test_local_exec_shell_timeout() -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
         env = LocalEnvironment("test-agent", tmpdir)
         await env.ensure_dirs()
-        result = await env.exec_shell(["sleep", "10"], timeout=0.5)
+        result = await env.exec_shell([sys.executable, "-c", "import time; time.sleep(10)"], timeout=0.5)
         assert result.exit_code == -1
         assert b"timed out" in result.stderr
 
@@ -59,7 +61,7 @@ async def test_local_exec_shell_captures_stderr() -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
         env = LocalEnvironment("test-agent", tmpdir)
         await env.ensure_dirs()
-        result = await env.exec_shell(["sh", "-c", "echo out; echo err >&2"])
+        result = await env.exec_shell([sys.executable, "-c", "import sys; print('out'); print('err', file=sys.stderr)"])
         assert result.exit_code == 0
         assert b"out" in result.stdout
         assert b"err" in result.stderr
@@ -91,5 +93,5 @@ async def test_local_exec_shell_exit_code() -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
         env = LocalEnvironment("test-agent", tmpdir)
         await env.ensure_dirs()
-        result = await env.exec_shell(["sh", "-c", "exit 42"])
+        result = await env.exec_shell([sys.executable, "-c", "raise SystemExit(42)"])
         assert result.exit_code == 42

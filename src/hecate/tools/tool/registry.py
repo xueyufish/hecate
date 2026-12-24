@@ -66,6 +66,24 @@ class ToolRegistry:
 
     async def describe(self, name: str) -> dict[str, Any]:
         """Resolve trusted tool metadata and schemas in this registry's scope."""
+        if name == "execute_skill_script":
+            return {
+                "name": name,
+                "source": "builtin",
+                "risk_level": "medium",
+                "sandbox_enabled": True,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "skill_version": {"type": "string", "minLength": 1},
+                        "package_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                        "script": {"type": "string", "minLength": 1},
+                        "argv": {"type": "array", "items": {"type": "string"}},
+                    },
+                    "required": ["skill_version", "package_sha256", "script", "argv"],
+                    "additionalProperties": False,
+                },
+            }
         if name in self._builtin_names:
             if name in BUILTIN_TOOL_DEFINITIONS:
                 return {
@@ -114,12 +132,30 @@ class ToolRegistry:
 
     def can_execute_sandbox(self, name: str) -> bool:
         """Whether this tool has a built-in container execution path."""
-        return name == "execute_code" and callable(getattr(self._builtin, "execute_sandbox", None))
+        return name == "execute_skill_script" or (
+            name == "execute_code" and callable(getattr(self._builtin, "execute_sandbox", None))
+        )
 
     async def execute_sandbox(self, name: str, args: dict[str, Any], context: dict[str, Any] | None = None) -> Any:
         """Execute exclusively through the built-in container backend."""
         if not self.can_execute_sandbox(name):
             raise RuntimeError("sandbox execution is unavailable for this tool")
+        if name == "execute_skill_script":
+            from dataclasses import asdict
+
+            from hecate_sandbox.sandbox.skill import ApprovedSkillBundle, execute_skill_bundle
+
+            bundle = (context or {}).get("_approved_skill_bundle")
+            if (
+                not isinstance(bundle, ApprovedSkillBundle)
+                or self._workspace_id is None
+                or bundle.workspace_id != str(self._workspace_id)
+                or bundle.version != args["skill_version"]
+                or bundle.script != args["script"]
+            ):
+                raise PermissionError("Skill script has no matching approved workspace bundle")
+            result = await execute_skill_bundle(bundle, package_sha256=args["package_sha256"], argv=args["argv"])
+            return asdict(result)
         return await self._builtin.execute_sandbox(args, context)
 
     async def execute(
@@ -163,13 +199,36 @@ class ToolRegistry:
             )
         if tool.source == "custom":
             raise NotImplementedError(f"Custom tool execution not yet implemented for '{name}'")
+        from hecate.models.gateway_target import GatewayTargetKind, GatewayTargetModel
+        from hecate.tools.gateway.connector import is_controlled_connector, requires_resource_grant
+
         if tool.source == "mcp":
+            from hecate.tools.gateway.targets import GATEWAY_MCP_PREFIX
+
             if self._mcp_manager is None:
                 raise RuntimeError("MCPClientManager not configured in ToolRegistry")
             server_name = tool.mcp_server
             mcp_tool_name = tool.mcp_tool_name or name
             if server_name is None:
                 raise ValueError(f"MCP tool '{name}' has no mcp_server configured")
+            if server_name.startswith(GATEWAY_MCP_PREFIX):
+                raise PermissionError("Controlled MCP tools require the Gateway connector outlet")
+            target_rows = await self._db.execute(
+                select(GatewayTargetModel).where(
+                    GatewayTargetModel.name == server_name,
+                    GatewayTargetModel.kind == GatewayTargetKind.MCP,
+                    ~GatewayTargetModel.deleted,
+                )
+            )
+            if (
+                is_controlled_connector(name)
+                or is_controlled_connector(f"{server_name}__{mcp_tool_name}")
+                or any(
+                    requires_resource_grant(target, f"{server_name}__{mcp_tool_name}")
+                    for target in target_rows.scalars()
+                )
+            ):
+                raise PermissionError("Controlled MCP tools require the Gateway connector outlet")
             return await self._maybe_cache(
                 name,
                 args,
@@ -178,11 +237,15 @@ class ToolRegistry:
                 tool,
             )
         if tool.source == "rest":
-            from hecate.models.gateway_target import GatewayTargetModel
-
             target = await self._db.get(GatewayTargetModel, tool.target_id) if tool.target_id is not None else None
             if target is None or target.deleted or not target.is_active:
                 raise ValueError(f"Gateway target unavailable for tool '{name}'")
+            if requires_resource_grant(target, name):
+                raise PermissionError("Controlled REST tools require the Gateway connector outlet")
+            if target.workspace_id != tool.workspace_id and not (
+                target.workspace_id is None and str(tool.workspace_id) == _ZERO_WORKSPACE
+            ):
+                raise PermissionError("REST tool and Gateway target have different workspace ownership")
             if self._rest_executor is None:
                 raise RuntimeError("REST executor not configured in ToolRegistry")
             return await self._maybe_cache(

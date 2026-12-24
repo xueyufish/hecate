@@ -667,6 +667,10 @@ class BuiltInToolExecutor:
             return await self._memory_backend.execute(name, args, context)
 
         if name == "execute_code":
+            from hecate.core.config import settings
+
+            if settings.AGENT_ENV_NETWORK_POLICY != "allow_all" or settings.AGENT_ENV_SANDBOX_ENFORCEMENT:
+                return await self.execute_sandbox(args, context)
             return await self._execute_code(args, context)
 
         if name == "load_skill":
@@ -775,7 +779,15 @@ class BuiltInToolExecutor:
 
     async def execute_sandbox(self, args: dict[str, Any], context: dict[str, Any] | None = None) -> dict[str, Any]:
         """Execute code exclusively with the configured container backend."""
-        return await self._execute_code(args, context)
+        from hecate_sandbox.sandbox.controlled import execute_controlled_python
+
+        result = await execute_controlled_python(args["code"])
+        return {
+            "stdout": result.stdout,
+            "stderr": result.stderr,
+            "exit_code": result.exit_code,
+            "timed_out": result.timed_out,
+        }
 
     async def _execute_code(
         self,

@@ -374,6 +374,11 @@ class DockerEnvironment(AgentEnvironment):
         if self._container is None:
             raise RuntimeError("Container not initialized")
 
+        if self._network_policy.mode == NetworkPolicyMode.DENY_ALL or self._credential_scope.enabled:
+            mismatch = await self._container_mismatch(await self._container.show())
+            if mismatch is not None:
+                raise RuntimeError(f"Docker environment isolation changed: {mismatch}")
+
         workdir = posixpath.join(_CONTAINER_WORKDIR, cwd) if cwd else _CONTAINER_WORKDIR
 
         exec_kwargs: dict[str, Any] = {

@@ -346,6 +346,7 @@ class Settings(BaseSettings):
     # Workspace -> exact tool names. Unlisted actions stay server-side.
     GATEWAY_MANAGED_TOOLS: dict[str, list[str]] = Field(default_factory=dict)
     GATEWAY_NARROW_TOOLS: dict[str, list[str]] = Field(default_factory=dict)
+    GATEWAY_RESOURCE_GRANTS: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
 
     TOOL_CACHE_ENABLED: bool = True
     TOOL_CACHE_DEFAULT_TTL: int = 300
@@ -367,7 +368,7 @@ class Settings(BaseSettings):
 
     # Environment Security (5.9 P0): network egress, audit pipeline, credential
     # scoping, and sandbox enforcement. All default to backward-compatible values.
-    AGENT_ENV_NETWORK_POLICY: str = "allow_all"  # "allow_all" or "deny_all"
+    AGENT_ENV_NETWORK_POLICY: str = "deny_all"  # "allow_all" or "deny_all"
     AGENT_ENV_DECISION_ENABLED: bool = True
     AGENT_ENV_DECISION_RETENTION_DAYS: int = 30
     AGENT_ENV_DECISION_BATCH_SIZE: int = 50
