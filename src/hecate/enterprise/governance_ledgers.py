@@ -329,6 +329,23 @@ class SqlActionClaimLedger(ActionClaimLedger):
         )
         return ClaimOutcome(ClaimStatus.CLAIMED, record)
 
+    async def bind_open_scope(self, invocation_id: str, scope: str) -> bool:
+        """Pin the resource scope of an owned claim before dispatch."""
+        if self._factory is not None:
+            async with self._factory.begin() as db:
+                return await SqlActionClaimLedger(db).bind_open_scope(invocation_id, scope)
+        written = await self._db.execute(
+            update(ActionClaimModel)
+            .where(
+                ActionClaimModel.invocation_key == invocation_id,
+                ActionClaimModel.deleted.is_(False),
+                ActionClaimModel.completed.is_(False),
+                ActionClaimModel.side_effect_class.in_(("unknown", scope)),
+            )
+            .values(side_effect_class=scope)
+        )
+        return written.rowcount == 1
+
     async def complete(
         self,
         invocation_id: str,
@@ -342,24 +359,17 @@ class SqlActionClaimLedger(ActionClaimLedger):
                 return await SqlActionClaimLedger(db).complete(
                     invocation_id, succeeded=succeeded, result=result, result_digest=result_digest
                 )
-        row = (
-            await self._db.execute(
-                select(ActionClaimModel)
-                .where(
-                    ActionClaimModel.invocation_key == invocation_id,
-                    ActionClaimModel.deleted.is_(False),
-                )
-                .order_by(ActionClaimModel.created_at.desc(), ActionClaimModel.id.desc())
-                .limit(1)
+        written = await self._db.execute(
+            update(ActionClaimModel)
+            .where(
+                ActionClaimModel.invocation_key == invocation_id,
+                ActionClaimModel.deleted.is_(False),
+                ActionClaimModel.completed.is_(False),
             )
-        ).scalar_one_or_none()
-        if row is None:
+            .values(completed=True, succeeded=succeeded, result=result, result_digest=result_digest)
+        )
+        if written.rowcount == 0 and await self._latest(invocation_id) is None:
             raise KeyError(f"unknown invocation {invocation_id!r}")
-        row.completed = True
-        row.succeeded = succeeded
-        row.result = result
-        row.result_digest = result_digest
-        await self._db.flush()
 
     async def resolve(self, invocation_id: str) -> ClaimRecord | None:
         if self._factory is not None:

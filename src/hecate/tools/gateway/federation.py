@@ -23,6 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from hecate.models.gateway_target import GatewayTargetKind, GatewayTargetModel
 from hecate.models.tool import ToolModel
 from hecate.tools.gateway.connector import ConnectorGrant, is_controlled_connector, requires_resource_grant
+from hecate.tools.gateway.database import execute_database_read
 from hecate.tools.gateway.errors import GatewayError
 from hecate.tools.gateway.executor import RestToolExecutor, gateway_meta
 from hecate.tools.gateway.targets import mcp_registration_name
@@ -186,6 +187,8 @@ class FederatedCatalog:
         method = route["method"]
         if row.workspace_id != target.workspace_id or (method == "GET") != (grant.action == "read"):
             raise GatewayError("Connector projection is outside the approved action scope")
+        if ((target.spec or {}).get("x-hecate-database") is True) != (grant.database is not None):
+            raise GatewayError("Connector database transport does not match the active grant")
         if (grant.token_exchange is not None or grant.action == "write") and not target.base_url.startswith("https://"):
             raise GatewayError("Connector credentials and writes require HTTPS")
         FederatedCatalog._verify_target(target, grant, f"{method} {route['path']}")
@@ -253,7 +256,7 @@ class FederatedCatalog:
                     raise GatewayError("Connector projection is unavailable")
                 self._verify_rest_projection(row, target, grant)
             elif target.kind == GatewayTargetKind.MCP and self._mcp_manager is not None:
-                if grant.token_exchange is not None or grant.action != "read":
+                if grant.token_exchange is not None or grant.database is not None or grant.action != "read":
                     raise GatewayError("MCP connector requires a read grant without token exchange")
                 resolved = resolve_federated_name(name, [target.name])
                 if resolved is None:
@@ -262,6 +265,43 @@ class FederatedCatalog:
                 self._verify_mcp_registration(target)
             else:
                 raise GatewayError("Connector transport is unavailable")
+
+    async def reconcile_rest_write(
+        self,
+        name: str,
+        grant: ConnectorGrant,
+        action_key: str,
+        identity_headers: dict[str, str],
+        *,
+        bearer_token: SecretStr | None = None,
+    ) -> dict[str, Any]:
+        """Fetch causal write evidence through the target's configured read-only journal."""
+        from hecate_governance.claims import OutcomeUnknownError
+
+        if grant.action != "write" or grant.write_receipt != "native" or grant.receipt_lookup is None:
+            raise OutcomeUnknownError("no native reconciliation outlet is configured")
+        if (bearer_token is None) != (grant.token_exchange is None):
+            raise GatewayError("receipt credential scope is unavailable")
+        await self.verify_connector_target(name, grant)
+        async with self._session_factory() as db:
+            target = await db.get(GatewayTargetModel, grant.target_id)
+            if target is None or target.deleted or not target.is_active or target.kind != GatewayTargetKind.REST:
+                raise GatewayError("Connector target is unavailable")
+            self._verify_target(target, grant, grant.operation)
+            try:
+                document = await self._executor.lookup_receipt(
+                    target,
+                    grant.receipt_lookup,
+                    action_key,
+                    identity_headers,
+                    bearer_token=bearer_token,
+                )
+                grant.verify_write_receipt(document, action_key)
+                if document.get("arguments_digest") != grant.arguments_digest:
+                    raise GatewayError("Receipt query returned no matching action digest")
+                return grant.release(document)
+            except (GatewayError, ValueError):
+                raise OutcomeUnknownError("write remains pending reconciliation") from None
 
     async def call_federated_tool(
         self,
@@ -305,6 +345,14 @@ class FederatedCatalog:
                     if grant is None:
                         return await self._executor.execute(row, target, arguments or {}, identity_headers)
                     self._verify_rest_projection(row, target, grant)
+                    if grant.database is not None:
+                        result = await execute_database_read(
+                            grant.database,
+                            destination=target.base_url,
+                            workspace_id=str(grant.workspace_id),
+                            arguments=arguments,
+                        )
+                        return grant.release(result)
                     if (bearer_token is None) != (grant.token_exchange is None):
                         raise GatewayError("REST connector credential scope is unavailable")
                     if grant.action == "write" and not action_key:
@@ -330,7 +378,7 @@ class FederatedCatalog:
                 if requires_resource_grant(target, name) and grant is None:
                     raise GatewayError("MCP connector requires a verified resource grant")
                 if grant is not None:
-                    if grant.token_exchange is not None or grant.action != "read":
+                    if grant.token_exchange is not None or grant.database is not None or grant.action != "read":
                         raise GatewayError("MCP connector requires a read grant without token exchange")
                     self._verify_target(target, grant, upstream_tool)
                     self._verify_mcp_registration(target)

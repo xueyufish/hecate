@@ -142,6 +142,7 @@ class ToolRegistry:
             raise RuntimeError("sandbox execution is unavailable for this tool")
         if name == "execute_skill_script":
             from dataclasses import asdict
+            from time import monotonic
 
             from hecate_sandbox.sandbox.skill import ApprovedSkillBundle, execute_skill_bundle
 
@@ -154,8 +155,26 @@ class ToolRegistry:
                 or bundle.script != args["script"]
             ):
                 raise PermissionError("Skill script has no matching approved workspace bundle")
-            result = await execute_skill_bundle(bundle, package_sha256=args["package_sha256"], argv=args["argv"])
-            return asdict(result)
+            execution = context or {}
+            host_gateway = execution.get("_skill_gateway")
+
+            async def gateway(tool_name: str, arguments: dict[str, Any]) -> Any:
+                if not callable(host_gateway) or not execution.get("invocation_id"):
+                    raise PermissionError("Skill gateway requires an authoritative parent action")
+                return await host_gateway(tool_name, arguments, execution)
+
+            started = monotonic()
+            result = await execute_skill_bundle(
+                bundle,
+                package_sha256=args["package_sha256"],
+                argv=args["argv"],
+                gateway=gateway if callable(host_gateway) else None,
+            )
+            return {
+                **asdict(result),
+                "wall_time_ms": round((monotonic() - started) * 1000),
+                "action_ref": execution.get("invocation_id"),
+            }
         return await self._builtin.execute_sandbox(args, context)
 
     async def execute(

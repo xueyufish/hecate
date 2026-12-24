@@ -13,6 +13,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationErro
 from hecate.core.config import settings
 from hecate.models.gateway_target import GatewayTargetModel
 from hecate.tools.gateway.authz import CallerIdentity
+from hecate.tools.gateway.database import DatabaseReadConfig
 from hecate.tools.gateway.errors import GatewayError
 from hecate.tools.gateway.token_exchange import TokenExchangeConfig
 from hecate.tools.policy.environment import EnvironmentCeiling, EnvironmentTier
@@ -71,14 +72,20 @@ class ConnectorGrant(BaseModel):
     write_receipt: Literal["native", "manual"] | None = None
     release_fields: frozenset[str] = Field(min_length=1)
     token_exchange: TokenExchangeConfig | None = None
+    database: DatabaseReadConfig | None = None
+    receipt_lookup: str | None = Field(default=None, pattern=r"^/[A-Za-z0-9_/-]+$")
 
     @model_validator(mode="after")
     def validate_write_contract(self) -> ConnectorGrant:
         """Require explicit handling for side effects and authenticated transport."""
+        if self.database is not None and (self.action != "read" or self.token_exchange is not None):
+            raise ValueError("database connectors only support reads with a Gateway-owned role")
         if self.action == "read" and self.write_receipt is not None:
             raise ValueError("read-only operations do not have write receipts")
         if self.action == "write" and (self.write_receipt is None or self.environment is EnvironmentTier.UNVERIFIED):
             raise ValueError("write operations require a receipt mode and verified environment")
+        if self.receipt_lookup is not None and self.write_receipt != "native":
+            raise ValueError("receipt lookup requires a native write contract")
         if self.write_receipt == "native" and "receipt_id" not in self.release_fields:
             raise ValueError("native write receipts must include the downstream receipt identifier")
         if "action_key" in self.release_fields:
@@ -94,6 +101,7 @@ class ConnectorGrant(BaseModel):
             or payload.get("action_key") != key
             or not isinstance(payload.get("receipt_id"), str)
             or not payload["receipt_id"].strip()
+            or payload["receipt_id"].strip() == key
         ):
             raise GatewayError("Downstream did not establish a causal write receipt")
 

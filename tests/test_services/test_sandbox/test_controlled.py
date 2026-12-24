@@ -55,6 +55,12 @@ async def test_bundle_rejects_path_outside_archive():
         await execute_skill_bundle(bundle, package_sha256=hashlib.sha256(bundle.archive).hexdigest(), argv=[])
 
 
+async def test_bundle_rejects_undeployed_dependencies():
+    bundle = replace(_bundle(), required_dependencies=("requests==2.32.5",))
+    with pytest.raises(ValueError, match="no approved external dependencies"):
+        await execute_skill_bundle(bundle, package_sha256=hashlib.sha256(bundle.archive).hexdigest(), argv=[])
+
+
 @pytest.fixture
 def controlled_image():
     docker = shutil.which("docker")

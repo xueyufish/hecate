@@ -65,6 +65,19 @@ class ModelBudgetAdmissionRefusedError(BudgetRefusedError):
     """The actual budget reservation failed before dispatch; no provider request was issued."""
 
 
+class _SkillSandboxDispatch:
+    def __init__(self, registry: Any) -> None:
+        self._registry = registry
+        self.executed = False
+
+    async def describe(self, name: str) -> dict:
+        return await self._registry.describe(name)
+
+    async def execute_sandbox(self, name: str, arguments: dict, context: dict | None = None) -> Any:
+        self.executed = True
+        return await self._registry.execute_sandbox(name, arguments, context)
+
+
 class _ProductionRuntimePort(RuntimePort):
     """Production RuntimePort adapter wiring engine calls to actual services.
 
@@ -114,6 +127,35 @@ class _ProductionRuntimePort(RuntimePort):
         """Authorize and dispatch using the registry's concrete sandbox outlet."""
         if self._tool_registry is None or not isinstance(self._governance, PlatformGovernance):
             raise RuntimeError("sandbox dispatch requires platform governance and a tool registry")
+        if name == "execute_skill_script":
+            from hecate_sandbox.sandbox.skill import ApprovedSkillBundle
+
+            context = dict(context or {})
+            context.pop("_skill_gateway", None)
+            governance = self._governance
+            sequence = 0
+
+            async def skill_gateway(tool_name: str, arguments: dict, parent: dict) -> Any:
+                # A nested read owns a separate action. Carry only server-owned
+                # scope inputs, never the parent's dispatch or approval authority.
+                child = {
+                    key: parent[key]
+                    for key in ("task_id", "run_id", "session_id", "log_session_id", "tool_policy_rules")
+                    if key in parent
+                }
+                nonlocal sequence
+                sequence += 1
+                child["invocation_id"] = f"{parent['invocation_id']}:skill:{sequence}"
+                return await self._execute_controlled_read(governance, tool_name, arguments, child)
+
+            context["_skill_gateway"] = skill_gateway
+            bundle = context.get("_approved_skill_bundle")
+            if isinstance(bundle, ApprovedSkillBundle) and bundle.gateway_tools:
+                dispatch = _SkillSandboxDispatch(self._tool_registry)
+                result = await governance.execute_tool(dispatch, name, args, context, sandbox_only=True)
+                if not dispatch.executed:
+                    raise PermissionError("Previously released Gateway data cannot be replayed as Skill output")
+                return result
         return await self._governance.execute_tool(self._tool_registry, name, args, context, sandbox_only=True)
 
     async def llm_invoke(self, messages: list[dict], config: dict) -> AsyncGenerator[str, None]:
@@ -406,6 +448,8 @@ class _ProductionRuntimePort(RuntimePort):
             resolver = self._identity.get("resolve_source_scopes")
             if callable(resolver):
                 context = {**(context or {}), "resolve_source_scopes": resolver}
+        if name == "execute_skill_script":
+            return await self.tool_execute_sandbox(name, args, context)
         if isinstance(self._governance, PlatformGovernance):
             from hecate.tools.gateway.connector import is_controlled_connector
 

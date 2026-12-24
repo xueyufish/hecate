@@ -126,6 +126,10 @@ async def test_controlled_connector_grant_and_replay(kind, monkeypatch):
             assert json.loads(replay.content[0].text) == {"eligible": True}
             assert len(requests) + upstream.calls == 1
 
+            identity.workspace_id = str(uuid.uuid4())
+            with pytest.raises(ToolError, match="metadata unavailable"):
+                await client.call_tool(name, arguments)
+            identity.workspace_id = str(workspace)
             identity.actor = "different-recipient"
             with pytest.raises(ToolError, match="no unambiguous active resource grant"):
                 await client.call_tool(name, arguments)
@@ -140,8 +144,64 @@ async def test_controlled_connector_grant_and_replay(kind, monkeypatch):
             assert len(requests) + upstream.calls == 1
 
 
-@pytest.mark.parametrize("receipt", ["native", "missing", "manual"])
-async def test_write_receipt_is_bound_to_the_claim(receipt, monkeypatch):
+@pytest.fixture
+async def write_reference(receipt, tmp_path):
+    import asyncio
+    import ssl
+    import sys
+    from ipaddress import ip_address
+    from pathlib import Path
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    if receipt not in {"lost", "unproven"}:
+        yield "https://reference.example.com", None
+        return
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "HECA-27 reference")])
+    now = datetime.now(UTC)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(subject)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=1))
+        .not_valid_after(now + timedelta(minutes=10))
+        .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ip_address("127.0.0.1"))]), critical=False)
+        .sign(key, hashes.SHA256())
+    )
+    cert_file, key_file = tmp_path / "reference.pem", tmp_path / "reference-key.pem"
+    cert_file.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    key_file.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        str(Path(__file__).with_name("reference_downstream.py")),
+        str(cert_file),
+        str(key_file),
+        receipt,
+        stdout=asyncio.subprocess.PIPE,
+    )
+    try:
+        port = int(await asyncio.wait_for(process.stdout.readline(), timeout=8))
+        yield f"https://127.0.0.1:{port}", ssl.create_default_context(cafile=str(cert_file))
+    finally:
+        if process.returncode is None:
+            process.terminate()
+        await asyncio.wait_for(process.wait(), timeout=8)
+
+
+@pytest.mark.parametrize("receipt", ["native", "missing", "manual", "lost", "unproven"])
+async def test_write_receipt_is_bound_to_the_claim(receipt, monkeypatch, write_reference):
     from hecate_governance.action import target_resources_for
     from hecate_governance.approval import ApprovalBinding
 
@@ -151,7 +211,8 @@ async def test_write_receipt_is_bound_to_the_claim(receipt, monkeypatch):
 
     workspace = uuid.uuid4()
     name = "records__update"
-    destination = "https://reference.example.com"
+    destination, tls = write_reference
+    independent = tls is not None
     arguments = {"record": "approved", "eligible": True}
     identity = CallerIdentity(str(workspace), "workspace", True, actor="verified-caller")
     expires_at = datetime.now(UTC) + timedelta(minutes=5)
@@ -221,6 +282,7 @@ async def test_write_receipt_is_bound_to_the_claim(receipt, monkeypatch):
                     "action": "write",
                     "write_receipt": "manual" if receipt == "manual" else "native",
                     "release_fields": ["receipt_id"],
+                    "receipt_lookup": "/journal" if independent else None,
                 }
             ]
         },
@@ -253,7 +315,8 @@ async def test_write_receipt_is_bound_to_the_claim(receipt, monkeypatch):
             json={"receipt_id": "change-123", "action_key": request.headers["idempotency-key"]},
         )
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as rest:
+    transport = None if independent else httpx.MockTransport(respond)
+    async with httpx.AsyncClient(transport=transport, verify=tls or True, trust_env=False) as rest:
         gateway = FastMCP("connector-test")
         gateway.add_middleware(
             GatewayMiddleware(
@@ -264,10 +327,47 @@ async def test_write_receipt_is_bound_to_the_claim(receipt, monkeypatch):
         async with Client(gateway) as client:
             with pytest.raises(ToolError, match="approval binding"):
                 await client.call_tool(name, arguments)
-            assert not requests
+            if independent:
+                assert (await rest.get(f"{destination}/state")).json()["writes"] == 0
+            else:
+                assert not requests
 
             headers["x-hecate-approval-ref"] = approval_ref
-            if receipt == "native":
+            if independent:
+                with pytest.raises(ToolError, match="did not establish"):
+                    await client.call_tool(name, arguments)
+                with pytest.raises(ToolError, match="claimed|reconciliation"):
+                    await client.call_tool(name, arguments)
+                assert (await rest.get(f"{destination}/state")).json() == {"eligible": True, "writes": 1}
+                # Another writer commits before recovery. The original action's
+                # causal receipt is independent of the newest record value.
+                response = await rest.patch(
+                    f"{destination}/records/approved",
+                    json={"eligible": receipt == "unproven"},
+                    headers={"idempotency-key": "different-actor-action"},
+                )
+                response.raise_for_status()
+                headers["x-hecate-reconcile"] = "true"
+                del headers["x-hecate-approval-ref"]
+                if receipt == "unproven":
+                    for _ in range(2):
+                        with pytest.raises(ToolError, match="pending reconciliation"):
+                            await client.call_tool(name, arguments)
+                else:
+                    result = await client.call_tool(name, arguments)
+                    assert json.loads(result.content[0].text) == {"receipt_id": "change-1"}
+                del headers["x-hecate-reconcile"]
+                if receipt == "unproven":
+                    with pytest.raises(ToolError, match="claimed|reconciliation"):
+                        await client.call_tool(name, arguments)
+                else:
+                    replay = await client.call_tool(name, arguments)
+                    assert json.loads(replay.content[0].text) == {"receipt_id": "change-1"}
+                assert (await rest.get(f"{destination}/state")).json() == {
+                    "eligible": receipt == "unproven",
+                    "writes": 2,
+                }
+            elif receipt == "native":
                 for _ in range(2):
                     result = await client.call_tool(name, arguments)
                     assert json.loads(result.content[0].text) == {"receipt_id": "change-123"}
@@ -276,8 +376,9 @@ async def test_write_receipt_is_bound_to_the_claim(receipt, monkeypatch):
                     await client.call_tool(name, arguments)
                 with pytest.raises(ToolError, match="claimed|unknown|unresolved"):
                     await client.call_tool(name, arguments)
-            assert len(requests) == 1
-            assert requests[0].headers["idempotency-key"].startswith("tool:")
+            if not independent:
+                assert len(requests) == 1
+                assert requests[0].headers["idempotency-key"].startswith("tool:")
 
 
 @pytest.mark.parametrize("returned", ["gateway-issued-access", "synthetic-subject"])
@@ -333,15 +434,39 @@ async def test_exchange_uses_server_credential_and_refuses_subject_passthrough(r
         assert returned not in repr(token)
 
 
-async def test_runtime_t0_reaches_reference_over_gateway(db_session, tmp_path, monkeypatch):
+@pytest.mark.parametrize("isolated", [False, True])
+async def test_runtime_t0_reaches_reference_over_gateway(db_session, tmp_path, monkeypatch, isolated):
     import asyncio
+    import hashlib
+    import io
+    import os
+    import shutil
+    from zipfile import ZipFile
+
+    from hecate_sandbox.sandbox.skill import ApprovedSkillBundle
 
     from hecate.contracts.execution.request import TaskAuthorizationSnapshot
     from hecate.core.composition.governance import build_platform_governance
+    from hecate.core.composition.isolated_runtime import RuntimeSkillInvocation, run_isolated_runtime
     from hecate.core.composition.runtime_port_adapter import create_runtime_port
     from hecate.execution.task_authorization import TaskAuthorizationSurface
     from hecate.tools.tool.builtin import BuiltInToolExecutor
     from hecate.tools.tool.registry import ToolRegistry
+
+    if isolated:
+        docker = shutil.which("docker")
+        if docker is None:
+            pytest.skip("Docker is not installed")
+        inspect = await asyncio.create_subprocess_exec(
+            docker,
+            "image",
+            "inspect",
+            "python:3.12-slim-bookworm",
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        if await asyncio.wait_for(inspect.wait(), timeout=10):
+            pytest.skip("controlled Python image is unavailable")
 
     requests = []
 
@@ -432,7 +557,69 @@ async def test_runtime_t0_reaches_reference_over_gateway(db_session, tmp_path, m
         with pytest.raises(PermissionError, match="destination is outside"):
             await make_port("https://other.example.com").tool_execute(name, arguments)
         assert not requests
-        result = await make_port(destination).tool_execute(name, arguments)
-        assert result == {"eligible": True}
+        port = make_port(destination)
+        if isolated:
+            listen_port = server.sockets[0].getsockname()[1]
+            peers = [("127.0.0.1", listen_port)]
+            if postgres_peer := os.getenv("HECATE_GATEWAY_REFERENCE_PEER"):
+                peers.append((postgres_peer, 5432))
+            probe = f"""
+import os, socket
+assert set(name for _, name in socket.if_nameindex()) == {{'lo'}}
+assert 'HECATE_GATEWAY_SECRET_REFERENCE' not in os.environ
+for peer in {peers!r}:
+    try:
+        socket.create_connection(peer, timeout=1).close()
+    except OSError:
+        pass
+    else:
+        raise RuntimeError("reference service must be unreachable")
+"""
+            monkeypatch.setenv("HECATE_GATEWAY_SECRET_REFERENCE", "synthetic-host-secret")
+            archive = io.BytesIO()
+            with ZipFile(archive, "w") as bundle:
+                bundle.writestr(
+                    "lookup.py",
+                    probe
+                    + f"""
+from hecate_gateway import call
+for tool, args in [('unauthorized_tool', {{}}), ({name!r}, {{'record': 'other-tenant'}})]:
+    try:
+        call(tool, args)
+    except PermissionError:
+        pass
+    else:
+        raise RuntimeError("out-of-scope connector request succeeded")
+print("verified: ", end="")
+assert call({name!r}, {arguments!r}) == {{'eligible': True}}
+print("isolated Skill reached its Gateway capability")
+""",
+                )
+            package = archive.getvalue()
+            skill = ApprovedSkillBundle(str(workspace), "1", package, "lookup.py", gateway_tools=frozenset({name}))
+            result = await run_isolated_runtime(
+                port,
+                source=probe
+                + """
+from hecate_gateway import call
+receipt = call("execute_skill_script", {"slot": "lookup"})
+assert receipt["exit_code"] == 0, receipt
+print(receipt["stdout"], end="")
+try:
+    call("execute_skill_script", {"slot": "lookup"})
+except PermissionError:
+    pass
+else:
+    raise RuntimeError("Gateway-derived Skill output was replayed")
+""",
+                skill_invocations={
+                    "lookup": RuntimeSkillInvocation(skill, hashlib.sha256(package).hexdigest(), (), "runtime-skill"),
+                },
+            )
+            assert result.exit_code == 0, result.stderr
+            assert result.stdout == "verified: isolated Skill reached its Gateway capability\n"
+        else:
+            result = await port.tool_execute(name, arguments)
+            assert result == {"eligible": True}
         assert len(requests) == 1
         assert requests[0].startswith(b"GET /lookup/approved HTTP/1.1")

@@ -179,6 +179,30 @@ class RestToolExecutor:
             action_key=action_key,
         )
 
+    async def lookup_receipt(
+        self,
+        target: GatewayTargetModel,
+        path: str,
+        action_key: str,
+        identity_headers: dict[str, str],
+        *,
+        bearer_token: SecretStr | None = None,
+    ) -> Any:
+        """Read an action journal entry at a fixed path on the original target."""
+        if not re.fullmatch(r"tool:[0-9a-f]{64}", action_key):
+            raise GatewayError("Invalid connector reconciliation key")
+        projection = ToolModel(
+            name="action_receipt",
+            parameters={"x-gateway": {"method": "GET", "path": path, "query_params": ["action_key"]}},
+        )
+        return await self.execute_controlled(
+            projection,
+            target,
+            {"action_key": action_key},
+            identity_headers,
+            bearer_token=bearer_token,
+        )
+
     async def _execute(
         self,
         tool: ToolModel,

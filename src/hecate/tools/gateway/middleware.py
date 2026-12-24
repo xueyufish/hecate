@@ -27,12 +27,13 @@ from fastmcp.server.middleware import Middleware
 from fastmcp.tools import Tool, ToolResult
 
 from hecate.core.database import async_session_factory
-from hecate.enterprise.governance_ledgers import SqlApprovalLedger
+from hecate.enterprise.governance_ledgers import SqlActionClaimLedger, SqlApprovalLedger
 from hecate.tools.gateway.authz import CallerIdentity, GatewayAuthorizer, gateway_environment, resolve_caller_identity
 from hecate.tools.gateway.connector import ConnectorDispatch, connector_grant
 from hecate.tools.gateway.connector import identity_headers as _identity_headers
 from hecate.tools.gateway.errors import GatewayError
 from hecate.tools.gateway.federation import FederatedCatalog
+from hecate.tools.gateway.reconciliation import reconcile_write, write_scope
 from hecate.tools.gateway.token_exchange import exchange_token
 
 logger = logging.getLogger(__name__)
@@ -129,7 +130,8 @@ class GatewayMiddleware(Middleware):
         metadata = next((dict(entry) for entry in entries if entry["name"] == name), None)
         if metadata is None and context.fastmcp_context is not None:
             tool = await context.fastmcp_context.fastmcp.get_tool(name)
-            metadata = _tool_to_dict(tool)
+            if tool is not None:
+                metadata = _tool_to_dict(tool)
         if metadata is None:
             raise ToolError(f"Tool '{name}' metadata unavailable")
         output_schema = metadata.pop("returns", None)
@@ -180,6 +182,29 @@ class GatewayMiddleware(Middleware):
                 "tool_side_effect": grant.action if grant is not None else None,
             }
 
+            reconcile_requested = headers.get("x-hecate-reconcile") == "true"
+            scope = write_scope(grant) if grant is not None and grant.action == "write" else None
+            claims = SqlActionClaimLedger(db)
+            claim_key = governance._claim_key(name, arguments, call_context) if scope else None
+
+            async def lookup_receipt(key: str) -> dict:
+                if grant is None:
+                    raise GatewayError("Reconciliation requires a controlled write grant")
+                token = await exchange_token(grant.token_exchange) if grant.token_exchange is not None else None
+                if connector_grant(name, arguments, identity, environment) != grant:
+                    raise GatewayError("Connector grant changed before receipt lookup")
+                evidence = await self._catalog.reconcile_rest_write(
+                    name,
+                    grant,
+                    key,
+                    _identity_headers(identity),
+                    bearer_token=token,
+                )
+                if connector_grant(name, arguments, identity, environment) != grant:
+                    raise GatewayError("Connector grant changed during receipt lookup")
+                await self._catalog.verify_connector_target(name, grant)
+                return evidence
+
             async def dispatch(tool_name, tool_arguments, tool_context):
                 if federated:
                     dispatch_grant = connector_grant(name, tool_arguments, identity, environment)
@@ -209,6 +234,15 @@ class GatewayMiddleware(Middleware):
                             or binding.principal_fingerprint != governance.claim_principal(tool_context).fingerprint()
                         ):
                             raise GatewayError("Connector write has no consumed matching approval")
+                        if scope is None or claim_key != tool_context["invocation_id"]:
+                            raise GatewayError("Connector write has no bound resource scope")
+                        async with self._catalog.session_factory() as ledger_db:
+                            if not await SqlActionClaimLedger(ledger_db).bind_open_scope(claim_key, scope):
+                                raise GatewayError("Connector write resource scope could not be bound")
+                            await ledger_db.commit()
+                        recheck = await governance.preflight(name, tool_arguments, tool_context, receipt_only=True)
+                        if not recheck.allowed or connector_grant(name, tool_arguments, identity, environment) != grant:
+                            raise GatewayError("Connector authority changed before write dispatch")
                     tracer = _get_tracer()
                     cm = tracer.start_as_current_span("gateway.tool_call") if tracer is not None else _NullSpan()
                     try:
@@ -252,7 +286,26 @@ class GatewayMiddleware(Middleware):
 
             registry = ConnectorDispatch(dispatch)
             try:
-                result = await governance.execute_tool(registry, name, arguments, call_context)
+                if reconcile_requested:
+                    if scope is None:
+                        raise GatewayError("Reconciliation requires a controlled write grant")
+                    result = await reconcile_write(
+                        governance, claims, name, arguments, call_context, scope, lookup_receipt
+                    )
+                else:
+                    record = await claims.resolve(claim_key) if claim_key is not None else None
+                    if record is not None and record.side_effect_class not in ("unknown", scope):
+                        raise GatewayError("Action claim resource scope changed")
+                    result = await governance.execute_tool(registry, name, arguments, call_context)
+                if claim_key is not None:
+                    record = await claims.resolve(claim_key)
+                    if (
+                        record is None
+                        or record.side_effect_class != scope
+                        or not (record.completed and record.succeeded)
+                    ):
+                        raise GatewayError("Action receipt has no matching settled resource scope")
+                    result = record.result
                 if grant is not None:
                     current_grant = connector_grant(name, arguments, identity, environment)
                     if current_grant != grant:
