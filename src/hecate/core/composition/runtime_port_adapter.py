@@ -587,9 +587,20 @@ class _ProductionRuntimePort(RuntimePort):
         self._resource_receipt_tools.add(name)
         return grant
 
-    def is_resource_receipt_tool(self, name: str) -> bool:
-        """Identify tools whose verified receipts used resource authorization on this port."""
-        return name in self._resource_receipt_tools
+    async def is_resource_receipt_tool(self, name: str) -> bool:
+        """Keep externally bound results out of storage that only checks source scopes."""
+        from hecate.tools.gateway.connector import is_controlled_connector
+
+        if name in self._resource_receipt_tools or is_controlled_connector(name) or name == "execute_skill_script":
+            return True
+        describe = getattr(self._governance, "metadata_lookup", None)
+        if describe is None:
+            return True
+        try:
+            metadata = await describe(name)
+        except (PermissionError, ValueError, RuntimeError):
+            return True
+        return metadata.get("source") not in {"builtin", "custom"}
 
     async def authorize_tool_receipt(self, name: str, arguments: dict, context: dict) -> bool:
         """Check current authority before a host returns a recorded tool result."""
@@ -636,18 +647,37 @@ class _ProductionRuntimePort(RuntimePort):
                 if not verdict.allowed:
                     raise PermissionError("Skill receipt refused by current platform policy")
                 return True
-            if record is None and not is_controlled_connector(name):
-                try:
-                    describes = governance.metadata_lookup
-                    metadata = await describes(name) if describes is not None else {}
-                except ValueError:
-                    metadata = {}
-                # Old federated receipts lack a trusted resource binding.
-                if metadata.get("source") not in {"rest", "mcp"} and "__" not in name:
+            if is_controlled_connector(name):
+                await self._authorize_bound_connector_receipt(governance, name, arguments, context, action_key)
+                return True
+            lookup = getattr(self._tool_registry, "external_receipt_binding", None)
+            if record is None:
+                describe = governance.metadata_lookup
+                source = (await describe(name)).get("source") if describe is not None else None
+                if source in {"builtin", "custom"} or (source is None and not callable(lookup)):
                     return True
-                raise PermissionError("Connector receipt has no original resource binding")
-            await self._authorize_bound_connector_receipt(governance, name, arguments, context, action_key)
-        except (GatewayError, PermissionError) as exc:
+                raise PermissionError("External receipt has no verified original execution binding")
+            basis = record.result
+            if (
+                not (record.completed and record.succeeded)
+                or not identity_matches(
+                    record, name, tool_arguments_digest(arguments), governance.claim_principal().fingerprint()
+                )
+                or not isinstance(basis, dict)
+            ):
+                raise PermissionError("Receipt does not match its original action and principal")
+            if "registry_route" in basis:
+                route = await lookup(name) if callable(lookup) else None
+                if route is None or basis != governance.registry_receipt_basis(route):
+                    raise PermissionError("Registry route changed since execution")
+            elif "rest_write_refusal" in basis:
+                if basis != governance.rest_write_refusal_basis():
+                    raise PermissionError("REST write refusal does not match its original profile")
+            else:
+                raise PermissionError("Resource receipt no longer has an active connector grant")
+            if not (await governance.preflight(name, arguments, context, receipt_only=True)).allowed:
+                raise PermissionError("Receipt refused by current platform policy")
+        except (GatewayError, PermissionError, ValueError, RuntimeError) as exc:
             logger.info("runtime receipt withheld: tool=%s invocation=%s reason=%s", name, action_key, exc)
             return False
         return True

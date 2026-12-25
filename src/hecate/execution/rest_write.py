@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
+from hecate_governance.action import tool_arguments_digest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -21,6 +22,7 @@ REST_WRITE_VERSION = 1
 REST_WRITE_REFUSED = "rest_write_refused"
 _NAME = re.compile(r"[a-z0-9][a-z0-9_.-]*")
 _ACCOUNT = re.compile(r"[\w][\w.-]*")
+_RECEIPT_VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 
 
 class RestWriteDeclarationError(ValueError):
@@ -126,6 +128,24 @@ class RestWriteExecutor(RestToolExecutor):
         self._profile = profile
         self._workspace_id = workspace_id
 
+    def receipt_binding(self) -> str:
+        """Identify the trusted write profile without persisting its account data."""
+        profile = self._profile
+        return tool_arguments_digest(
+            {
+                "version": REST_WRITE_VERSION,
+                "workspace": str(self._workspace_id),
+                "tool": profile.tool,
+                "target": profile.target,
+                "target_id": str(profile.target_id),
+                "base_url": profile.base_url,
+                "path": profile.path,
+                "account_param": profile.account_param,
+                "allowed_accounts": sorted(profile.allowed_accounts),
+                "body_params": sorted(profile.body_params),
+            }
+        )
+
     def _refusal(self, name: str, reason: str) -> dict[str, Any]:
         return {
             "status": REST_WRITE_REFUSED,
@@ -218,4 +238,28 @@ class RestWriteExecutor(RestToolExecutor):
         blocked = self.check_arguments(tool.name, arguments)
         if blocked is not None:
             raise RestWriteRefusedError(blocked)
-        return await super().execute(tool, target, arguments, identity_headers)
+        result = await super().execute(tool, target, arguments, identity_headers)
+        return self._release_result(result, target)
+
+    @staticmethod
+    def _release_result(result: Any, target: GatewayTargetModel) -> dict[str, str]:
+        if not isinstance(result, dict):
+            raise GatewayError("REST write returned no structured receipt")
+        configured_headers = (target.credentials or {}).get("headers")
+        credentials: set[str] = set()
+        if isinstance(configured_headers, dict):
+            for value in configured_headers.values():
+                if isinstance(value, str) and value:
+                    credentials.add(value)
+                    if " " in value:
+                        credentials.add(value.split(maxsplit=1)[-1])
+        receipt = {
+            field: value
+            for field in ("status", "update_id", "receipt_id")
+            if isinstance(value := result.get(field), str)
+            and _RECEIPT_VALUE.fullmatch(value)
+            and not any(secret in value for secret in credentials)
+        }
+        if "status" not in receipt:
+            raise GatewayError("REST write returned no releasable receipt status")
+        return receipt

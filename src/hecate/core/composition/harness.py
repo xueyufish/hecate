@@ -19,7 +19,7 @@ a harness in task input; the gate reads platform facts only.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -529,7 +529,7 @@ def build_platform_offload_sink(
     task_id: str,
     run_id: str,
     source_scopes: tuple[str, ...] = (),
-    resource_tool: Callable[[str], bool] | None = None,
+    resource_tool: Callable[[str], bool | Awaitable[bool]] | None = None,
 ) -> Any | None:
     """The governed offload sink over platform ObjectStorage, or ``None``.
 

@@ -259,7 +259,9 @@ class PlatformHarnessActionGateway(DurableGovernedActionGateway):
             from hecate_deepagents.tools import ControlledActionResult
 
             result = ControlledActionResult(
-                status="failed", content="original receipt withheld by current resource authorization", ref=ref
+                status="failed",
+                content="Original action is settled. Original receipt withheld by current resource authorization.",
+                ref=ref,
             )
         if self._field_guard is not None:
             from hecate_runtime.accepted_action_step import tool_call_id_for_action
