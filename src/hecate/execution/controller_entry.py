@@ -54,6 +54,7 @@ from hecate_runtime.agent_controller import (
 )
 from hecate_runtime.errors import ExecutionStoppedError, MaxSuperstepsError
 from hecate_runtime.ports import RuntimePort
+from hecate_runtime.tool_call_executor import ToolCallExecutor
 from hecate_runtime.types import StreamMode
 
 logger = logging.getLogger(__name__)
@@ -729,7 +730,6 @@ class ControllerEntryEngine:
         from hecate_durable.runtime_hook import InMemoryAcceptedDecisionStore, SqlAcceptedDecisionStore
         from hecate_runtime.context_policy import ContextChainFactory
         from hecate_runtime.harness_turn import HarnessTurnPipeline
-        from hecate_runtime.tool_call_executor import ToolCallExecutor
 
         tool_definitions = {
             entry["function"]["name"]: entry

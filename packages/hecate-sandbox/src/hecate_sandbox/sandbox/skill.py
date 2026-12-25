@@ -14,9 +14,7 @@ from zipfile import ZipFile
 
 from hecate_sandbox.sandbox.controlled import GatewayCall, execute_controlled_python
 from hecate_sandbox.sandbox.executor import SandboxResult
-
-_PACKAGE_LIMIT = 512 * 1024
-_UNPACKED_LIMIT = 8 * 1024 * 1024
+from hecate_sandbox.sandbox.skill_limits import validate_executable_skill_limits
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,14 +35,19 @@ async def execute_skill_bundle(
     """Run a verified archive using only the controlled image's standard library."""
     if bundle.required_dependencies:
         raise ValueError("The controlled Python image has no approved external dependencies")
-    if len(bundle.archive) > _PACKAGE_LIMIT or hashlib.sha256(bundle.archive).hexdigest() != package_sha256:
-        raise ValueError("Skill package digest or size does not match the approved bundle")
+    archive_bytes = len(bundle.archive)
+    validate_executable_skill_limits(archive_bytes=archive_bytes, unpacked_bytes=0, member_count=0)
+    if hashlib.sha256(bundle.archive).hexdigest() != package_sha256:
+        raise ValueError("Skill package digest does not match the approved bundle")
     if not bundle.script.endswith(".py"):
         raise ValueError("Skill script must be Python")
     with ZipFile(io.BytesIO(bundle.archive)) as archive:
         files = archive.infolist()
-        if len(files) > 256 or sum(file.file_size for file in files) > _UNPACKED_LIMIT:
-            raise ValueError("Skill archive exceeds extraction limits")
+        validate_executable_skill_limits(
+            archive_bytes=archive_bytes,
+            unpacked_bytes=sum(file.file_size for file in files),
+            member_count=len(files),
+        )
         names = set()
         for file in files:
             path = PurePosixPath(file.filename)

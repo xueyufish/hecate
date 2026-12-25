@@ -2697,17 +2697,30 @@ class ExecutionEngine:
             if original not in adopt_original_runs:
                 adopt_original_runs.append(original)
         thread_ref = thread_ref_for(controller_run.issuer_domain, controller_run.run_id)
-        adapter, gateway = assemble_adapter(
-            engine=self,
-            state=state,
-            lease=handle,
-            holder=holder,
-            thread_ref=thread_ref,
-            adopt_original_runs=tuple(adopt_original_runs),
-            run_input=run_input,
-            resolved_limits=resolved_limits,
-            composed_harness=composed_harness,
-        )
+        from .isolated_harness import IsolatedWorkerError
+
+        try:
+            adapter, gateway = assemble_adapter(
+                engine=self,
+                state=state,
+                lease=handle,
+                holder=holder,
+                thread_ref=thread_ref,
+                adopt_original_runs=tuple(adopt_original_runs),
+                run_input=run_input,
+                resolved_limits=resolved_limits,
+                composed_harness=composed_harness,
+            )
+        except IsolatedWorkerError as error:
+            state.status = "unknown"
+            state.needs_reconciliation = True
+            state.error = str(error)
+            state.result = {
+                "status": "unknown",
+                "error_category": "runtime_isolation_unavailable",
+                "error": state.error,
+            }
+            return
         from hecate_durable.harness_continuation import DurableHarnessContinuation
         from hecate_runtime.agent_controller import ControllerContinuationPolicy
         from hecate_runtime.delivery_acceptance import declared_acceptance

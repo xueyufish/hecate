@@ -436,6 +436,17 @@ async def test_exchange_uses_server_credential_and_refuses_subject_passthrough(r
 
 @pytest.mark.parametrize("isolated", [False, True])
 async def test_runtime_t0_reaches_reference_over_gateway(db_session, tmp_path, monkeypatch, isolated):
+    await _exercise_runtime_reference(db_session, tmp_path, monkeypatch, isolated=isolated)
+
+
+@pytest.mark.parametrize("change", ["expired", "removed", "fields", "skill", "actor", "parameters"])
+async def test_harness_reauthorizes_settled_reference_receipt(db_session, tmp_path, monkeypatch, change):
+    await _exercise_runtime_reference(db_session, tmp_path, monkeypatch, isolated=False, receipt_change=change)
+
+
+async def _exercise_runtime_reference(
+    db_session, tmp_path, monkeypatch, *, isolated, receipt_change=None, runner_skill=None
+):
     import asyncio
     import hashlib
     import io
@@ -453,7 +464,7 @@ async def test_runtime_t0_reaches_reference_over_gateway(db_session, tmp_path, m
     from hecate.tools.tool.builtin import BuiltInToolExecutor
     from hecate.tools.tool.registry import ToolRegistry
 
-    if isolated:
+    if isolated or receipt_change == "skill":
         docker = shutil.which("docker")
         if docker is None:
             pytest.skip("Docker is not installed")
@@ -473,7 +484,7 @@ async def test_runtime_t0_reaches_reference_over_gateway(db_session, tmp_path, m
     async def reference(reader, writer):
         try:
             requests.append(await reader.readuntil(b"\r\n\r\n"))
-            body = b'{"eligible":true,"source_data":"private"}'
+            body = b'{"eligible":true,"plan":"standard","source_data":"private"}'
             writer.write(
                 b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
                 + f"Content-Length: {len(body)}\r\n\r\n".encode()
@@ -532,14 +543,14 @@ async def test_runtime_t0_reaches_reference_over_gateway(db_session, tmp_path, m
             "arguments_digest": tool_arguments_digest(arguments),
             "expires_at": (datetime.now(UTC) + timedelta(minutes=5)).isoformat(),
             "action": "read",
-            "release_fields": ["eligible"],
+            "release_fields": ["eligible", "plan"] if receipt_change == "fields" else ["eligible"],
         }
         monkeypatch.setattr(settings, "GATEWAY_RESOURCE_GRANTS", {name: [grant]})
         monkeypatch.setattr("hecate.core.database.async_session_factory", session_factory)
         authority = build_platform_governance(db_session, identity=identity, workspace_id=workspace)
         registry = ToolRegistry(db_session, BuiltInToolExecutor(None, str(tmp_path)), workspace_id=workspace)
 
-        def make_port(approved_destination):
+        def make_port(approved_destination, skill=None, *, actor=None):
             governed = authority.with_task_authorization(
                 TaskAuthorizationSnapshot.from_dict(
                     {
@@ -550,15 +561,58 @@ async def test_runtime_t0_reaches_reference_over_gateway(db_session, tmp_path, m
                 ),
                 TaskAuthorizationSurface(scope_tool_patterns={"records:read": (name,)}),
             )
+
+            async def resolve_bundle(_args):
+                return skill
+
             return create_runtime_port(
-                db_session, None, registry, workspace_id=workspace, identity=identity, governance=governed
+                db_session,
+                None,
+                registry,
+                workspace_id=workspace,
+                identity={**identity, "actor": actor or identity["actor"]}
+                | ({"task_ref": "connector-test", "run_ref": "connector-original"} if skill else {}),
+                governance=governed,
+                skill_bundle_resolver=resolve_bundle if skill else None,
             )
 
         with pytest.raises(PermissionError, match="destination is outside"):
             await make_port("https://other.example.com").tool_execute(name, arguments)
         assert not requests
         port = make_port(destination)
-        if isolated:
+        if receipt_change is not None:
+            receipt_tool, receipt_arguments = name, arguments
+            skill = None
+            if receipt_change == "skill":
+                package = io.BytesIO()
+                with ZipFile(package, "w") as bundle:
+                    bundle.writestr(
+                        "lookup.py",
+                        f"from hecate_gateway import call\nprint(call({name!r}, {arguments!r}))\n",
+                    )
+                content = package.getvalue()
+                skill = ApprovedSkillBundle(str(workspace), "1", content, "lookup.py", gateway_tools=frozenset({name}))
+                receipt_tool = "execute_skill_script"
+                receipt_arguments = {
+                    "skill_version": "1",
+                    "package_sha256": hashlib.sha256(content).hexdigest(),
+                    "script": "lookup.py",
+                    "argv": [],
+                }
+                port = make_port(destination, skill)
+            await _assert_harness_connector_receipt(
+                tmp_path,
+                monkeypatch,
+                port,
+                make_port(destination, skill, actor="replacement-actor" if receipt_change == "actor" else None),
+                receipt_tool,
+                receipt_arguments,
+                requests,
+                grant,
+                workspace,
+                receipt_change,
+            )
+        elif isolated:
             listen_port = server.sockets[0].getsockname()[1]
             peers = [("127.0.0.1", listen_port)]
             if postgres_peer := os.getenv("HECATE_GATEWAY_REFERENCE_PEER"):
@@ -597,6 +651,20 @@ print("isolated Skill reached its Gateway capability")
                 )
             package = archive.getvalue()
             skill = ApprovedSkillBundle(str(workspace), "1", package, "lookup.py", gateway_tools=frozenset({name}))
+            if runner_skill is not None:
+                await runner_skill(
+                    port,
+                    skill,
+                    {
+                        "skill_version": "1",
+                        "package_sha256": hashlib.sha256(package).hexdigest(),
+                        "script": "lookup.py",
+                        "argv": [],
+                    },
+                )
+                assert len(requests) == 1
+                assert requests[0].startswith(b"GET /lookup/approved HTTP/1.1")
+                return
             result = await run_isolated_runtime(
                 port,
                 source=probe
@@ -619,7 +687,188 @@ else:
             assert result.exit_code == 0, result.stderr
             assert result.stdout == "verified: isolated Skill reached its Gateway capability\n"
         else:
-            result = await port.tool_execute(name, arguments)
+            from hecate.core.composition.governance import GovernanceDeniedError
+
+            context = {"invocation_id": "direct-runtime-receipt"}
+            result = await port.tool_execute(name, arguments, context)
             assert result == {"eligible": True}
+            assert await port.tool_execute(name, arguments, context) == result
+            monkeypatch.setattr(settings, "GATEWAY_RESOURCE_GRANTS", {})
+            with pytest.raises(GovernanceDeniedError, match="receipt withheld"):
+                await make_port(destination).tool_execute(name, arguments, context)
         assert len(requests) == 1
         assert requests[0].startswith(b"GET /lookup/approved HTTP/1.1")
+
+
+async def _assert_harness_connector_receipt(
+    tmp_path, settings_patch, port, replacement_port, name, arguments, requests, grant, workspace, change
+):
+    from hecate_deepagents.tools import OutcomeUnknownBlockError, ToolProposal
+    from hecate_durable.contracts.durable import IdempotencyKey, TaskLifecycleState
+    from hecate_durable.contracts.references import BackendRef, RefKind
+    from hecate_durable.storage import SqlDurableStore
+    from hecate_durable.storage.lease import task_dispatch_lease_key
+    from hecate_durable.storage.models import Base
+    from hecate_runtime.accepted_action_step import AcceptedActionStep
+    from hecate_runtime.accepted_decision import RunRef
+    from hecate_runtime.tool_call_executor import ToolCallExecutor
+
+    from hecate.execution.harness_migration import PlatformHarnessActionGateway
+    from hecate.tools.gateway.errors import GatewayError
+
+    store = SqlDurableStore(f"sqlite:///{(tmp_path / 'receipt.db').as_posix()}")
+    task_ref = BackendRef(RefKind.TASK, "hecate", "connector-test")
+    run_ref = RunRef("hecate", "connector-original")
+    lease_key = task_dispatch_lease_key(task_ref.issuer_domain, task_ref.id)
+
+    def build_gateway(worker, business_port):
+        lease = store.leases.acquire(lease_key, worker, 300)
+        assert lease is not None
+        gateway = PlatformHarnessActionGateway(
+            store=store,
+            task_ref=task_ref,
+            run_ref=run_ref,
+            holder=worker,
+            lease=lease,
+            business_port=business_port,
+            workspace_id=str(workspace),
+            preflight=business_port._governance.preflight,
+            pre_approval_check=business_port._governance.pre_approval_check,
+        )
+        return lease, gateway
+
+    try:
+        Base.metadata.create_all(store.engine)
+        store.submit_task(
+            key=IdempotencyKey(
+                key=task_ref.id, subject=grant["actor"], workspace=str(workspace), request_digest="d" * 32
+            ),
+            task_ref=task_ref,
+            run_ref=BackendRef(RefKind.RUN, run_ref.issuer_domain, run_ref.run_id),
+            input_payload={},
+        )
+        store.apply_task_state(task_ref, TaskLifecycleState.RUNNING)
+        lease, gateway = build_gateway("original", port)
+        await gateway.register_batch([ToolProposal(call_id="lookup", name=name, arguments=arguments)])
+        ref = await gateway.resolve("lookup")
+        first = await gateway.execute(ref)
+        assert first.status == "succeeded"
+        assert "eligible" in first.content and "source_data" not in first.content
+        assert (await gateway.execute(ref)).status == "succeeded"
+        assert len(requests) == 1
+
+        current = {
+            "expired": {name: [{**grant, "expires_at": datetime.now(UTC).isoformat()}]},
+            "removed": {},
+            "fields": {name: [{**grant, "release_fields": ["plan"]}]},
+            "skill": {},
+            "actor": {name: [{**grant, "actor": "replacement-actor"}]},
+            "parameters": {name: [{**grant, "arguments_digest": tool_arguments_digest({"record": "different"})}]},
+        }[change]
+        settings_patch.setattr(settings, "GATEWAY_RESOURCE_GRANTS", current)
+        if change == "expired":
+            with pytest.raises(GatewayError, match="no unambiguous active resource grant"):
+                await replacement_port.tool_execute(name, arguments)
+        cached = await gateway.execute(ref)
+        store.leases.release(lease_key, lease.holder, fencing_token=lease.fencing_token)
+        resumed_lease, resumed = build_gateway("resumed", replacement_port)
+        assert (await resumed.recover_pending_batch())["lookup"] == ref
+        recovered = await resumed.execute(ref)
+        with pytest.raises(OutcomeUnknownBlockError, match="restored context has a receipt withheld"):
+            await resumed.check_checkpoint_receipts()
+        controller = ToolCallExecutor(port=replacement_port, action_hook=resumed._hook)
+        controller_replay = await AcceptedActionStep(resumed._decisions, controller).dispatch(
+            run_ref=run_ref,
+            decision_step_id=ref.decision_step_id,
+            action_key=ref.action_key,
+            ownership=resumed._ownership,
+        )
+        assert controller_replay.status == "withheld"
+        assert "eligible" not in str(controller_replay.result)
+
+        if change == "removed":
+            await _assert_adopted_connector_receipt(
+                resumed, resumed_lease, ref, replacement_port, workspace, grant, name, arguments, settings_patch
+            )
+
+        assert len(requests) == 1
+        assert store.recovery(ref.execution_id).last_outcome.outcome.value == "succeeded"
+        assert cached.status == recovered.status == "failed"
+        assert "eligible" not in cached.content and "eligible" not in recovered.content
+    finally:
+        store.dispose()
+
+
+async def _assert_adopted_connector_receipt(gateway, lease, ref, port, workspace, grant, name, arguments, patch):
+    from hecate_deepagents.tools import OutcomeUnknownBlockError, ToolProposal
+    from hecate_durable.contracts.durable import TaskLifecycleState
+    from hecate_durable.contracts.references import BackendRef, RefKind
+    from hecate_runner.durable import DurableRuntime
+    from hecate_runtime.accepted_decision import RunRef
+
+    from hecate.execution.harness_migration import PlatformHarnessActionGateway
+
+    store, task, original = gateway.store, gateway._task_ref, gateway._run_ref
+    original_ref = BackendRef(RefKind.RUN, original.issuer_domain, original.run_id)
+    action = next(a for a in gateway._batch_actions[ref.decision_step_id] if a.action_key == ref.action_key)
+    pending = {
+        "run_ref": {"issuer_domain": original.issuer_domain, "run_id": original.run_id},
+        "task_ref": {"issuer": task.issuer_domain, "id": task.id},
+        "workspace_id": str(workspace),
+        "decision_step_id": ref.decision_step_id,
+        "action_key": ref.action_key,
+        "execution_id": ref.execution_id,
+        "tool": name,
+        "arguments_digest": tool_arguments_digest(arguments),
+        "side_effect_class": action.side_effect_class,
+    }
+    store.apply_task_state(
+        task,
+        TaskLifecycleState.RUNNING,
+        lease=lease,
+        extra_update={"harness_pending_actions": {ref.execution_id: pending}},
+    )
+    durable = DurableRuntime(store, workspace=str(workspace))
+    token = durable.park_wait(task, original_ref, wake_kind="provide_input", contract_ref={}, lease=lease)
+    store.leases.release(lease.lease_key, lease.holder, fencing_token=lease.fencing_token)
+    wake, reason = durable.apply_wake(
+        command_id="wake-successor",
+        kind="provide_input",
+        issuer=grant["actor"],
+        task_ref=task,
+        wait_token=token,
+        input_payload={"text": "continue"},
+    )
+    assert reason is None and wake.state.value == "applied"
+    run = store.run_for_task(task)
+    assert run is not None and run != original_ref
+    successor_lease = store.leases.acquire(lease.lease_key, "successor", 300)
+    assert successor_lease is not None
+    store.apply_task_state(task, TaskLifecycleState.RUNNING, lease=successor_lease)
+
+    async def allow(_name, _arguments, _decision_step):
+        return "allow"
+
+    successor = PlatformHarnessActionGateway(
+        store=store,
+        task_ref=task,
+        run_ref=RunRef(run.issuer_domain, run.id),
+        holder=successor_lease.holder,
+        lease=successor_lease,
+        business_port=port,
+        workspace_id=str(workspace),
+        policy=allow,
+        preflight=port._governance.preflight,
+        adopt_original_run=original,
+    )
+    patch.setattr(settings, "GATEWAY_RESOURCE_GRANTS", {name: [grant]})
+    await successor.register_batch([ToolProposal(call_id="adopted-lookup", name=name, arguments=arguments)])
+    adopted = await successor.resolve("adopted-lookup")
+    assert adopted == ref
+    first = await successor.execute(adopted)
+    assert first.status == "succeeded" and "eligible" in first.content
+    patch.setattr(settings, "GATEWAY_RESOURCE_GRANTS", {})
+    denied = await successor.execute(adopted)
+    assert denied.status == "failed" and "eligible" not in denied.content
+    with pytest.raises(OutcomeUnknownBlockError, match="restored context has a receipt withheld"):
+        await successor.check_checkpoint_receipts()

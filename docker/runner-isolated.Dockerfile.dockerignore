@@ -1,0 +1,9 @@
+**
+!pyproject.toml
+!uv.lock
+!README.md
+!packages/
+!packages/**
+packages/**/__pycache__/
+packages/**/.venv/
+packages/**/tests/

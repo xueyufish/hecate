@@ -874,6 +874,9 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
                     logger.warning("harness pending-action arbitration failed for run %s: %s", run_ref.id, exc)
                     pending_unsettled = True
             has_checkpoint = await adapter.checkpoint_exists(run_ref.id)
+            check_checkpoint_receipts = getattr(gateway, "check_checkpoint_receipts", None)
+            if has_checkpoint and callable(check_checkpoint_receipts):
+                await check_checkpoint_receipts()
             continuation = cfg.get("continuation")
             feedback = await continuation.pending_feedback(adapter, run_ref.id) if continuation is not None else None
             if feedback is not None and pending_unsettled:

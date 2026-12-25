@@ -84,6 +84,7 @@ def build_offload_sink(
     source_scopes: tuple[str, ...] = (),
     threshold_bytes: int = 16_000,
     untrusted_data: bool = True,
+    resource_tool: Callable[[str], bool] | None = None,
 ):
     """Assemble the governed-tool offload sink over platform ObjectStorage.
 
@@ -96,15 +97,23 @@ def build_offload_sink(
     """
     from hecate_deepagents.offload import LargeResultOffloader, OffloadContext, offload_reference_view
 
+    from hecate.tools.gateway.connector import is_controlled_connector
+
     offloader = LargeResultOffloader(
-        ObjectStorageOffloadStore(object_storage),
-        threshold_bytes=threshold_bytes,
+        ObjectStorageOffloadStore(object_storage), threshold_bytes=threshold_bytes, untrusted_data=untrusted_data
     )
 
     async def sink(tool_name: str, arguments: dict[str, Any], content: str) -> str:
         payload = content.encode("utf-8")
         if not offloader.exceeds(payload):
             return content
+        if (
+            tool_name == "execute_skill_script"
+            or "__" in tool_name
+            or is_controlled_connector(tool_name)
+            or (resource_tool is not None and resource_tool(tool_name))
+        ):
+            return "[protected tool result exceeds the inline release limit]"
         context = OffloadContext(
             workspace_id=workspace_id,
             task_id=task_id,
@@ -118,7 +127,12 @@ def build_offload_sink(
             "application/json",
         )
         reference = offload_reference_view(result)
-        await object_storage.upload(f"{result.object_ref}.meta.json", reference.encode("utf-8"), "application/json")
+        metadata = {**result.to_model_view(), "receipt_release": "ordinary/v1"}
+        await object_storage.upload(
+            f"{result.object_ref}.meta.json",
+            json.dumps(metadata, ensure_ascii=False).encode("utf-8"),
+            "application/json",
+        )
         return reference
 
     return sink
@@ -178,6 +192,8 @@ def build_run_offload_read_tool(
         trusted = json.loads(await storage.download(f"{object_ref}.meta.json"))
         if not isinstance(trusted, dict) or trusted.get("object_ref") != object_ref:
             raise OffloadIntegrityError("offload metadata does not match the requested object")
+        if trusted.get("receipt_release") != "ordinary/v1":
+            raise OffloadAccessDeniedError("offloaded result has no trusted receipt release classification")
         scopes = trusted.get("source_scopes")
         if not isinstance(scopes, list) or not all(isinstance(scope, str) for scope in scopes):
             raise OffloadIntegrityError("offload metadata has no trusted source scopes")

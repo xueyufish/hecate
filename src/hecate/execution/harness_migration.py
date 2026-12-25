@@ -247,12 +247,23 @@ class PlatformHarnessActionGateway(DurableGovernedActionGateway):
     async def execute(self, ref: Any) -> Any:
         """Execute the accepted action and record its governed source exposure."""
         result = await super().execute(ref)
+        check_receipt = getattr(self._business_port, "authorize_tool_receipt", None)
+        if self._field_guard is None and (result.status != "succeeded" or not callable(check_receipt)):
+            return result
+        action = next(item for item in self._batch_actions[ref.decision_step_id] if item.action_key == ref.action_key)
+        if (
+            result.status == "succeeded"
+            and callable(check_receipt)
+            and not await check_receipt(action.tool, dict(action.arguments), self._hook_context(ref))
+        ):
+            from hecate_deepagents.tools import ControlledActionResult
+
+            result = ControlledActionResult(
+                status="failed", content="original receipt withheld by current resource authorization", ref=ref
+            )
         if self._field_guard is not None:
             from hecate_runtime.accepted_action_step import tool_call_id_for_action
 
-            action = next(
-                item for item in self._batch_actions[ref.decision_step_id] if item.action_key == ref.action_key
-            )
             call_id = tool_call_id_for_action(self._run_ref, ref.decision_step_id, ref.action_key)
             await self._field_guard.observe_harness_read(
                 ref.execution_id,
@@ -261,6 +272,35 @@ class PlatformHarnessActionGateway(DurableGovernedActionGateway):
                 result.content if result.status == "succeeded" else None,
             )
         return result
+
+    async def check_checkpoint_receipts(self) -> None:
+        """Refuse restored model context when past tool results cannot be released."""
+        from hecate_deepagents.tools import ActionExecutionRef, OutcomeUnknownBlockError
+        from hecate_durable.contracts.references import BackendRef, RefKind
+        from hecate_runtime.accepted_action_step import execution_id_for_action
+
+        check_receipt = getattr(self._business_port, "authorize_tool_receipt", None)
+        if not callable(check_receipt):
+            return
+        run_refs = [self._run_ref]
+        if self._adopt_original_run is not None and self._adopt_original_run != self._run_ref:
+            run_refs.append(self._adopt_original_run)
+        for run_ref in run_refs:
+            run = BackendRef(RefKind.RUN, run_ref.issuer_domain, run_ref.run_id)
+            for decision in await asyncio.to_thread(self._store.list_accepted_actions, run):
+                step = decision["decision_step_id"]
+                for action in decision["actions"]:
+                    key = action["action_key"]
+                    execution_id = execution_id_for_action(run_ref, step, key)
+                    recovery = await asyncio.to_thread(self._store.recovery, execution_id)
+                    if recovery.last_outcome is None or recovery.last_outcome.outcome.value != "succeeded":
+                        continue
+                    context = self._hook_context(ActionExecutionRef(step, key, execution_id))
+                    if not await check_receipt(action["tool"], action["arguments"], context):
+                        raise OutcomeUnknownBlockError(
+                            "restored context has a receipt withheld by current resource authorization",
+                            action_ref=execution_id,
+                        )
 
     @staticmethod
     def _result_envelope(outcome: Any) -> dict[str, Any] | None:

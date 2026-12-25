@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import uuid
 from pathlib import Path
 
@@ -257,7 +258,10 @@ async def _wait_terminal(engine: ExecutionEngine, run_id: str) -> object:
     raise AssertionError("run did not reach a terminal status")
 
 
-async def test_deepagents_selects_tools_from_model_answer_and_finishes(deepagents_profile, monkeypatch) -> None:
+@pytest.mark.parametrize("isolated", [False, True])
+async def test_deepagents_selects_tools_from_model_answer_and_finishes(
+    deepagents_profile, monkeypatch, isolated
+) -> None:
     """The autonomous task runs the REAL Deep Agents SDK and never the
     legacy controller; the model's structured choice drives the action."""
     from hecate_runtime import agent_controller as agent_controller_module
@@ -271,21 +275,70 @@ async def test_deepagents_selects_tools_from_model_answer_and_finishes(deepagent
 
     monkeypatch.setattr(agent_controller_module.AgentController, "__init__", _spy)
     api = _BusinessApi()
+    image = _test_worker_image() if isolated else None
+    monkeypatch.setenv("HECATE_ISOLATION_TEST_SECRET", "synthetic-runner-host-only")
+    model_entered, model_release = asyncio.Event(), asyncio.Event()
     model = _ScriptedModelServer(
         "query_inventory",
         {"domain": "domain_a", "sku": "CHOSEN-BY-MODEL"},
         "final deepagents answer",
+        first_turn_entered=model_entered if isolated else None,
+        gate_first_turn=model_release if isolated else None,
     )
     await model.start()
     try:
         path = deepagents_profile / "runner.json"
         config = json.loads(path.read_text(encoding="utf-8"))
         config["model"] = {"backend": "endpoint", "endpoint": model.url}
+        if image is not None:
+            config.setdefault("deepagents", {})["isolated_worker_image"] = image
         path.write_text(json.dumps(config), encoding="utf-8")
         harness = _Harness(deepagents_profile, api)
         engine = harness.engine
         run_id, state = await engine.submit("app-reader", {"input": {"prompt": "check stock"}}, ("domain_a",))
         assert state is not None
+        if image is not None:
+            from hecate_runner.deepagents import thread_ref_for
+
+            async with asyncio.timeout(25):
+                while not model_entered.is_set():
+                    assert state.status not in {"failed", "unknown", "reconciliation_required"}, state.error
+                    await asyncio.sleep(0.05)
+            thread = thread_ref_for(state.run_ref.issuer_domain, state.run_ref.id)
+            container = await _docker_output(
+                "ps", "--filter", f"label=com.hecate.runner.thread={thread}", "--format", "{{.ID}}"
+            )
+            assert container.strip()
+            (inspection,) = json.loads(await _docker_output("inspect", container.strip()))
+            assert inspection["Image"] == image
+            assert inspection["HostConfig"]["NetworkMode"] == "none"
+            assert inspection["HostConfig"]["ReadonlyRootfs"]
+            assert inspection["Mounts"] == []
+            assert inspection["Config"]["User"] == "65534:65534"
+            port = model.url.split(":")[2].split("/")[0]
+            assert (
+                await _docker_output(
+                    "exec",
+                    container.strip(),
+                    "/usr/bin/env",
+                    "-i",
+                    "/usr/local/bin/python",
+                    "-IB",
+                    "-c",
+                    "import os, socket, sys\n"
+                    "assert os.getuid() == 65534\n"
+                    'assert {name for _, name in socket.if_nameindex()} == {"lo"}\n'
+                    'assert not os.path.exists("/var/run/docker.sock")\n'
+                    'assert b"HECATE_ISOLATION_TEST_SECRET" not in open("/proc/1/environ", "rb").read()\n'
+                    "with socket.socket() as connection:\n"
+                    "    connection.settimeout(1)\n"
+                    '    assert connection.connect_ex(("127.0.0.1", int(sys.argv[1]))) != 0\n'
+                    'print("isolated")',
+                    port,
+                )
+                == "isolated\n"
+            )
+            model_release.set()
         final = await _wait_terminal(engine, run_id)
         assert final.status == "succeeded", final.error
         # The business call used the MODEL's arguments — autonomous choice.
@@ -312,7 +365,47 @@ async def test_deepagents_selects_tools_from_model_answer_and_finishes(deepagent
         assert harness.profile.config.harness == HARNESS_TYPE
         await engine.close()
     finally:
+        model_release.set()
+        await harness.engine.close()
         await model.stop()
+        harness.durable.store.dispose()
+
+
+def _test_worker_image() -> str:
+    image = os.environ.get("HECATE_TEST_ISOLATED_RUNNER_IMAGE")
+    if not image:
+        pytest.skip("build and select the isolated Runner worker image")
+    return image
+
+
+async def _docker_output(*args: str) -> str:
+    process = await asyncio.create_subprocess_exec("docker", *args, stdout=asyncio.subprocess.PIPE)
+    output, _ = await asyncio.wait_for(process.communicate(), timeout=10)
+    assert process.returncode == 0
+    return output.decode()
+
+
+async def test_missing_runner_worker_never_starts_a_local_graph(deepagents_profile, monkeypatch) -> None:
+    from hecate_deepagents import DeepAgentsAdapter
+
+    def local_graph(*_args, **_kwargs):
+        pytest.fail("required isolation must not fall back to the Runner process")
+
+    monkeypatch.setattr(DeepAgentsAdapter, "_build_agent", local_graph)
+    path = deepagents_profile / "runner.json"
+    config = json.loads(path.read_text(encoding="utf-8"))
+    config.setdefault("deepagents", {})["isolated_worker_image"] = "sha256:" + "0" * 64
+    path.write_text(json.dumps(config), encoding="utf-8")
+    api = _BusinessApi()
+    harness = _Harness(deepagents_profile, api)
+    try:
+        run_id, _ = await harness.engine.submit("app-reader", {"input": {"prompt": "check stock"}}, ("domain_a",))
+        final = await asyncio.wait_for(harness.engine.wait_for(run_id), timeout=25)
+        assert final.status in {"failed", "unknown", "reconciliation_required"}
+        assert "isolated Runner worker" in (final.error or "")
+        assert api.calls == []
+    finally:
+        await harness.engine.close()
         harness.durable.store.dispose()
 
 
@@ -358,12 +451,15 @@ async def test_deepagents_multi_tool_calls_have_distinct_identities(deepagents_p
         harness.durable.store.dispose()
 
 
+@pytest.mark.parametrize("isolated", [False, True])
 async def test_deepagents_approval_parks_with_zero_effect_and_wake_dispatches_once(
     deepagents_profile,
+    isolated,
 ) -> None:
     """A policy-required approval parks durably with the committed action's
     real arguments in the wait contract; the wake grants exactly one
     dispatch and the resumed thread finishes on the original reasoning."""
+    image = _test_worker_image() if isolated else None
     profile_dir = write_profile(
         deepagents_profile.parent / "approval-profile",
         allowlist=["query_inventory", "submit_ticket"],
@@ -371,6 +467,7 @@ async def test_deepagents_approval_parks_with_zero_effect_and_wake_dispatches_on
         with_approval_tool=True,
         controller_loop=True,
         harness="deepagents",
+        deepagents={"isolated_worker_image": image} if image is not None else None,
     )
     api = _BusinessApi()
     model = _ScriptedModelServer(
@@ -412,14 +509,7 @@ async def test_deepagents_approval_parks_with_zero_effect_and_wake_dispatches_on
         )
         assert reason is None and receipt.state.value == "applied"
         assert engine.resume(task_ref, harness.durable.store.run_for_task(task_ref), {}) is not None
-        final = None
-        for _ in range(400):
-            candidate = engine.get_state(run_id)
-            if candidate is not None and candidate.status in {"succeeded", "failed", "unknown"}:
-                final = candidate
-                break
-            await asyncio.sleep(0.05)
-        assert final is not None
+        final = await asyncio.wait_for(engine.wait_for(run_id), timeout=25)
         assert final.status == "succeeded", final.error
         # Exactly one business call: the approved action, never re-dispatched.
         assert api.calls == [
@@ -611,7 +701,8 @@ async def test_deepagents_successor_run_adopts_original_action(deepagents_profil
         harness.durable.store.dispose()
 
 
-async def test_deepagents_user_cancel_stops_reasoning_and_dispatch(deepagents_profile) -> None:
+@pytest.mark.parametrize("isolated", [False, True])
+async def test_deepagents_user_cancel_stops_reasoning_and_dispatch(deepagents_profile, isolated) -> None:
     """A host cancel terminates the reasoning run mid-flight during a model
     call: the pending turn never produces a new business dispatch, and the
     terminal state, durable task/run records and cancel receipt agree."""
@@ -620,6 +711,7 @@ async def test_deepagents_user_cancel_stops_reasoning_and_dispatch(deepagents_pr
 
     second_turn_entered = asyncio.Event()
     release_second_turn = asyncio.Event()
+    image = _test_worker_image() if isolated else None
     api = _BusinessApi()
     model = _ScriptedModelServer(
         "query_inventory",
@@ -633,6 +725,8 @@ async def test_deepagents_user_cancel_stops_reasoning_and_dispatch(deepagents_pr
         path = deepagents_profile / "runner.json"
         config = json.loads(path.read_text(encoding="utf-8"))
         config["model"] = {"backend": "endpoint", "endpoint": model.url}
+        if image is not None:
+            config.setdefault("deepagents", {})["isolated_worker_image"] = image
         path.write_text(json.dumps(config), encoding="utf-8")
         harness = _Harness(deepagents_profile, api)
         engine = harness.engine
@@ -1179,7 +1273,8 @@ async def test_deepagents_offload_reference_lifecycle(deepagents_profile) -> Non
         harness.durable.store.dispose()
 
 
-async def test_deepagents_lease_renewal_keeps_long_runs_alive(deepagents_profile, monkeypatch) -> None:
+@pytest.mark.parametrize("isolated", [False, True])
+async def test_deepagents_lease_renewal_keeps_long_runs_alive(deepagents_profile, monkeypatch, isolated) -> None:
     """A short dispatch lease stays alive across a multi-turn run: every
     managed model call and governed dispatch renews the fence. Without
     the renewals the fenced checkpoint writes would refuse and the run
@@ -1187,6 +1282,7 @@ async def test_deepagents_lease_renewal_keeps_long_runs_alive(deepagents_profile
     from hecate_runner import engine as engine_module
 
     monkeypatch.setattr(engine_module, "_DISPATCH_LEASE_TTL_SECONDS", 0.5)
+    image = _test_worker_image() if isolated else None
     api = _BusinessApi()
     model = _ScriptedModelServer(
         "query_inventory",
@@ -1202,6 +1298,8 @@ async def test_deepagents_lease_renewal_keeps_long_runs_alive(deepagents_profile
         path = deepagents_profile / "runner.json"
         config = json.loads(path.read_text(encoding="utf-8"))
         config["model"] = {"backend": "endpoint", "endpoint": model.url}
+        if image is not None:
+            config.setdefault("deepagents", {})["isolated_worker_image"] = image
         path.write_text(json.dumps(config), encoding="utf-8")
         harness = _Harness(deepagents_profile, api)
         engine = harness.engine
@@ -2971,3 +3069,35 @@ async def test_deepagents_competing_worker_completion_rejects_pending_cancel_com
     finally:
         release_second.set()
         await model.stop()
+
+
+async def test_isolated_runner_timeout_cancels_model_without_dispatch(deepagents_profile) -> None:
+    image = _test_worker_image()
+    started, blocked = asyncio.Event(), asyncio.Event()
+    api = _BusinessApi()
+    model = _ScriptedModelServer(
+        "query_inventory",
+        {"domain": "domain_a", "sku": "timeout"},
+        "should not run",
+        first_turn_entered=started,
+        gate_first_turn=blocked,
+    )
+    await model.start()
+    path = deepagents_profile / "runner.json"
+    config = json.loads(path.read_text(encoding="utf-8"))
+    config["model"] = {"backend": "endpoint", "endpoint": model.url}
+    config["deepagents"] = {"isolated_worker_image": image, "timeout_seconds": 4}
+    path.write_text(json.dumps(config), encoding="utf-8")
+    harness = _Harness(deepagents_profile, api)
+    try:
+        run, _ = await harness.engine.submit("app-reader", {"input": {"prompt": "check stock"}}, ("domain_a",))
+        final = await asyncio.wait_for(harness.engine.wait_for(run), timeout=25)
+        assert started.is_set()
+        assert final.status == "failed", final.error
+        assert "timed out" in (final.error or "")
+        assert api.calls == []
+    finally:
+        blocked.set()
+        await harness.engine.close()
+        await model.stop()
+        harness.durable.store.dispose()

@@ -44,6 +44,7 @@ from hecate_governance.approval import BindingCheck
 from hecate_governance.claims import (
     ActionClaimLedger,
     ClaimOutcome,
+    ClaimRecord,
     ClaimStatus,
 )
 from hecate_governance.delegation import DelegationLink, effective_delegation_domains
@@ -241,6 +242,9 @@ class PlatformGovernance:
         # production port routes through the kernel's sandbox port when the
         # pre-approval evaluation requires it.
         self._sandbox_route = sandbox_route
+        self._resource_receipt_check: Callable[[PlatformGovernance, str, str, dict, dict], Awaitable[bool]] | None = (
+            None
+        )
         self.last_evidence: DecisionEvidence | None = None
 
     def with_identity(self, identity: dict[str, Any], workspace_id: Any = None) -> PlatformGovernance:
@@ -267,6 +271,16 @@ class PlatformGovernance:
 
         bound = copy(self)
         bound._sandbox_route = available
+        return bound
+
+    def with_resource_receipt_check(
+        self, check: Callable[[PlatformGovernance, str, str, dict, dict], Awaitable[bool]]
+    ) -> PlatformGovernance:
+        """Bind release checks for locally claimed results to the production port."""
+        from copy import copy
+
+        bound = copy(self)
+        bound._resource_receipt_check = check
         return bound
 
     def with_field_guard(self, guard: ControllerFieldProvenanceGuard) -> PlatformGovernance:
@@ -739,6 +753,10 @@ class PlatformGovernance:
 
     async def _release_receipt(self, key: str, name: str, arguments: dict, context: dict, result: Any) -> Any:
         """Authorize and audit external release under the already normalized claim key."""
+        if self._resource_receipt_check is not None and not await self._resource_receipt_check(
+            self, key, name, arguments, context
+        ):
+            raise GovernanceDeniedError("original receipt withheld by current resource authorization")
         if self._environment.tier is EnvironmentTier.SERVER:
             return result
         prepared = await self._prepare(
@@ -753,6 +771,30 @@ class PlatformGovernance:
         if not decision.allowed:
             raise GovernanceDeniedError(decision.reason, violation=decision.violation, layer=decision.layer)
         return result
+
+    @staticmethod
+    def _resource_basis_key(action_key: str) -> str:
+        import hashlib
+
+        return f"resource-basis:{hashlib.sha256(action_key.encode()).hexdigest()}"
+
+    async def bind_resource_receipt(self, action_key: str, name: str, arguments: dict, basis: dict) -> None:
+        """Persist the original resource binding before the business request is sent."""
+        if self._claims is None:
+            raise GovernanceDeniedError("resource receipt requires a durable authority")
+        key = self._resource_basis_key(action_key)
+        claim = await self.begin_claim(
+            key, tool_name=name, arguments=arguments, principal=self.claim_principal(), side_effect_class="read"
+        )
+        if claim.status is not ClaimStatus.CLAIMED:
+            raise GovernanceDeniedError("resource receipt binding already exists")
+        await self.finish_claim(key, succeeded=True, result=basis)
+
+    async def resource_receipt(self, action_key: str) -> ClaimRecord | None:
+        """Resolve the resource evidence for an action without dispatching it."""
+        if self._claims is None:
+            return None
+        return await self._claims.resolve(self._resource_basis_key(action_key))
 
     async def completed_result(self, name: str, arguments: dict, context: dict) -> tuple[bool, Any]:
         """Read a decided receipt before applying authorization for new effects."""

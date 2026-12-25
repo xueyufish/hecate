@@ -1006,3 +1006,50 @@ async def test_harness_child_wait_requires_accepting_action_identity(harness_env
         assert wait is not None and wait["wait_kind"] == HARNESS_CHILD_WAIT_KIND and wait["call"] == call
     else:
         assert wait is None
+
+
+async def test_platform_offload_keeps_resource_receipts_out_of_generic_storage(monkeypatch):
+    from hecate.core.composition.harness import build_platform_offload_sink
+    from hecate.core.config import settings
+    from hecate.core.storage.memory import InMemoryObjectStorage
+
+    monkeypatch.setattr(settings, "GATEWAY_RESOURCE_GRANTS", {"resource_lookup": []})
+    storage = InMemoryObjectStorage()
+    sink = build_platform_offload_sink(storage, workspace_id="workspace", task_id="task", run_id="run")
+    assert sink is not None
+    large_result = "synthetic-result" * 1250
+    protected_tools = ("resource_lookup", "records__lookup", "execute_skill_script")
+    for tool in protected_tools:
+        assert await sink(tool, {}, "small result") == "small result"
+        assert await sink(tool, {}, large_result) == "[protected tool result exceeds the inline release limit]"
+    assert await storage.list_objects() == []
+
+    ordinary_reference = await sink("ordinary_tool", {}, large_result)
+    assert "object_ref" in ordinary_reference
+    assert len(await storage.list_objects()) == 2
+
+
+async def test_platform_offload_refuses_legacy_metadata_before_reading_result_body():
+    from hecate_deepagents.offload import OffloadAccessDeniedError
+
+    from hecate.core.composition.deepagents import build_run_offload_read_tool
+    from hecate.core.composition.harness import build_platform_offload_sink
+    from hecate.core.storage.memory import InMemoryObjectStorage
+
+    storage = InMemoryObjectStorage()
+    scope = {"workspace_id": "workspace", "task_id": "task", "run_id": "run"}
+    sink = build_platform_offload_sink(storage, **scope)
+    assert sink is not None
+    reference = json.loads(await sink("ordinary_tool", {}, "result" * 4000))
+    object_ref = reference["object_ref"]
+
+    async def resolve_scopes():
+        return []
+
+    reader = build_run_offload_read_tool(storage, **scope, resolve_scopes=resolve_scopes)
+    assert len((await reader.execute("read_offloaded_result", {"reference": reference}))["content"]) == 1000
+
+    await storage.upload(f"{object_ref}.meta.json", json.dumps(reference).encode())
+    await storage.delete(object_ref)
+    with pytest.raises(OffloadAccessDeniedError, match="trusted receipt release classification"):
+        await reader.execute("read_offloaded_result", {"reference": {**reference, "receipt_release": "ordinary/v1"}})

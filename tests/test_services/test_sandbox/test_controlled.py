@@ -14,6 +14,7 @@ import pytest
 from hecate_sandbox.environment.manager import EnvironmentManager
 from hecate_sandbox.sandbox import controlled
 from hecate_sandbox.sandbox.skill import ApprovedSkillBundle, execute_skill_bundle
+from hecate_sandbox.sandbox.skill_limits import MAX_EXECUTABLE_ARCHIVE_BYTES
 
 
 def _bundle(script: str = "main.py") -> ApprovedSkillBundle:
@@ -110,3 +111,38 @@ async def test_real_sandbox_has_only_loopback_and_clean_environment(controlled_i
     )
     assert result.exit_code == 0, result.stderr
     assert result.stdout == "isolated\n"
+
+
+@pytest.mark.parametrize("mediated", [False, True])
+async def test_real_bundle_at_raw_archive_limit(controlled_image, mediated):
+    script = "import sys\nprint(sys.argv[1])"
+    output = io.BytesIO()
+    with ZipFile(output, "w") as archive:
+        archive.writestr("main.py", script)
+        archive.writestr("padding.txt", "")
+    padding = MAX_EXECUTABLE_ARCHIVE_BYTES - len(output.getvalue())
+    output = io.BytesIO()
+    with ZipFile(output, "w") as archive:
+        archive.writestr("main.py", script)
+        archive.writestr("padding.txt", b" " * padding)
+    content = output.getvalue()
+    assert len(content) == MAX_EXECUTABLE_ARCHIVE_BYTES
+
+    async def gateway(name, arguments):
+        pytest.fail("The Skill has no Gateway calls")
+
+    bundle = ApprovedSkillBundle(
+        "workspace",
+        "published",
+        content,
+        "main.py",
+        gateway_tools=frozenset({"test"}) if mediated else frozenset(),
+    )
+    result = await execute_skill_bundle(
+        bundle,
+        package_sha256=hashlib.sha256(content).hexdigest(),
+        argv=['test "argument"'],
+        gateway=gateway if mediated else None,
+    )
+    assert result.exit_code == 0, result.stderr
+    assert result.stdout == 'test "argument"\n'

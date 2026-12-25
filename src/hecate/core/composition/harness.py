@@ -19,6 +19,7 @@ a harness in task input; the gate reads platform facts only.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -301,6 +302,7 @@ def assemble_platform_harness(
             task_id=str(task_ref.id),
             run_id=controller_run.run_id,
             source_scopes=offload_source_scopes,
+            resource_tool=getattr(port, "is_resource_receipt_tool", None),
         )
     config = assemble_deepagents_config(
         port,
@@ -518,6 +520,7 @@ def build_platform_offload_sink(
     task_id: str,
     run_id: str,
     source_scopes: tuple[str, ...] = (),
+    resource_tool: Callable[[str], bool] | None = None,
 ) -> Any | None:
     """The governed offload sink over platform ObjectStorage, or ``None``.
 
@@ -537,6 +540,7 @@ def build_platform_offload_sink(
         task_id=task_id,
         run_id=run_id,
         source_scopes=source_scopes,
+        resource_tool=resource_tool,
     )
 
 
