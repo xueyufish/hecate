@@ -176,3 +176,26 @@ Runner 宿主负责控制平面、租约、checkpoint 存储、模型流和已�
 ```powershell
 .venv/Scripts/python.exe scripts/dev.py test packages/hecate-runner/tests/test_deepagents_harness.py -q -rs --tb=short
 ```
+
+### 托管 Runner 派发冻结 Skill
+
+只有使用固定镜像、托管控制面和签名 Deep Agents 制品的 Runner Profile 可以声明 `execute_skill_script`。
+在制品 Manifest 中将该工具标记为 `approval_required`，并由 Profile 将其列入 `tool_allowlist`。
+工具的签名参数 Schema 只接受 `domain` 和受限的 `argv`。额外的 `x-hecate-managed-skill` 声明固定
+`skill_version`、`package_sha256` 和目录内的 Python 脚本路径。Runner 验证制品签名并在运行中复验信任策略，
+模型侧工具声明只包含业务参数。
+
+平台运维在 `HECATE_MANAGED_SKILL_STORES` 中配置 enrollment UUID 到 Runner 权威 durable 数据库
+连接串的 JSON 映射。生产中使用绑定到该库的只读身份，开放接受决定、动作认领、任务状态、提交关联、
+派发租约和本地审批表的查询权限。数据库配置由平台持有，通过现有托管认证和 enrollment 查询选择。
+Runner wheel 继续独立安装，隔离 worker 和 Skill 容器都没有该数据库连接。未配置的 enrollment 拒绝
+Skill 派发。
+
+托管请求只携带协议版本、Task 和 Run 的定位键、原动作引用和配置指纹。平台从 Runner 账本重新取回
+已提交的参数、签名脚本绑定、原审批和当前租约。对后继 Run，平台检查它和原 Run 均属于同一已接受交付，
+派发继续使用原动作身份。平台按原任务的冻结授权上限和当前 Grant 解析 Skill Catalog，再通过生产
+RuntimePort、受控 Docker Sandbox 和 Gateway 执行。平台在派发和释放结果前复验租约、审批与撤权。
+
+经 Gateway 授权的受限结果只返回当前活跃动作，Runner 动作账本记录成功状态。普通 Offload 不保存
+Skill 工具响应。恢复过程中，如果 checkpoint 可能携带过去的 Skill 结果且缺少实时回执依据，Runner
+进入待对账。历史结果需要同一平台边界重新证明其释放权限。

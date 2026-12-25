@@ -20,11 +20,11 @@ from __future__ import annotations
 
 import json
 import uuid
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from hecate.core.auth_context import AuthContext
@@ -149,6 +149,27 @@ class AttemptAssociationRequest(BaseModel):
 class ActionRevocationRequest(BaseModel):
     local_task_ref: dict[str, Any]
     config_fingerprint: str | None = None
+
+
+class _ManagedSkillRef(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["task", "run"]
+    issuer_domain: Annotated[str, Field(min_length=1, max_length=256)]
+    id: Annotated[str, Field(min_length=1, max_length=256)]
+
+
+class ManagedSkillRequest(BaseModel):
+    """Bounded lookup keys for a versioned managed Skill request."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    version: Literal[1]
+    local_task_ref: _ManagedSkillRef
+    local_run_ref: _ManagedSkillRef
+    origin_run_ref: _ManagedSkillRef
+    invocation_id: Annotated[str, Field(min_length=1, max_length=256)]
+    config_fingerprint: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 
 
 class CommandEffectRequest(BaseModel):
@@ -485,6 +506,41 @@ async def host_action_revocation(
     except ManagedChannelError as exc:
         raise _host_error(exc) from exc
     return {"reason": reason}
+
+
+@router.post("/host/skill-script")
+async def host_skill_script(
+    request: Request,
+    db: Annotated[AsyncSession, Depends(get_db)],
+    host: HostDep,
+) -> dict[str, str]:
+    """Dispatch the authenticated host's already-approved Skill action."""
+    from hecate_durable.contracts.references import BackendRef
+
+    from hecate.execution.runner_skill import RunnerSkillRequest, execute_runner_skill
+
+    wire_body = bytearray()
+    async for chunk in request.stream():
+        if len(wire_body) + len(chunk) > 4096:
+            raise HTTPException(status_code=413, detail="managed Skill request is too large")
+        wire_body.extend(chunk)
+    try:
+        body = ManagedSkillRequest.model_validate_json(wire_body)
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail="invalid managed Skill request") from exc
+
+    return await execute_runner_skill(
+        db,
+        host,
+        RunnerSkillRequest(
+            task=BackendRef.from_dict(body.local_task_ref.model_dump()),
+            run=BackendRef.from_dict(body.local_run_ref.model_dump()),
+            origin=BackendRef.from_dict(body.origin_run_ref.model_dump()),
+            invocation=body.invocation_id,
+            fingerprint=body.config_fingerprint,
+        ),
+        request.is_disconnected,
+    )
 
 
 @router.post("/host/attempts")

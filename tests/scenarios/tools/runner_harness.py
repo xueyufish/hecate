@@ -251,13 +251,20 @@ class RunnerInstance:
     """A runner subprocess with its profile and an HTTP client."""
 
     def __init__(
-        self, workdir: Path, profile_dir: Path, python_exe: Path, process: subprocess.Popen, port: int
+        self,
+        workdir: Path,
+        profile_dir: Path,
+        python_exe: Path,
+        process: subprocess.Popen,
+        port: int,
+        artifact_trust: Path | None = None,
     ) -> None:
         self.workdir = workdir
         self.profile_dir = profile_dir
         self.python_exe = python_exe
         self.process = process
         self.port = port
+        self.artifact_trust = artifact_trust
 
     def request(
         self,
@@ -364,6 +371,7 @@ store.dispose()
             self.workdir,
             self.profile_dir,
             self.python_exe,
+            artifact_trust=self.artifact_trust,
         )
 
 
@@ -384,6 +392,7 @@ def start_runner(
     harness: str | None = None,
     deepagents: dict | None = None,
     governance_overrides: dict | None = None,
+    sign_profile: Callable[[Path], Path] | None = None,
 ) -> tuple[RunnerInstance, ThreadingHTTPServer, list[dict]]:
     """Build, install, profile, launch.
 
@@ -464,11 +473,18 @@ def start_runner(
         governance_overrides=governance_overrides,
     )
 
-    runner = start_runner_from(workdir, profile_dir, python_exe)
+    try:
+        artifact_trust = sign_profile(profile_dir) if sign_profile is not None else None
+        runner = start_runner_from(workdir, profile_dir, python_exe, artifact_trust=artifact_trust)
+    except BaseException:
+        stop_business_api(business_server)
+        raise
     return runner, business_server, business_calls
 
 
-def start_runner_from(workdir: Path, profile_dir: Path, python_exe: Path) -> RunnerInstance:
+def start_runner_from(
+    workdir: Path, profile_dir: Path, python_exe: Path, *, artifact_trust: Path | None = None
+) -> RunnerInstance:
     """Launch one runner subprocess for an existing workdir/profile/venv
     and wait for health (used for restarts over the same durable state)."""
 
@@ -482,8 +498,11 @@ def start_runner_from(workdir: Path, profile_dir: Path, python_exe: Path) -> Run
         "RUNNER_PORT_FILE": str(port_file),
     }
     log_handle = log_file.open("a", encoding="utf-8")
+    command = [str(python_exe), "-I", "-m", "hecate_runner", "--profile", str(profile_dir)]
+    if artifact_trust is not None:
+        command.extend(("--artifact-trust", str(artifact_trust), "--artifact-trust-recheck"))
     process = subprocess.Popen(
-        [str(python_exe), "-I", "-m", "hecate_runner", "--profile", str(profile_dir)],
+        command,
         cwd=str(workdir),  # no repo source path
         env=env,
         stdout=log_handle,
@@ -508,7 +527,7 @@ def start_runner_from(workdir: Path, profile_dir: Path, python_exe: Path) -> Run
                 continue
             port = int(contents) if contents.isdigit() else None
             if port is not None:
-                instance = RunnerInstance(workdir, profile_dir, python_exe, process, port)
+                instance = RunnerInstance(workdir, profile_dir, python_exe, process, port, artifact_trust)
                 answer_deadline = time.monotonic() + HEALTH_ANSWER_TIMEOUT_SECONDS
                 while time.monotonic() < answer_deadline and process.poll() is None:
                     try:

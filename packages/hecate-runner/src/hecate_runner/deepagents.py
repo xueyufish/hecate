@@ -512,7 +512,7 @@ OFFLOAD_READ_SCHEMA = {
 }
 
 
-def runner_tool_parameter_schemas(engine: Any) -> dict[str, dict]:
+def runner_tool_parameter_schemas(engine: Any, state: Any = None) -> dict[str, dict]:
     """The plain JSON Schema parameters per allowlisted tool name.
 
     When the Deep Agents offload is configured, the host's
@@ -521,9 +521,12 @@ def runner_tool_parameter_schemas(engine: Any) -> dict[str, dict]:
     per-access authorized read.
     """
     from .engine import BUILTIN_TOOL_SCHEMAS
+    from .skill_dispatch import MANAGED_SKILL_TOOL
 
     schemas: dict[str, dict] = {}
     for name in engine._profile.config.tool_allowlist:
+        if name == MANAGED_SKILL_TOOL and (state is None or not engine._managed_skill_available(state)):
+            continue
         schema = engine._profile.tool_schemas.get(name)
         if schema is None:
             schema = BUILTIN_TOOL_SCHEMAS.get(name) or {"type": "object", "properties": {}}
@@ -546,7 +549,7 @@ def build_tool_bridge(engine: Any, state: Any) -> ToolBridge:
     read with the CURRENT run's identity.
     """
     definitions: list[ToolDefinition] = []
-    for name, schema in runner_tool_parameter_schemas(engine).items():
+    for name, schema in runner_tool_parameter_schemas(engine, state).items():
         definitions.append(
             ToolDefinition(
                 name=name,
@@ -637,7 +640,9 @@ def build_offload_sink(
     offloader = LargeResultOffloader(store, threshold_bytes=config.offload_threshold_bytes)
 
     async def sink(tool_name: str, arguments: dict[str, Any], content: str) -> str:
-        if tool_name == OFFLOAD_READ_TOOL:
+        from .skill_dispatch import MANAGED_SKILL_TOOL
+
+        if tool_name in (OFFLOAD_READ_TOOL, MANAGED_SKILL_TOOL):
             # The host's authorized reader already produces a bounded view.
             return content
         payload = content.encode("utf-8")
@@ -772,6 +777,8 @@ def assemble_adapter(
         "model": profile.config.model_backend,
         "output_schema": run_input.get("output_schema"),
     }
+    if profile.managed_skill is not None and engine._managed_skill_available(state):
+        input_refs["runner_managed_skill"] = profile.managed_skill.to_dict()
     if harness_composed.harness_spec is not None:
         input_refs["harness_version"] = harness_composed.harness_spec.version
         input_refs["harness_digest"] = harness_composed.harness_spec.sha256
@@ -810,7 +817,7 @@ def assemble_adapter(
         approval_gate=_gateway_approval_gate(engine, state),
         record_wait=_gateway_wait_recorder(state),
         tool_side_effects=tool_side_effects,
-        tool_schemas=runner_tool_parameter_schemas(engine),
+        tool_schemas=runner_tool_parameter_schemas(engine, state),
         input_refs=input_refs,
         render_result=_runner_render,
         workspace_id=profile.config.control_plane.workspace_id

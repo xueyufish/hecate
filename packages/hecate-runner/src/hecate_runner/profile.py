@@ -44,6 +44,7 @@ from .artifact_signing import (
     read_artifact_json,
     verify_artifact_admission,
 )
+from .skill_dispatch import MANAGED_SKILL_INPUT_SCHEMA, MANAGED_SKILL_TOOL, ManagedSkillBinding
 
 if TYPE_CHECKING:
     from .deepagents import DeepAgentsHostConfig
@@ -759,6 +760,7 @@ class Profile:
     # (runner.json, identity.json, secrets, evidence) always resolves from
     # `directory`, never from here.
     artifact_directory: Path = field(default_factory=Path)
+    managed_skill: ManagedSkillBinding | None = None
 
     def execution_definition_digest(self, dispatch_binding: str | None = None) -> str:
         """Fingerprint the execution entry, artifact and business dispatch binding."""
@@ -924,11 +926,24 @@ def load_profile(
         raise ProfileError(
             f"tool_allowlist entries not declared with an admitted permission in the manifest: {unknown}"
         )
-    unmapped = set(config.tool_allowlist) - set(BUILTIN_TOOL_SCHEMAS)
+    skill_enabled = MANAGED_SKILL_TOOL in config.tool_allowlist
+    unmapped = set(config.tool_allowlist) - set(BUILTIN_TOOL_SCHEMAS) - {MANAGED_SKILL_TOOL}
     if unmapped:
         raise ProfileError(f"preview has no tool adapter for: {sorted(unmapped)}")
 
-    schemas = {name: BUILTIN_TOOL_SCHEMAS[name] for name in config.tool_allowlist}
+    schemas = {name: BUILTIN_TOOL_SCHEMAS[name] for name in config.tool_allowlist if name in BUILTIN_TOOL_SCHEMAS}
+    managed_skill = None
+    if skill_enabled and (
+        artifact_admission is None
+        or config.control_plane is None
+        or config.durable is None
+        or config.harness != "deepagents"
+        or config.deepagents is None
+        or not config.deepagents.isolated_worker_image
+    ):
+        raise ProfileError(
+            "managed Skill execution requires a signed artifact and an isolated managed Deep Agents profile"
+        )
     verified_files = {entry.path for entry in manifest.files}
     for tool in manifest.tools:
         if tool.name not in config.tool_allowlist:
@@ -938,6 +953,15 @@ def load_profile(
         # Consume the digest-verified bytes, not a fresh disk read: what was
         # admitted is what the engine registers, even if the file changes now.
         schema = _load_json_content(loaded.verified[tool.schema_ref], f"tool schema {tool.name}")
+        if tool.name == MANAGED_SKILL_TOOL:
+            if tool.permission != "approval_required":
+                raise ProfileError("managed Skill scripts require the approved-action permission")
+            try:
+                managed_skill = ManagedSkillBinding.from_dict(schema.pop("x-hecate-managed-skill", None))
+            except ValueError as exc:
+                raise ProfileError(f"invalid managed Skill binding: {exc}") from exc
+            if schema != MANAGED_SKILL_INPUT_SCHEMA:
+                raise ProfileError("managed Skill scripts accept only the bounded domain and argv schema")
         _check_local_schema_refs(schema)
         try:
             Draft202012Validator.check_schema(schema)
@@ -966,6 +990,7 @@ def load_profile(
         governance=_load_governance(_raw_config_for_governance(profile_dir)),
         artifact_admission=artifact_admission,
         artifact_directory=artifact,
+        managed_skill=managed_skill,
     )
 
 
