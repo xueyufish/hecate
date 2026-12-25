@@ -15,7 +15,7 @@ from hecate.tools.skill.governance import (
     SkillGovernanceError,
     check_rule_of_two,
 )
-from hecate.tools.skill.package import parse_skill_package, python_script
+from hecate.tools.skill.package import SkillExecutableLimitsError, parse_skill_package, python_script
 from hecate.tools.skill.versioning import SkillVersionService
 
 _TOOL_NAME = "execute_skill_script"
@@ -43,6 +43,10 @@ async def prepare_skill_script(
         raise SkillGovernanceError("Frozen script package is unavailable")
     package = parse_skill_package(body)
     path = python_script(package, script)
+    try:
+        package.validate_executable_limits()
+    except SkillExecutableLimitsError as exc:
+        raise SkillGovernanceError(str(exc)) from exc
     factory = bundle_factory
     if factory is None:
         try:

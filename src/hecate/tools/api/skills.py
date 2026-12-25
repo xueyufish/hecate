@@ -701,7 +701,12 @@ async def import_skill(
     skill_id: uuid.UUID | None = None,
 ) -> dict:
     """Import SKILL.md or archive a complete ZIP as a frozen Skill version."""
-    from hecate.tools.skill.package import MAX_PACKAGE_BYTES, MAX_SKILL_MD_BYTES, parse_skill_package
+    from hecate.tools.skill.package import (
+        MAX_PACKAGE_BYTES,
+        MAX_SKILL_MD_BYTES,
+        SkillExecutableLimitsError,
+        parse_skill_package,
+    )
     from hecate.tools.skill.parser import parse_skill_md
 
     is_package = bool(file.filename and file.filename.lower().endswith(".zip"))
@@ -717,7 +722,14 @@ async def import_skill(
         raise HTTPException(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, "Skill upload exceeds size limit")
     try:
         package = parse_skill_package(content_bytes) if is_package else None
+        if package is not None:
+            package.validate_executable_limits()
         parsed = package.metadata if package else parse_skill_md(content_bytes.decode("utf-8-sig"))
+    except SkillExecutableLimitsError as exc:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"error": {"code": "SKILL_EXECUTABLE_LIMITS", "message": str(exc), "details": None}},
+        ) from exc
     except UnicodeDecodeError as exc:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY,

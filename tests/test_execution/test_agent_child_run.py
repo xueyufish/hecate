@@ -407,6 +407,7 @@ async def _add_agent(harness, name: str, *, tools: list[str] | None = None) -> A
         await db.flush()
         version = AgentVersionModel(
             agent_id=agent.id,
+            workspace_id=WS,
             version=1,
             config_snapshot={"model": "stub", **({"tools": tools} if tools else {})},
             content_hash="b" * 64,
@@ -1625,7 +1626,7 @@ async def test_interrupted_child_recovers_without_repeating_settled_effects(harn
     monkeypatch.setattr(llm_stub, "chat_stream", child_tool_stream)
 
     target_id = await _add_agent(harness, "worker-agent", tools=["web_search"])
-    parent = await _submit_parent(harness, _declaration_of(harness, target_id))
+    parent = await _submit_parent(harness, _declaration_of(harness, target_id, allowed_tools=["web_search"]))
     worker = _worker_of(harness)
     assert await worker.dispatch_once(parent.task_ref) is True
     child_ref, _stamp = _children_of(harness, parent.task_ref)[0]
@@ -1734,7 +1735,7 @@ async def test_running_child_stops_for_a_parent_cancel(harness, llm_stub, monkey
     monkeypatch.setattr(llm_stub, "chat_stream", child_tool_stream)
 
     target_id = await _add_agent(harness, "worker-agent", tools=["web_search"])
-    parent = await _submit_parent(harness, _declaration_of(harness, target_id))
+    parent = await _submit_parent(harness, _declaration_of(harness, target_id, allowed_tools=["web_search"]))
     worker = _worker_of(harness)
     assert await worker.dispatch_once(parent.task_ref) is True
     child_ref, _stamp = _children_of(harness, parent.task_ref)[0]
@@ -1844,7 +1845,7 @@ async def test_slice_usage_persists_across_a_child_dispatch_crash(harness, llm_s
     monkeypatch.setattr(llm_stub, "chat_stream", child_stream)
 
     target_id = await _add_agent(harness, "worker-agent", tools=["web_search"])
-    declaration = _declaration_of(harness, target_id)
+    declaration = _declaration_of(harness, target_id, allowed_tools=["web_search"])
     declaration["budget_units"] = 50000
     declaration["targets"][0]["budget_units"] = 20000
     parent = await _submit_parent(harness, declaration)
@@ -2104,3 +2105,225 @@ async def test_callback_settlement_is_idempotent_under_redelivery(harness, llm_s
     final = harness["store"].get_task_state(parent.task_ref)
     assert final.lifecycle_state.value == "succeeded", final.extra
     assert final.extra["agent_child_budget_used"] == round(child_reservations[0].settled_units / 0.00001)
+
+
+@pytest.mark.parametrize("deep_agents", [False, True], ids=["controller", "deepagents"])
+async def test_real_child_presents_only_delegated_tools(harness, llm_stub, monkeypatch, deep_agents) -> None:
+    """The same persisted delegation narrows both real model assembly paths."""
+    from sqlalchemy import select
+
+    from hecate.core.config import settings
+    from hecate.models.agent_version import AgentVersionModel
+    from hecate.models.run import RunModel
+    from hecate.tools.tool.registry import ToolRegistry
+
+    monkeypatch.setattr(settings, "DEEPAGENTS_HARNESS_ENABLED", deep_agents)
+    target_id = await _add_agent(harness, "narrowed worker", tools=["load_skill", "read_file"])
+    async with harness["session_factory"]() as db:
+        parent_version = await db.scalar(
+            select(AgentVersionModel).where(AgentVersionModel.agent_id == harness["agent_id"])
+        )
+        parent_version.config_snapshot = {**parent_version.config_snapshot, "tools": ["web_search"]}
+        await db.commit()
+    parent = await _submit_parent(harness, _declaration_of(harness, target_id, allowed_tools=["load_skill"]))
+    worker = _worker_of(harness)
+    await worker.dispatch_once(parent.task_ref)
+    [(child_ref, _)] = _children_of(harness, parent.task_ref)
+    dispatched = []
+    execute = ToolRegistry.execute
+
+    async def count_calls(self, name, args, context=None):
+        dispatched.append(name)
+        return await execute(self, name, args, context)
+
+    monkeypatch.setattr(ToolRegistry, "execute", count_calls)
+    await worker.dispatch_once(child_ref)
+    assert llm_stub.child_saw_tools == [["load_skill"]]
+    assert dispatched == []
+    assert harness["store"].get_task_state(child_ref).lifecycle_state is TaskLifecycleState.SUCCEEDED
+    payload = harness["store"].get_task_input(child_ref)
+    async with harness["session_factory"]() as db:
+        run = await db.get(RunModel, uuid.UUID(payload["platform_run_id"]))
+        assert bool(run.execution_snapshot.get("harness_binding")) is deep_agents
+
+
+async def test_controller_denies_excluded_tool_proposal(harness, llm_stub, monkeypatch) -> None:
+    """An excluded proposal never reaches the business registry."""
+    from hecate.tools.tool.registry import ToolRegistry
+
+    target_id = await _add_agent(harness, "narrowed worker", tools=["load_skill", "read_file"])
+    parent = await _submit_parent(harness, _declaration_of(harness, target_id, allowed_tools=["load_skill"]))
+    worker = _worker_of(harness)
+    await worker.dispatch_once(parent.task_ref)
+    [(child_ref, _)] = _children_of(harness, parent.task_ref)
+    calls = []
+    execute = ToolRegistry.execute
+
+    async def count_calls(self, name, args, context=None):
+        calls.append(name)
+        return await execute(self, name, args, context)
+
+    proposals = []
+
+    async def excluded_proposal(*, messages, tools=None, **kwargs):
+        assert [tool["function"]["name"] for tool in tools] == ["load_skill"]
+        if not any(message.get("role") == "tool" for message in messages):
+            proposals.append("read_file")
+            yield {"content": "", "tool_calls": [_Delta(0, "excluded", "read_file", '{"path":"fixture.txt"}')]}
+        else:
+            yield {"content": '{"answer":"safe completion"}', "tool_calls": None}
+
+    monkeypatch.setattr(ToolRegistry, "execute", count_calls)
+    monkeypatch.setattr(llm_stub, "chat_stream", excluded_proposal)
+    assert await worker.dispatch_once(child_ref) is False
+    assert proposals == ["read_file"]
+    assert calls == []
+    state = harness["store"].get_task_state(child_ref)
+    assert "outside the frozen snapshot" in state.extra["last_error"]
+
+
+async def test_parent_egress_and_child_confidential_tools_refuse_delegation(harness, llm_stub) -> None:
+    """Rule of Two runs on the reachable parent and child tool union."""
+    from sqlalchemy import select
+
+    from hecate.models.agent_version import AgentVersionModel
+
+    target_id = await _add_agent(harness, "reader", tools=["load_skill", "read_file"])
+    async with harness["session_factory"]() as db:
+        parent_version = await db.scalar(
+            select(AgentVersionModel).where(AgentVersionModel.agent_id == harness["agent_id"])
+        )
+        parent_version.config_snapshot = {**parent_version.config_snapshot, "tools": ["web_search"]}
+        await db.commit()
+    parent = await _submit_parent(harness, _declaration_of(harness, target_id, allowed_tools=["read_file"]))
+    await _worker_of(harness).dispatch_once(parent.task_ref)
+    assert llm_stub.parent_delegate_asks == 1
+    assert llm_stub.child_asks == 0
+    assert _children_of(harness, parent.task_ref) == []
+    assert harness["store"].get_task_state(parent.task_ref).lifecycle_state is TaskLifecycleState.SUCCEEDED
+
+
+@pytest.mark.parametrize("explicit_grant", [False, True], ids=["implicit", "exact-names"])
+async def test_historical_controller_child_keeps_its_frozen_grant(harness, llm_stub, explicit_grant) -> None:
+    """A historical stamp reassembles from its frozen version and parent declaration."""
+    from hecate_durable.storage.models import TaskStateRow
+
+    target_id = await _add_agent(
+        harness, "historical worker", tools=["list_files", "read_file", "read_offloaded_result", "execute_skill_script"]
+    )
+    declaration = _declaration_of(harness, target_id, allowed_tools=["list_files"])
+    if not explicit_grant:
+        del declaration["targets"][0]["allowed_tools"]
+    parent = await _submit_parent(harness, declaration)
+    await _worker_of(harness).dispatch_once(parent.task_ref)
+    [(child_ref, _)] = _children_of(harness, parent.task_ref)
+
+    with harness["store"].session_factory.begin() as db:
+        child = db.get(TaskStateRow, (child_ref.issuer_domain, child_ref.id))
+        payload = dict(child.input_payload)
+        payload["skill_catalog"] = True
+        stamp = dict(payload["agent_child_parent"])
+        for field in ("agent_version_id", "deployment_id", "parent_capabilities", "authorized_tools"):
+            del stamp[field]
+        child.input_payload = {**payload, "agent_child_parent": stamp}
+
+    await _worker_of(harness).dispatch_once(child_ref)
+    expected = ["list_files"] if explicit_grant else ["list_files", "read_file"]
+    assert llm_stub.child_saw_tools == [expected]
+    assert harness["store"].get_task_state(child_ref).lifecycle_state is TaskLifecycleState.SUCCEEDED
+
+
+async def test_child_rejects_changed_default_version_after_precheck(harness, llm_stub, monkeypatch) -> None:
+    """The target is refused when the default deployment is rebound after preflight."""
+    from sqlalchemy import select
+
+    from hecate.execution.agent_child import AgentChildDelegateTool
+    from hecate.models.agent_deployment import AgentDeploymentModel
+    from hecate.models.agent_version import AgentVersionModel
+
+    target_id = await _add_agent(harness, "changing worker", tools=["load_skill"])
+    check = AgentChildDelegateTool._check_child_capabilities
+    rebindings = []
+
+    async def check_then_rebind(self, target):
+        grant = await check(self, target)
+        async with harness["session_factory"]() as db:
+            deployment = await db.scalar(select(AgentDeploymentModel).where(AgentDeploymentModel.agent_id == target_id))
+            replacement = AgentVersionModel(
+                workspace_id=WS,
+                agent_id=target_id,
+                version=2,
+                content_hash="c" * 64,
+                config_snapshot={"tools": ["load_skill", "read_file"]},
+            )
+            db.add(replacement)
+            await db.flush()
+            deployment.agent_version_id = replacement.id
+            await db.commit()
+            rebindings.append(grant["agent_version_id"])
+        return grant
+
+    monkeypatch.setattr(AgentChildDelegateTool, "_check_child_capabilities", check_then_rebind)
+    parent = await _submit_parent(harness, _declaration_of(harness, target_id, allowed_tools=["load_skill"]))
+    await _worker_of(harness).dispatch_once(parent.task_ref)
+    assert len(rebindings) == 1
+    assert llm_stub.child_asks == 0
+    assert _children_of(harness, parent.task_ref) == []
+    assert harness["store"].get_task_state(parent.task_ref).lifecycle_state is TaskLifecycleState.SUCCEEDED
+
+
+@pytest.mark.parametrize(
+    ("deep_agents", "permit_offload"),
+    [(False, False), (True, False), (True, True)],
+    ids=["controller", "deepagents-denied-offload", "deepagents-allowed-offload"],
+)
+async def test_child_catalog_and_offload_use_the_delegated_surface(
+    harness, llm_stub, monkeypatch, deep_agents, permit_offload
+) -> None:
+    """Catalog preflight and dynamic Offload use the same persisted child grant."""
+    from hecate_durable.storage.models import TaskStateRow
+    from sqlalchemy import select
+
+    from hecate.core.composition import harness as harness_composition
+    from hecate.core.config import settings
+    from hecate.core.storage import InMemoryObjectStorage
+    from hecate.models.agent_principal import AgentPrincipalModel
+    from hecate.models.agent_version import AgentVersionModel
+
+    monkeypatch.setattr(settings, "DEEPAGENTS_HARNESS_ENABLED", deep_agents)
+    storage = InMemoryObjectStorage()
+    monkeypatch.setattr(
+        harness_composition,
+        "build_platform_offload_storage",
+        lambda explicit=None: storage if explicit is None else explicit,
+    )
+    target = await _add_agent(
+        harness,
+        "catalog worker",
+        tools=["load_skill", "web_search", "read_file", "execute_skill_script", "read_offloaded_result"],
+    )
+    async with harness["session_factory"]() as db:
+        version = await db.scalar(select(AgentVersionModel).where(AgentVersionModel.agent_id == target))
+        version.config_snapshot = {**version.config_snapshot, "offload_read": True}
+        principal = await db.get(AgentPrincipalModel, target)
+        principal.extra_metadata = {
+            "task_authorization": {"max_grantable_scope": ["orders"], "source_scopes": ["orders"], "egress_policy": {}}
+        }
+        await db.commit()
+
+    allowed = ["load_skill", "read_offloaded_result"] if permit_offload else ["load_skill"]
+    parent = await _submit_parent(harness, _declaration_of(harness, target, allowed_tools=allowed))
+    worker = _worker_of(harness)
+    await worker.dispatch_once(parent.task_ref)
+    [(child_ref, _)] = _children_of(harness, parent.task_ref)
+
+    # Public child submissions cannot enable a Skill catalog. Exercise the
+    # recovered input form so a persisted opt-in still honors the child grant.
+    with harness["store"].session_factory.begin() as db:
+        child = db.get(TaskStateRow, (child_ref.issuer_domain, child_ref.id))
+        child.input_payload = {**child.input_payload, "skill_catalog": True}
+
+    await worker.dispatch_once(child_ref)
+    state = harness["store"].get_task_state(child_ref)
+    assert state.lifecycle_state is TaskLifecycleState.SUCCEEDED, state.extra
+    assert llm_stub.child_saw_tools == [allowed]

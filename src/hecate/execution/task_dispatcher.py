@@ -50,6 +50,15 @@ from hecate.execution.agent_child import (
     agent_child_policy,
     agent_child_stamp,
 )
+from hecate.execution.child_tools import (
+    ChildToolRegistry,
+    child_input_capabilities,
+    child_tool_definitions,
+    child_tool_names,
+    remove_policy_denied_tools,
+    restrict_child_access_policy,
+    verify_child_version,
+)
 from hecate.execution.dispatch_lifecycle import (
     PLATFORM_ISSUER,
 )
@@ -674,6 +683,14 @@ class PlatformTaskDispatcher:
             raise ValueError(f"task authorization surface is invalid: {exc}") from exc
         return TaskAuthorizedAccessPolicy(inner, TaskAuthorizationSnapshot.from_dict(stored), surface)
 
+    @staticmethod
+    def _child_tool_grant(context: _DispatchContext, snapshot: dict[str, Any], deployment_id: Any) -> set[str] | None:
+        stamp = context.agent_child_parent
+        if stamp is None:
+            return None
+        verify_child_version(stamp, deployment_id, snapshot["agent_version_id"])
+        return child_tool_names((snapshot.get("config_snapshot") or {}).get("tools"), stamp, snapshot)
+
     def _governance_with_task_ceiling(
         self,
         governance: Any,
@@ -765,6 +782,9 @@ class PlatformTaskDispatcher:
         harness = payload.get("harness")
         validate_harness_declaration(harness, allowed_types=frozenset({"instructions", "skills", "memory"}))
         controller = payload.get("controller") if isinstance(payload.get("controller"), dict) else {}
+        child_stamp = agent_child_stamp(payload.get("agent_child_parent"))
+        if child_stamp is None and payload.get("agent_child_parent") is not None:
+            raise ValueError("agent child authorization stamp is malformed")
         controller_continuation = controller.get("continuation")
         if controller_continuation is not None:
             # Fail fast on a malformed declaration (positive integer bound,
@@ -793,7 +813,7 @@ class PlatformTaskDispatcher:
             workflow_parent=(payload["workflow_parent"] if isinstance(payload.get("workflow_parent"), dict) else None),
             workflow_step=payload.get("workflow_step"),
             workflow_controller_step=payload.get("workflow_controller_step") is True,
-            agent_child_parent=agent_child_stamp(payload.get("agent_child_parent")),
+            agent_child_parent=child_stamp,
             approval_wait=payload.get("approval_wait") is True,
             controller_loop=payload.get("controller_loop") is True,
             skill_catalog=controller.get("skill_catalog") is True,
@@ -877,7 +897,8 @@ class PlatformTaskDispatcher:
         if version is None or version.deleted:
             raise ValueError("the frozen agent version no longer resolves")
         config = snapshot.get("config_snapshot") or {}
-        tool_refs = config.get("tools") or []
+        child_grant = self._child_tool_grant(context, snapshot, run.deployment_id)
+        tool_refs = (config.get("tools") or []) if child_grant is None else sorted(child_grant)
         field_provenance = None
         if config.get("field_provenance") is not None:
             # The host-declared profile is frozen with the version. A broken
@@ -921,7 +942,7 @@ class PlatformTaskDispatcher:
 
             try:
                 rest_write = parse_rest_write_declaration(config["rest_write"])
-                if rest_write.tool not in tool_refs:
+                if rest_write.tool not in (config.get("tools") or []):
                     raise RestWriteDeclarationError("rest_write.tool is not in the frozen tool surface")
                 rest_executor = RestWriteExecutor(rest_write, workspace_id=context.workspace_id)
                 await rest_executor.validate_setup(db)
@@ -941,9 +962,12 @@ class PlatformTaskDispatcher:
         # verbatim, so recovery and wakes never silently swap the surface.
         skill_catalog_row = None
         skill_loader = None
-        if context.skill_catalog or any(
-            entry.get("resource_type") == "skill" and entry.get("package_sha256")
-            for entry in snapshot.get("ref_manifest") or []
+        if (child_grant is None or child_grant & {"load_skill", "execute_skill_script"}) and (
+            context.skill_catalog
+            or any(
+                entry.get("resource_type") == "skill" and entry.get("package_sha256")
+                for entry in snapshot.get("ref_manifest") or []
+            )
         ):
             from hecate.execution.skill_catalog import (
                 ControllerSkillLoader,
@@ -960,6 +984,7 @@ class PlatformTaskDispatcher:
                     agent_id=agent.id,
                     agent_version_snapshot={
                         **config,
+                        "tools": tool_refs,
                         "skills": config.get("skills") or [],
                         "ref_manifest": snapshot.get("ref_manifest") or [],
                         "agent_version_id": snapshot.get("agent_version_id"),
@@ -983,7 +1008,7 @@ class PlatformTaskDispatcher:
                     "error_category": "skill_catalog_corrupt" if exc.reconciliation else "skill_catalog_freeze_failed",
                 }
         agent_child_tool_map: dict[str, AgentChildDelegateTool] | None = None
-        if context.controller_agent_children is not None:
+        if context.controller_agent_children is not None and child_grant is None:
             # The durable delegation tool exists ONLY for opted-in tasks:
             # the model cannot address agents the declaration never named.
             delegate_tool = AgentChildDelegateTool(
@@ -1009,7 +1034,7 @@ class PlatformTaskDispatcher:
                 skill_loader = ControllerSkillLoader(
                     db,
                     skill_catalog_row,
-                    tools=[*tool_refs, "load_skill"],
+                    tools=[*tool_refs, "load_skill"] if child_grant is None else tool_refs,
                     knowledge_base_ids=config.get("knowledge_base_ids"),
                     controlled_rest_tool=controlled_rest_tool,
                 )
@@ -1028,9 +1053,6 @@ class PlatformTaskDispatcher:
             effective_tools = [
                 tool for tool in effective_tools if tool.get("function", {}).get("name") != "execute_skill_script"
             ]
-        skill_script_enabled = skill_loader is not None and await skill_loader.advertise_script_tool(
-            tool_registry, effective_tools, (context.agent_child_parent or {}).get("allowed_tools")
-        )
         bundle = await assemble_guardrails(
             db,
             workspace_id=context.workspace_id,
@@ -1055,6 +1077,12 @@ class PlatformTaskDispatcher:
                 guardrail_config=None,
             )
             bundle.rules = list(bundle.rules or []) + list(parent_rules.rules or [])
+            if child_grant is not None:
+                child_grant = remove_policy_denied_tools(child_grant, bundle.rules)
+        effective_tools = child_tool_definitions(effective_tools, child_grant)
+        skill_script_enabled = skill_loader is not None and await skill_loader.advertise_script_tool(
+            tool_registry, effective_tools, child_grant
+        )
         slice_budget: Any = None
         slice_ledger: Any = None
         child_call_budget = 0
@@ -1143,6 +1171,40 @@ class PlatformTaskDispatcher:
         port_kwargs: dict[str, Any] = {"governance": governance_for_port} if governance_for_port is not None else {}
         if skill_script_enabled and skill_loader is not None:
             port_kwargs["skill_bundle_resolver"] = skill_loader.resolve_script_bundle
+        tool_definitions = {
+            definition["function"]["name"]: definition
+            for definition in effective_tools
+            if isinstance(definition, dict) and isinstance(definition.get("function"), dict)
+        }
+        if skill_catalog_row is not None and (child_grant is None or "load_skill" in child_grant):
+            # The frozen catalog advertises load_skill itself, even for
+            # agents with no other business tools: definitions, the
+            # executor and the trusted agent/workspace/session context
+            # are all wired by the assembly below. The builtin entry is
+            # converted to the function-calling shape the same way the
+            # chat path's tool assembly converts it.
+            from hecate_llm.tool_calling import format_tools_for_llm
+
+            from hecate.tools.tool.builtin import BUILTIN_TOOL_DEFINITIONS
+
+            converted = format_tools_for_llm([{"name": "load_skill", **BUILTIN_TOOL_DEFINITIONS["load_skill"]}])
+            if converted:
+                tool_definitions["load_skill"] = converted[0]
+        if child_grant is not None:
+            tool_definitions = {
+                name: definition for name, definition in tool_definitions.items() if name in child_grant
+            }
+            child_grant = set(tool_definitions)
+            if tool_registry is not None:
+                tool_registry = ChildToolRegistry(tool_registry, child_grant)
+        tool_definition_refs = sorted(tool_definitions)
+        if agent_child_tool_map is not None:
+            from hecate_llm.tool_calling import format_tools_for_llm
+
+            converted = format_tools_for_llm([{"name": DELEGATE_AGENT_TOOL_NAME, **delegate_tool.definition}])
+            if converted:
+                tool_definitions[DELEGATE_AGENT_TOOL_NAME] = converted[0]
+            delegate_tool.bind_parent_tools(set(tool_definitions), snapshot)
         controller_allowed_scopes = self._allowed_source_scopes(context)
         controller_evidence_tracker = self._evidence_tracker(context, snapshot, str(engine_session))
         port = create_runtime_port(
@@ -1186,25 +1248,6 @@ class PlatformTaskDispatcher:
             else None
         )
         model_name = context.model or (config.get("model_config") or {}).get("model", "gpt-4o")
-        tool_definitions = {
-            definition["function"]["name"]: definition
-            for definition in effective_tools
-            if isinstance(definition, dict) and isinstance(definition.get("function"), dict)
-        }
-        if skill_catalog_row is not None:
-            # The frozen catalog advertises load_skill itself, even for
-            # agents with no other business tools: definitions, the
-            # executor and the trusted agent/workspace/session context
-            # are all wired by the assembly below. The builtin entry is
-            # converted to the function-calling shape the same way the
-            # chat path's tool assembly converts it.
-            from hecate_llm.tool_calling import format_tools_for_llm
-
-            from hecate.tools.tool.builtin import BUILTIN_TOOL_DEFINITIONS
-
-            converted = format_tools_for_llm([{"name": "load_skill", **BUILTIN_TOOL_DEFINITIONS["load_skill"]}])
-            if converted:
-                tool_definitions["load_skill"] = converted[0]
         from hecate.execution.skill_catalog import validate_skill_dispatch
 
         error = await validate_skill_dispatch(
@@ -1214,7 +1257,7 @@ class PlatformTaskDispatcher:
             snapshot,
             list(tool_definitions.values()),
             skill_loader,
-            child_input=context.agent_child_parent is not None,
+            extra_capabilities=child_input_capabilities(context.agent_child_parent),
             controlled_rest_tool=controlled_rest_tool,
         )
         if error is not None:
@@ -1224,7 +1267,7 @@ class PlatformTaskDispatcher:
             "agent_version": str(version.id),
             "agent_version_no": version.version,
             "model": model_name,
-            "tools": sorted(tool_definitions),
+            "tools": tool_definition_refs,
             # Frozen goal/acceptance references: every committed decision
             # pins the goal and acceptance version it ran under (the spec's
             # declared standard adds the full declaration digest), so a
@@ -1271,16 +1314,8 @@ class PlatformTaskDispatcher:
         elif context.controller_timer_wait is not None:
             raise ValueError("controller.timer_wait requires the platform SQL action ledger")
         agent_child_watch: _ControllerAgentChildWatch | None = None
-        if context.controller_agent_children is not None:
+        if agent_child_tool_map is not None:
             agent_child_watch = _ControllerAgentChildWatch(persisted_payload.get("_input_wait_acknowledgements", []))
-        if agent_child_watch is not None:
-            # The delegation surface is frozen from the task's declaration:
-            # the alias enum names exactly the declared targets.
-            from hecate_llm.tool_calling import format_tools_for_llm
-
-            converted_delegate = format_tools_for_llm([{"name": DELEGATE_AGENT_TOOL_NAME, **delegate_tool.definition}])
-            if converted_delegate:
-                tool_definitions[DELEGATE_AGENT_TOOL_NAME] = converted_delegate[0]
         provenance_watch = _ControllerFieldProvenanceStop(field_guard) if field_guard is not None else None
 
         executor = _InputRequestExecutor(
@@ -1291,7 +1326,10 @@ class PlatformTaskDispatcher:
             port=port,
             event_store=event_store,
             access_policy=await self._authorized_access_policy(
-                db, context, snapshot, bundle.access_policy if bundle else None
+                db,
+                context,
+                snapshot,
+                restrict_child_access_policy(bundle.access_policy if bundle else None, child_grant),
             ),
             approval_callback=bundle.approval_callback if bundle else None,
             # M2-T3: the port's bound governance facade runs the whole
@@ -1889,7 +1927,8 @@ class PlatformTaskDispatcher:
         if version is None or version.deleted:
             raise ValueError("the frozen agent version no longer resolves")
         config = snapshot.get("config_snapshot") or {}
-        tool_refs = config.get("tools") or []
+        child_grant = self._child_tool_grant(context, snapshot, run.deployment_id)
+        tool_refs = (config.get("tools") or []) if child_grant is None else sorted(child_grant)
         controller_run = RunRef(issuer_domain=PLATFORM_ISSUER, run_id=str(context.platform_run_id))
         model_name = context.model or (config.get("model_config") or {}).get("model", "gpt-4o")
         model_config = {**(config.get("model_config") or {}), "model": model_name}
@@ -1932,7 +1971,7 @@ class PlatformTaskDispatcher:
 
             try:
                 rest_write = parse_rest_write_declaration(config["rest_write"])
-                if rest_write.tool not in tool_refs:
+                if rest_write.tool not in (config.get("tools") or []):
                     raise RestWriteDeclarationError("rest_write.tool is not in the frozen tool surface")
                 rest_executor = RestWriteExecutor(rest_write, workspace_id=context.workspace_id)
                 await rest_executor.validate_setup(db)
@@ -1952,9 +1991,12 @@ class PlatformTaskDispatcher:
         effective_tools: list[dict[str, Any]] = []
         skill_catalog_row = None
         skill_loader = None
-        if context.skill_catalog or any(
-            entry.get("resource_type") == "skill" and entry.get("package_sha256")
-            for entry in snapshot.get("ref_manifest") or []
+        if (child_grant is None or child_grant & {"load_skill", "execute_skill_script"}) and (
+            context.skill_catalog
+            or any(
+                entry.get("resource_type") == "skill" and entry.get("package_sha256")
+                for entry in snapshot.get("ref_manifest") or []
+            )
         ):
             from hecate.execution.skill_catalog import (
                 ControllerSkillLoader,
@@ -1970,6 +2012,7 @@ class PlatformTaskDispatcher:
                     agent_id=agent.id,
                     agent_version_snapshot={
                         **config,
+                        "tools": tool_refs,
                         "skills": config.get("skills") or [],
                         "ref_manifest": snapshot.get("ref_manifest") or [],
                         "agent_version_id": snapshot.get("agent_version_id"),
@@ -1988,7 +2031,7 @@ class PlatformTaskDispatcher:
                     "error_category": "skill_catalog_corrupt" if exc.reconciliation else "skill_catalog_freeze_failed",
                 }
         agent_child_tool_map: dict[str, AgentChildDelegateTool] | None = None
-        if context.controller_agent_children is not None:
+        if context.controller_agent_children is not None and child_grant is None:
             delegate_tool = AgentChildDelegateTool(
                 policy=context.controller_agent_children,
                 parent_ref=task_ref,
@@ -2017,6 +2060,7 @@ class PlatformTaskDispatcher:
             and tool_refs
             and config.get("offload_read") is True
             and admitted_authorization is not None
+            and (child_grant is None or "read_offloaded_result" in child_grant)
         ):
             from hecate.core.composition.deepagents import build_run_offload_read_tool
 
@@ -2041,7 +2085,7 @@ class PlatformTaskDispatcher:
                 skill_loader = ControllerSkillLoader(
                     db,
                     skill_catalog_row,
-                    tools=[*tool_refs, "load_skill"],
+                    tools=[*tool_refs, "load_skill"] if child_grant is None else tool_refs,
                     knowledge_base_ids=config.get("knowledge_base_ids"),
                     controlled_rest_tool=controlled_rest_tool,
                 )
@@ -2087,22 +2131,15 @@ class PlatformTaskDispatcher:
                 guardrail_config=None,
             )
             bundle.rules = list(bundle.rules or []) + list(parent_rules.rules or [])
-            # The declared exact-name narrowing is the child's only grant.
-            allowed = context.agent_child_parent.get("allowed_tools")
-            if allowed is not None:
-                allowed_set = set(allowed)
-                effective_tools = [
-                    tool
-                    for tool in effective_tools
-                    if isinstance(tool, dict) and tool.get("function", {}).get("name") in allowed_set
-                ]
+            if child_grant is not None:
+                child_grant = remove_policy_denied_tools(child_grant, bundle.rules)
         if agent_child_tool_map is not None:
             from hecate_llm.tool_calling import format_tools_for_llm
 
             converted_delegate = format_tools_for_llm([{"name": DELEGATE_AGENT_TOOL_NAME, **delegate_tool.definition}])
             if converted_delegate:
                 effective_tools.append(converted_delegate[0])
-        if skill_catalog_row is not None:
+        if skill_catalog_row is not None and (child_grant is None or "load_skill" in child_grant):
             from hecate_llm.tool_calling import format_tools_for_llm
 
             from hecate.tools.tool.builtin import BUILTIN_TOOL_DEFINITIONS
@@ -2110,11 +2147,20 @@ class PlatformTaskDispatcher:
             converted = format_tools_for_llm([{"name": "load_skill", **BUILTIN_TOOL_DEFINITIONS["load_skill"]}])
             if converted:
                 effective_tools.append(converted[0])
+        effective_tools = child_tool_definitions(effective_tools, child_grant)
         skill_script_enabled = skill_loader is not None and await skill_loader.advertise_script_tool(
-            tool_registry, effective_tools, (context.agent_child_parent or {}).get("allowed_tools")
+            tool_registry, effective_tools, child_grant
         )
         from hecate.execution.skill_catalog import validate_skill_dispatch
+        from hecate.tools.skill.governance import tool_names
 
+        effective_tools = child_tool_definitions(effective_tools, child_grant)
+        if child_grant is not None:
+            child_grant = tool_names(effective_tools)
+            if tool_registry is not None:
+                tool_registry = ChildToolRegistry(tool_registry, child_grant)
+        if agent_child_tool_map is not None:
+            delegate_tool.bind_parent_tools(tool_names(effective_tools), snapshot)
         error = await validate_skill_dispatch(
             db,
             context.workspace_id,
@@ -2122,7 +2168,7 @@ class PlatformTaskDispatcher:
             snapshot,
             effective_tools,
             skill_loader,
-            child_input=context.agent_child_parent is not None,
+            extra_capabilities=child_input_capabilities(context.agent_child_parent),
             controlled_rest_tool=controlled_rest_tool,
         )
         if error is not None:
@@ -2247,7 +2293,9 @@ class PlatformTaskDispatcher:
         from hecate_runtime.tool_access import ToolAccessPolicy
 
         base_policy = (bundle.access_policy if bundle is not None else None) or ToolAccessPolicy()
-        access_policy = await self._authorized_access_policy(db, context, snapshot, base_policy)
+        access_policy = await self._authorized_access_policy(
+            db, context, snapshot, restrict_child_access_policy(base_policy, child_grant)
+        )
         policy, approval_gate = self._harness_gateway_policy_and_gate(
             bundle,
             record_waits,

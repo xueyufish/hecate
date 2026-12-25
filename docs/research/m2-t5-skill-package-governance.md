@@ -70,3 +70,49 @@ git diff --check origin/main
 - 在真实 MinIO 下执行资产包专项，13 通过，0 失败，0 跳过。联合用例经导入、发布、冻结目录和生产 RuntimePort 进入真实 Docker，再经 T0 Gateway 请求本地测试服务。容器只见 loopback，不继承测试宿主环境变量。Gateway 只释放获准字段。篡改摘要在执行前被拒绝，额外开放外发使组合拒绝。
 - M3-T1 Sandbox/Gateway 专项 18 通过，0 失败，0 跳过。Controller 目录、绑定、Harness 权限链和层边界 68 通过，0 失败，0 跳过。REST 写入、Harness 恢复和交互编排回归 27 通过，0 失败，0 跳过。
 - 使用本地参考读端点验证生产 Gateway 实现。具名业务系统写入、凭据与回执仍依赖各业务接入的实际授权配置。完整 pytest 和平台矩阵由替代 PR 的 CI 验证。
+
+
+## HECA-28 · Child Run 与可执行包限制复评
+
+Child Run 提交把父子能力检查使用的默认 Deployment 和 AgentVersion 固定到子任务授权记录。Controller、Deep Agents 和通用执行入口在装配时交集冻结工具、父任务授权、可装配的工具定义及任务作用域上限。静态策略拒绝、动态工具定义和实际注册表派发使用同一收窄语义。历史任务从原 Run 和父任务声明重建授权。参数、审批、撤权和已结算动作沿用既有执行链。
+
+可执行 Skill 使用公共 Sandbox 校验接口。消费者传入完整 ZIP 字节数、条目声明的解压大小总和及包含目录的条目数。新导入和替换先校验，再归档和写入版本。历史包的对象与快照可读取和验证。重新发布和脚本准备应用当前 Sandbox 限制。普通指导包继续使用原上传限制。
+
+| 条目 | 第一阶段验证 |
+| --- | --- |
+| A01 | 真实持久化 Controller 子任务只向可控模型展示 `load_skill`。 |
+| A02 | 同一真任务配置通过 Deep Agents 派发，模型看到相同工具集合。 |
+| A03 | Controller 收到被排除的工具提议时拒绝提交该决策，注册表业务派发计数为零。 |
+| A04 | 历史 Controller 资产目录恢复未重新加回排除的工具。派发代码同时在动态追加后核对最终定义。 |
+| A05 | 有外发能力的父任务不能委派可读取机密数据的子任务。 |
+| A06 | 收窄后的持久化子任务正常完成，父子等待、回调与交付回归覆盖合法路径。 |
+| A07 | 历史 Controller 按持久化父任务声明重验授权，已结算动作恢复沿用账本。 |
+| A08 | 未声明 `allowed_tools` 的历史 Controller 继续使用冻结版本可装配的工具。 |
+| A09 | 预检后默认 Deployment 改绑版本，提交在创建子任务前被拒绝。 |
+| A10 | 新导入与替换拒绝含超限资源的脚本包，并保留原版本。 |
+| A11 | 导入覆盖 ZIP 字节数、声明解压总量和条目数的等值与超限。条目测试包含目录。 |
+| A12 | 同样的大资源用于普通指导包可导入，归档可按摘要回读。 |
+| A13 | 历史超限包可查验，重新发布、回滚生效及脚本派发均被拒绝。 |
+| A14 | 既有路径、重复路径、符号链接、摘要、租户与替换回归运行通过。 |
+| A15 | 已运行真实 Docker 和 Gateway 的既有用例，资产存储为内存夹具。真实 MinIO 联合验收待 HECA-29 合入。 |
+| A16 | Child Run、M2-T3/T4、发布回执和分层回归按本次分组执行。 |
+
+第一阶段 `scripts/dev.py check all` 和 `git diff --check origin/main` 通过。Child Run、Controller 目录和绑定共 104 项通过。M2-T3/T4 与分层共 51 项通过。Skill 资产、版本、依赖、发布回执和 API 共 136 项通过。上述三组无跳过。
+
+第一阶段基线尚未包含 HECA-29 提供的 `hecate_sandbox.sandbox.skill_limits`，资产包组当时使用进程内契约替身。
+
+### HECA-29 合入后的联合验收
+
+在原任务分支 rebase 到 #456（`681108cb1236249a6118b8794cc2ff2b83b63b05`），并使用 Sandbox 生产校验模块。消费端与共享接口的原始 ZIP 字节、声明解压总字节和条目计数一致。既有 `ApprovedSkillBundle`、`RuntimePort` 和 Gateway 接口完成联调。
+
+- A04 补齐目录与动态 Offload 的回归。Controller 和 Deep Agents 的 Skill Catalog 预检使用收窄后的工具。通过真实 Task 提交和持久化派发验证，无授权的 Offload 读取器和脚本工具未出现在模型工具列表，明确授权的 Offload 读取器可正常装配。
+- A10–A15 使用真实共享模块复验。临时 MinIO 绑定回环动态端口，合法脚本包通过导入、发布、冻结目录与真实 Docker，经生产 Gateway 请求本地参考服务。原始大小、声明解压总量和计数各超限一单位时，导入提前拒绝。含超限资源的历史脚本包保留审计读取，重新发布和脚本派发被拒绝。临时 MinIO 在检查结束后清理。
+
+| 检查组 | 通过 | 失败 | 跳过 |
+| --- | ---: | ---: | ---: |
+| Gateway、Skill 治理、Sandbox 受控执行与共享限制，使用真实 MinIO | 71 | 0 | 0 |
+| Skill 版本及依赖、Agent 版本、发布回执与 API | 115 | 0 | 0 |
+| M2-T3/T4、分层与原 Run 的 Offload 恢复 | 53 | 0 | 0 |
+| Child Run、Controller Skill Catalog 与绑定 | 107 | 0 | 0 |
+
+`scripts/dev.py check all`、`scripts/dev.py hooks check` 和 `git diff --check origin/main` 均通过。

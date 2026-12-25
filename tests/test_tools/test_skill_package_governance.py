@@ -567,3 +567,132 @@ print('isolated and released')
         assert result["stdout"] == "isolated and released\n"
         assert len(requests) == 1
         assert requests[0].startswith(b"GET /lookup/approved HTTP/1.1")
+
+
+async def test_executable_upload_limits_preserve_current_version(client, db_session, storage) -> None:
+    """A rejected import or replacement leaves the accepted archive intact."""
+    script = ("pkg-skill/scripts/main.py", "print(1)")
+    large_asset = ("pkg-skill/assets/data.txt", "x" * (600 * 1024))
+    oversized = _zip(script, large_asset)
+    rejected = await _import(client, oversized)
+    assert rejected.status_code == 422, rejected.text
+    assert rejected.json()["detail"]["error"]["code"] == "SKILL_EXECUTABLE_LIMITS"
+    assert await db_session.scalar(select(SkillModel.id).where(SkillModel.name == "pkg-skill")) is None
+
+    guidance = _zip(large_asset)
+    accepted = await _import(client, guidance)
+    assert accepted.status_code == 201, accepted.text
+    skill_id = uuid.UUID(accepted.json()["id"])
+    rejected = await _import(client, oversized, skill_id=str(skill_id))
+    assert rejected.status_code == 422, rejected.text
+    assert rejected.json()["detail"]["error"]["code"] == "SKILL_EXECUTABLE_LIMITS"
+
+    skill = await db_session.get(SkillModel, skill_id)
+    versions = SkillVersionService(db_session)
+    assert [version["version"] for version in await versions.list_versions(skill_id)] == [1]
+    assert await versions.resolve_package(skill_id, 1, workspace_id=skill.workspace_id) == guidance
+
+
+@pytest.mark.parametrize("boundary", ["archive", "unpacked", "members"])
+@pytest.mark.parametrize("overage", [0, 1])
+async def test_executable_upload_sandbox_boundaries(client, storage, boundary, overage) -> None:
+    """Exercise the public import path at and above each exact Sandbox limit."""
+    from zipfile import ZIP_DEFLATED
+
+    from hecate_sandbox.sandbox.skill_limits import (
+        MAX_EXECUTABLE_ARCHIVE_BYTES,
+        MAX_EXECUTABLE_MEMBERS,
+        MAX_EXECUTABLE_UNPACKED_BYTES,
+    )
+
+    script = "print(1)"
+    script_path = "pkg-skill/scripts/main.py"
+    asset_path = "pkg-skill/assets/data.txt"
+    if boundary == "archive":
+        header_size = len(_zip((script_path, script), (asset_path, "")))
+        body = _zip((script_path, script), (asset_path, "x" * (MAX_EXECUTABLE_ARCHIVE_BYTES - header_size + overage)))
+    elif boundary == "unpacked":
+        buffer = io.BytesIO()
+        first_size = MAX_EXECUTABLE_UNPACKED_BYTES // 2
+        remainder = MAX_EXECUTABLE_UNPACKED_BYTES - first_size - len(_MD.encode()) - len(script.encode()) + overage
+        with ZipFile(buffer, "w", compression=ZIP_DEFLATED) as archive:
+            archive.writestr("pkg-skill/SKILL.md", _MD)
+            archive.writestr(script_path, script)
+            archive.writestr(asset_path, b"x" * first_size)
+            archive.writestr("pkg-skill/assets/other.txt", b"x" * remainder)
+        body = buffer.getvalue()
+    else:
+        directories = tuple(
+            (f"pkg-skill/assets/dir-{index}/", "") for index in range(MAX_EXECUTABLE_MEMBERS - 2 + overage)
+        )
+        body = _zip((script_path, script), *directories)
+    result = await _import(client, body)
+    assert result.status_code == (422 if overage else 201), result.text
+
+
+async def test_legacy_oversized_executable_remains_auditable(client, db_session, storage) -> None:
+    """Historical bytes can be inspected but cannot be rolled back, published or dispatched."""
+    from hecate.models.skill_version import SkillVersionModel
+
+    script = ("pkg-skill/scripts/main.py", "print(1)")
+    imported = await _import(client, _zip(script))
+    assert imported.status_code == 201, imported.text
+    skill_id = uuid.UUID(imported.json()["id"])
+    version = await db_session.scalar(select(SkillVersionModel).where(SkillVersionModel.skill_id == skill_id))
+    agent = await client.post(
+        "/api/agents",
+        json={
+            "name": "Legacy skill agent",
+            "model_config": {"model": "gpt-4o"},
+            "skills": ["pkg-skill"],
+            "tools": ["execute_skill_script"],
+        },
+    )
+    agent_id = uuid.UUID(agent.json()["id"])
+    draft = await client.post(f"/api/agents/{agent_id}/versions/commit", json={})
+    assert draft.status_code == 200, draft.text
+    record = await db_session.scalar(select(AgentVersionModel).where(AgentVersionModel.agent_id == agent_id))
+    historical = _zip(script, ("pkg-skill/assets/large.txt", "x" * (600 * 1024)))
+    package = parse_skill_package(historical)
+    version.package_object_key = f"{version.workspace_id}/{skill_id}/{package.sha256}.zip"
+    await storage.upload(version.package_object_key, historical)
+    version.package_sha256 = package.sha256
+    version.config_snapshot = {**version.config_snapshot, "package_members": package.members}
+    record.ref_manifest = [
+        {**entry, "package_sha256": package.sha256} if entry.get("resource_type") == "skill" else entry
+        for entry in record.ref_manifest
+    ]
+    await db_session.commit()
+
+    versions = SkillVersionService(db_session)
+    assert await versions.resolve_package(skill_id, 1, workspace_id=version.workspace_id) == historical
+    assert await versions.verify_package_record(version, workspace_id=version.workspace_id) == historical
+    rollback = await client.post(f"/api/skills/{skill_id}/versions/1/rollback")
+    assert rollback.status_code == 422, rollback.text
+    assert rollback.json()["detail"]["error"]["code"] == "SKILL_EXECUTABLE_LIMITS"
+    published = await client.post(f"/api/agents/{agent_id}/publish/1", params={"force": "true"})
+    assert published.status_code == 422, published.text
+    assert "Sandbox execution limits" in published.json()["detail"]["error"]["message"]
+    assert (
+        await db_session.scalar(select(AgentPublicationModel.id).where(AgentPublicationModel.agent_id == agent_id))
+        is None
+    )
+
+    stub = StubSkillSandbox()
+    executor = SkillScriptExecutor(
+        db_session, cast(RuntimePort, stub), isolation_available=lambda: True, bundle_factory=SimpleNamespace
+    )
+    with pytest.raises(SkillGovernanceError, match="Sandbox execution limits"):
+        await executor.execute(
+            workspace_id=version.workspace_id,
+            skill_id=skill_id,
+            version=1,
+            package_sha256=package.sha256,
+            script="scripts/main.py",
+            argv=[],
+            task_ref="task",
+            run_ref="run",
+            action_ref="action",
+            effective_capabilities=Capability.NONE,
+        )
+    assert stub.calls == []

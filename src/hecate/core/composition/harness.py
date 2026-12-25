@@ -449,6 +449,20 @@ def configure_harness_accounting(
     if progress is not None:
         config["observation_check"] = observation_check
 
+    async def finish_accounting_write(write: Callable[..., None], *args: Any) -> None:
+        operation = asyncio.create_task(asyncio.to_thread(write, *args))
+        cancellation: asyncio.CancelledError | None = None
+        # A thread write can outlive cancellation of its caller. Finish it
+        # under the dispatch fence before reporting cancellation upstream.
+        while not operation.done():
+            try:
+                await asyncio.shield(operation)
+            except asyncio.CancelledError as exc:
+                cancellation = exc
+        operation.result()
+        if cancellation is not None:
+            raise cancellation
+
     async def governed_stream(messages: list[dict], call_config: dict) -> Any:
         await check_live_model_admission()
         snapshot = await asyncio.to_thread(metrics.snapshot)
@@ -458,19 +472,14 @@ def configure_harness_accounting(
 
         async def admitted() -> None:
             await check_live_model_admission()
-            accounting = asyncio.create_task(asyncio.to_thread(metrics.begin, messages, lease, snapshot))
             try:
-                try:
-                    await asyncio.shield(accounting)
-                except asyncio.CancelledError:
-                    await accounting
-                    raise
+                await finish_accounting_write(metrics.begin, messages, lease, snapshot)
                 # Metrics are provisional until the final host/provider
                 # admission check has returned. No await follows this
                 # check in the RuntimePort before calling its provider.
                 await check_live_model_admission()
             except BaseException:
-                await asyncio.to_thread(metrics.rollback_unissued, snapshot, lease)
+                await finish_accounting_write(metrics.rollback_unissued, snapshot, lease)
                 raise
 
         if config["budget_preview"] is not None:

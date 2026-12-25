@@ -363,6 +363,7 @@ class SkillVersionService:
         workspace_id: uuid.UUID,
         expected_digest: str | None = None,
         storage: ObjectStorage | None = None,
+        enforce_executable_limits: bool = False,
     ) -> bytes | None:
         """Verify a bound body and its optional frozen managed resource manifest."""
         if expected_digest is not None and expected_digest != record.package_sha256:
@@ -384,6 +385,8 @@ class SkillVersionService:
                 or record.config_snapshot.get("scripts") != list(package.scripts)
             ):
                 raise SkillPackageDigestError("Skill package disagrees with the frozen content snapshot")
+            if enforce_executable_limits:
+                package.validate_executable_limits()
         return body
 
     async def latest_version_content(self, skill_id: uuid.UUID, workspace_id: uuid.UUID) -> SkillVersionModel | None:
@@ -484,7 +487,7 @@ class SkillVersionService:
             raise SkillVersionNotFoundError(f"Version {target_version} not found for skill {skill_id}")
 
         if "package_members" in target.config_snapshot:
-            await self.verify_package_record(target, workspace_id=skill.workspace_id)
+            await self.verify_package_record(target, workspace_id=skill.workspace_id, enforce_executable_limits=True)
 
         live_hash = skill_content_hash(skill)
         if expected_content_hash is not None and expected_content_hash != live_hash:

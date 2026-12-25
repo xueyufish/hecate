@@ -183,6 +183,7 @@ async def describe_skill(
     allowed_tools: set[str],
     package_sha256: str | None = None,
     controlled_rest_tool: str | None = None,
+    enforce_executable_limits: bool = False,
 ) -> SkillCapabilities:
     """Resolve the exact version and derive capability from verified server data."""
     if skill.workspace_id not in (workspace_id, uuid.UUID(int=0)):
@@ -206,6 +207,13 @@ async def describe_skill(
                 dependencies = tuple(package.metadata["environment_dependencies"])
         except PACKAGE_ERRORS + (ValueError,) as exc:
             raise SkillGovernanceError("Frozen Skill package could not be verified") from exc
+        if enforce_executable_limits and body is not None and "package_members" in record.config_snapshot:
+            from hecate.tools.skill.package import SkillExecutableLimitsError
+
+            try:
+                package.validate_executable_limits()
+            except SkillExecutableLimitsError as exc:
+                raise SkillGovernanceError(str(exc)) from exc
         package_sha256 = record.package_sha256
         declarations = record.config_snapshot.get("allowed_tools")
         scripts = bool(record.config_snapshot.get("scripts"))
@@ -237,6 +245,7 @@ async def check_agent_surface(
     manifest: list[dict[str, Any]],
     extra: Capability = Capability.NONE,
     controlled_rest_tool: str | None = None,
+    enforce_executable_limits: bool = False,
 ) -> Capability:
     """Verify frozen Skill dependencies and evaluate the reachable Agent surface."""
     names = tool_names(config.get("tools"))
@@ -257,6 +266,7 @@ async def check_agent_surface(
             allowed_tools=names,
             package_sha256=entry.get("package_sha256"),
             controlled_rest_tool=controlled_rest_tool,
+            enforce_executable_limits=enforce_executable_limits,
         )
         if "package_sha256" in entry and descriptor.package_sha256 != entry["package_sha256"]:
             raise SkillGovernanceError("Skill package binding changed after the Agent version was frozen")
