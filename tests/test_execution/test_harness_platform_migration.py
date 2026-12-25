@@ -784,6 +784,64 @@ async def test_harness_correction_rechecks_live_admission(harness_env, monkeypat
         assert record.extra["result"]["acceptance"]["status"] == "acceptance_failed"
 
 
+async def test_cancel_waits_for_unissued_model_accounting_rollback(harness_env, monkeypatch) -> None:
+    """Cancellation cannot finish while the provisional model count is still durable."""
+    from threading import Event
+
+    from hecate_durable.harness_metrics import DurableHarnessMetrics
+
+    from hecate.core.composition.harness import configure_harness_accounting
+
+    store = harness_env["store"]
+    task_ref = task_ref_of(uuid.uuid4())
+    store.apply_task_state(task_ref, TaskLifecycleState.QUEUED, extra_update={"harness_model_calls": 1})
+    loop = asyncio.get_running_loop()
+    rollback_started = asyncio.Event()
+    rollback_finished = asyncio.Event()
+    release_rollback = Event()
+    rollback = DurableHarnessMetrics.rollback_unissued
+
+    def pause_rollback(metrics, snapshot, lease):
+        loop.call_soon_threadsafe(rollback_started.set)
+        try:
+            assert release_rollback.wait(timeout=10)
+            rollback(metrics, snapshot, lease)
+        finally:
+            loop.call_soon_threadsafe(rollback_finished.set)
+
+    async def host_stream(messages, config):
+        pytest.fail("an unissued model call must never reach the host stream")
+        yield {}
+
+    monkeypatch.setattr(DurableHarnessMetrics, "rollback_unissued", pause_rollback)
+    config = {"managed_stream": host_stream}
+    configure_harness_accounting(
+        config,
+        port=StubRuntimePort(),
+        store=store,
+        task_ref=task_ref,
+        controller_run=None,
+        lease=None,
+        limits=None,
+        correction_should_cancel=lambda: store.get_task_state(task_ref).extra["harness_model_calls"] == 2,
+    )
+
+    invocation = asyncio.create_task(anext(config["managed_stream"]([], {})))
+    try:
+        await asyncio.wait_for(rollback_started.wait(), timeout=5)
+        for _ in range(2):
+            assert invocation.cancel()
+            await asyncio.sleep(0)
+            assert not invocation.done()
+    finally:
+        release_rollback.set()
+        with pytest.raises(asyncio.CancelledError):
+            await invocation
+        await asyncio.wait_for(rollback_finished.wait(), timeout=5)
+
+    assert store.get_task_state(task_ref).extra["harness_model_calls"] == 1
+
+
 @pytest.mark.parametrize("blocker", ["durable_cancel", "authorization"])
 async def test_platform_final_provider_gate_after_accounting(harness_env, monkeypatch, blocker) -> None:
     """The real RuntimePort cannot send correction after a cross-worker cancel or revoked grant during accounting."""

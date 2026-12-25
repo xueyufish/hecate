@@ -51,12 +51,12 @@ from hecate.execution.agent_child import (
     agent_child_stamp,
 )
 from hecate.execution.child_tools import (
-    ChildToolAccessPolicy,
     ChildToolRegistry,
     child_input_capabilities,
     child_tool_definitions,
     child_tool_names,
     remove_policy_denied_tools,
+    restrict_child_access_policy,
     verify_child_version,
 )
 from hecate.execution.dispatch_lifecycle import (
@@ -646,12 +646,7 @@ class PlatformTaskDispatcher:
         )
 
     async def _authorized_access_policy(
-        self,
-        db: AsyncSession,
-        context: _DispatchContext,
-        snapshot: dict[str, Any],
-        inner: Any,
-        child_tools: set[str] | None = None,
+        self, db: AsyncSession, context: _DispatchContext, snapshot: dict[str, Any], inner: Any
     ) -> Any:
         """Wrap the workspace access policy with the run's frozen task
         authorization limits (M1-T5a S01).
@@ -669,8 +664,6 @@ class PlatformTaskDispatcher:
         bound to the authoritative boundary (``_governance_with_task_ceiling``)
         so a dispatch that reaches the port without the executor is covered.
         """
-        if child_tools is not None:
-            inner = ChildToolAccessPolicy(inner, child_tools)
         stored = (snapshot or {}).get("authorization_snapshot")
         if stored is None:
             return inner
@@ -1333,7 +1326,10 @@ class PlatformTaskDispatcher:
             port=port,
             event_store=event_store,
             access_policy=await self._authorized_access_policy(
-                db, context, snapshot, bundle.access_policy if bundle else None, child_tools=child_grant
+                db,
+                context,
+                snapshot,
+                restrict_child_access_policy(bundle.access_policy if bundle else None, child_grant),
             ),
             approval_callback=bundle.approval_callback if bundle else None,
             # M2-T3: the port's bound governance facade runs the whole
@@ -2298,7 +2294,7 @@ class PlatformTaskDispatcher:
 
         base_policy = (bundle.access_policy if bundle is not None else None) or ToolAccessPolicy()
         access_policy = await self._authorized_access_policy(
-            db, context, snapshot, base_policy, child_tools=child_grant
+            db, context, snapshot, restrict_child_access_policy(base_policy, child_grant)
         )
         policy, approval_gate = self._harness_gateway_policy_and_gate(
             bundle,

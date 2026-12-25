@@ -421,6 +421,7 @@ async def _execute(
         child_input_capabilities,
         child_tool_definitions,
         remove_policy_denied_tools,
+        restrict_child_access_policy,
     )
     from hecate.execution.entry_service import CorrelationInput, EntryExecutionService
     from hecate.models.agent_version import AgentVersionModel
@@ -541,7 +542,7 @@ async def _execute(
         db=db,
         event_store=event_store,
         access_policy=await self._authorized_access_policy(
-            db, context, snapshot, bundle.access_policy if bundle else None, child_tools=child_grant
+            db, context, snapshot, restrict_child_access_policy(bundle.access_policy if bundle else None, child_grant)
         ),
         approval_callback=bundle.approval_callback if bundle else None,
         tool_policy_rules=bundle.rules if bundle else None,

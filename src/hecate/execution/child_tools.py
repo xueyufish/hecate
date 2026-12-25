@@ -80,6 +80,11 @@ def child_tool_definitions(definitions: list[dict[str, Any]], names: set[str] | 
     return [definition for definition in definitions if tool_names([definition]) & names]
 
 
+def restrict_child_access_policy(inner: Any, names: set[str] | None) -> Any:
+    """Add an exact tool allowlist when assembling a child run's access policy."""
+    return ChildToolAccessPolicy(inner, names) if names is not None else inner
+
+
 class ChildToolAccessPolicy:
     """Enforce the assembled child allowlist before approval or action dispatch."""
 
