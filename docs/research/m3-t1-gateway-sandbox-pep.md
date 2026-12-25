@@ -158,3 +158,21 @@ REST OBO 使用 RFC 8693。仅 Gateway 解析配置的 HTTPS 端点、受众、�
 将容器实际 IPv4 设置为 `HECATE_GATEWAY_REFERENCE_PEER`，让独立 Runtime 与 Skill 验证拒绝直连。
 审批并发使用 `DURABLE_TEST_POSTGRES_URL` 的 asyncpg URL，三级冻结使用
 `HECATE_STEP6_POSTGRES_URL` 的 psycopg URL。测试完成后停止本次临时服务。
+
+
+## 独立 Runner 的隔离 worker
+
+独立 Runner 可以通过可信 `runner.json` 的 `deepagents.isolated_worker_image` 选择隔离。托管 Deep Agents 任务要求配置此字段，值为本机预安装镜像的完整 `sha256:` ID。Runner 在既有提交及恢复流程中使用同一装配入口。部署时运行以下命令获取镜像 ID，并将它写入可信配置。更换 worker 镜像会改变 Harness 绑定，已有 checkpoint 需要沿用其原绑定。
+
+```powershell
+docker build -f docker/runner-isolated.Dockerfile -t hecate-runner-isolated .
+docker image inspect --format '{{.Id}}' hecate-runner-isolated
+```
+
+Runner 宿主负责控制平面、租约、checkpoint 存储、模型流和已接受动作网关。独立 worker 运行实际 Deep Agents 图，只使用有上限且绑定当前 Run 的标准输入输出协议。模型调用和业务动作沿用宿主的现行治理，checkpoint 写入沿用宿主持有的 fencing token。Worker 以非 root 身份和只读根文件系统启动，只有 loopback 和独立临时文件区。Docker 在宿主运行，worker 不挂载 Docker socket、宿主文件或凭据。镜像或握手不可用、检查失败和绑定不匹配时会停止受保护的执行，原有对账流程仍管理未结算动作。
+
+设置 `HECATE_TEST_ISOLATED_RUNNER_IMAGE` 为上面的镜像 ID，再执行 Runner 专项。测试从正常的提交与审批恢复入口启动 worker，并在 Runner 调用模型时检查隔离边界及监听端口不可直连。
+
+```powershell
+.venv/Scripts/python.exe scripts/dev.py test packages/hecate-runner/tests/test_deepagents_harness.py -q -rs --tb=short
+```

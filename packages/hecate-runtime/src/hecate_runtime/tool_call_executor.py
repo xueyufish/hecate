@@ -223,6 +223,7 @@ class AcceptedToolCallOutcome:
 class _AcceptedCall:
     run_ref: RunRef
     ownership: DecisionOwnership
+    receipt_binding: tuple[str, str, str] | None = None
     status: Literal["succeeded", "failed", "withheld"] = "withheld"
     result_digest: str | None = None
     is_input_request: bool = False
@@ -857,6 +858,15 @@ class ToolCallExecutor:
             if accepted.status != "withheld":
                 raise ExecutionStoppedError("reconciliation_required", "action receipt could not be confirmed") from exc
             raise
+        check_receipt = getattr(self._port, "authorize_tool_receipt", None)
+        if accepted.status == "succeeded" and accepted.receipt_binding is not None and callable(check_receipt):
+            name, arguments_json, execution_id = accepted.receipt_binding
+            receipt_context = {**context, "invocation_id": execution_id, "ledger_owned": True}
+            if not await check_receipt(name, json.loads(arguments_json), receipt_context):
+                withheld = self._withheld_result(
+                    str(tool_call.get("id") or ""), "original receipt withheld by current resource authorization"
+                )
+                return AcceptedToolCallOutcome("withheld", withheld, accepted.result_digest)
         value = _input_request_value(result.get("content"))
         is_input_request = accepted.status == "succeeded" and (
             accepted.is_input_request or (isinstance(value, dict) and value.get("status") == "input_required")
@@ -909,6 +919,8 @@ class ToolCallExecutor:
         session_key = (execution_context or {}).get("session_id")
         execution_id = stable_execution_id(session_key, tc_id)
         accepted_arguments = canonical_json(arguments) if accepted is not None else None
+        if accepted is not None and accepted_arguments is not None:
+            accepted.receipt_binding = (name, accepted_arguments, execution_id)
         side_effect_class = self._tool_side_effects.get(name, classify(name))
         if accepted is not None:
             await self._action_hook.validate_accepted_dispatch(

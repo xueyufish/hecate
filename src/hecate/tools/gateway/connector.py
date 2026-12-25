@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
+from hashlib import sha256
 from typing import Any, Literal
 from uuid import UUID
 
@@ -104,6 +106,12 @@ class ConnectorGrant(BaseModel):
             or payload["receipt_id"].strip() == key
         ):
             raise GatewayError("Downstream did not establish a causal write receipt")
+
+    def receipt_basis(self) -> dict[str, Any]:
+        """Describe the resource and fields of a release without storing credentials."""
+        binding = self.model_dump(mode="json", exclude={"expires_at", "release_fields"})
+        encoded = json.dumps(binding, sort_keys=True, separators=(",", ":")).encode()
+        return {"binding": sha256(encoded).hexdigest(), "release_fields": sorted(self.release_fields)}
 
     def release(self, payload: Any) -> dict[str, Any]:
         """Project the result to explicitly released scalar fields."""

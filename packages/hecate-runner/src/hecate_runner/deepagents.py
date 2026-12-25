@@ -187,6 +187,7 @@ class DeepAgentsHostConfig:
     compaction: CompactionOptions | None = None
     offload_threshold_bytes: int = 16_000
     offload_dir: str | None = None
+    isolated_worker_image: str | None = None
 
 
 def load_deepagents_config(data: dict, profile_dir: Path) -> DeepAgentsHostConfig | None:
@@ -239,6 +240,11 @@ def load_deepagents_config(data: dict, profile_dir: Path) -> DeepAgentsHostConfi
     offload_dir = raw.get("offload_dir")
     if offload_dir is not None and (not isinstance(offload_dir, str) or not offload_dir):
         errors.append("deepagents.offload_dir must be a non-empty string")
+    isolated_worker_image = raw.get("isolated_worker_image")
+    if isolated_worker_image is not None and (
+        not isinstance(isolated_worker_image, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", isolated_worker_image)
+    ):
+        errors.append("deepagents.isolated_worker_image must be a local Docker image ID")
     if errors:
         raise ValueError("; ".join(errors))
     resolved_dir = Path(offload_dir) if isinstance(offload_dir, str) and offload_dir else profile_dir / "offload"
@@ -251,6 +257,7 @@ def load_deepagents_config(data: dict, profile_dir: Path) -> DeepAgentsHostConfi
         compaction=compaction,
         offload_threshold_bytes=offload_threshold,
         offload_dir=str(resolved_dir),
+        isolated_worker_image=isolated_worker_image,
     )
 
 
@@ -851,7 +858,15 @@ def assemble_adapter(
             except DecisionStoreUnavailableError as exc:
                 raise OutcomeUnknownBlockError(str(exc)) from exc
 
-    adapter = DeepAgentsAdapter(
+    from . import engine as engine_module
+    from .isolated_harness import IsolatedDeepAgentsAdapter, IsolatedWorkerError
+
+    image = config.isolated_worker_image
+    if state.managed and image is None:
+        raise IsolatedWorkerError("managed Deep Agents execution requires a pinned isolated worker image")
+    if image is not None:
+        model_config["runner_worker_image"] = image
+    adapter_options = dict(
         managed_stream=managed_stream,
         observation_check=observation_check if progress is not None else None,
         model_config=model_config,
@@ -871,6 +886,16 @@ def assemble_adapter(
         lease=lease,
         offload_sink=sink,
         synchronous_checkpoints=continuation_policy is not None or progress_policy is not None,
+    )
+    adapter = (
+        IsolatedDeepAgentsAdapter(
+            image,
+            renew_lease=lambda: engine._renew_dispatch_lease(state),
+            lease_heartbeat=engine_module._DISPATCH_LEASE_TTL_SECONDS / 3,
+            **adapter_options,
+        )
+        if image is not None
+        else DeepAgentsAdapter(**adapter_options)
     )
     return adapter, gateway
 
