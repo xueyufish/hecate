@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import subprocess
 import threading
 import uuid
 from contextlib import asynccontextmanager
@@ -386,8 +388,44 @@ async def _opt_in(sf, enrollment_id: uuid.UUID) -> None:
         await db.commit()
 
 
+@pytest.fixture
+def isolated_worker_image() -> str:
+    image = os.environ.get("HECATE_TEST_ISOLATED_RUNNER_IMAGE")
+    if not image:
+        message = "Set HECATE_TEST_ISOLATED_RUNNER_IMAGE to the ID of the built runner-isolated image."
+        if os.environ.get("CI") == "true":
+            pytest.fail(message)
+        pytest.skip(message)
+    return image
+
+
+@pytest.fixture(scope="module")
+def runner_constraints(tmp_path_factory) -> Path:
+    # The worker checks the binding digest, which includes the Deep Agents SDK version.
+    constraints = tmp_path_factory.mktemp("sc08-deps") / "constraints.txt"
+    subprocess.run(
+        [
+            "uv",
+            "export",
+            "--frozen",
+            "--package",
+            "hecate-runner",
+            "--no-dev",
+            "--no-emit-workspace",
+            "--no-hashes",
+            "--quiet",
+            "--output-file",
+            str(constraints),
+        ],
+        cwd=runner_harness.REPO_ROOT,
+        check=True,
+        timeout=60,
+    )
+    return constraints
+
+
 @asynccontextmanager
-async def _sc08_env(sc08_stack, tmp_path: Path, wheel_dist: Path):
+async def _sc08_env(sc08_stack, tmp_path: Path, wheel_dist: Path, isolated_worker_image: str, runner_constraints: Path):
     await sc08_stack["admit"]()
     faults = _ManagedFaults()
     sc08_stack["app"].add_middleware(_LoseManagedAcknowledgements, faults=faults)
@@ -406,8 +444,10 @@ async def _sc08_env(sc08_stack, tmp_path: Path, wheel_dist: Path):
             control_plane=_control_plane(base_url),
             managed_secret=SECRET,
             dist_dir=wheel_dist,
+            constraints_file=runner_constraints,
             model={"backend": "endpoint", "endpoint": f"http://127.0.0.1:{model_server.server_address[1]}/invoke"},
             harness="deepagents",
+            deepagents={"isolated_worker_image": isolated_worker_image},
             commit_write=lambda arguments, record: {**record, "quantity": arguments["quantity"]},
         )
         env["runner"] = runner
@@ -437,9 +477,11 @@ async def _platform_task_id(session_factory, delivery_id: str) -> uuid.UUID:
         return uuid.UUID(delivery.task_ref["id"])
 
 
-async def test_sc08_deepagents_managed_two_wake_chain(sc08_stack, tmp_path, wheel_dist, monkeypatch) -> None:
+async def test_sc08_deepagents_managed_two_wake_chain(
+    isolated_worker_image, runner_constraints, sc08_stack, tmp_path, wheel_dist, monkeypatch
+) -> None:
     monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
-    async with _sc08_env(sc08_stack, tmp_path, wheel_dist) as env:
+    async with _sc08_env(sc08_stack, tmp_path, wheel_dist, isolated_worker_image, runner_constraints) as env:
         runner = env["runner"]
         calls = env["calls"]
         delivery_id = await sc08_stack["queue_delivery"]({"input": {"prompt": "sc08 chain"}, "tool_arguments": {}})

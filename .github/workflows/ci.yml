@@ -104,6 +104,11 @@ jobs:
           cache-dependency-path: pilots/execution-backend-ts/package-lock.json
       - name: Install dependencies
         run: python scripts/dev.py sync
+      - name: Build the isolated Deep Agents worker
+        run: |
+          docker build -f docker/runner-isolated.Dockerfile -t hecate-runner-ci .
+          image=$(docker image inspect --format '{{.Id}}' hecate-runner-ci)
+          printf 'HECATE_TEST_ISOLATED_RUNNER_IMAGE=%s\n' "$image" >> "$GITHUB_ENV"
       - name: Run tests
         env:
           HECATE_REQUIRE_LIVE_PILOT: "1"

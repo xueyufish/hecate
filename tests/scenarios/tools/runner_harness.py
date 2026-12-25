@@ -378,6 +378,7 @@ def start_runner(
     managed_secret: bytes | None = None,
     durable_database_url: str | None = None,
     dist_dir: Path | None = None,
+    constraints_file: Path | None = None,
     commit_write: Callable[[dict, dict], dict | None] | None = None,
     model: dict | None = None,
     harness: str | None = None,
@@ -393,6 +394,7 @@ def start_runner(
     and checkpoints (a file database inside the workdir) and admits
     write/approval tools. ``dist_dir`` reuses previously built wheel
     artifacts (``ensure_wheels``) instead of rebuilding per test.
+    ``constraints_file`` pins the wheel environment's dependencies when needed.
     ``commit_write`` opts into a stateful business write after the stub's
     domain and inventory checks.
     """
@@ -412,6 +414,7 @@ def start_runner(
     # hecate-deepagents; the local wheels satisfy them here the same way the
     # clean-install CI job provides them (the packages are not published to
     # PyPI).
+    constraints = ["--constraint", str(constraints_file)] if constraints_file is not None else []
     subprocess.run(
         [
             "uv",
@@ -419,6 +422,7 @@ def start_runner(
             "install",
             "--python",
             str(python_exe),
+            *constraints,
             str(runtime_wheel),
             str(governance_wheel),
             str(durable_wheel),
