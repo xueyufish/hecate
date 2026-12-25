@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from typing import Any
 from uuid import UUID
 
@@ -97,6 +97,7 @@ class _ProductionRuntimePort(RuntimePort):
         context_engine: Any = None,
         governance: Any = None,
         identity: dict[str, Any] | None = None,
+        skill_bundle_resolver: Callable[[dict[str, Any]], Awaitable[Any]] | None = None,
     ) -> None:
         self._db = db
         self._llm_service = llm_service
@@ -122,6 +123,7 @@ class _ProductionRuntimePort(RuntimePort):
         # this boundary (evidence_query) can filter by the caller's
         # currently granted source scopes.
         self._identity = identity
+        self._skill_bundle_resolver = skill_bundle_resolver
 
     async def tool_execute_sandbox(self, name: str, args: dict, context: dict[str, Any] | None = None) -> Any:
         """Authorize and dispatch using the registry's concrete sandbox outlet."""
@@ -132,6 +134,11 @@ class _ProductionRuntimePort(RuntimePort):
 
             context = dict(context or {})
             context.pop("_skill_gateway", None)
+            if self._skill_bundle_resolver is not None:
+                identity = self._identity or {}
+                if not (identity.get("task_ref") and identity.get("run_ref") and context.get("invocation_id")):
+                    raise PermissionError("Skill script requires an authoritative Task, Run and action")
+                context["_approved_skill_bundle"] = await self._skill_bundle_resolver(args)
             governance = self._governance
             sequence = 0
 
@@ -729,6 +736,7 @@ def create_runtime_port(
     agent_id: UUID | None = None,
     identity: dict[str, Any] | None = None,
     governance: Any = None,
+    skill_bundle_resolver: Callable[[dict[str, Any]], Awaitable[Any]] | None = None,
 ) -> RuntimePort:
     """Create a production RuntimePort adapter.
 
@@ -744,6 +752,7 @@ def create_runtime_port(
         identity: Optional verified entry identity (``actor``, ``agent_principal``,
             ``on_behalf_of``, ``delegation_id``, ``data_domains``,
             ``deployment_id``) attributed to tool calls.
+        skill_bundle_resolver: Optional server-owned resolver for the frozen Task's Skill scripts.
         governance: Optional pre-built governance facade; when omitted the
             platform default is assembled from settings (mode ``audit``).
 
@@ -767,4 +776,5 @@ def create_runtime_port(
         context_engine=context_engine,
         governance=governance,
         identity=identity,
+        skill_bundle_resolver=skill_bundle_resolver,
     )

@@ -863,6 +863,8 @@ class AgentChildDelegateTool:
         session_factory: Any,
         store: Any,
         engine_backed: bool,
+        parent_config: dict[str, Any] | None = None,
+        parent_manifest: list[dict[str, Any]] | None = None,
     ) -> None:
         self._policy = policy
         self._parent_ref = parent_ref
@@ -873,6 +875,8 @@ class AgentChildDelegateTool:
         self._session_factory = session_factory
         self._store = store
         self._engine_backed = engine_backed
+        self._parent_config = parent_config or {}
+        self._parent_manifest = parent_manifest or []
         self.accepted_this_dispatch = 0
 
     @property
@@ -919,6 +923,10 @@ class AgentChildDelegateTool:
         problem = child_input_ok(input_obj, target.get("input_schema"))
         if problem is not None:
             return refusal(problem)
+
+        reason = await self._check_child_capabilities(target)
+        if reason is not None:
+            return refusal(reason)
 
         call_id = str((context or {}).get("invocation_id") or "")
         if not call_id:
@@ -1137,6 +1145,54 @@ class AgentChildDelegateTool:
                     result_payload=result,
                     lease=lease,
                 )
+
+    async def _check_child_capabilities(self, target: dict[str, Any]) -> str | None:
+        from sqlalchemy import select
+
+        from hecate.models.agent_deployment import AgentDeploymentModel
+        from hecate.models.agent_version import AgentVersionModel
+        from hecate.tools.skill.governance import UNTRUSTED, SkillGovernanceError, check_agent_surface, tool_names
+
+        workspace = self._policy_workspace()
+        async with self._session_factory() as db:
+            target_version = (
+                (
+                    await db.execute(
+                        select(AgentVersionModel)
+                        .join(AgentDeploymentModel, AgentDeploymentModel.agent_version_id == AgentVersionModel.id)
+                        .where(
+                            AgentDeploymentModel.agent_id == self._target_agent(target),
+                            AgentDeploymentModel.workspace_id == workspace,
+                            AgentDeploymentModel.is_default.is_(True),
+                            ~AgentDeploymentModel.deleted,
+                            AgentVersionModel.workspace_id == workspace,
+                            ~AgentVersionModel.deleted,
+                        )
+                    )
+                )
+                .scalars()
+                .first()
+            )
+            if target_version is None:
+                # The submission port remains responsible for an unavailable deployment.
+                return None
+            try:
+                extra = await check_agent_surface(
+                    db,
+                    workspace_id=workspace,
+                    config=self._parent_config,
+                    manifest=self._parent_manifest,
+                    extra=UNTRUSTED,
+                )
+                config = dict(target_version.config_snapshot)
+                if target.get("allowed_tools") is not None:
+                    config["tools"] = sorted(tool_names(config.get("tools")) & set(target["allowed_tools"]))
+                await check_agent_surface(
+                    db, workspace_id=workspace, config=config, manifest=target_version.ref_manifest, extra=extra
+                )
+            except SkillGovernanceError as exc:
+                return str(exc)
+        return None
 
     def _policy_workspace(self) -> Any:
         import uuid as _uuid

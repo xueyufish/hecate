@@ -908,6 +908,7 @@ class PlatformTaskDispatcher:
         event_store = get_shared_event_store()
         tool_registry = None
         rest_executor = None
+        controlled_rest_tool = None
         if config.get("rest_write") is not None:
             # The host-declared REST write profile is frozen with the
             # version. A broken declaration stops before any model call
@@ -924,6 +925,7 @@ class PlatformTaskDispatcher:
                     raise RestWriteDeclarationError("rest_write.tool is not in the frozen tool surface")
                 rest_executor = RestWriteExecutor(rest_write, workspace_id=context.workspace_id)
                 await rest_executor.validate_setup(db)
+                controlled_rest_tool = rest_write.tool
             except RestWriteDeclarationError as exc:
                 return {
                     "status": "failed",
@@ -939,7 +941,10 @@ class PlatformTaskDispatcher:
         # verbatim, so recovery and wakes never silently swap the surface.
         skill_catalog_row = None
         skill_loader = None
-        if context.skill_catalog:
+        if context.skill_catalog or any(
+            entry.get("resource_type") == "skill" and entry.get("package_sha256")
+            for entry in snapshot.get("ref_manifest") or []
+        ):
             from hecate.execution.skill_catalog import (
                 ControllerSkillLoader,
                 SkillCatalogFreezeError,
@@ -960,6 +965,7 @@ class PlatformTaskDispatcher:
                         "agent_version_id": snapshot.get("agent_version_id"),
                     },
                     session_id=engine_session,
+                    controlled_rest_tool=controlled_rest_tool,
                     require_existing=(
                         await SqlAcceptedDecisionStore(self._store).lookup(
                             RunRef(issuer_domain=PLATFORM_ISSUER, run_id=context.platform_run_id), "agent-turn-000001"
@@ -990,6 +996,8 @@ class PlatformTaskDispatcher:
                 session_factory=self._db,
                 store=self._store,
                 engine_backed=hasattr(self._store, "engine"),
+                parent_config=config,
+                parent_manifest=snapshot.get("ref_manifest"),
             )
             agent_child_tool_map = {DELEGATE_AGENT_TOOL_NAME: delegate_tool}
         if tool_refs or skill_catalog_row is not None or agent_child_tool_map is not None:
@@ -998,7 +1006,13 @@ class PlatformTaskDispatcher:
             # a delegating task needs the registry to route its host tool.
             rest_options = {"rest_executor": rest_executor} if rest_executor is not None else {}
             if skill_catalog_row is not None:
-                skill_loader = ControllerSkillLoader(db, skill_catalog_row)
+                skill_loader = ControllerSkillLoader(
+                    db,
+                    skill_catalog_row,
+                    tools=[*tool_refs, "load_skill"],
+                    knowledge_base_ids=config.get("knowledge_base_ids"),
+                    controlled_rest_tool=controlled_rest_tool,
+                )
                 tool_registry = build_tool_registry(
                     db,
                     skill_loader=skill_loader,
@@ -1011,6 +1025,12 @@ class PlatformTaskDispatcher:
                     db, workspace_id=context.workspace_id, host_tools=agent_child_tool_map, **rest_options
                 )
             effective_tools = await load_agent_tools(db, tool_refs, workspace_id=context.workspace_id)
+            effective_tools = [
+                tool for tool in effective_tools if tool.get("function", {}).get("name") != "execute_skill_script"
+            ]
+        skill_script_enabled = skill_loader is not None and await skill_loader.advertise_script_tool(
+            tool_registry, effective_tools, (context.agent_child_parent or {}).get("allowed_tools")
+        )
         bundle = await assemble_guardrails(
             db,
             workspace_id=context.workspace_id,
@@ -1121,6 +1141,8 @@ class PlatformTaskDispatcher:
         # built exactly as before (composition doubles patch this factory
         # signature).
         port_kwargs: dict[str, Any] = {"governance": governance_for_port} if governance_for_port is not None else {}
+        if skill_script_enabled and skill_loader is not None:
+            port_kwargs["skill_bundle_resolver"] = skill_loader.resolve_script_bundle
         controller_allowed_scopes = self._allowed_source_scopes(context)
         controller_evidence_tracker = self._evidence_tracker(context, snapshot, str(engine_session))
         port = create_runtime_port(
@@ -1183,6 +1205,20 @@ class PlatformTaskDispatcher:
             converted = format_tools_for_llm([{"name": "load_skill", **BUILTIN_TOOL_DEFINITIONS["load_skill"]}])
             if converted:
                 tool_definitions["load_skill"] = converted[0]
+        from hecate.execution.skill_catalog import validate_skill_dispatch
+
+        error = await validate_skill_dispatch(
+            db,
+            context.workspace_id,
+            config,
+            snapshot,
+            list(tool_definitions.values()),
+            skill_loader,
+            child_input=context.agent_child_parent is not None,
+            controlled_rest_tool=controlled_rest_tool,
+        )
+        if error is not None:
+            return {"status": "failed", "content": "", "error": error, "error_category": "skill_governance_blocked"}
         base_refs = {
             "task": str(context.task_id),
             "agent_version": str(version.id),
@@ -1886,6 +1922,7 @@ class PlatformTaskDispatcher:
                     "error_category": "field_provenance_unsupported",
                 }
         rest_executor = None
+        controlled_rest_tool = None
         if config.get("rest_write") is not None:
             from hecate.execution.rest_write import (
                 RestWriteDeclarationError,
@@ -1899,6 +1936,7 @@ class PlatformTaskDispatcher:
                     raise RestWriteDeclarationError("rest_write.tool is not in the frozen tool surface")
                 rest_executor = RestWriteExecutor(rest_write, workspace_id=context.workspace_id)
                 await rest_executor.validate_setup(db)
+                controlled_rest_tool = rest_write.tool
             except RestWriteDeclarationError as exc:
                 return {
                     "status": "failed",
@@ -1914,7 +1952,10 @@ class PlatformTaskDispatcher:
         effective_tools: list[dict[str, Any]] = []
         skill_catalog_row = None
         skill_loader = None
-        if context.skill_catalog:
+        if context.skill_catalog or any(
+            entry.get("resource_type") == "skill" and entry.get("package_sha256")
+            for entry in snapshot.get("ref_manifest") or []
+        ):
             from hecate.execution.skill_catalog import (
                 ControllerSkillLoader,
                 SkillCatalogFreezeError,
@@ -1934,6 +1975,7 @@ class PlatformTaskDispatcher:
                         "agent_version_id": snapshot.get("agent_version_id"),
                     },
                     session_id=engine_session,
+                    controlled_rest_tool=controlled_rest_tool,
                     require_existing=False,
                 )
                 await db.commit()
@@ -1957,6 +1999,8 @@ class PlatformTaskDispatcher:
                 session_factory=self._db,
                 store=self._store,
                 engine_backed=hasattr(self._store, "engine"),
+                parent_config=config,
+                parent_manifest=snapshot.get("ref_manifest"),
             )
             agent_child_tool_map = {DELEGATE_AGENT_TOOL_NAME: delegate_tool}
 
@@ -1994,7 +2038,13 @@ class PlatformTaskDispatcher:
             if host_reader_tool is not None:
                 host_tools["read_offloaded_result"] = host_reader_tool
             if skill_catalog_row is not None:
-                skill_loader = ControllerSkillLoader(db, skill_catalog_row)
+                skill_loader = ControllerSkillLoader(
+                    db,
+                    skill_catalog_row,
+                    tools=[*tool_refs, "load_skill"],
+                    knowledge_base_ids=config.get("knowledge_base_ids"),
+                    controlled_rest_tool=controlled_rest_tool,
+                )
                 tool_registry = build_tool_registry(
                     db,
                     skill_loader=skill_loader,
@@ -2007,6 +2057,9 @@ class PlatformTaskDispatcher:
                     db, workspace_id=context.workspace_id, host_tools=host_tools or None, **rest_options
                 )
             effective_tools = await load_agent_tools(db, tool_refs, workspace_id=context.workspace_id)
+            effective_tools = [
+                tool for tool in effective_tools if tool.get("function", {}).get("name") != "execute_skill_script"
+            ]
             if host_reader_tool is not None:
                 from hecate_llm.tool_calling import format_tools_for_llm
 
@@ -2057,6 +2110,23 @@ class PlatformTaskDispatcher:
             converted = format_tools_for_llm([{"name": "load_skill", **BUILTIN_TOOL_DEFINITIONS["load_skill"]}])
             if converted:
                 effective_tools.append(converted[0])
+        skill_script_enabled = skill_loader is not None and await skill_loader.advertise_script_tool(
+            tool_registry, effective_tools, (context.agent_child_parent or {}).get("allowed_tools")
+        )
+        from hecate.execution.skill_catalog import validate_skill_dispatch
+
+        error = await validate_skill_dispatch(
+            db,
+            context.workspace_id,
+            config,
+            snapshot,
+            effective_tools,
+            skill_loader,
+            child_input=context.agent_child_parent is not None,
+            controlled_rest_tool=controlled_rest_tool,
+        )
+        if error is not None:
+            return {"status": "failed", "content": "", "error": error, "error_category": "skill_governance_blocked"}
         if agent_child_tool_map is not None:
             await agent_child_tool_map[DELEGATE_AGENT_TOOL_NAME].recover_submission_receipts(run_ref, lease)
 
@@ -2134,6 +2204,8 @@ class PlatformTaskDispatcher:
         # gateway; the identity carries the actor, the live retrieval grant
         # and the workspace scope).
         port_kwargs: dict[str, Any] = {"governance": governance_for_port} if governance_for_port is not None else {}
+        if skill_script_enabled and skill_loader is not None:
+            port_kwargs["skill_bundle_resolver"] = skill_loader.resolve_script_bundle
         port = create_runtime_port(
             db,
             llm_service,

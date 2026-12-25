@@ -40,7 +40,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from hecate.core.canonical_hash import canonical_hash
 from hecate.core.storage import LOGICAL_SKILL_PACKAGES, ObjectNotFoundError, ObjectStorage, create_object_storage
-from hecate.models.skill import SkillModel
+from hecate.models.skill import ControllerSkillCatalogModel, SkillModel
 from hecate.models.skill_version import SkillVersionModel
 
 logger = logging.getLogger(__name__)
@@ -193,6 +193,7 @@ class SkillVersionService:
         actor_user_id: uuid.UUID | None = None,
         learned_run_id: uuid.UUID | None = None,
         package: SkillPackageReference | None = None,
+        package_manifest: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Freeze the live skill row's content into a new immutable version.
 
@@ -207,17 +208,25 @@ class SkillVersionService:
             SkillNotVersionableError: If the skill is plugin-sourced.
             SkillPackageBindingError: If the object key belongs to another workspace.
         """
-        skill = await self._get_skill(skill_id)
+        skill = await self._get_skill(skill_id, lock=True)
         if skill.provider is None:
             raise SkillNotVersionableError(
                 f"Skill '{skill.name}' is plugin-sourced; its lifecycle is managed by the owning plugin package"
             )
 
         snapshot = snapshot_skill(skill)
+        if package is None:
+            latest_active = await self.latest_version_content(skill.id, skill.workspace_id)
+            if latest_active is not None and "package_members" in latest_active.config_snapshot:
+                raise SkillPackageBindingError("Import a ZIP to create a new version of a packaged Skill")
+        if package_manifest is not None:
+            if package is None:
+                raise SkillPackageBindingError("A package manifest requires an immutable object reference")
+            snapshot["package_members"] = dict(package_manifest)
+            snapshot["requires"] = list(skill.requires or [])
         latest = await self.db.execute(
             select(func.max(SkillVersionModel.version)).where(
                 SkillVersionModel.skill_id == skill.id,
-                ~SkillVersionModel.deleted,
             )
         )
         next_version = (latest.scalar_one() or 0) + 1
@@ -322,7 +331,9 @@ class SkillVersionService:
         record = await self.get_version_content(skill_id, version)
         if record is None:
             raise SkillVersionNotFoundError(f"Version {version} not found for skill {skill_id}")
-        if workspace_id != record.workspace_id and record.workspace_id != _ZERO_WORKSPACE:
+        if workspace_id != record.workspace_id and (
+            record.workspace_id != _ZERO_WORKSPACE or "package_members" in record.config_snapshot
+        ):
             raise LookupError("skill version package belongs to a different workspace")
         if record.package_storage is None or record.package_object_key is None or record.package_sha256 is None:
             raise SkillPackageNotBoundError(
@@ -344,6 +355,49 @@ class SkillVersionService:
                 f"Package body for skill {skill_id} version {version} does not match the bound digest"
             )
         return data
+
+    async def verify_package_record(
+        self,
+        record: SkillVersionModel,
+        *,
+        workspace_id: uuid.UUID,
+        expected_digest: str | None = None,
+        storage: ObjectStorage | None = None,
+    ) -> bytes | None:
+        """Verify a bound body and its optional frozen managed resource manifest."""
+        if expected_digest is not None and expected_digest != record.package_sha256:
+            raise SkillPackageDigestError("Skill package binding differs from the frozen digest")
+        members = record.config_snapshot.get("package_members")
+        if record.package_storage is None and record.package_object_key is None and record.package_sha256 is None:
+            if members is not None:
+                raise SkillPackageNotBoundError("Managed Skill version lost its package binding")
+            return None
+        body = await self.resolve_package(record.skill_id, record.version, workspace_id=workspace_id, storage=storage)
+        if members is not None:
+            from hecate.tools.skill.package import parse_skill_package
+
+            package = parse_skill_package(body)
+            if (
+                members != package.members
+                or record.config_snapshot.get("name") != package.metadata["name"]
+                or record.config_snapshot.get("instructions") != package.metadata["instructions"]
+                or record.config_snapshot.get("scripts") != list(package.scripts)
+            ):
+                raise SkillPackageDigestError("Skill package disagrees with the frozen content snapshot")
+        return body
+
+    async def latest_version_content(self, skill_id: uuid.UUID, workspace_id: uuid.UUID) -> SkillVersionModel | None:
+        """Find the newest active version owned by the Skill's workspace."""
+        return await self.db.scalar(
+            select(SkillVersionModel)
+            .where(
+                SkillVersionModel.skill_id == skill_id,
+                SkillVersionModel.workspace_id == workspace_id,
+                ~SkillVersionModel.deleted,
+            )
+            .order_by(SkillVersionModel.version.desc())
+            .limit(1)
+        )
 
     async def list_versions(self, skill_id: uuid.UUID) -> list[dict[str, Any]]:
         """List a skill's versions, newest first."""
@@ -424,10 +478,13 @@ class SkillVersionService:
                 not exist.
             SkillRollbackConflictError: On an optimistic-lock mismatch.
         """
-        skill = await self._get_skill(skill_id)
+        skill = await self._get_skill(skill_id, lock=True)
         target = await self._get_version(skill_id, target_version)
         if target is None:
             raise SkillVersionNotFoundError(f"Version {target_version} not found for skill {skill_id}")
+
+        if "package_members" in target.config_snapshot:
+            await self.verify_package_record(target, workspace_id=skill.workspace_id)
 
         live_hash = skill_content_hash(skill)
         if expected_content_hash is not None and expected_content_hash != live_hash:
@@ -436,7 +493,6 @@ class SkillVersionService:
         latest = await self.db.execute(
             select(func.max(SkillVersionModel.version)).where(
                 SkillVersionModel.skill_id == skill.id,
-                ~SkillVersionModel.deleted,
             )
         )
         new_version_num = (latest.scalar_one() or 0) + 1
@@ -471,6 +527,8 @@ class SkillVersionService:
         skill.references = list(target.config_snapshot.get("references") or [])
         skill.description = target.config_snapshot["description"]
         skill.max_tokens = target.config_snapshot["max_tokens"]
+        if "requires" in target.config_snapshot:
+            skill.requires = list(target.config_snapshot["requires"])
         skill.content_hash = skill_content_hash(skill)
 
         await self.db.flush()
@@ -553,6 +611,20 @@ class SkillVersionService:
                         f"Version {version} is pinned by agent {agent_id} version {agent_version} and cannot be deleted"
                     )
 
+        name = record.config_snapshot.get("name")
+        if isinstance(name, str):
+            pinned_by_task = await self.db.scalar(
+                select(ControllerSkillCatalogModel.id)
+                .where(
+                    ~ControllerSkillCatalogModel.deleted,
+                    ControllerSkillCatalogModel.pins[name]["skill_id"].as_string() == str(skill_id),
+                    ControllerSkillCatalogModel.pins[name]["version"].as_integer() == version,
+                )
+                .limit(1)
+            )
+            if pinned_by_task is not None:
+                raise SkillVersionPinnedError(f"Skill {skill_id} version {version} is pinned by a Task")
+
         record.deleted = True
         record.deleted_at = datetime.now(UTC)
         await self.db.flush()
@@ -602,8 +674,11 @@ class SkillVersionService:
 
     # --- internals -----------------------------------------------------------
 
-    async def _get_skill(self, skill_id: uuid.UUID) -> SkillModel:
-        result = await self.db.execute(select(SkillModel).where(SkillModel.id == skill_id, ~SkillModel.deleted))
+    async def _get_skill(self, skill_id: uuid.UUID, *, lock: bool = False) -> SkillModel:
+        query = select(SkillModel).where(SkillModel.id == skill_id, ~SkillModel.deleted)
+        if lock:
+            query = query.with_for_update()
+        result = await self.db.execute(query)
         skill = result.scalar_one_or_none()
         if skill is None:
             raise SkillVersionNotFoundError(f"Skill {skill_id} not found")
