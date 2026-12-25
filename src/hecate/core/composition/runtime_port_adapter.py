@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable
+from inspect import iscoroutinefunction
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
@@ -600,7 +601,16 @@ class _ProductionRuntimePort(RuntimePort):
             metadata = await describe(name)
         except (PermissionError, ValueError, RuntimeError):
             return True
-        return metadata.get("source") not in {"builtin", "custom"}
+        source = metadata.get("source")
+        return not self._ordinary_receipt_source(name, source)
+
+    def _ordinary_receipt_source(self, name: str, source: str | None) -> bool:
+        if source is not None:
+            return source in {"builtin", "custom"}
+        # Legacy host registries may omit source metadata. An external
+        # registry or an ambiguous federated name still needs evidence.
+        lookup = getattr(self._tool_registry, "external_receipt_binding", None)
+        return "__" not in name and not iscoroutinefunction(lookup)
 
     async def authorize_tool_receipt(self, name: str, arguments: dict, context: dict) -> bool:
         """Check current authority before a host returns a recorded tool result."""
@@ -650,11 +660,10 @@ class _ProductionRuntimePort(RuntimePort):
             if is_controlled_connector(name):
                 await self._authorize_bound_connector_receipt(governance, name, arguments, context, action_key)
                 return True
-            lookup = getattr(self._tool_registry, "external_receipt_binding", None)
             if record is None:
                 describe = governance.metadata_lookup
                 source = (await describe(name)).get("source") if describe is not None else None
-                if source in {"builtin", "custom"} or (source is None and not callable(lookup)):
+                if self._ordinary_receipt_source(name, source):
                     return True
                 raise PermissionError("External receipt has no verified original execution binding")
             basis = record.result
@@ -667,7 +676,8 @@ class _ProductionRuntimePort(RuntimePort):
             ):
                 raise PermissionError("Receipt does not match its original action and principal")
             if "registry_route" in basis:
-                route = await lookup(name) if callable(lookup) else None
+                lookup = getattr(self._tool_registry, "external_receipt_binding", None)
+                route = await lookup(name) if iscoroutinefunction(lookup) else None
                 if route is None or basis != governance.registry_receipt_basis(route):
                     raise PermissionError("Registry route changed since execution")
             elif "rest_write_refusal" in basis:

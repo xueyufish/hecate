@@ -37,6 +37,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
+from inspect import iscoroutinefunction
 from typing import TYPE_CHECKING, Any
 
 from hecate_governance.action import target_resources_for, tool_arguments_digest
@@ -934,7 +935,7 @@ class PlatformGovernance:
 
         registry_dispatch = getattr(registry, "execute_with_receipt_binding", None)
         try:
-            if not sandbox_required and self._claims is not None and callable(registry_dispatch):
+            if not sandbox_required and self._claims is not None and iscoroutinefunction(registry_dispatch):
                 result = await registry_dispatch(name, arguments, call_context, bind_registry_route)
             else:
                 result = await self._dispatch(registry, name, arguments, call_context, sandbox_required)
