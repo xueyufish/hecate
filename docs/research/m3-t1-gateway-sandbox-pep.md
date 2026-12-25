@@ -199,3 +199,9 @@ RuntimePort、受控 Docker Sandbox 和 Gateway 执行。平台在派发和释�
 经 Gateway 授权的受限结果只返回当前活跃动作，Runner 动作账本记录成功状态。普通 Offload 不保存
 Skill 工具响应。恢复过程中，如果 checkpoint 可能携带过去的 Skill 结果且缺少实时回执依据，Runner
 进入待对账。历史结果需要同一平台边界重新证明其释放权限。
+
+生产验收使用 [托管 Skill 端到端场景](../../tests/scenarios/test_runner_managed_skill_gateway.py)。
+用例从独立安装的签名 Runner wheel 启动，实际运行隔离 Deep Agents worker 和 Docker Skill Sandbox。
+审批恢复后，参考服务收到一次授权请求，模型只收到允许的字段，成功回执仍归属于原动作。
+撤销 Gateway Grant 并重启后，Runner 保留已知成功的账本事实，拒绝重用包含受保护结果的 checkpoint。
+该场景也在临时 PostgreSQL 上验证了通过独立只读身份核验 Runner 账本，Skill 包存储另有真实 MinIO 回归。
