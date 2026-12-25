@@ -98,8 +98,9 @@ async def _reap_worker_processes(harness, monkeypatch):
 async def _parent_with_tool_child(harness, *, total: int = 50000, per_call: int = 20000) -> Any:
     """A controller parent whose declared target carries the web_search effect."""
 
-    target = await _add_agent(harness, "pg-matrix-worker", tools=["web_search"])
-    declaration = _declaration_of(harness, target)
+    tools = ["web_search"]
+    target = await _add_agent(harness, "pg-matrix-worker", tools=tools)
+    declaration = _declaration_of(harness, target, allowed_tools=tools)
     declaration["budget_units"] = total
     declaration["targets"][0]["budget_units"] = per_call
     return await _submit_parent(harness, declaration)
