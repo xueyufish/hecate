@@ -416,6 +416,12 @@ async def _execute(
     )
     from hecate.core.composition.guardrail_platform import assemble_guardrails
     from hecate.core.composition.runtime_port_adapter import create_runtime_port
+    from hecate.execution.child_tools import (
+        ChildToolRegistry,
+        child_input_capabilities,
+        child_tool_definitions,
+        remove_policy_denied_tools,
+    )
     from hecate.execution.entry_service import CorrelationInput, EntryExecutionService
     from hecate.models.agent_version import AgentVersionModel
 
@@ -448,7 +454,8 @@ async def _execute(
             "error": "rest write profiles are enforced only for controller_loop tasks",
             "error_category": "rest_write_unsupported",
         }
-    tool_refs = config.get("tools") or []
+    child_grant = self._child_tool_grant(context, snapshot, run.deployment_id)
+    tool_refs = (config.get("tools") or []) if child_grant is None else sorted(child_grant)
     event_store = None
     tool_registry = None
     effective_tools: list[dict[str, Any]] = []
@@ -468,26 +475,34 @@ async def _execute(
                 user_id=context.user_id,
                 dlp_scanner=None,
             )
-    if context.agent_child_parent is not None:
-        # The declared exact-name narrowing is the only delegation
-        # grant: the child's surface is its own frozen tools ∩ the
-        # declaration, enforced twice — the model never sees an
-        # excluded tool, and a denied rule backstops the registry.
-        from hecate_runtime.tool_access import RuleAction, ToolRule
+    if child_grant is not None:
+        from hecate.execution.skill_catalog import validate_skill_dispatch
+        from hecate.tools.skill.governance import tool_names
 
-        allowed = context.agent_child_parent.get("allowed_tools")
-        if allowed is not None:
-            allowed_set = set(allowed)
-            effective_tools = [
-                tool
-                for tool in effective_tools
-                if isinstance(tool, dict) and tool.get("function", {}).get("name") in allowed_set
-            ]
-            if bundle is not None:
-                excluded = sorted(set(tool_refs) - allowed_set)
-                bundle.rules = list(bundle.rules or []) + [
-                    ToolRule(action=RuleAction.DENY, pattern=name) for name in excluded
-                ]
+        if bundle is not None and context.agent_child_parent is not None:
+            parent_rules = await assemble_guardrails(
+                db,
+                workspace_id=context.workspace_id,
+                agent_id=uuid.UUID(context.agent_child_parent["parent_agent_id"]),
+                guardrail_config=None,
+            )
+            bundle.rules = list(bundle.rules or []) + list(parent_rules.rules or [])
+            child_grant = remove_policy_denied_tools(child_grant, bundle.rules)
+        effective_tools = child_tool_definitions(effective_tools, child_grant)
+        child_grant = tool_names(effective_tools)
+        if tool_registry is not None:
+            tool_registry = ChildToolRegistry(tool_registry, child_grant)
+        error = await validate_skill_dispatch(
+            db,
+            context.workspace_id,
+            config,
+            snapshot,
+            effective_tools,
+            None,
+            extra_capabilities=child_input_capabilities(context.agent_child_parent),
+        )
+        if error is not None:
+            return {"status": "failed", "content": "", "error": error, "error_category": "skill_governance_blocked"}
     await self._wire_approval_backend(db, context, bundle, resume_interrupted=resume_interrupted)
 
     allowed_scopes = self._allowed_source_scopes(context)
@@ -526,7 +541,7 @@ async def _execute(
         db=db,
         event_store=event_store,
         access_policy=await self._authorized_access_policy(
-            db, context, snapshot, bundle.access_policy if bundle else None
+            db, context, snapshot, bundle.access_policy if bundle else None, child_tools=child_grant
         ),
         approval_callback=bundle.approval_callback if bundle else None,
         tool_policy_rules=bundle.rules if bundle else None,
@@ -901,6 +916,11 @@ async def _run(
             return
 
     if context.agent_child_parent is not None and latest is not None:
+        from hecate.execution.agent_child import agent_child_policy
+        from hecate.execution.child_tools import task_scope_tool_names
+        from hecate.tools.skill.governance import UNTRUSTED, check_agent_surface, tool_names
+
+        child_stamp = context.agent_child_parent
         # Recheck the parent before spending model usage. Cancellation
         # propagation can fail after the parent's terminal commit.
         parent_ref_raw = context.agent_child_parent.get("task_ref") or {}
@@ -916,7 +936,39 @@ async def _run(
         elif parent_state.lifecycle_state is TaskLifecycleState.CANCELLED:
             parent_error = "parent_cancelled"
         parent_input = await asyncio.to_thread(self._store.get_task_input, parent_ref) or {}
-        parent_deadline = (parent_input.get("controller") or {}).get("deadline")
+        parent_controller = parent_input.get("controller") or {}
+        if parent_error is None:
+            try:
+                policy = agent_child_policy(parent_controller.get("agent_children"))
+                target = (policy or {}).get("targets", {}).get(child_stamp["alias"], {})
+                if (
+                    parent_input.get("workspace_id") != str(context.workspace_id)
+                    or parent_input.get("agent_id") != child_stamp["parent_agent_id"]
+                    or target.get("agent_id") != str(context.agent_id)
+                    or child_stamp["agent_id"] != str(context.agent_id)
+                    or target.get("allowed_tools") != child_stamp.get("allowed_tools")
+                ):
+                    raise ValueError("agent child grant no longer matches the parent declaration")
+                if "parent_capabilities" not in child_stamp:
+                    parent_run = await registry.get_run(
+                        uuid.UUID(parent_input["platform_run_id"]), context.workspace_id
+                    )
+                    parent_snapshot = parent_run.execution_snapshot or {}
+                    config = parent_snapshot["config_snapshot"]
+                    names = tool_names(config.get("tools"))
+                    if config.get("offload_read") is True and parent_snapshot.get("harness_binding"):
+                        names.add("read_offloaded_result")
+                    capabilities = await check_agent_surface(
+                        db,
+                        workspace_id=context.workspace_id,
+                        config={**config, "tools": sorted(task_scope_tool_names(names, parent_snapshot))},
+                        manifest=parent_snapshot.get("ref_manifest") or [],
+                        extra=UNTRUSTED,
+                    )
+                    child_stamp["parent_capabilities"] = int(capabilities)
+            except (KeyError, TypeError, ValueError, TaskRunRegistryError):
+                parent_error = "parent_authorization_unverifiable"
+        parent_deadline = parent_controller.get("deadline")
         if parent_deadline is not None and parent_error is None:
             try:
                 parsed = datetime.fromisoformat(parent_deadline)

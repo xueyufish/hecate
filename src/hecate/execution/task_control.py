@@ -534,7 +534,8 @@ class TaskControlService:
             raise TaskControlValidationError(f"agent {agent_id} has no default deployment")
         if deployment.backend_type != "builtin" or deployment.access_mode != "in_process":
             raise TaskControlValidationError("task-control dispatch currently supports builtin/in_process deployments")
-        if input.get("agent_child_parent") is not None:
+        if (child_stamp := input.get("agent_child_parent")) is not None:
+            from hecate.execution.child_tools import verify_child_version
             from hecate.models.agent_version import AgentVersionModel
 
             child_principal = await self._db.scalar(
@@ -547,8 +548,19 @@ class TaskControlService:
             if child_principal is None:
                 raise TaskControlValidationError("agent child target requires an active agent principal")
             version = await self._db.get(AgentVersionModel, deployment.agent_version_id)
-            if version is None or version.deleted:
+            if (
+                version is None
+                or version.deleted
+                or version.agent_id != agent_id
+                or version.workspace_id != workspace_id
+            ):
                 raise TaskControlValidationError("agent child target version does not resolve")
+            if not child_stamp.get("agent_version_id") or not child_stamp.get("deployment_id"):
+                raise TaskControlValidationError("agent child version authorization evidence is missing")
+            try:
+                verify_child_version(child_stamp, deployment.id, version.id)
+            except ValueError as exc:
+                raise TaskControlValidationError(str(exc)) from exc
             config = version.config_snapshot or {}
             if any(
                 config.get(key)
@@ -561,7 +573,7 @@ class TaskControlService:
                     "memory",
                     "memory_policy",
                 )
-            ):
+            ) or any(entry.get("resource_type") in {"skill", "knowledge_base"} for entry in version.ref_manifest):
                 # Tool delegation runs under the verified parent ∧ target
                 # rule intersection; knowledge, skill and memory surfaces
                 # have no expressable intersection yet and stay refused.

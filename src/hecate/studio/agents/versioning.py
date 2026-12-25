@@ -630,7 +630,13 @@ class AgentVersionService:
                     record = await service.get_version_content(uuid.UUID(entry["skill_id"]), entry["version"])
                     if record is not None:
                         entry["package_sha256"] = record.package_sha256
-            await check_agent_surface(self.db, workspace_id=agent.workspace_id, config=config, manifest=manifest)
+            await check_agent_surface(
+                self.db,
+                workspace_id=agent.workspace_id,
+                config=config,
+                manifest=manifest,
+                enforce_executable_limits=True,
+            )
         except SkillGovernanceError as exc:
             raise AgentSkillGovernanceError(str(exc)) from exc
 

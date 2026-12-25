@@ -879,6 +879,12 @@ class AgentChildDelegateTool:
         self._parent_manifest = parent_manifest or []
         self.accepted_this_dispatch = 0
 
+    def bind_parent_tools(self, names: set[str], snapshot: dict[str, Any]) -> None:
+        """Record the parent's reachable, assembled tools for capability checks."""
+        from hecate.execution.child_tools import task_scope_tool_names
+
+        self._parent_config = {**self._parent_config, "tools": sorted(task_scope_tool_names(names, snapshot))}
+
     @property
     def definition(self) -> dict[str, Any]:
         return delegate_agent_definition(list(self._policy["targets"]))
@@ -924,9 +930,12 @@ class AgentChildDelegateTool:
         if problem is not None:
             return refusal(problem)
 
-        reason = await self._check_child_capabilities(target)
-        if reason is not None:
-            return refusal(reason)
+        from hecate.tools.skill.governance import SkillGovernanceError
+
+        try:
+            child_authorization = await self._check_child_capabilities(target)
+        except SkillGovernanceError as exc:
+            return refusal(str(exc))
 
         call_id = str((context or {}).get("invocation_id") or "")
         if not call_id:
@@ -984,6 +993,7 @@ class AgentChildDelegateTool:
                 "agent_id": target["agent_id"],
                 "parent_agent_id": str(self._parent_agent_id),
                 "input_digest": digest,
+                **child_authorization,
                 **({"allowed_tools": list(target["allowed_tools"])} if target.get("allowed_tools") else {}),
                 **({"budget_units": target["budget_units"]} if target.get("budget_units") else {}),
             },
@@ -1146,53 +1156,65 @@ class AgentChildDelegateTool:
                     lease=lease,
                 )
 
-    async def _check_child_capabilities(self, target: dict[str, Any]) -> str | None:
+    async def _check_child_capabilities(self, target: dict[str, Any]) -> dict[str, Any]:
         from sqlalchemy import select
 
+        from hecate.execution.child_tools import child_tool_names
+        from hecate.execution.task_authorization import PrincipalTaskAuthorizationPolicy
         from hecate.models.agent_deployment import AgentDeploymentModel
         from hecate.models.agent_version import AgentVersionModel
-        from hecate.tools.skill.governance import UNTRUSTED, SkillGovernanceError, check_agent_surface, tool_names
+        from hecate.tools.skill.governance import UNTRUSTED, SkillGovernanceError, check_agent_surface
 
         workspace = self._policy_workspace()
+        agent_id = self._target_agent(target)
         async with self._session_factory() as db:
-            target_version = (
-                (
-                    await db.execute(
-                        select(AgentVersionModel)
-                        .join(AgentDeploymentModel, AgentDeploymentModel.agent_version_id == AgentVersionModel.id)
-                        .where(
-                            AgentDeploymentModel.agent_id == self._target_agent(target),
-                            AgentDeploymentModel.workspace_id == workspace,
-                            AgentDeploymentModel.is_default.is_(True),
-                            ~AgentDeploymentModel.deleted,
-                            AgentVersionModel.workspace_id == workspace,
-                            ~AgentVersionModel.deleted,
-                        )
+            binding = (
+                await db.execute(
+                    select(AgentDeploymentModel.id, AgentVersionModel)
+                    .join(AgentVersionModel, AgentDeploymentModel.agent_version_id == AgentVersionModel.id)
+                    .where(
+                        AgentDeploymentModel.agent_id == agent_id,
+                        AgentDeploymentModel.workspace_id == workspace,
+                        AgentDeploymentModel.is_default.is_(True),
+                        ~AgentDeploymentModel.deleted,
+                        AgentVersionModel.agent_id == agent_id,
+                        AgentVersionModel.workspace_id == workspace,
+                        ~AgentVersionModel.deleted,
                     )
                 )
-                .scalars()
-                .first()
+            ).one_or_none()
+            if binding is None:
+                raise SkillGovernanceError("agent child target has no verifiable default deployment version")
+            deployment_id, version = binding
+            extra = await check_agent_surface(
+                db, workspace_id=workspace, config=self._parent_config, manifest=self._parent_manifest, extra=UNTRUSTED
             )
-            if target_version is None:
-                # The submission port remains responsible for an unavailable deployment.
-                return None
-            try:
-                extra = await check_agent_surface(
-                    db,
-                    workspace_id=workspace,
-                    config=self._parent_config,
-                    manifest=self._parent_manifest,
-                    extra=UNTRUSTED,
-                )
-                config = dict(target_version.config_snapshot)
-                if target.get("allowed_tools") is not None:
-                    config["tools"] = sorted(tool_names(config.get("tools")) & set(target["allowed_tools"]))
-                await check_agent_surface(
-                    db, workspace_id=workspace, config=config, manifest=target_version.ref_manifest, extra=extra
-                )
-            except SkillGovernanceError as exc:
-                return str(exc)
-        return None
+            grant = await PrincipalTaskAuthorizationPolicy().derive(
+                db, workspace_id=workspace, agent_id=agent_id, user_id=self._initiator_user()
+            )
+            authorization = (
+                {
+                    "authorization_snapshot": grant.snapshot.to_dict(),
+                    "authorization_surface": grant.surface.to_dict(),
+                }
+                if grant is not None
+                else {}
+            )
+            config = version.config_snapshot or {}
+            names = child_tool_names(config.get("tools"), target, authorization)
+            await check_agent_surface(
+                db,
+                workspace_id=workspace,
+                config={**config, "tools": sorted(names)},
+                manifest=version.ref_manifest,
+                extra=extra,
+            )
+            return {
+                "deployment_id": str(deployment_id),
+                "agent_version_id": str(version.id),
+                "authorized_tools": sorted(names),
+                "parent_capabilities": int(extra),
+            }
 
     def _policy_workspace(self) -> Any:
         import uuid as _uuid

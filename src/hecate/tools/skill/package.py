@@ -33,6 +33,10 @@ class SkillPackageError(ValueError):
     """A package cannot be admitted or verified."""
 
 
+class SkillExecutableLimitsError(SkillPackageError):
+    """A script-bearing archive exceeds the shared Sandbox limits."""
+
+
 @dataclass(frozen=True, slots=True)
 class SkillPackage:
     """Validated archive and its filesystem-independent resource manifest."""
@@ -42,6 +46,21 @@ class SkillPackage:
     members: dict[str, str]
     scripts: tuple[str, ...]
     references: tuple[str, ...]
+    unpacked_bytes: int
+    member_count: int
+
+    def validate_executable_limits(self) -> None:
+        """Check the Sandbox size contract for script-bearing packages."""
+        if not self.scripts:
+            return
+        from hecate_sandbox.sandbox.skill_limits import validate_executable_skill_limits
+
+        try:
+            validate_executable_skill_limits(
+                archive_bytes=len(self.body), unpacked_bytes=self.unpacked_bytes, member_count=self.member_count
+            )
+        except ValueError as exc:
+            raise SkillExecutableLimitsError(f"Skill package exceeds Sandbox execution limits: {exc}") from exc
 
     @property
     def sha256(self) -> str:
@@ -49,13 +68,15 @@ class SkillPackage:
         return sha256_hex(self.body)
 
 
-def _read_members(body: bytes) -> tuple[str, dict[str, bytes]]:
+def _read_members(body: bytes) -> tuple[str, dict[str, bytes], int, int]:
     files: dict[str, bytes] = {}
     seen: dict[str, tuple[str, bool]] = {}
     explicit: set[str] = set()
     with zipfile.ZipFile(io.BytesIO(body)) as archive:
         entries = archive.infolist()
-        if len(entries) > MAX_MEMBERS or sum(entry.file_size for entry in entries) > MAX_PACKAGE_BYTES:
+        unpacked_bytes = sum(entry.file_size for entry in entries)
+        member_count = len(entries)
+        if member_count > MAX_MEMBERS or unpacked_bytes > MAX_PACKAGE_BYTES:
             raise SkillPackageError("Skill archive exceeds member count or uncompressed size limits")
         root = None
         for entry in entries:
@@ -108,7 +129,7 @@ def _read_members(body: bytes) -> tuple[str, dict[str, bytes]]:
                 files[relative] = content
     if root is None or "SKILL.md" not in files:
         raise SkillPackageError("Skill archive is missing SKILL.md")
-    return root, files
+    return root, files, unpacked_bytes, member_count
 
 
 def parse_skill_package(body: bytes) -> SkillPackage:
@@ -116,7 +137,7 @@ def parse_skill_package(body: bytes) -> SkillPackage:
     if len(body) > MAX_PACKAGE_BYTES:
         raise SkillPackageError("Skill archive exceeds upload size limit")
     try:
-        root, files = _read_members(body)
+        root, files, unpacked_bytes, member_count = _read_members(body)
         metadata = parse_skill_md(files["SKILL.md"].decode("utf-8-sig"), strict=True)
     except SkillPackageError:
         raise
@@ -129,7 +150,7 @@ def parse_skill_package(body: bytes) -> SkillPackage:
     members = {path: sha256_hex(content) for path, content in sorted(files.items())}
     scripts = tuple(path for path in members if path.startswith("scripts/"))
     references = tuple(path for path in members if path.startswith("references/"))
-    return SkillPackage(body, metadata, members, scripts, references)
+    return SkillPackage(body, metadata, members, scripts, references, unpacked_bytes, member_count)
 
 
 async def archive_skill_package(
@@ -140,6 +161,7 @@ async def archive_skill_package(
     storage: ObjectStorage | None = None,
 ) -> SkillPackageReference:
     """Archive verified bytes before the transaction publishes the binding."""
+    package.validate_executable_limits()
     digest = package.sha256
     reference = SkillPackageReference(LOGICAL_SKILL_PACKAGES, f"{workspace_id}/{skill_id}/{digest}.zip", digest)
     adapter = storage if storage is not None else create_object_storage(reference.storage)

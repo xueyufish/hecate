@@ -278,7 +278,7 @@ class ControllerSkillLoader(SkillLoader):
         self._script_tool_names: set[str] = set()
 
     async def advertise_script_tool(
-        self, registry: Any, definitions: list[dict[str, Any]], allowed: list[Any] | None
+        self, registry: Any, definitions: list[dict[str, Any]], allowed: set[str] | None
     ) -> bool:
         """Expose executable packages only on the explicitly admitted tool surface."""
         name = "execute_skill_script"
@@ -510,7 +510,8 @@ async def validate_skill_dispatch(
     tools: list[Any],
     skill_loader: ControllerSkillLoader | None,
     *,
-    child_input: bool,
+    child_input: bool = False,
+    extra_capabilities: Capability = Capability.NONE,
     controlled_rest_tool: str | None = None,
 ) -> str | None:
     """Verify the actual dispatch surface before initial execution or takeover."""
@@ -520,7 +521,7 @@ async def validate_skill_dispatch(
             workspace_id=workspace_id,
             config={**config, "tools": tools},
             manifest=snapshot.get("ref_manifest") or [],
-            extra=UNTRUSTED if child_input else Capability.NONE,
+            extra=extra_capabilities | (UNTRUSTED if child_input else Capability.NONE),
             controlled_rest_tool=controlled_rest_tool,
         )
         if skill_loader is not None:

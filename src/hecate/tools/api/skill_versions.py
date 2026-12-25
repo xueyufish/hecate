@@ -39,6 +39,7 @@ from hecate.models.skill_version import (
     SkillVersionReadSchema,
     SkillVersionUpdateSchema,
 )
+from hecate.tools.skill.package import SkillExecutableLimitsError
 from hecate.tools.skill.versioning import (
     SkillNotVersionableError,
     SkillPackageBindingError,
@@ -184,6 +185,8 @@ async def rollback_skill_version(
         raise _err("NOT_FOUND", str(e), status.HTTP_404_NOT_FOUND) from e
     except SkillRollbackConflictError as e:
         raise _err("ROLLBACK_CONFLICT", str(e), status.HTTP_409_CONFLICT) from e
+    except SkillExecutableLimitsError as e:
+        raise _err("SKILL_EXECUTABLE_LIMITS", str(e), status.HTTP_422_UNPROCESSABLE_ENTITY) from e
 
 
 @router.delete(
