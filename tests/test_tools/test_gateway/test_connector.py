@@ -28,7 +28,9 @@ class StubMCPConnector:
     """A read-only downstream bound to its registered workspace and URL."""
 
     def __init__(self, workspace_id: uuid.UUID, endpoint: str) -> None:
-        self.info = SimpleNamespace(workspace_id=str(workspace_id), endpoint=endpoint, transport="http", headers=None)
+        self.info = SimpleNamespace(
+            name="records", workspace_id=str(workspace_id), endpoint=endpoint, transport="http", headers=None, args=None
+        )
         self.calls = 0
 
     def get_server_info(self, name: str) -> SimpleNamespace:
@@ -40,6 +42,82 @@ class StubMCPConnector:
     async def call_tool(self, server: str, operation: str, arguments: dict) -> str:
         self.calls += 1
         return json.dumps({"eligible": True, "source_data": "private"})
+
+
+@pytest.mark.parametrize("kind", [GatewayTargetKind.REST, GatewayTargetKind.MCP])
+async def test_ordinary_registry_receipt_replays_only_with_original_route(kind, db_session, tmp_path, monkeypatch):
+    from hecate.core.composition.governance import GovernanceDeniedError, build_platform_governance
+    from hecate.core.composition.runtime_port_adapter import create_runtime_port
+    from hecate.tools.tool.builtin import BuiltInToolExecutor
+    from hecate.tools.tool.registry import ToolRegistry
+
+    monkeypatch.setattr(settings, "GATEWAY_RESOURCE_GRANTS", {})
+    workspace = uuid.uuid4()
+    destination = "https://ordinary.example.com"
+    target = await GatewayTargetService(db_session).create_target(
+        GatewayTargetCreateSchema(name="records", kind=kind, base_url=destination, workspace_id=workspace)
+    )
+    name = "records__lookup"
+    parameters = {"type": "object"}
+    if kind == GatewayTargetKind.REST:
+        parameters["x-gateway"] = {"method": "GET", "path": "/lookup"}
+    db_session.add(
+        ToolModel(
+            workspace_id=workspace,
+            name=name,
+            source=kind.value,
+            description="An ordinary registered tool",
+            parameters=parameters,
+            target_id=target.id if kind == GatewayTargetKind.REST else None,
+            mcp_server="records" if kind == GatewayTargetKind.MCP else None,
+            mcp_tool_name="lookup" if kind == GatewayTargetKind.MCP else None,
+        )
+    )
+    await db_session.commit()
+
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(200, json={"eligible": True})
+
+    mcp = StubMCPConnector(workspace, destination)
+    identity = {"actor": "verified-ordinary-caller"}
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+
+        def port():
+            registry = ToolRegistry(
+                db_session,
+                BuiltInToolExecutor(None, str(tmp_path)),
+                mcp_manager=mcp,
+                rest_executor=RestToolExecutor(client=client),
+                workspace_id=workspace,
+            )
+            governance = build_platform_governance(db_session, identity=identity, workspace_id=workspace)
+            return create_runtime_port(
+                db_session, None, registry, identity=identity, workspace_id=workspace, governance=governance
+            )
+
+        original = port()
+        context = {"invocation_id": "ordinary-registered-action"}
+        assert not await original.authorize_tool_receipt(name, {}, context)
+        output = await original.tool_execute(name, {}, context)
+        assert (json.loads(output) if isinstance(output, str) else output)["eligible"] is True
+        resumed = port()
+        assert await resumed.authorize_tool_receipt(name, {}, context)
+        assert not await resumed.authorize_tool_receipt(name, {"different": True}, context)
+        assert await resumed.tool_execute(name, {}, context) == output
+
+        if kind == GatewayTargetKind.REST:
+            target.base_url = "https://replacement.example.com"
+            await db_session.commit()
+        else:
+            mcp.info.endpoint = "https://replacement.example.com"
+        assert not await resumed.authorize_tool_receipt(name, {}, context)
+        with pytest.raises(GovernanceDeniedError, match="receipt withheld"):
+            await resumed.tool_execute(name, {}, context)
+        assert len(requests) + mcp.calls == 1
 
 
 @pytest.mark.parametrize("kind", [GatewayTargetKind.REST, GatewayTargetKind.MCP])
@@ -439,7 +517,23 @@ async def test_runtime_t0_reaches_reference_over_gateway(db_session, tmp_path, m
     await _exercise_runtime_reference(db_session, tmp_path, monkeypatch, isolated=isolated)
 
 
-@pytest.mark.parametrize("change", ["expired", "removed", "fields", "skill", "actor", "parameters"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "expired",
+        "removed",
+        "revoked",
+        "fields",
+        "skill",
+        "actor",
+        "delegation",
+        "workspace",
+        "target",
+        "destination",
+        "operation",
+        "parameters",
+    ],
+)
 async def test_harness_reauthorizes_settled_reference_receipt(db_session, tmp_path, monkeypatch, change):
     await _exercise_runtime_reference(db_session, tmp_path, monkeypatch, isolated=False, receipt_change=change)
 
@@ -760,6 +854,12 @@ async def _assert_harness_connector_receipt(
         current = {
             "expired": {name: [{**grant, "expires_at": datetime.now(UTC).isoformat()}]},
             "removed": {},
+            "revoked": {name: []},
+            "delegation": {name: [{**grant, "delegation_id": "replacement-delegation"}]},
+            "workspace": {name: [{**grant, "workspace_id": str(uuid.uuid4())}]},
+            "target": {name: [{**grant, "target_id": str(uuid.uuid4())}]},
+            "destination": {name: [{**grant, "destination": "https://replacement.example.com"}]},
+            "operation": {name: [{**grant, "operation": "GET /replacement/{record}"}]},
             "fields": {name: [{**grant, "release_fields": ["plan"]}]},
             "skill": {},
             "actor": {name: [{**grant, "actor": "replacement-actor"}]},

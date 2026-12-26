@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Awaitable, Callable, Mapping
+from inspect import isawaitable
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
@@ -84,7 +85,7 @@ def build_offload_sink(
     source_scopes: tuple[str, ...] = (),
     threshold_bytes: int = 16_000,
     untrusted_data: bool = True,
-    resource_tool: Callable[[str], bool] | None = None,
+    resource_tool: Callable[[str], bool | Awaitable[bool]] | None = None,
 ):
     """Assemble the governed-tool offload sink over platform ObjectStorage.
 
@@ -107,12 +108,10 @@ def build_offload_sink(
         payload = content.encode("utf-8")
         if not offloader.exceeds(payload):
             return content
-        if (
-            tool_name == "execute_skill_script"
-            or "__" in tool_name
-            or is_controlled_connector(tool_name)
-            or (resource_tool is not None and resource_tool(tool_name))
-        ):
+        protected = resource_tool(tool_name) if resource_tool is not None else "__" in tool_name
+        if isawaitable(protected):
+            protected = await protected
+        if tool_name == "execute_skill_script" or is_controlled_connector(tool_name) or protected:
             return "[protected tool result exceeds the inline release limit]"
         context = OffloadContext(
             workspace_id=workspace_id,

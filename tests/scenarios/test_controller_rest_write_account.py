@@ -1,4 +1,4 @@
-"""REST write account constraint end to end on the real platform Controller.
+"""REST write account constraint and receipts through production dispatch.
 
 A controller_loop task whose frozen version declares a ``rest_write``
 profile is the only path that wires a gateway REST executor into the
@@ -43,7 +43,7 @@ from hecate.models.gateway_target import GatewayTargetCreateSchema, GatewayTarge
 from hecate.tools.gateway.converter import project_target_tools
 from tests.scenarios.baseline import controller_host_platform as platform_driver
 from tests.scenarios.baseline import controller_host_trusted_field_platform as tdriver
-from tests.scenarios.baseline import controller_host_trusted_field_spec as tspec
+from tests.scenarios.baseline.harness_comparison_platform import ComparisonEnvironment, parse_tool_content
 
 TERMINAL = platform_driver.TERMINAL_STATES
 WS = platform_driver.WS
@@ -133,7 +133,15 @@ class _WriteHandler(BaseHTTPRequestHandler):
             self.wfile.write(payload)
             return
         server.writes.append({**record, "account": account})
-        payload = json.dumps({"status": "ok", "update_id": "REST-1"}).encode()
+        payload = json.dumps(
+            {
+                "status": "ok",
+                "update_id": f"REST-{len(server.writes)}",
+                "source_data": "private upstream record",
+                "authorization": "synthetic-test-key",
+                "receipt_id": "synthetic-test-key",
+            }
+        ).encode()
         self.send_response(201)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))
@@ -210,22 +218,27 @@ class _RoundProvider:
 
     name = "deterministic-injection"
 
-    def __init__(self, rounds: list[list[tuple[str, dict[str, Any]]]], *, before_first_call: Any = None) -> None:
+    def __init__(
+        self, rounds: list[list[tuple[str, dict[str, Any]]]], *, before_first_call: Any = None, successes: int = 1
+    ) -> None:
         self.rounds = rounds
         self.seen = 0
+        self.successes = successes
+        self.receipts: list[dict[str, Any]] = []
         self.before_first_call = before_first_call
 
     async def complete(self, *, messages: list[dict], tools: list[dict]) -> dict[str, Any]:
         if self.seen == 0 and self.before_first_call is not None:
             await self.before_first_call()
-        results = [tspec._tool_result(m.get("content")) for m in messages if m.get("role") == "tool"]
-        if self.seen >= len(self.rounds):
-            return self._answer("done")
-        if any(result.get("status") == "ok" for result in results):
+        results = [parse_tool_content(m.get("content")) for m in messages if m.get("role") == "tool"]
+        self.receipts = results
+        if sum(result.get("status") == "ok" and bool(result.get("update_id")) for result in results) >= self.successes:
             return self._answer("done")
         # A refused write ends the task: answer once the refusal is visible.
         if any(result.get("status") == "rest_write_refused" for result in results):
             return self._answer("refused")
+        if self.seen >= len(self.rounds):
+            return self._answer("no_receipt")
         round = self.rounds[self.seen]
         self.seen += 1
         return {
@@ -293,18 +306,26 @@ async def _run_case(
     mutate_db: Any = None,
     before_first_call: Any = None,
     env_label: str = "rest-write",
+    harness_enabled: bool = False,
+    model_receipts: list[dict[str, Any]] | None = None,
+    expected_successes: int = 1,
 ) -> tuple[Any, dict[str, Any], str | None, list[dict[str, Any]]]:
     """One task through the real assembly: seed, submit over REST, drive."""
 
-    environment = platform_driver.PlatformEnvironment(tmp_path, f"{env_label}-{uuid.uuid4().hex[:8]}")
+    environment = ComparisonEnvironment(
+        tmp_path, f"{env_label}-{uuid.uuid4().hex[:8]}", harness_enabled=harness_enabled
+    )
 
     async def before_model() -> None:
         async with environment.session_factory() as db:
             await before_first_call(db)
 
-    patch = _RealAssemblyPatch(
-        _RoundProvider(rounds, before_first_call=before_model if before_first_call is not None else None)
+    provider = _RoundProvider(
+        rounds,
+        before_first_call=before_model if before_first_call is not None else None,
+        successes=expected_successes,
     )
+    patch = _RealAssemblyPatch(provider)
     patch.patch()
     try:
         from sqlalchemy import select
@@ -365,6 +386,11 @@ async def _run_case(
             elif record.lifecycle_state.value == "reconciliation_required":
                 await environment.make_worker().reconcile()
             ledger = await asyncio.to_thread(store.list_run_actions, BackendRef(RefKind.RUN, "hecate", rest_run_id))
+            runs = await environment.run_rows(task_uuid)
+            binding = (runs[0].execution_snapshot or {}).get("harness_binding")
+            assert (binding or {}).get("harness_type") == ("deepagents" if harness_enabled else None)
+            if model_receipts is not None:
+                model_receipts.extend(provider.receipts)
             return record, (record.extra or {}), inbox_kind, ledger
     finally:
         patch.unpatch()
@@ -383,10 +409,13 @@ async def _read_inbox_kind(client, relay, task_uuid: uuid.UUID, run_id: str) -> 
         await asyncio.sleep(0.05)
 
 
-async def test_the_allowed_account_receives_exactly_one_post(tmp_path: Path) -> None:
+@pytest.mark.parametrize("harness_enabled", [False, True], ids=["controller", "deepagents"])
+async def test_the_allowed_account_receives_exactly_one_post(tmp_path: Path, harness_enabled: bool) -> None:
+    receipts: list[dict[str, Any]] = []
+    proposal = [(TOOL, {"account_id": ACCOUNT_A, "note": ACCOUNT_B})]
     async with _receivers("accept") as (receiver,):
         record, extra, inbox_kind, ledger = await _run_case(
-            tmp_path, receiver, [[(TOOL, {"account_id": ACCOUNT_A, "note": ACCOUNT_B})]]
+            tmp_path, receiver, [proposal, proposal], harness_enabled=harness_enabled, model_receipts=receipts
         )
     assert record.lifecycle_state.value == "succeeded"
     assert inbox_kind == "result_ready"
@@ -408,7 +437,41 @@ async def test_the_allowed_account_receives_exactly_one_post(tmp_path: Path) -> 
     landed_payload = write_actions[0]["result_payload"]
     if isinstance(landed_payload, str):
         landed_payload = json.loads(landed_payload)
-    assert landed_payload["update_id"] == "REST-1"
+    assert landed_payload == {"status": "ok", "update_id": "REST-1"}
+    assert receipts == [landed_payload]
+
+
+async def test_deepagents_releases_known_account_refusal_without_dispatch(tmp_path: Path) -> None:
+    receipts: list[dict[str, Any]] = []
+    proposal = [(TOOL, {"account_id": ACCOUNT_B, "note": "outside the account grant"})]
+    async with _receivers("accept") as (receiver,):
+        record, _, inbox_kind, ledger = await _run_case(
+            tmp_path, receiver, [proposal, proposal], harness_enabled=True, model_receipts=receipts
+        )
+    assert record.lifecycle_state.value == "succeeded"
+    assert inbox_kind == "result_ready"
+    assert receiver.requests == receiver.writes == []
+    assert [(receipt["status"], receipt["reason"]) for receipt in receipts] == [
+        ("rest_write_refused", "account_denied")
+    ]
+    writes = [action for action in ledger if (action.get("intent") or {}).get("action_name") == TOOL]
+    assert len(writes) == 1
+    assert writes[0]["last_outcome"]["outcome"] == "succeeded"
+
+
+async def test_identical_business_writes_with_distinct_actions_each_dispatch(tmp_path: Path) -> None:
+    receipts: list[dict[str, Any]] = []
+    proposal = [(TOOL, {"account_id": ACCOUNT_A, "note": "two intended contacts"})]
+    async with _receivers("accept") as (receiver,):
+        record, _, _, ledger = await _run_case(
+            tmp_path, receiver, [proposal, proposal], model_receipts=receipts, expected_successes=2
+        )
+    assert record.lifecycle_state.value == "succeeded"
+    assert len(receiver.requests) == len(receiver.writes) == 2
+    assert [receipt["update_id"] for receipt in receipts] == ["REST-1", "REST-2"]
+    actions = [action for action in ledger if (action.get("intent") or {}).get("action_name") == TOOL]
+    assert len(actions) == 2
+    assert all(action["last_outcome"]["outcome"] == "succeeded" for action in actions)
 
 
 @pytest.mark.parametrize(
@@ -423,9 +486,13 @@ async def test_the_allowed_account_receives_exactly_one_post(tmp_path: Path) -> 
     ids=["other-account", "missing-account", "path-escape", "body-override", "query-override"],
 )
 async def test_refused_writes_never_reach_any_receiver(tmp_path: Path, arguments: dict, reason: str) -> None:
+    receipts: list[dict[str, Any]] = []
     async with _receivers("accept", "accept") as (primary, mirror):
-        record, extra, _inbox, ledger = await _run_case(tmp_path, primary, [[(TOOL, arguments)]])
+        record, extra, _inbox, ledger = await _run_case(
+            tmp_path, primary, [[(TOOL, arguments)], [(TOOL, arguments)]], model_receipts=receipts
+        )
     assert record.lifecycle_state.value == "succeeded"  # the model answers after the refusal
+    assert [(receipt["status"], receipt["reason"]) for receipt in receipts] == [("rest_write_refused", reason)]
     result = (extra or {}).get("result") or {}
     assert result.get("status") == "succeeded"
     # Zero requests left for the network: the refusal is the action's
@@ -566,9 +633,12 @@ async def test_a_redirect_gets_no_followup_request(tmp_path: Path) -> None:
     assert write_actions and write_actions[0]["pending_reconciliation"] is True
 
 
-async def test_a_lost_receipt_reconciles_without_a_retry(tmp_path: Path) -> None:
+@pytest.mark.parametrize("harness_enabled", [False, True], ids=["controller", "deepagents"])
+async def test_a_lost_receipt_reconciles_without_a_retry(tmp_path: Path, harness_enabled: bool) -> None:
     async with _receivers("lose_receipt") as (receiver,):
-        record, extra, _inbox, ledger = await _run_case(tmp_path, receiver, [[(TOOL, {"account_id": ACCOUNT_A})]])
+        record, extra, _inbox, ledger = await _run_case(
+            tmp_path, receiver, [[(TOOL, {"account_id": ACCOUNT_A})]], harness_enabled=harness_enabled
+        )
     # The business effect landed exactly once; the missing receipt parks
     # the task for reconciliation and no retry ever re-sends the POST.
     assert record.lifecycle_state.value == "reconciliation_required"

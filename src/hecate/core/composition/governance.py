@@ -37,6 +37,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
+from inspect import iscoroutinefunction
 from typing import TYPE_CHECKING, Any
 
 from hecate_governance.action import target_resources_for, tool_arguments_digest
@@ -68,7 +69,7 @@ from hecate_governance.usage import BudgetGate, ReservationStatus, UsageRecord, 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from hecate.execution.governance_revocation import PrincipalLifecycleRevocation
-from hecate.execution.rest_write import RestWriteRefusedError
+from hecate.execution.rest_write import REST_WRITE_REFUSED, RestWriteRefusedError
 from hecate.tools.policy.decision_evidence import (
     ALLOW,
     CLAIM_ATTEMPT_ORIGIN,
@@ -756,7 +757,9 @@ class PlatformGovernance:
         if self._resource_receipt_check is not None and not await self._resource_receipt_check(
             self, key, name, arguments, context
         ):
-            raise GovernanceDeniedError("original receipt withheld by current resource authorization")
+            raise GovernanceDeniedError(
+                "Original action is settled. Original receipt withheld by current resource authorization."
+            )
         if self._environment.tier is EnvironmentTier.SERVER:
             return result
         prepared = await self._prepare(
@@ -795,6 +798,21 @@ class PlatformGovernance:
         if self._claims is None:
             return None
         return await self._claims.resolve(self._resource_basis_key(action_key))
+
+    def registry_receipt_basis(self, route: str) -> dict[str, Any]:
+        """Scope a verified registry execution route to the current workspace."""
+        return {"registry_route": route, "workspace": str(self._workspace_id)}
+
+    def rest_write_refusal_basis(self) -> dict[str, Any] | None:
+        """Identify a server-generated REST write refusal with no downstream effect."""
+        if self._rest_write_guard is None:
+            return None
+        return {"rest_write_refusal": self._rest_write_guard.receipt_binding(), "workspace": str(self._workspace_id)}
+
+    async def _bind_rest_write_refusal(self, key: str, name: str, arguments: dict) -> None:
+        basis = self.rest_write_refusal_basis()
+        if self._claims is not None and basis is not None:
+            await self.bind_resource_receipt(key, name, arguments, basis)
 
     async def completed_result(self, name: str, arguments: dict, context: dict) -> tuple[bool, Any]:
         """Read a decided receipt before applying authorization for new effects."""
@@ -910,10 +928,22 @@ class PlatformGovernance:
             return await self._settle_blocked(key, name, arguments, governed_result, local_claim, call_context)
         metadata = call_context.get("tool_metadata") or {}
         sandbox_required = sandbox_only or bool(decision.policy_outcome and decision.policy_outcome.sandbox_required)
+
         # Exceptions after entering the executor do not establish absence of effects.
+        async def bind_registry_route(route: str) -> None:
+            await self.bind_resource_receipt(key, name, arguments, self.registry_receipt_basis(route))
+
+        registry_dispatch = getattr(registry, "execute_with_receipt_binding", None)
         try:
-            result = await self._dispatch(registry, name, arguments, call_context, sandbox_required)
+            if not sandbox_required and self._claims is not None and iscoroutinefunction(registry_dispatch):
+                result = await registry_dispatch(name, arguments, call_context, bind_registry_route)
+            else:
+                result = await self._dispatch(registry, name, arguments, call_context, sandbox_required)
         except RestWriteRefusedError as exc:
+            try:
+                await self._bind_rest_write_refusal(key, name, arguments)
+            except Exception as binding_error:
+                raise OutcomeUnknownError("receipt write failed after a REST refusal") from binding_error
             result = exc.verdict
         except Exception as exc:
             raise OutcomeUnknownError(f"tool dispatch did not establish an outcome: {exc}") from exc
@@ -967,11 +997,13 @@ class PlatformGovernance:
         """Record a layer-3 governed outcome as the action's result (zero business effect)."""
         from hecate_governance.claims import OutcomeUnknownError
 
-        if owns_claim:
-            try:
+        try:
+            if isinstance(outcome, dict) and outcome.get("status") == REST_WRITE_REFUSED:
+                await self._bind_rest_write_refusal(key, name, arguments)
+            if owns_claim:
                 await self.finish_claim(key, succeeded=True, result=outcome)
-            except Exception as exc:
-                raise OutcomeUnknownError("receipt write failed after a pre-dispatch refusal") from exc
+        except Exception as exc:
+            raise OutcomeUnknownError("receipt write failed after a pre-dispatch refusal") from exc
         self.record_tool_facts(
             invocation_id=key,
             candidates=[],

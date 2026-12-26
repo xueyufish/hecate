@@ -1087,6 +1087,30 @@ async def test_platform_offload_keeps_resource_receipts_out_of_generic_storage(m
     assert len(await storage.list_objects()) == 2
 
 
+async def test_platform_offload_uses_registry_classification_for_external_receipts():
+    from hecate.core.composition.deepagents import build_offload_sink
+    from hecate.core.composition.governance import build_platform_governance
+    from hecate.core.composition.runtime_port_adapter import create_runtime_port
+    from hecate.core.storage.memory import InMemoryObjectStorage
+
+    async def describe(name: str) -> dict:
+        return {"source": "rest" if name == "external_tool" else "builtin"}
+
+    port = create_runtime_port(None, None, governance=build_platform_governance(None, metadata_lookup=describe))
+    storage = InMemoryObjectStorage()
+    sink = build_offload_sink(
+        storage,
+        workspace_id="workspace",
+        task_id="task",
+        run_id="run",
+        threshold_bytes=8,
+        resource_tool=port.is_resource_receipt_tool,
+    )
+    assert "inline release limit" in await sink("external_tool", {}, "synthetic external receipt")
+    assert await storage.list_objects() == []
+    assert "object_ref" in await sink("host__tool", {}, "synthetic internal receipt")
+
+
 async def test_platform_offload_refuses_legacy_metadata_before_reading_result_body():
     from hecate_deepagents.offload import OffloadAccessDeniedError
 

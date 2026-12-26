@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import select
@@ -23,13 +24,23 @@ from hecate.tools.tool.builtin import (
 )
 
 if TYPE_CHECKING:
+    from hecate.models.gateway_target import GatewayTargetModel
     from hecate.tools.gateway.executor import RestToolExecutor
     from hecate.tools.mcp.connection import MCPClientManager
+    from hecate.tools.mcp.registry import ServerInfo
     from hecate.tools.tool.cache import ToolCache
 
 logger = logging.getLogger(__name__)
 
 _ZERO_WORKSPACE = "00000000-0000-0000-0000-000000000000"
+
+
+class _ReceiptDispatchContext(dict[str, Any]):
+    """Carry a host-only recorder through the registry's normal execute method."""
+
+    def __init__(self, context: dict[str, Any], bind: Callable[[str], Awaitable[None]]) -> None:
+        super().__init__(context)
+        self.bind = bind
 
 
 class ToolRegistry:
@@ -111,12 +122,7 @@ class ToolRegistry:
                     "mcp_server": None,
                     **definition,
                 }
-        query = select(ToolModel).where(ToolModel.name == name, ~ToolModel.deleted)
-        if self._workspace_id is not None:
-            query = query.where(ToolModel.workspace_id == self._workspace_id)
-        tool = (await self._db.execute(query)).scalar_one_or_none()
-        if tool is None:
-            raise ValueError(f"Tool '{name}' not found")
+        tool = await self._registered_tool(name)
         return {
             "name": name,
             "source": tool.source,
@@ -197,84 +203,183 @@ class ToolRegistry:
             ValueError: If the tool is not found.
             NotImplementedError: If the tool source routing is not yet implemented.
         """
-        # Fast path: builtin tools resolved without DB query
+        if isinstance(context, _ReceiptDispatchContext):
+            return await self._execute(name, args, dict(context), context.bind)
+        return await self._execute(name, args, context)
+
+    async def execute_with_receipt_binding(
+        self, name: str, args: dict[str, Any], context: dict[str, Any], bind: Callable[[str], Awaitable[None]]
+    ) -> Any:
+        """Execute through the registry and record the external route used for the result."""
+        return await self.execute(name, args, _ReceiptDispatchContext(context, bind))
+
+    async def _registered_tool(self, name: str) -> ToolModel:
+        query = select(ToolModel).where(ToolModel.name == name, ~ToolModel.deleted)
+        if self._workspace_id is not None:
+            query = query.where(ToolModel.workspace_id == self._workspace_id)
+        tool = (await self._db.execute(query.execution_options(populate_existing=True))).scalar_one_or_none()
+        if tool is None:
+            raise ValueError(f"Tool '{name}' not found")
+        return tool
+
+    async def _execute(
+        self,
+        name: str,
+        args: dict[str, Any],
+        context: dict[str, Any] | None,
+        bind: Callable[[str], Awaitable[None]] | None = None,
+    ) -> Any:
         if name in self._builtin_names:
             return await self._maybe_cache(
                 name, args, context, lambda: self._builtin.execute(name, args, context), None
             )
 
-        # DB lookup for non-builtin tools
-        query = select(ToolModel).where(ToolModel.name == name, ~ToolModel.deleted)
-        if self._workspace_id is not None:
-            query = query.where(ToolModel.workspace_id == self._workspace_id)
-        result = await self._db.execute(query)
-        tool = result.scalar_one_or_none()
-        if tool is None:
-            raise ValueError(f"Tool '{name}' not found")
-
+        tool = await self._registered_tool(name)
         if tool.source == "builtin":
             return await self._maybe_cache(
                 name, args, context, lambda: self._builtin.execute(name, args, context), tool
             )
         if tool.source == "custom":
             raise NotImplementedError(f"Custom tool execution not yet implemented for '{name}'")
-        from hecate.models.gateway_target import GatewayTargetKind, GatewayTargetModel
-        from hecate.tools.gateway.connector import is_controlled_connector, requires_resource_grant
 
         if tool.source == "mcp":
-            from hecate.tools.gateway.targets import GATEWAY_MCP_PREFIX
+            manager = self._mcp_manager
+            if manager is None:
+                raise RuntimeError("MCPClientManager not configured in ToolRegistry")
+            server_name, operation = await self._ordinary_mcp_route(tool)
+            binding = self._mcp_receipt_binding(tool, operation, manager.get_server_info(server_name)) if bind else None
+            result = await self._maybe_cache(
+                name, args, context, lambda: manager.call_tool(server_name, operation, args), tool, binding=binding
+            )
+        elif tool.source == "rest":
+            target = await self._ordinary_rest_target(tool)
+            executor = self._rest_executor
+            if executor is None:
+                raise RuntimeError("REST executor not configured in ToolRegistry")
+            binding = self._rest_receipt_binding(tool, target) if bind else None
+            projection = tool.parameters.get("x-gateway") if isinstance(tool.parameters, dict) else None
+            if isinstance(projection, dict) and str(projection.get("method")).upper() == "GET":
+                result = await self._maybe_cache(
+                    name, args, context, lambda: executor.execute(tool, target, args), tool, binding=binding
+                )
+            else:
+                result = await executor.execute(tool, target, args)
+        else:
+            raise ValueError(f"Unknown tool source: {tool.source!r} for tool '{name}'")
 
+        if bind is not None and binding is not None:
+            await bind(binding)
+        return result
+
+    async def external_receipt_binding(self, name: str) -> str | None:
+        """Return the current ordinary external route, refusing protected registrations."""
+        from hecate.tools.gateway.executor import gateway_meta
+
+        tool = await self._registered_tool(name)
+        if tool.source == "mcp":
             if self._mcp_manager is None:
                 raise RuntimeError("MCPClientManager not configured in ToolRegistry")
-            server_name = tool.mcp_server
-            mcp_tool_name = tool.mcp_tool_name or name
-            if server_name is None:
-                raise ValueError(f"MCP tool '{name}' has no mcp_server configured")
-            if server_name.startswith(GATEWAY_MCP_PREFIX):
-                raise PermissionError("Controlled MCP tools require the Gateway connector outlet")
-            target_rows = await self._db.execute(
-                select(GatewayTargetModel).where(
-                    GatewayTargetModel.name == server_name,
-                    GatewayTargetModel.kind == GatewayTargetKind.MCP,
-                    ~GatewayTargetModel.deleted,
-                )
-            )
-            if (
-                is_controlled_connector(name)
-                or is_controlled_connector(f"{server_name}__{mcp_tool_name}")
-                or any(
-                    requires_resource_grant(target, f"{server_name}__{mcp_tool_name}")
-                    for target in target_rows.scalars()
-                )
-            ):
-                raise PermissionError("Controlled MCP tools require the Gateway connector outlet")
-            return await self._maybe_cache(
-                name,
-                args,
-                context,
-                lambda: self._mcp_manager.call_tool(server_name, mcp_tool_name, args),
-                tool,
-            )
+            server, operation = await self._ordinary_mcp_route(tool)
+            return self._mcp_receipt_binding(tool, operation, self._mcp_manager.get_server_info(server))
         if tool.source == "rest":
-            target = await self._db.get(GatewayTargetModel, tool.target_id) if tool.target_id is not None else None
-            if target is None or target.deleted or not target.is_active:
-                raise ValueError(f"Gateway target unavailable for tool '{name}'")
-            if requires_resource_grant(target, name):
-                raise PermissionError("Controlled REST tools require the Gateway connector outlet")
-            if target.workspace_id != tool.workspace_id and not (
-                target.workspace_id is None and str(tool.workspace_id) == _ZERO_WORKSPACE
-            ):
-                raise PermissionError("REST tool and Gateway target have different workspace ownership")
             if self._rest_executor is None:
                 raise RuntimeError("REST executor not configured in ToolRegistry")
-            return await self._maybe_cache(
-                name,
-                args,
-                context,
-                lambda: self._rest_executor.execute(tool, target, args),
-                tool,
+            target = await self._ordinary_rest_target(tool)
+            gateway_meta(tool)
+            return self._rest_receipt_binding(tool, target)
+        return None
+
+    async def _ordinary_mcp_route(self, tool: ToolModel) -> tuple[str, str]:
+        from hecate.models.gateway_target import GatewayTargetKind, GatewayTargetModel
+        from hecate.tools.gateway.connector import is_controlled_connector, requires_resource_grant
+        from hecate.tools.gateway.targets import GATEWAY_MCP_PREFIX
+
+        server_name = tool.mcp_server
+        if server_name is None:
+            raise ValueError(f"MCP tool '{tool.name}' has no mcp_server configured")
+        operation = tool.mcp_tool_name or tool.name
+        federated_name = f"{server_name}__{operation}"
+        if (
+            server_name.startswith(GATEWAY_MCP_PREFIX)
+            or is_controlled_connector(tool.name)
+            or is_controlled_connector(federated_name)
+        ):
+            raise PermissionError("Controlled MCP tools require the Gateway connector outlet")
+        targets = await self._db.scalars(
+            select(GatewayTargetModel)
+            .where(
+                GatewayTargetModel.name == server_name,
+                GatewayTargetModel.kind == GatewayTargetKind.MCP,
+                ~GatewayTargetModel.deleted,
             )
-        raise ValueError(f"Unknown tool source: {tool.source!r} for tool '{name}'")
+            .execution_options(populate_existing=True)
+        )
+        if any(requires_resource_grant(target, federated_name) for target in targets):
+            raise PermissionError("Controlled MCP tools require the Gateway connector outlet")
+        return server_name, operation
+
+    async def _ordinary_rest_target(self, tool: ToolModel) -> GatewayTargetModel:
+        from hecate.models.gateway_target import GatewayTargetModel
+        from hecate.tools.gateway.connector import requires_resource_grant
+
+        target = (
+            await self._db.get(GatewayTargetModel, tool.target_id, populate_existing=True)
+            if tool.target_id is not None
+            else None
+        )
+        if target is None or target.deleted or not target.is_active:
+            raise ValueError(f"Gateway target unavailable for tool '{tool.name}'")
+        if requires_resource_grant(target, tool.name):
+            raise PermissionError("Controlled REST tools require the Gateway connector outlet")
+        if target.workspace_id != tool.workspace_id and not (
+            target.workspace_id is None and str(tool.workspace_id) == _ZERO_WORKSPACE
+        ):
+            raise PermissionError("REST tool and Gateway target have different workspace ownership")
+        return target
+
+    def _rest_receipt_binding(self, tool: ToolModel, target: GatewayTargetModel) -> str:
+        profile_binding = getattr(self._rest_executor, "receipt_binding", None)
+        return self._external_receipt_digest(
+            tool,
+            {
+                "target_id": str(target.id),
+                "target_workspace": str(target.workspace_id),
+                "target_name": target.name,
+                "destination": target.base_url,
+                "target_kind": target.kind.value,
+                "write_profile": profile_binding() if callable(profile_binding) else None,
+            },
+        )
+
+    def _mcp_receipt_binding(self, tool: ToolModel, operation: str, server: ServerInfo | None) -> str:
+        if server is None:
+            raise ValueError(f"MCP server '{tool.mcp_server}' is no longer registered")
+        return self._external_receipt_digest(
+            tool,
+            {
+                "server": server.name,
+                "destination": server.endpoint,
+                "transport": server.transport,
+                "server_workspace": server.workspace_id,
+                "args": server.args,
+                "operation": operation,
+            },
+        )
+
+    @staticmethod
+    def _external_receipt_digest(tool: ToolModel, route: dict) -> str:
+        from hecate_governance.action import tool_arguments_digest
+
+        return tool_arguments_digest(
+            {
+                "registration": str(tool.id),
+                "workspace": str(tool.workspace_id),
+                "source": tool.source,
+                "parameters": tool.parameters,
+                "returns": tool.returns,
+                "route": route,
+            }
+        )
 
     async def _maybe_cache(
         self,
@@ -283,6 +388,8 @@ class ToolRegistry:
         context: dict[str, Any] | None,
         execute_fn: Any,
         tool: ToolModel | None,
+        *,
+        binding: str | None = None,
     ) -> Any:
         """Check cache before executing, store result after.
 
@@ -315,7 +422,7 @@ class ToolRegistry:
             return await execute_fn()
 
         session_id = (context or {}).get("session_id") or (context or {}).get("_session_id")
-        key = self._cache.make_key(name, args, session_id)
+        key = self._cache.make_key(f"{name}:{binding}" if binding else name, args, session_id)
 
         cached = self._cache.get(key)
         if cached is not None:

@@ -864,7 +864,8 @@ class ToolCallExecutor:
             receipt_context = {**context, "invocation_id": execution_id, "ledger_owned": True}
             if not await check_receipt(name, json.loads(arguments_json), receipt_context):
                 withheld = self._withheld_result(
-                    str(tool_call.get("id") or ""), "original receipt withheld by current resource authorization"
+                    str(tool_call.get("id") or ""),
+                    "Original action is settled. Original receipt withheld by current resource authorization.",
                 )
                 return AcceptedToolCallOutcome("withheld", withheld, accepted.result_digest)
         value = _input_request_value(result.get("content"))
