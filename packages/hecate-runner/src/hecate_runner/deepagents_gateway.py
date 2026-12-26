@@ -112,9 +112,10 @@ class _GatewayBusinessPort:
     model port (the runner carries no tracing backend).
     """
 
-    def __init__(self, engine: Any, state: Any) -> None:
+    def __init__(self, engine: Any, state: Any, origin: RunRef) -> None:
         self._engine = engine
         self._state = state
+        self._origin = BackendRef(RefKind.RUN, origin.issuer_domain, origin.run_id)
 
     async def create_span(self, name: str, parent_id: Any = None, attributes: dict | None = None) -> Any:  # noqa: ARG002
         """No-op tracing surface the executor's span protocol requires."""
@@ -123,13 +124,20 @@ class _GatewayBusinessPort:
     async def end_span(self, span_id: Any, output_data: dict | None = None, usage: dict | None = None) -> None:  # noqa: ARG002
         return None
 
-    async def tool_execute_sandbox(self, name: str, args: dict[str, Any], context: dict[str, Any] | None = None) -> Any:  # noqa: ARG002
-        """Sandboxed execution is unsupported on the runner host."""
+    async def tool_execute_sandbox(self, name: str, args: dict[str, Any], context: dict[str, Any] | None = None) -> Any:
+        """Forward managed Skill actions to the platform Sandbox."""
+        from .skill_dispatch import MANAGED_SKILL_TOOL
+
+        if name == MANAGED_SKILL_TOOL:
+            return await self.tool_execute(name, args, context)
         raise RuntimeError("sandboxed tool execution is not supported on the runner host")
 
     async def tool_execute(self, name: str, args: dict[str, Any], context: dict[str, Any] | None = None) -> Any:
         from .deepagents import OFFLOAD_READ_TOOL
+        from .skill_dispatch import MANAGED_SKILL_TOOL
 
+        if name == MANAGED_SKILL_TOOL and context is not None:
+            context = {**context, "_runner_skill_origin": self._origin}
         outcome = await self._engine._dispatch_tool(self._state, name, dict(args or {}), accepted_context=context)
         status = str(outcome.get("status") or "")
         if status == "awaiting_approval":
@@ -250,7 +258,7 @@ class RunnerGovernedActionGateway:
             lease=lease,
         )
         self._executor = ToolCallExecutor(
-            port=_GatewayBusinessPort(engine, state),
+            port=_GatewayBusinessPort(engine, state, run_ref),
             action_hook=self._hook,
             tool_side_effects={name: SideEffectClass(effect) for name, effect in self._tool_side_effects.items()},
         )
@@ -272,7 +280,7 @@ class RunnerGovernedActionGateway:
                 lease=lease,
             )
             adopted_executor = ToolCallExecutor(
-                port=_GatewayBusinessPort(engine, state),
+                port=_GatewayBusinessPort(engine, state, original_run),
                 action_hook=adopted_hook,
                 tool_side_effects={name: SideEffectClass(effect) for name, effect in self._tool_side_effects.items()},
             )
@@ -680,6 +688,22 @@ class RunnerGovernedActionGateway:
             raise OutcomeUnknownBlockError(content, action_ref=ref.execution_id)
         if status == "invalid":
             raise OutcomeUnknownBlockError(content, action_ref=ref.execution_id)
+        from .skill_dispatch import MANAGED_SKILL_TOOL
+
+        if status == "succeeded" and any(
+            action.action_key == ref.action_key and action.tool == MANAGED_SKILL_TOOL
+            for action in self._batch_actions[ref.decision_step_id]
+        ):
+            # A protected receipt is issued once to the live worker. It
+            # never becomes a reusable entry in the batch result cache.
+            live_content = self._state.live_skill_results.pop(ref.execution_id, None)
+            return ControlledActionResult(
+                status="succeeded" if live_content is not None else "failed",
+                content=live_content
+                if live_content is not None
+                else "protected Skill result is unavailable for release",
+                ref=ref,
+            )
         identity = self._batch_identity.get(ref.decision_step_id, self._run_ref)
         if status == "succeeded" and identity != self._run_ref and ref.execution_id in self._deferred_receipts:
             action = next(
@@ -1047,6 +1071,12 @@ class RunnerGovernedActionGateway:
     def _render_outcome(self, action: AcceptedAction, outcome: AcceptedActionOutcome) -> tuple[str, str]:
         """Map one ledger-backed outcome to (gateway status, model text)."""
         if outcome.status == "succeeded":
+            from .skill_dispatch import MANAGED_SKILL_TOOL
+
+            if action.tool == MANAGED_SKILL_TOOL:
+                if outcome.execution_id not in self._state.live_skill_results:
+                    return "withheld", "protected Skill result is unavailable for release"
+                return "succeeded", ""
             return "succeeded", self._render(outcome.result if outcome.result is not None else {"ok": True})
         if outcome.status == "failed":
             return "failed", self._render(outcome.result if outcome.result is not None else {"ok": False})

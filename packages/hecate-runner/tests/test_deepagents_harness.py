@@ -2719,12 +2719,10 @@ async def test_deepagents_lease_wait_timeout_preserves_state_and_recovers_safely
     """Round-2 review: when a competing lease stays held past the wait window,
     the waiting worker refuses to overwrite durable task state (strict lease
     ownership), reports a diagnosable unavailable status, and a subsequent
-    resume after lease expiry recovers and completes the approved action once."""
+    resume after explicit lease release recovers and completes the approved action once."""
     from hecate_durable.storage.lease import task_dispatch_lease_key
     from hecate_runner import engine as engine_module
 
-    monkeypatch.setattr(engine_module, "_DISPATCH_LEASE_TTL_SECONDS", 0.25)
-    monkeypatch.setattr(engine_module, "_DISPATCH_LEASE_WAIT_GRACE_SECONDS", 0.0)
     profile_dir = write_profile(
         deepagents_profile.parent / "lease-timeout-recover",
         allowlist=["query_inventory", "submit_ticket"],
@@ -2743,6 +2741,7 @@ async def test_deepagents_lease_wait_timeout_preserves_state_and_recovers_safely
         "recovered after timeout",
     )
     await model.start()
+    workers = []
     try:
         path = profile_dir / "runner.json"
         config = json.loads(path.read_text(encoding="utf-8"))
@@ -2750,42 +2749,64 @@ async def test_deepagents_lease_wait_timeout_preserves_state_and_recovers_safely
         path.write_text(json.dumps(config), encoding="utf-8")
 
         harness = _Harness(profile_dir, api)
+        workers.append(harness)
         run_id, state = await harness.engine.submit("app-reader", {"prompt": "file ticket"}, ("domain_a",))
         assert state is not None
         parked = await harness.engine.wait_for(run_id)
         assert parked.status == "waiting_approval"
         task_ref = parked.task_ref
+        run_ref = parked.run_ref
+        store = harness.durable.store
+        record = store.get_task_state(task_ref)
+        assert record is not None
+        assert record.lifecycle_state is TaskLifecycleState.WAITING_APPROVAL
+        assert parked.wait_token and record.extra["wait"]["wait_token"] == parked.wait_token
+        (execution_id,) = record.extra["harness_pending_actions"]
+        assert api.calls == []
+        assert store.list_run_actions(run_ref) == []
+
+        await harness.engine.close()
         lease_key = task_dispatch_lease_key(task_ref.issuer_domain, task_ref.id)
-        # Competing worker holds a lease longer than our 0.25s wait window.
-        assert harness.durable.store.leases.acquire(lease_key, "competing-worker", 0.9) is not None
-        rec = harness.durable.store.get_task_state(task_ref)
+        lease_ttl = engine_module._DISPATCH_LEASE_TTL_SECONDS
+        competition = store.leases.acquire(lease_key, "competing-worker", lease_ttl)
+        assert competition is not None
         receipt, reason = harness.durable.apply_wake(
             command_id=f"wake-{uuid.uuid4()}",
             kind="resume",
             issuer="app-reader",
             task_ref=task_ref,
-            wait_token=rec.extra["wait"]["wait_token"],
+            wait_token=parked.wait_token,
             approval_ref="approval-timeout-1",
             keep_run_linkage=True,
         )
         assert reason is None and receipt.state.value == "applied"
-        await harness.engine.close()
-        harness.durable.store.dispose()
+        queued = store.get_task_state(task_ref)
+        assert queued is not None
+        assert queued.lifecycle_state is TaskLifecycleState.QUEUED
 
-        # First recovery attempt times out waiting for the competing lease.
-        worker = _Harness(profile_dir, api)
-        assert worker.engine.resume(task_ref, parked.run_ref, {}) is not None
-        timed_out = await _wait_terminal(worker.engine, run_id)
+        # Shorten only the blocked attempt, while the competing lease remains live.
+        with monkeypatch.context() as contention:
+            contention.setattr(engine_module, "_DISPATCH_LEASE_TTL_SECONDS", 0.25)
+            contention.setattr(engine_module, "_DISPATCH_LEASE_WAIT_GRACE_SECONDS", 0.0)
+            blocked_worker = _Harness(profile_dir, api)
+            workers.append(blocked_worker)
+            assert blocked_worker.engine.resume(task_ref, run_ref, {}) is not None
+            timed_out = await _wait_terminal(blocked_worker.engine, run_id)
         assert timed_out.status == "unknown"
         assert timed_out.result is not None
         assert timed_out.result["error_category"] == "dispatch_lease_unavailable"
         assert api.calls == []
-        # Durable task state was NOT overwritten by the worker without a lease.
-        assert worker.durable.store.get_task_state(task_ref).lifecycle_state is TaskLifecycleState.QUEUED
+        assert store.get_task_state(task_ref) == queued
+        assert store.list_run_actions(run_ref) == []
+        assert (
+            store.leases.renew(lease_key, competition.holder, lease_ttl, fencing_token=competition.fencing_token)
+            is not None
+        )
+        assert store.leases.release(lease_key, competition.holder, fencing_token=competition.fencing_token)
 
-        # Once the competing lease expires, retry recovers cleanly and dispatches once.
-        await asyncio.sleep(0.8)
-        assert worker.engine.resume(task_ref, parked.run_ref, {}) is not None
+        worker = _Harness(profile_dir, api)
+        workers.append(worker)
+        assert worker.engine.resume(task_ref, run_ref, {}) is not None
         recovered = await _wait_terminal(worker.engine, run_id)
         assert recovered.status == "succeeded", recovered.error
         assert api.calls == [
@@ -2796,9 +2817,20 @@ async def test_deepagents_lease_wait_timeout_preserves_state_and_recovers_safely
             }
         ]
         assert worker.durable.store.get_task_state(task_ref).lifecycle_state is TaskLifecycleState.SUCCEEDED
-        await worker.engine.close()
-        worker.durable.store.dispose()
+        assert recovered.task_ref == task_ref
+        assert recovered.run_ref == run_ref
+        (action,) = store.list_run_actions(run_ref)
+        assert action["execution_id"] == execution_id
+        approval = store.read_local_approval(f"harness:{run_ref.issuer_domain}:{run_ref.id}:{execution_id}")
+        assert approval is not None
+        assert approval["judgment"] == "approved"
+        assert approval["consumed_by"] == execution_id
+        takeover_token = store.leases.current_token(lease_key)
+        assert takeover_token is not None and takeover_token > competition.fencing_token
     finally:
+        for worker in reversed(workers):
+            await worker.engine.close()
+            worker.durable.store.dispose()
         await model.stop()
 
 

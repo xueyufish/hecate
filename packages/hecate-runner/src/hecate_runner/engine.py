@@ -50,9 +50,10 @@ from .durable import (
     record_outcome_async,
 )
 from .evidence import OUTCOME_FAILED, EvidenceStore
-from .managed import MANAGED_ISSUER, LeaseGate, LeaseRefusedError, ManagedIdentity
+from .managed import MANAGED_ISSUER, LeaseGate, LeaseRefusedError, ManagedChannel, ManagedIdentity
 from .profile import BUILTIN_TOOL_SCHEMAS, Profile, ProfileError, _check_local_schema_refs
 from .runtime_trust import REVOCATION_CATEGORY, REVOCATION_STATUS, RevocationRefusal, RuntimeTrustRevokedError
+from .skill_dispatch import MANAGED_SKILL_RESULT_BYTES, MANAGED_SKILL_TOOL
 
 # step7 2.5: dispatch outcome status → governance error category. The four
 # failure classes stay distinguishable in evidence; unknown outcomes never
@@ -230,6 +231,7 @@ class RunState:
     limit_stop_category: str | None = None
     task_deadline_at: Any = None
     cancel_event: asyncio.Event | None = None
+    live_skill_results: dict[str, str] = field(default_factory=dict)
 
 
 class EvidenceUnavailableError(Exception):
@@ -254,11 +256,13 @@ class ExecutionEngine:
         budget_gate: Any = None,
         governance_service: Any = None,
         trust_guard: Any = None,
+        skill_channel: ManagedChannel | None = None,
     ) -> None:
         # ``tool_dispatch`` signature: (tool_name, arguments, principal, domains).
         self._profile = profile
         self._evidence = evidence
         self._tool_dispatch = tool_dispatch
+        self._skill_channel = skill_channel
         self._durable = durable
         # Runtime trust re-check (opt-in): re-reads the operator's artifact
         # trust policy before every new model request and real tool
@@ -370,6 +374,70 @@ class ExecutionEngine:
         if run_ref is None:
             return legacy
         return uuid.uuid5(uuid.NAMESPACE_URL, f"runner-attempt:{run_ref.issuer_domain}:{run_ref.id}")
+
+    def _managed_skill_available(self, state: RunState) -> bool:
+        return state.managed and self._profile.managed_skill is not None and self._skill_channel is not None
+
+    def _has_prior_skill_output(self, task_ref: BackendRef, active_run: BackendRef | None) -> bool:
+        if self._durable is None:
+            return False
+        store = self._durable.store
+        runs = set(store.event_runs_for_task(task_ref))
+        if active_run is not None:
+            runs.add(active_run)
+        # The checkpoint can carry tool messages, summaries and model drafts.
+        # A fresh process cannot reauthorize a prior live-only Skill receipt.
+        return any(
+            (record.get("intent") or {}).get("action_name") == MANAGED_SKILL_TOOL
+            and (record.get("last_outcome") or {}).get("outcome") == "succeeded"
+            for run in runs
+            for record in store.list_run_actions(run)
+        )
+
+    async def _dispatch_skill_script(self, state: RunState, accepted_context: dict | None) -> dict:
+        binding = self._profile.managed_skill
+        channel = self._skill_channel
+        context = accepted_context or {}
+        invocation_id = context.get("invocation_id")
+        origin = context.get("_runner_skill_origin")
+        if (
+            not state.managed
+            or binding is None
+            or channel is None
+            or state.controller_lease is None
+            or state.task_ref is None
+            or state.run_ref is None
+            or context.get("ledger_owned") is not True
+            or not context.get("approval_ref")
+            or not isinstance(invocation_id, str)
+            or not isinstance(origin, BackendRef)
+        ):
+            return {"status": "authorization", "detail": "managed Skill requires an approved and claimed action"}
+        self._renew_dispatch_lease(state)
+        response = await channel.dispatch_skill_script(
+            task_ref=state.task_ref,
+            run_ref=state.run_ref,
+            origin_ref=origin,
+            invocation_id=invocation_id,
+        )
+        if response is None:
+            return {"status": "unknown", "detail": "managed Skill outcome could not be established"}
+        if response.get("status") == "authorization":
+            return {"status": "authorization", "detail": "managed Skill authorization refused"}
+        content = response.get("content")
+        if (
+            response.get("status") != "ok"
+            or not isinstance(content, str)
+            or len(content.encode("utf-8")) > MANAGED_SKILL_RESULT_BYTES
+        ):
+            return {"status": "unknown", "detail": "managed Skill returned an invalid receipt"}
+        self._renew_dispatch_lease(state)
+        if state.cancel_requested:
+            raise CooperativeCancellationError
+        state.live_skill_results[invocation_id] = content
+        # Only the active gateway may render the content. The durable action
+        # ledger and general tool evidence receive a status-only receipt.
+        return {"status": "ok"}
 
     async def _dispatch_tool(
         self, state: RunState, tool_name: str, arguments: dict, *, accepted_context: dict | None = None
@@ -551,6 +619,8 @@ class ExecutionEngine:
                 outcome = {"status": "store_unavailable", "detail": str(exc)}
         elif arguments.get("domain") not in state.domains:
             outcome = {"status": "authorization", "detail": "requested domain is outside the trusted identity scope"}
+        elif tool_name == MANAGED_SKILL_TOOL:
+            outcome = await self._dispatch_skill_script(state, accepted_context)
         else:
             try:
                 outcome = await self._tool_dispatch(tool_name, arguments, state.principal, list(state.domains))
@@ -2645,6 +2715,15 @@ class ExecutionEngine:
             run_id=durable_run.id if durable_run else run_id,
         )
         await _asyncio.to_thread(self._durable.begin_run, state.task_ref, lease=handle)
+
+        if self._managed_skill_available(state) and await _asyncio.to_thread(
+            self._has_prior_skill_output, state.task_ref, durable_run
+        ):
+            state.needs_reconciliation = True
+            state.status = "unknown"
+            state.error = "protected Skill output cannot be released from a prior checkpoint"
+            state.result = {"status": "unknown", "error_category": "skill_receipt_unavailable", "error": state.error}
+            return
 
         # Continue the run's durable event sequence across re-entries.
         cursor, has_more = 0, True

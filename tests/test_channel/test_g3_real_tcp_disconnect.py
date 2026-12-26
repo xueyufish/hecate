@@ -574,7 +574,15 @@ async def test_real_tcp_disconnect_unrecoverable_content_stops_for_reconciliatio
     from hecate_runtime.eventstore import EventType
 
     original_events = await entry_stack.store.get_events(session_id)
-    dropped_calls = {"call_1", "call_2"}
+    # Match the IDs assigned by the runtime and recorded in the success receipts.
+    succeeded_call_ids = {
+        event.payload["tool_call_id"]
+        for event in original_events
+        if event.event_type is EventType.TOOL_RESULT
+        and event.payload is not None
+        and event.payload.get("status") == "succeeded"
+    }
+    assert len(succeeded_call_ids) == 2
 
     def keep(event):
         event_payload = event.payload or {}
@@ -583,7 +591,7 @@ async def test_real_tcp_disconnect_unrecoverable_content_stops_for_reconciliatio
             and event_payload.get("channel") == "messages"
             and isinstance(event_payload.get("value"), list)
             and any(
-                isinstance(item, dict) and item.get("role") == "tool" and item.get("tool_call_id") in dropped_calls
+                isinstance(item, dict) and item.get("role") == "tool" and item.get("tool_call_id") in succeeded_call_ids
                 for item in event_payload["value"]
             )
         )

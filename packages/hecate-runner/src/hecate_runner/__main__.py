@@ -110,7 +110,7 @@ def main(argv: list[str] | None = None) -> int:
         # Freeze from the policy admission verified, while retaining ownership
         # of the host lock even if guard initialization fails.
         trust_guard = None
-        if args.artifact_trust_recheck:
+        if args.artifact_trust_recheck or profile.managed_skill is not None:
             from .runtime_trust import RuntimeTrustGuard
 
             if profile.artifact_admission is None or artifact_trust is None:  # unreachable: validated above
@@ -307,6 +307,7 @@ def _run_profile(profile: Profile, args: argparse.Namespace, *, trust_guard: Any
         durable=durable,
         managed_identity=managed_identity,
         lease_gate=lease_gate,
+        skill_channel=channel if profile.managed_skill is not None else None,
         dispatch_binding=business_api,
         governance_service=governance_service,
         trust_guard=trust_guard,

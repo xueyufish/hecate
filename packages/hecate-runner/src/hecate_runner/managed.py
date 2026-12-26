@@ -940,6 +940,30 @@ class ManagedChannel:
             auth=True,
         )
 
+    async def dispatch_skill_script(
+        self,
+        *,
+        task_ref: BackendRef,
+        run_ref: BackendRef,
+        origin_ref: BackendRef,
+        invocation_id: str,
+    ) -> dict[str, Any] | None:
+        """Request execution of the action already claimed by the trusted host."""
+        from .skill_dispatch import MANAGED_SKILL_PATH
+
+        return await self._request(
+            "POST",
+            MANAGED_SKILL_PATH,
+            payload={
+                "version": 1,
+                "local_task_ref": task_ref.to_dict(),
+                "local_run_ref": run_ref.to_dict(),
+                "origin_run_ref": origin_ref.to_dict(),
+                "invocation_id": invocation_id,
+                **self._reported_fingerprint(),
+            },
+        )
+
     # -- transport ---------------------------------------------------------------
 
     def _new_nonce(self) -> str:
