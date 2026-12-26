@@ -1150,12 +1150,13 @@ async def test_deepagents_offload_reference_lifecycle(deepagents_profile) -> Non
     identity, refuse foreign domains, refuse missing objects and digest
     mismatches, and an offload failure never duplicates the business
     write."""
+    offload_dir = deepagents_profile.parent / "offload-objects"
     profile_dir = write_profile(
         deepagents_profile.parent / "offload-profile",
         durable={"database_url": f"sqlite:///{deepagents_profile.parent / 'offload.db'}", "workspace": "ws-a"},
         controller_loop=True,
         harness="deepagents",
-        deepagents={"offload_threshold_bytes": 64},
+        deepagents={"offload_threshold_bytes": 1, "offload_dir": str(offload_dir)},
     )
     big_result = "X" * 4096
 
@@ -1198,6 +1199,17 @@ async def test_deepagents_offload_reference_lifecycle(deepagents_profile) -> Non
                     reference = json.loads(content)
         assert reference is not None and reference["object_ref"]
 
+        from hecate_deepagents.offload import content_digest_of
+
+        scan_root = Path("\\\\?\\" + str(offload_dir.resolve())) if os.name == "nt" else offload_dir
+        files = [path for path in scan_root.rglob("*") if path.is_file()]
+        assert len(files) == 1
+        (stored,) = files
+        assert stored.suffix == ".bin"
+        assert reference["object_ref"] == stored.relative_to(scan_root).as_posix()
+        assert reference["content_digest"] == content_digest_of(stored.read_bytes())
+        assert not (profile_dir / "offload").exists()
+
         # Restart: a fresh engine on the same profile reads under the
         # verified identity and the run's verified domains.
         restarted = _Harness(profile_dir, business)
@@ -1212,6 +1224,7 @@ async def test_deepagents_offload_reference_lifecycle(deepagents_profile) -> Non
             run_ref=final.run_ref,
         )
         payload = await restarted.engine.read_offloaded_reference(read_state, {**reference, "tool": "query_inventory"})
+        assert payload == stored.read_bytes()
         assert big_result in payload.decode("utf-8")
 
         # Foreign domains refuse even with the same principal.

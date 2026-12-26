@@ -53,7 +53,7 @@ from .evidence import OUTCOME_FAILED, EvidenceStore
 from .managed import MANAGED_ISSUER, LeaseGate, LeaseRefusedError, ManagedChannel, ManagedIdentity
 from .profile import BUILTIN_TOOL_SCHEMAS, Profile, ProfileError, _check_local_schema_refs
 from .runtime_trust import REVOCATION_CATEGORY, REVOCATION_STATUS, RevocationRefusal, RuntimeTrustRevokedError
-from .skill_dispatch import MANAGED_SKILL_RESULT_BYTES, MANAGED_SKILL_TOOL
+from .skill_dispatch import MANAGED_SKILL_RESULT_BYTES, MANAGED_SKILL_SUCCEEDED_WITHHELD, MANAGED_SKILL_TOOL
 
 # step7 2.5: dispatch outcome status → governance error category. The four
 # failure classes stay distinguishable in evidence; unknown outcomes never
@@ -422,18 +422,19 @@ class ExecutionEngine:
         )
         if response is None:
             return {"status": "unknown", "detail": "managed Skill outcome could not be established"}
-        if response.get("status") == "authorization":
-            return {"status": "authorization", "detail": "managed Skill authorization refused"}
-        content = response.get("content")
-        if (
-            response.get("status") != "ok"
-            or not isinstance(content, str)
-            or len(content.encode("utf-8")) > MANAGED_SKILL_RESULT_BYTES
-        ):
-            return {"status": "unknown", "detail": "managed Skill returned an invalid receipt"}
         self._renew_dispatch_lease(state)
+        status = response.get("status")
+        if status == "authorization":
+            return {"status": "authorization", "detail": "managed Skill authorization refused"}
+        if status == "failed":
+            return {"status": "failed", "detail": "managed Skill script failed"}
+        if status == MANAGED_SKILL_SUCCEEDED_WITHHELD:
+            return {"status": MANAGED_SKILL_SUCCEEDED_WITHHELD}
+        content = response.get("content")
+        if status != "ok" or not isinstance(content, str) or len(content.encode("utf-8")) > MANAGED_SKILL_RESULT_BYTES:
+            return {"status": "unknown", "detail": "managed Skill returned an invalid receipt"}
         if state.cancel_requested:
-            raise CooperativeCancellationError
+            return {"status": MANAGED_SKILL_SUCCEEDED_WITHHELD}
         state.live_skill_results[invocation_id] = content
         # Only the active gateway may render the content. The durable action
         # ledger and general tool evidence receive a status-only receipt.
@@ -630,7 +631,13 @@ class ExecutionEngine:
                 raise
         # A pre-dispatch refusal has no business output to validate. Preserve
         # the denial rather than recording an unknown external effect.
-        output_detail = None if trust_refusal is not None else self._output_schema_violation(tool_name, outcome)
+        # Managed Skill validates the live response at the channel boundary.
+        # Its status-only ledger receipt is outside the tool's content schema.
+        output_detail = (
+            None
+            if trust_refusal is not None or tool_name == MANAGED_SKILL_TOOL
+            else self._output_schema_violation(tool_name, outcome)
+        )
         if output_detail is not None:
             # step7 2.5: an off-contract result is not consumed as success —
             # the side effect already happened, so the outcome is unknown and
@@ -662,7 +669,13 @@ class ExecutionEngine:
             }
             self.record_tool_result(state, tool_name, outcome)
             return outcome
-        evidence_outcome = "ok" if status == "ok" else "denied" if status == "authorization" else "failed"
+        evidence_outcome = (
+            "ok"
+            if status in ("ok", MANAGED_SKILL_SUCCEEDED_WITHHELD)
+            else "denied"
+            if status == "authorization"
+            else "failed"
+        )
         detail: dict[str, str] = {"tool": tool_name, "status": status}
         category = ERROR_CATEGORY_BY_STATUS.get(status)
         if category is not None:
@@ -2716,9 +2729,7 @@ class ExecutionEngine:
         )
         await _asyncio.to_thread(self._durable.begin_run, state.task_ref, lease=handle)
 
-        if self._managed_skill_available(state) and await _asyncio.to_thread(
-            self._has_prior_skill_output, state.task_ref, durable_run
-        ):
+        if state.managed and await _asyncio.to_thread(self._has_prior_skill_output, state.task_ref, durable_run):
             state.needs_reconciliation = True
             state.status = "unknown"
             state.error = "protected Skill output cannot be released from a prior checkpoint"
