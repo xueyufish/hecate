@@ -13,7 +13,7 @@ import uuid
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from hecate_llm.service import LLMResponse, llm_service
 from hecate_runtime.errors import ApprovalWaitSignal, ExecutionStoppedError, MaxSuperstepsError
 from hecate_runtime.eventstore import EventStore
@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from hecate.channel.ai_disclosure import disclose_chat
 from hecate.core.auth_context import AuthContext
 from hecate.core.composition.entry_assembly import (
     build_tool_registry as _build_tool_registry,
@@ -170,6 +171,7 @@ async def create_chat_completion(
     event_store: Annotated[EventStore, Depends(get_event_store)],
     session_state_store: Annotated[SessionStateStore, Depends(get_session_state_store)],
     http_request: Request,
+    http_response: Response,
 ):
     """Create a chat completion via the unified execution engine.
 
@@ -225,9 +227,9 @@ async def create_chat_completion(
             if isinstance(result, StreamingResponse):
                 result.headers["X-Queue-Position"] = str(lock_info["queue_position"])
                 result.headers["X-Queue-Wait-Ms"] = str(lock_info["wait_ms"])
-                return hold_lock_over_stream(lock_ctx, result)
+                return disclose_chat(hold_lock_over_stream(lock_ctx, result), http_response)
             await lock_ctx.__aexit__(None, None, None)
-            return result
+            return disclose_chat(result, http_response)
         except TimeoutError:
             raise HTTPException(
                 status_code=408,
@@ -240,7 +242,7 @@ async def create_chat_completion(
                 },
             ) from None
     else:
-        return await _process_chat(
+        result = await _process_chat(
             request,
             db,
             ctx.user_id,
@@ -251,6 +253,7 @@ async def create_chat_completion(
             raw_agent=raw_agent,
             cancel_check=_disconnect_check(http_request),
         )
+        return disclose_chat(result, http_response)
 
 
 async def _load_raw_chat_agent(db: AsyncSession, ctx: AuthContext, agent_id: str | None) -> AgentModel | None:

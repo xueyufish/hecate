@@ -39,6 +39,7 @@ from tests.test_execution.test_deployment_registries import (
     ZERO_WS,
     _agent,
     _org_and_user,
+    _register_governed_principal,
     _version,
 )
 from tests.test_execution.test_task_run_registry import _chain, _deployment, _task
@@ -112,6 +113,7 @@ async def test_deployment_rejects_foreign_version_and_context(db_session) -> Non
 
 async def test_default_snapshot_roundtrips_and_rejects_mismatched_backend(db_session) -> None:
     agent = await _agent(db_session)
+    await _register_governed_principal(db_session, agent)
     await _version(db_session, agent)
     registry = DeploymentRegistry(db_session)
     deployment = await registry.register(
@@ -154,6 +156,7 @@ async def test_default_snapshot_roundtrips_and_rejects_mismatched_backend(db_ses
 
 async def test_default_database_backstop_and_revocation_rejection_audit(db_session) -> None:
     agent = await _agent(db_session)
+    principal = await _register_governed_principal(db_session, agent)
     await _version(db_session, agent)
     registry = DeploymentRegistry(db_session)
     first = await registry.register(
@@ -176,8 +179,6 @@ async def test_default_database_backstop_and_revocation_rejection_audit(db_sessi
             second.is_default = True
             await db_session.flush()
     assert first.is_default
-    org, user = await _org_and_user(db_session)
-    principal = await PrincipalRegistry(db_session).register(agent.id, org.id, user.id)
     await PrincipalRegistry(db_session).transition(principal.id, PrincipalLifecycle.REVOKED, workspace_id=ZERO_WS)
     with pytest.raises(DeploymentRegistryError, match="revoked"):
         await registry.register(
@@ -191,7 +192,7 @@ async def test_default_database_backstop_and_revocation_rejection_audit(db_sessi
         )
     ).scalar_one()
     assert rejection.success is False
-    assert rejection.org_id == org.id
+    assert rejection.org_id == principal.organization_id
 
 
 @pytest.mark.parametrize("mismatch", ["deployment", "principal", "audience", "suspended"])

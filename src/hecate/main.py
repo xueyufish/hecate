@@ -21,6 +21,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import Response as StarletteResponse
 
+from hecate.channel.ai_disclosure import AI_GENERATED_HEADER
 from hecate.channel.api.a2a import router as a2a_management_router
 from hecate.channel.api.managed import router as managed_router
 from hecate.channel.api.tasks import (
@@ -137,6 +138,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """
     from hecate.core.composition.wiring import compose_application
 
+    logger.info("AI disclosure policy loaded", extra={"ai_disclosure_mode": _settings.AI_DISCLOSURE_MODE})
     async with compose_application(app):
         yield
 
@@ -230,6 +232,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
     allow_headers=["*"],
+    expose_headers=[AI_GENERATED_HEADER],
 )
 
 

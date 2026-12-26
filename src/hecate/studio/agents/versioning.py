@@ -38,6 +38,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from hecate.core.auth_context import AuthContext
 from hecate.core.canonical_hash import canonical_hash
+from hecate.core.composition.principal_identity import require_following_channel_authority
 from hecate.core.deps_workspace import WorkspaceRole, ensure_workspace_role
 from hecate.models.agent import AgentModel
 from hecate.models.agent_version import AgentPublicationModel, AgentPublicationReadSchema, AgentVersionModel
@@ -825,6 +826,10 @@ class AgentVersionService:
                     report,
                     gate_result,
                 )
+
+        await require_following_channel_authority(
+            self.db, workspace_id=agent.workspace_id, agent_id=agent.id, actor_id=actor_user_id
+        )
 
         bypassed = gate_blocking and force
         if bypassed:

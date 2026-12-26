@@ -17,6 +17,7 @@ app sharing the same test engine.
 from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock
+from uuid import UUID
 
 import pytest
 from fastapi import FastAPI
@@ -30,6 +31,8 @@ from hecate.channel.types import CanonicalMessage, MessageContent
 from hecate.core.deps import get_db
 from hecate.core.plugin.manifest import PluginManifest
 from hecate.core.plugin.registry import PluginRegistry
+from tests.test_api.test_channel_publishing import _register_channel_principal
+from tests.test_api.test_channel_publishing import channel_sponsor as _channel_sponsor  # noqa: F401
 
 
 class _StubAdapter(ChannelBase):
@@ -100,7 +103,7 @@ def _webhook_app_with_db(bus: IMMessageBus) -> FastAPI:
     return app
 
 
-async def _seed_published_agent(client: AsyncClient, persona: str = "IM persona") -> dict:
+async def _seed_published_agent(client: AsyncClient, sponsor_id: UUID, persona: str = "IM persona") -> dict:
     resp = await client.post(
         "/api/agents",
         json={
@@ -112,6 +115,7 @@ async def _seed_published_agent(client: AsyncClient, persona: str = "IM persona"
     )
     assert resp.status_code == 201
     agent = resp.json()
+    await _register_channel_principal(agent["id"], sponsor_id)
     commit = await client.post(f"/api/agents/{agent['id']}/versions/commit", json={})
     assert commit.status_code == 200
     publish = await client.post(f"/api/agents/{agent['id']}/publish/1")
@@ -132,8 +136,8 @@ async def _spy_bus() -> tuple[IMMessageBus, list]:
 
 
 @pytest.mark.asyncio
-async def test_no_channel_configured_rejects_message(client: AsyncClient) -> None:
-    await _seed_published_agent(client)  # an agent exists, but no channel row
+async def test_no_channel_configured_rejects_message(client: AsyncClient, channel_sponsor) -> None:
+    await _seed_published_agent(client, channel_sponsor)  # an agent exists, but no channel row
     bus, calls = await _spy_bus()
     app = _webhook_app_with_db(bus)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
@@ -144,8 +148,8 @@ async def test_no_channel_configured_rejects_message(client: AsyncClient) -> Non
 
 
 @pytest.mark.asyncio
-async def test_published_channel_routes_latest_publish_per_message(client: AsyncClient) -> None:
-    agent = await _seed_published_agent(client, persona="V1")
+async def test_published_channel_routes_latest_publish_per_message(client: AsyncClient, channel_sponsor) -> None:
+    agent = await _seed_published_agent(client, channel_sponsor, persona="V1")
     agent_id = agent["id"]
     channel = await client.post(
         "/api/channels",
@@ -174,8 +178,8 @@ async def test_published_channel_routes_latest_publish_per_message(client: Async
 
 
 @pytest.mark.asyncio
-async def test_pinned_channel_routes_locked_version(client: AsyncClient) -> None:
-    agent = await _seed_published_agent(client, persona="V1")
+async def test_pinned_channel_routes_locked_version(client: AsyncClient, channel_sponsor) -> None:
+    agent = await _seed_published_agent(client, channel_sponsor, persona="V1")
     agent_id = agent["id"]
     channel = await client.post(
         "/api/channels",

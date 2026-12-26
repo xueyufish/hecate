@@ -13,10 +13,11 @@ from __future__ import annotations
 
 import os
 from collections.abc import MutableMapping
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
+from uuid import UUID
 
 from dotenv import dotenv_values
-from pydantic import Field, SecretStr
+from pydantic import BaseModel, Field, HttpUrl, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _ENV_FILE = ".env"
@@ -47,6 +48,24 @@ def bridge_dotenv_to_environ(
             env[key] = value
             exported += 1
     return exported
+
+
+class AgentIdentityBinding(BaseModel):
+    """Operator-approved destination for one enterprise workload subject."""
+
+    workspace_id: UUID
+    agent_id: UUID
+
+
+class AgentIdentityProviderSettings(BaseModel):
+    """Trusted introspection source for an organization's non-human identities."""
+
+    issuer: Annotated[str, Field(min_length=1, max_length=255)]
+    introspection_url: HttpUrl
+    audience: Annotated[str, Field(min_length=1)]
+    client_id: Annotated[str, Field(min_length=1)]
+    client_secret: SecretStr
+    subjects: dict[str, AgentIdentityBinding]
 
 
 class Settings(BaseSettings):
@@ -611,6 +630,14 @@ class Settings(BaseSettings):
     # SCIM configuration
     SCIM_ENABLED: bool = False
     SCIM_BEARER_TOKEN: str = ""
+    SCIM_ORGANIZATION_ID: UUID | None = None
+    SCIM_EVIDENCE_MAX_AGE_SECONDS: Annotated[int, Field(gt=0)] = 900
+
+    # Organization-scoped enterprise workload identity sources.
+    AGENT_IDENTITY_PROVIDERS: dict[UUID, AgentIdentityProviderSettings] = Field(default_factory=dict)
+    AGENT_IDENTITY_MAX_AGE_SECONDS: Annotated[int, Field(gt=0)] = 300
+
+    AI_DISCLOSURE_MODE: Literal["required", "off"] = "required"
 
     # Router cache configuration
     ROUTER_CACHE_ENABLED: bool = True

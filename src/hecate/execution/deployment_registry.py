@@ -34,7 +34,6 @@ from hecate.models.agent_deployment import (
     BackendType,
     HealthState,
 )
-from hecate.models.agent_principal import PrincipalLifecycle
 from hecate.models.agent_version import AgentVersionModel
 
 UNVERIFIED_HOSTED_CONFIG: dict[str, str] = {"verification": "unverified"}
@@ -90,7 +89,7 @@ class DeploymentRegistry:
         verifiable dual-axis data are stored with the ``unverified``
         sentinel and never inherit private-deployment or enforced semantics.
         """
-        agent = await self._session.get(AgentModel, agent_id)
+        agent = await self._session.get(AgentModel, agent_id, with_for_update=True, populate_existing=True)
         if agent is None or agent.deleted or agent.workspace_id != workspace_id:
             raise DeploymentNotFoundError(f"agent {agent_id} not found in workspace")
         try:
@@ -102,17 +101,6 @@ class DeploymentRegistry:
         if access_level is not AccessLevel.UNVERIFIED:
             raise DeploymentValidationError(f"{access_level.value} access requires a trusted certification workflow")
 
-        principal = await self._principals.get_active_for_agent(agent_id)
-        if principal is not None and principal.lifecycle is PrincipalLifecycle.REVOKED:
-            await self._audit(
-                workspace_id=workspace_id,
-                actor=registered_by,
-                action="AGENT_DEPLOYMENT_REJECTED",
-                resource_id=agent_id,
-                detail={"reason": "principal is revoked"},
-                success=False,
-            )
-            raise DeploymentRegistryError(f"agent {agent_id} principal is revoked; new deployments are refused")
         # M2-T4: a frozen agent takes no new deployment registration.
         await self.assert_not_frozen(workspace_id, agent_id=agent_id, actor=registered_by)
 
@@ -129,6 +117,7 @@ class DeploymentRegistry:
         else:
             stored_hosted_config = None
 
+        await self._require_principal_authority(agent_id, workspace_id, registered_by)
         deployment = AgentDeploymentModel(
             agent_id=agent_id,
             agent_version_id=version_id,
@@ -197,6 +186,7 @@ class DeploymentRegistry:
             raise DeploymentValidationError(f"deployment {deployment_id} does not belong to agent {agent_id}")
         # M2-T4: a frozen deployment or agent is never promoted to default.
         await self.assert_not_frozen(workspace_id, agent_id=agent_id, deployment_id=deployment_id, actor=actor_id)
+        await self._require_principal_authority(agent_id, workspace_id, actor_id)
         await self._session.execute(
             update(AgentDeploymentModel)
             .where(AgentDeploymentModel.agent_id == agent_id, AgentDeploymentModel.is_default.is_(True))
@@ -211,6 +201,22 @@ class DeploymentRegistry:
             resource_id=deployment.id,
             detail={"agent_id": str(agent_id)},
         )
+
+    async def _require_principal_authority(
+        self, agent_id: uuid.UUID, workspace_id: uuid.UUID, actor_id: uuid.UUID | None
+    ) -> None:
+        reasons = await self._principals.activation_denials(agent_id, workspace_id)
+        if not reasons:
+            return
+        await self._audit(
+            workspace_id=workspace_id,
+            actor=actor_id,
+            action="AGENT_DEPLOYMENT_REJECTED",
+            resource_id=agent_id,
+            detail={"reason": ",".join(reasons)},
+            success=False,
+        )
+        raise DeploymentRegistryError(f"deployment activation refused ({', '.join(reasons)})")
 
     async def get_for_workspace(self, deployment_id: uuid.UUID, workspace_id: uuid.UUID) -> AgentDeploymentModel:
         """Workspace-scoped read; missing and foreign rows are indistinguishable."""

@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import logging
+from hmac import compare_digest
+from uuid import UUID
 
 from fastapi import HTTPException, Request, status
 
 from hecate.core.config import settings
-
-logger = logging.getLogger(__name__)
 
 
 async def verify_scim_token(request: Request) -> str:
@@ -45,10 +44,19 @@ async def verify_scim_token(request: Request) -> str:
         )
 
     token = parts[1]
-    if token != settings.SCIM_BEARER_TOKEN:
+    if not settings.SCIM_BEARER_TOKEN or not compare_digest(token.encode(), settings.SCIM_BEARER_TOKEN.encode()):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid SCIM token",
         )
 
     return token
+
+
+async def verify_scim_organization(request: Request) -> UUID:
+    """Resolve the deployment-configured organization for the authenticated connector."""
+    await verify_scim_token(request)
+    organization_id = settings.SCIM_ORGANIZATION_ID
+    if organization_id is None:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="SCIM organization is not configured")
+    return organization_id

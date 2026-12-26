@@ -33,6 +33,7 @@ import logging
 from typing import Any
 
 from hecate.channel.adapter import ChannelBase
+from hecate.channel.ai_disclosure import disclose_text
 from hecate.channel.capabilities import ChannelCapabilities
 from hecate.channel.types import CanonicalMessage
 
@@ -238,7 +239,7 @@ class IMMessageBus:
         chat_id = envelope.chat_id or envelope.message.metadata.get("chat_id")
         channel_id = envelope.message.metadata.get("channel_id") or envelope.message.channel_id
         thread_ts = envelope.message.metadata.get("thread_ts")
-        payload: dict[str, Any] = {"text": text}
+        payload: dict[str, Any] = {"text": disclose_text(text)}
         if chat_id:
             payload["chat_id"] = chat_id
         elif channel_id:

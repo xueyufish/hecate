@@ -29,6 +29,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from hecate.core.auth_context import AuthContext
+from hecate.core.composition.principal_identity import PublishedChannelAuthorityError
 from hecate.core.deps import get_db
 from hecate.core.deps_workspace import WorkspaceRoleRequiredError, get_auth_context
 from hecate.models.agent_version import (
@@ -276,6 +277,11 @@ async def publish_agent_version(
                     "details": {"gate": asdict(exc.gate_result), "evaluation_report": exc.report},
                 }
             },
+        ) from exc
+    except PublishedChannelAuthorityError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"error": {"code": "CHANNEL_AUTHORITY_BLOCKED", "message": str(exc), "details": None}},
         ) from exc
     except WorkspaceRoleRequiredError as e:
         raise _forbidden(e) from e

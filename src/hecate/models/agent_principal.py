@@ -10,9 +10,10 @@ execution-domain registry service; other domains must not write this table.
 from __future__ import annotations
 
 import uuid
+from datetime import datetime
 from enum import StrEnum
 
-from sqlalchemy import Enum, ForeignKey, String, UniqueConstraint
+from sqlalchemy import DateTime, Enum, ForeignKey, Index, String, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.types import JSON
 
@@ -51,7 +52,17 @@ class AgentPrincipalModel(BaseModel):
     """
 
     __tablename__ = "agent_principals"
-    __table_args__ = (UniqueConstraint("agent_id", name="uq_agent_principals_agent_live"),)
+    __table_args__ = (
+        UniqueConstraint("agent_id", name="uq_agent_principals_agent_live"),
+        Index(
+            "uq_agent_principals_verified_idp",
+            "identity_provider",
+            "idp_subject",
+            unique=True,
+            postgresql_where=text("idp_valid_until IS NOT NULL"),
+            sqlite_where=text("idp_valid_until IS NOT NULL"),
+        ),
+    )
 
     agent_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("agents.id", ondelete="CASCADE"),
@@ -74,5 +85,8 @@ class AgentPrincipalModel(BaseModel):
     )
     identity_provider: Mapped[str | None] = mapped_column(String(255), nullable=True)
     idp_subject: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    idp_valid_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    sponsor_bound_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    lifecycle_changed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     registered_by: Mapped[uuid.UUID | None] = mapped_column(nullable=True)
     extra_metadata: Mapped[dict] = mapped_column("extra_metadata", JSON, nullable=False, default=dict)

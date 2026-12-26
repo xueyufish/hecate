@@ -34,11 +34,12 @@ import uuid
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Request, status
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from hecate_runtime.eventstore import EventStore
 from hecate_runtime.session_state import SessionStateStore
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from hecate.channel.ai_disclosure import disclose_chat
 from hecate.channel.api.v1.agents import AgentChatCompletionRequest, _request_to_chat_request
 from hecate.channel.api.v1.chat import _process_chat
 from hecate.channel.im.message_bus import IMMessageBus
@@ -82,6 +83,7 @@ async def channel_chat_completion(
     event_store: Annotated[EventStore, Depends(get_event_store)],
     session_state_store: Annotated[SessionStateStore, Depends(get_session_state_store)],
     http_request: Request,
+    http_response: Response,
     version: Annotated[int | None, Query(ge=1)] = None,
     x_agent_version: Annotated[str | None, Header(alias="X-Agent-Version")] = None,
 ):
@@ -149,7 +151,7 @@ async def channel_chat_completion(
             from hecate.studio.session_lock import session_lock_manager
 
             async with session_lock_manager.acquire(request.session_id):
-                return await _process_chat(
+                result = await _process_chat(
                     chat_request,
                     db,
                     ctx.user_id,
@@ -159,6 +161,7 @@ async def channel_chat_completion(
                     dlp_scanner,
                     preloaded_agent=agent,
                 )
+                return disclose_chat(result, http_response)
         except TimeoutError:
             raise HTTPException(
                 status_code=status.HTTP_408_REQUEST_TIMEOUT,
@@ -170,7 +173,7 @@ async def channel_chat_completion(
                     }
                 },
             ) from None
-    return await _process_chat(
+    result = await _process_chat(
         chat_request,
         db,
         ctx.user_id,
@@ -180,6 +183,7 @@ async def channel_chat_completion(
         dlp_scanner,
         preloaded_agent=agent,
     )
+    return disclose_chat(result, http_response)
 
 
 def _transient_agent_from_resolved(resolved: Any) -> AgentModel:
