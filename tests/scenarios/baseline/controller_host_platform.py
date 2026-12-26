@@ -20,6 +20,7 @@ import re
 import sqlite3
 import time
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -277,6 +278,7 @@ class PlatformEnvironment:
         from hecate.models.tool_policy import ToolPolicyRuleModel
         from hecate.models.user import UserModel
         from hecate.models.workspace import WorkspaceModel
+        from hecate.models.workspace_member import WorkspaceMemberModel, WorkspaceRole
 
         _register_platform_models()
         async with self._engine.begin() as conn:
@@ -288,6 +290,7 @@ class PlatformEnvironment:
                 db.add(UserModel(id=OWNER, email="owner@example.com", hashed_password=uuid.uuid4().hex))
                 db.add(UserModel(id=APPROVER, email="approver@example.com", hashed_password=uuid.uuid4().hex))
             db.add(WorkspaceModel(id=workspace_id, org_id=ORG, name="ws", slug=f"ws-{workspace_id.hex}"))
+            db.add(WorkspaceMemberModel(user_id=OWNER, workspace_id=workspace_id, role=WorkspaceRole.EDITOR))
             agent = AgentModel(workspace_id=workspace_id, name="controller-host-baseline-agent")
             db.add(agent)
             await db.flush()
@@ -307,7 +310,12 @@ class PlatformEnvironment:
             await db.flush()
             db.add(
                 AgentPrincipalModel(
-                    id=agent.id, agent_id=agent.id, workspace_id=workspace_id, organization_id=ORG, owner_user_id=OWNER
+                    id=agent.id,
+                    agent_id=agent.id,
+                    workspace_id=workspace_id,
+                    organization_id=ORG,
+                    owner_user_id=OWNER,
+                    sponsor_bound_at=datetime.now(UTC),
                 )
             )
             db.add(

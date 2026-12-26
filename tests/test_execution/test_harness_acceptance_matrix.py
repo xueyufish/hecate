@@ -1474,9 +1474,12 @@ async def test_dispatch_entry_offload_read_recovers_by_original_run(harness_env,
 
     from hecate.models.agent_principal import AgentPrincipalModel
     from hecate.models.agent_version import AgentVersionModel
+    from hecate.models.workspace_member import WorkspaceMemberModel, WorkspaceRole
 
     async with sessions() as db:
         principal = await db.get(AgentPrincipalModel, harness_env["agent_id"])
+        principal.sponsor_bound_at = datetime.now(UTC)
+        db.add(WorkspaceMemberModel(user_id=principal.owner_user_id, workspace_id=WS, role=WorkspaceRole.ADMIN))
         principal.extra_metadata = {
             "task_authorization": {
                 "max_grantable_scope": ["orders"],

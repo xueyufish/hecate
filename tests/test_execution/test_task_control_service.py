@@ -783,6 +783,15 @@ async def test_pending_reconciliation_keeps_predecessor_actions_visible(harness)
             ),
         )
 
+        # An accepted retry can refer to the same stable action from a
+        # successor, without taking away its original ledger ownership.
+        await asyncio.to_thread(
+            harness["store"].record_intent_ex,
+            ActionIntent(execution_id, "ship_order", "a" * 64, ToolSideEffectClass.NON_IDEMPOTENT_WRITE),
+            task_ref=t_ref,
+            run_ref=DurableBackendRef(DurableRefKind.RUN, "hecate", str(run_two)),
+            execution_id=execution_id,
+        )
         view = await _service(harness, db).pending_reconciliation(WS)
         actions = view["actions"]
         assert actions, "the predecessor's unknown write must surface"
@@ -962,3 +971,120 @@ async def test_bare_background_dispatch_opens_a_private_session(harness, monkeyp
             assert captured["db"].bind is db.bind  # same engine, private session
     finally:
         stub.unpatch()
+
+
+@pytest.mark.parametrize("terminal_state", [TaskLifecycleState.FAILED, TaskLifecycleState.CANCELLED])
+async def test_pending_reconciliation_keeps_claimed_write_after_task_failed(harness, terminal_state):
+    """A task terminal state must not conceal an unresolved external write."""
+    from hecate_durable.contracts.durable import ActionIntent, ActionOutcome, ActionOutcomeRecord
+    from hecate_durable.contracts.tools import ToolSideEffectClass
+
+    from hecate.execution.task_dispatcher import run_row_ref
+    from hecate.models.run import RunModel
+
+    async with harness["session_factory"]() as db:
+        result = await _submit(harness, db)
+        task_id = uuid.UUID(result.task_ref.id)
+        task_ref = task_ref_of(task_id)
+        run = await db.scalar(select(RunModel).where(RunModel.task_id == task_id, RunModel.workspace_id == WS))
+        assert run is not None
+        action_key = "claimed-write-without-receipt"
+        store = harness["store"]
+        await asyncio.to_thread(
+            store.record_intent_ex,
+            ActionIntent(
+                action_key=action_key,
+                action_name="ship_order",
+                arguments_digest="a" * 64,
+                side_effect_class=ToolSideEffectClass.NON_IDEMPOTENT_WRITE,
+            ),
+            task_ref=task_ref,
+            run_ref=run_row_ref(run),
+            execution_id=action_key,
+        )
+        claim, token = await asyncio.to_thread(store.claim_ex, action_key, holder="original-worker")
+        assert claim.claimed
+        assert token is not None
+        await asyncio.to_thread(
+            store.apply_task_state,
+            task_ref,
+            terminal_state,
+            extra_update={"last_error": "authority_revoked"},
+        )
+        assert (await asyncio.to_thread(store.recovery, action_key)).pending_reconciliation
+
+        view = await _service(harness, db).pending_reconciliation(WS)
+        actions = [(row["action_key"], row["run_id"]) for row in view["actions"]]
+        assert actions == [(action_key, str(run.id))]
+
+        assert view["tasks"][0]["lifecycle_state"] == terminal_state.value
+        assert view["tasks"][0]["last_error"] == "authority_revoked"
+        assert "claim_token" not in view["actions"][0]
+        assert "result_payload" not in view["actions"][0]
+        assert (await _service(harness, db).pending_reconciliation(OTHER_WS))["actions"] == []
+
+        await asyncio.to_thread(
+            store.record_outcome_ex,
+            ActionOutcomeRecord(action_key=action_key, outcome=ActionOutcome.SUCCEEDED),
+            claim_token=token,
+            result_payload={"private": "test result"},
+        )
+        settled = await _service(harness, db).pending_reconciliation(WS)
+        assert settled["actions"] == []
+        assert settled["tasks"] == []
+
+
+async def test_pending_reconciliation_ignores_intent_reads_replayable_claims_and_definite_failures(harness):
+    """Only unconfirmed external effects appear in the operational projection."""
+    from hecate_durable.contracts.durable import ActionIntent, ActionOutcome, ActionOutcomeRecord
+    from hecate_durable.contracts.tools import ToolSideEffectClass
+
+    from hecate.execution.task_dispatcher import run_row_ref
+    from hecate.models.run import RunModel
+
+    async with harness["session_factory"]() as db:
+        result = await _submit(harness, db)
+        task_id = uuid.UUID(result.task_ref.id)
+        run = await db.scalar(select(RunModel).where(RunModel.task_id == task_id, RunModel.workspace_id == WS))
+        assert run is not None
+        store = harness["store"]
+        for key, effect, should_claim in (
+            ("intent-only", ToolSideEffectClass.NON_IDEMPOTENT_WRITE, False),
+            ("read", ToolSideEffectClass.READONLY, True),
+            ("replayable", ToolSideEffectClass.IDEMPOTENT_WRITE, True),
+            ("known-failure", ToolSideEffectClass.NON_IDEMPOTENT_WRITE, True),
+            ("known-success", ToolSideEffectClass.NON_IDEMPOTENT_WRITE, True),
+        ):
+            await asyncio.to_thread(
+                store.record_intent_ex,
+                ActionIntent(key, "example", "a" * 64, effect),
+                task_ref=task_ref_of(task_id),
+                run_ref=run_row_ref(run),
+            )
+            if should_claim:
+                assert (await asyncio.to_thread(store.claim, key)).claimed
+        await asyncio.to_thread(store.record_outcome, ActionOutcomeRecord("known-failure", ActionOutcome.FAILED))
+        await asyncio.to_thread(store.record_outcome, ActionOutcomeRecord("known-success", ActionOutcome.SUCCEEDED))
+        await asyncio.to_thread(store.apply_task_state, task_ref_of(task_id), TaskLifecycleState.RUNNING)
+        await asyncio.to_thread(store.apply_task_state, task_ref_of(task_id), TaskLifecycleState.SUCCEEDED)
+
+        view = await _service(harness, db).pending_reconciliation(WS)
+        assert view["actions"] == []
+        assert view["tasks"] == []
+
+
+async def test_pending_reconciliation_distinguishes_unavailable_ledger(harness, monkeypatch):
+    """An unavailable ledger is an error rather than a clean operator view."""
+    from sqlalchemy.exc import OperationalError
+
+    from hecate.execution.reconciliation_projection import ReconciliationLedgerUnavailableError
+
+    def unavailable(*args, **kwargs):
+        raise OperationalError(None, None, OSError("test database unavailable"))
+
+    async with harness["session_factory"]() as db:
+        service = _service(harness, db)
+        assert (await service.pending_reconciliation(WS))["actions"] == []
+        monkeypatch.setattr(harness["store"], "list_pending_reconciliation_actions", unavailable)
+        with pytest.raises(ReconciliationLedgerUnavailableError):
+            await service.pending_reconciliation(WS)
