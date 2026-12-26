@@ -31,11 +31,13 @@ from hecate_runtime.action_ledger import (
     ToolExecutionState,
     tool_arguments_digest,
 )
+from hecate_runtime.errors import ExecutionStoppedError
 
 from hecate_durable.contracts.durable import ActionIntent, ActionOutcome, ActionOutcomeRecord, IdempotencyConflictError
 from hecate_durable.contracts.references import BackendRef
 from hecate_durable.contracts.tools import ToolSideEffectClass
 from hecate_durable.storage import SqlDurableStore
+from hecate_durable.storage.lease import LeaseHandle, StaleFenceError
 from hecate_durable.storage.models import TaskStateRow
 
 logger = logging.getLogger(__name__)
@@ -71,7 +73,7 @@ class SqlActionLedgerHook(ActionLedgerHook):
         from sqlalchemy import select
 
         from .contracts.references import RefKind
-        from .storage.lease import LeaseHandle, StaleFenceError, task_dispatch_lease_key
+        from .storage.lease import task_dispatch_lease_key
         from .storage.models import ActionIntentRow
 
         if (
@@ -123,6 +125,11 @@ class SqlActionLedgerHook(ActionLedgerHook):
     def _assert_run_linkage(self, task: TaskStateRow, run_ref: RunRef, execution_id: str) -> None:
         if (task.run_issuer, task.run_id) != (run_ref.issuer_domain, run_ref.run_id):
             raise DecisionValidationError("action ledger Task does not own the requested Run")
+
+    def _assert_outcome_run(self, task: TaskStateRow, run_ref: BackendRef, execution_id: str) -> None:
+        if run_ref != self._run_ref:
+            raise DecisionValidationError("recorded action belongs to another Run")
+        self._assert_run_linkage(task, RunRef(run_ref.issuer_domain, run_ref.id), execution_id)
 
     @property
     def has_failed_outcomes(self) -> bool:
@@ -216,7 +223,21 @@ class SqlActionLedgerHook(ActionLedgerHook):
                     record,
                     claim_token=token,
                     result_payload=self._result_payload(result, error),
+                    **(
+                        {
+                            "dispatch_lease": self._lease,
+                            "dispatch_task_ref": self._task_ref,
+                            "dispatch_run_guard": self._assert_outcome_run,
+                        }
+                        if self._lease is not None
+                        else {}
+                    ),
                 )
+        except (StaleFenceError, DecisionValidationError) as exc:
+            self._failed_outcomes.add(execution_id)
+            raise ExecutionStoppedError(
+                "lease_lost", "action settlement lost dispatch ownership", execution_id
+            ) from exc
         except Exception:
             # The side effect already happened; keep the action claimed so
             # recovery fails closed instead of re-running it.

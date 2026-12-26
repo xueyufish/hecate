@@ -231,6 +231,20 @@ def test_invalid_preview_configuration_fails_at_startup(tmp_path, _shutdown_env,
         load_profile(profile_dir)
 
 
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"type": "other"},
+        {"$ref": "https://example.invalid/schema"},
+        {"allOf": [{"$dynamicRef": "https://example.invalid/schema#anchor"}]},
+    ],
+)
+def test_invalid_managed_skill_output_schema_refused_at_startup(tmp_path, _shutdown_env, schema):
+    profile_dir = _write_profile(tmp_path, config_extra={"tool_output_schemas": {"execute_skill_script": schema}})
+    with pytest.raises(ProfileError, match="valid JSON Schema with local references"):
+        load_profile(profile_dir)
+
+
 def test_empty_secret_fails_at_startup(tmp_path, _shutdown_env):
     profile_dir = _write_profile(tmp_path)
     (profile_dir / "secrets/app-reader-token").write_text("  ", encoding="utf-8")

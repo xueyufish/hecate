@@ -232,6 +232,7 @@ class RunState:
     task_deadline_at: Any = None
     cancel_event: asyncio.Event | None = None
     live_skill_results: dict[str, str] = field(default_factory=dict)
+    dispatch_lease_lost: bool = False
 
 
 class EvidenceUnavailableError(Exception):
@@ -420,10 +421,29 @@ class ExecutionEngine:
             origin_ref=origin,
             invocation_id=invocation_id,
         )
+        from hecate_deepagents.tools import ExecutionLeaseLostError
+        from hecate_durable.contracts.durable import ActionOutcome
+
+        status = response.get("status") if response is not None else None
+        try:
+            self._renew_dispatch_lease(state)
+        except ExecutionLeaseLostError:
+            # A late platform receipt can be retained as evidence only.
+            if self._durable is not None and state.controller_lease is not None:
+                late_outcome = {
+                    "ok": ActionOutcome.SUCCEEDED,
+                    MANAGED_SKILL_SUCCEEDED_WITHHELD: ActionOutcome.SUCCEEDED,
+                    "failed": ActionOutcome.FAILED,
+                }.get(status, ActionOutcome.UNKNOWN)
+                await asyncio.to_thread(
+                    self._durable.store.journal_late_dispatch_receipt,
+                    invocation_id,
+                    late_outcome,
+                    state.controller_lease,
+                )
+            raise
         if response is None:
             return {"status": "unknown", "detail": "managed Skill outcome could not be established"}
-        self._renew_dispatch_lease(state)
-        status = response.get("status")
         if status == "authorization":
             return {"status": "authorization", "detail": "managed Skill authorization refused"}
         if status == "failed":
@@ -434,6 +454,12 @@ class ExecutionEngine:
         if status != "ok" or not isinstance(content, str) or len(content.encode("utf-8")) > MANAGED_SKILL_RESULT_BYTES:
             return {"status": "unknown", "detail": "managed Skill returned an invalid receipt"}
         if state.cancel_requested:
+            return {"status": MANAGED_SKILL_SUCCEEDED_WITHHELD}
+        from .skill_dispatch import managed_skill_output_matches
+
+        schema = self._profile.tool_output_schemas.get(MANAGED_SKILL_TOOL)
+        if schema is not None and not managed_skill_output_matches(content, schema):
+            logger.info("Managed Skill output schema rejected for action %s", invocation_id)
             return {"status": MANAGED_SKILL_SUCCEEDED_WITHHELD}
         state.live_skill_results[invocation_id] = content
         # Only the active gateway may render the content. The durable action
@@ -1718,6 +1744,17 @@ class ExecutionEngine:
         )
         return await reader(reference, context)
 
+    def _mark_dispatch_lease_lost(self, state: RunState) -> None:
+        state.dispatch_lease_lost = True
+        state.needs_reconciliation = True
+        state.live_skill_results.clear()
+        handle = state.controller_lease
+        state.error = (
+            f"dispatch lease lost: fencing token {handle.fencing_token} is stale or expired"
+            if handle is not None
+            else "dispatch lease lost"
+        )
+
     def _renew_dispatch_lease(self, state: RunState) -> None:
         """Renew the run's dispatch lease; a lost fence stops execution.
 
@@ -1726,6 +1763,10 @@ class ExecutionEngine:
         superseded worker loses the lease at the next boundary instead of
         dispatching, checkpointing, parking or appending evidence.
         """
+        from hecate_deepagents.tools import ExecutionLeaseLostError
+
+        if state.dispatch_lease_lost:
+            raise ExecutionLeaseLostError(state.error or "dispatch lease lost")
         handle = state.controller_lease
         if handle is None or self._durable is None:
             return
@@ -1736,11 +1777,8 @@ class ExecutionEngine:
             fencing_token=handle.fencing_token,
         )
         if renewed is None:
-            from hecate_deepagents.tools import ExecutionLeaseLostError
-
-            state.needs_reconciliation = True
-            state.error = f"dispatch lease lost: fencing token {handle.fencing_token} is stale or expired"
-            raise ExecutionLeaseLostError(state.error)
+            self._mark_dispatch_lease_lost(state)
+            raise ExecutionLeaseLostError(state.error or "dispatch lease lost")
         state.controller_lease = renewed
 
     def _append_event(self, state: RunState, event: dict) -> None:
@@ -1825,7 +1863,10 @@ class ExecutionEngine:
             state.result_ref = result_ref
             state.status = final_status
         except Exception:
-            logger.exception("Runner execution %s could not retain evidence", run_id)
+            if state.dispatch_lease_lost:
+                logger.info("Runner execution %s stopped after losing its dispatch lease", run_id)
+            else:
+                logger.exception("Runner execution %s could not retain evidence", run_id)
             state.status = "unknown"
             state.result_ref = None
             state.error = state.error or "local evidence write failed; outcome requires inspection"
@@ -1845,6 +1886,7 @@ class ExecutionEngine:
             elif (
                 self._durable is not None
                 and state.task_ref is not None
+                and not state.dispatch_lease_lost
                 and (not self._controller_loop or state.controller_lease is not None)
             ):
                 hook_failed = getattr(state.action_hook, "has_failed_outcomes", False)

@@ -52,7 +52,7 @@ from hecate_deepagents.tools import (
 )
 from hecate_durable.contracts.references import BackendRef, RefKind
 from hecate_durable.runtime_hook import SqlAcceptedDecisionStore, SqlActionLedgerHook, SqlAdoptedActionLedgerHook
-from hecate_durable.storage.lease import LeaseHandle
+from hecate_durable.storage.lease import LeaseHandle, StaleFenceError
 from hecate_durable.storage.store import SqlDurableStore
 from hecate_runtime.accepted_action_step import (
     AcceptedActionOutcome,
@@ -67,9 +67,11 @@ from hecate_runtime.accepted_decision import (
     DecisionStoreUnavailableError,
     DecisionValidationError,
     RunRef,
+    StaleDecisionFenceError,
     canonical_json,
 )
 from hecate_runtime.action_ledger import tool_arguments_digest
+from hecate_runtime.errors import ExecutionStoppedError
 from hecate_runtime.tool_call_executor import ToolCallExecutor
 from hecate_runtime.tool_side_effects import SideEffectClass
 
@@ -141,7 +143,11 @@ class _GatewayBusinessPort:
 
         if name == MANAGED_SKILL_TOOL and context is not None:
             context = {**context, "_runner_skill_origin": self._origin}
-        outcome = await self._engine._dispatch_tool(self._state, name, dict(args or {}), accepted_context=context)
+        try:
+            outcome = await self._engine._dispatch_tool(self._state, name, dict(args or {}), accepted_context=context)
+        except (ExecutionLeaseLostError, StaleFenceError) as exc:
+            self._engine._mark_dispatch_lease_lost(self._state)
+            raise ExecutionStoppedError("lease_lost", "action dispatch lost its lease") from exc
         status = str(outcome.get("status") or "")
         if status == "awaiting_approval":
             # The gateway checks approvals before claiming the action. If
@@ -677,12 +683,10 @@ class RunnerGovernedActionGateway:
         if self._state.cancel_requested:
             # Host cancellation: no further governed dispatch may run.
             raise CancelRequestedError("cancelled before governed dispatch")
-        # The fence renews before every governed dispatch: a superseded
-        # worker is refused at the dispatch boundary instead of claiming
-        # the action.
-        self._engine._renew_dispatch_lease(self._state)
         lock = self._batch_locks.setdefault(ref.decision_step_id, asyncio.Lock())
         async with lock:
+            # Recheck ownership after any wait for a sibling action's batch.
+            self._engine._renew_dispatch_lease(self._state)
             if ref.action_key not in self._batch_results.get(ref.decision_step_id, {}):
                 await self._run_batch(ref.decision_step_id)
         statuses = self._batch_statuses[ref.decision_step_id]
@@ -880,11 +884,16 @@ class RunnerGovernedActionGateway:
                         **({"approval_ref": approval_basis} if approval_basis is not None else {}),
                     },
                 )
+            except StaleDecisionFenceError as exc:
+                self._engine._mark_dispatch_lease_lost(self._state)
+                raise ExecutionLeaseLostError("action dispatch lost its lease") from exc
             except (DecisionStoreUnavailableError, DecisionValidationError) as exc:
                 statuses[action.action_key] = "stopped"
                 contents[action.action_key] = f"recovery basis could not be verified: {exc}"
                 break
             status, content = self._render_outcome(action, outcome)
+            if status != "succeeded":
+                self._state.live_skill_results.pop(execution_id, None)
             if (
                 outcome.is_input_request
                 and status == "succeeded"
@@ -1087,6 +1096,7 @@ class RunnerGovernedActionGateway:
         if outcome.status == "stopped":
             reason = outcome.stop_reason or "stopped"
             if reason in ("lease_expired", "stale_ownership", "lease_lost"):
+                self._engine._mark_dispatch_lease_lost(self._state)
                 raise ExecutionLeaseLostError(f"{reason}: {outcome.stop_detail or ''}".strip())
             return "stopped", f"[needs review] {reason}: {outcome.stop_detail or ''}"
         # Withheld: policy/approval denials return to the model as controlled
