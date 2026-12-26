@@ -31,17 +31,20 @@ import logging
 from datetime import UTC, datetime
 from typing import Any
 
+from hecate_durable.storage import SqlDurableStore
 from hecate_runtime.action_ledger import tool_arguments_digest
 
 from hecate.contracts.execution.durable import InvalidTaskTransitionError, TaskLifecycleState
 from hecate.contracts.execution.references import BackendRef, RefKind
 from hecate.execution.approval_wait_expiration import verify_platform_local
+from hecate.execution.governance_revocation import read_freeze_verdict, uuid_or_none
 from hecate.execution.timer_wait import (
     timer_deadline_for,
     timer_wait_contract,
     timer_wait_declaration,
     timer_wait_policy,
 )
+from hecate.execution.wake_authorization import fail_revoked_task, read_task_authority, verified_system_trigger
 
 logger = logging.getLogger(__name__)
 
@@ -152,6 +155,31 @@ class TimerWaitWaker:
                 return await self._park_for_reconciliation(t_ref, record, "timer wait clock cannot be trusted")
             if deadline > now:
                 return False
+            if isinstance(self._store, SqlDurableStore):
+                workspace_id = uuid_or_none(record.extra.get("workspace_id"))
+                task_id = uuid_or_none(t_ref.id)
+                run_id = uuid_or_none(run_ref.id) if run_ref is not None else None
+                if workspace_id is None or task_id is None or run_id is None:
+                    return False
+                authority = await read_task_authority(
+                    db,
+                    workspace_id=workspace_id,
+                    task_id=task_id,
+                    run_id=run_id,
+                    verified_system_trigger=verified_system_trigger(payload),
+                )
+                if authority.reason:
+                    if authority.revoked:
+                        await fail_revoked_task(self._store, record, authority)
+                    return False
+                freeze = await read_freeze_verdict(
+                    db,
+                    workspace_id=workspace_id,
+                    agent_id=uuid_or_none(payload.get("agent_id")),
+                    deployment_id=uuid_or_none(payload.get("deployment_id")),
+                )
+                if freeze.frozen:
+                    return False
             return await self._requeue(t_ref, record, wait, contract, now)
 
     @staticmethod

@@ -32,6 +32,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 
+from hecate_durable.storage import SqlDurableStore
 from hecate_runtime.accepted_decision import RunRef
 from sqlalchemy import false, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -67,6 +68,12 @@ from hecate.execution.governance_revocation import (
     read_freeze_verdict,
     uuid_or_none,
 )
+from hecate.execution.reconciliation_projection import (
+    ReconciliationLedgerUnavailableError,
+    list_reconciliation,
+    reconciliation_task_summary,
+)
+from hecate.execution.registry_support import is_workspace_admin, registry_audit
 from hecate.execution.task_authorization import (
     PrincipalTaskAuthorizationPolicy,
     TaskAuthorizationPolicy,
@@ -84,6 +91,7 @@ from hecate.execution.task_run_registry import (
     TaskRunRegistry,
     TaskRunRegistryError,
 )
+from hecate.execution.wake_authorization import fail_revoked_task, read_task_authority, verified_system_trigger
 from hecate.models.agent import AgentModel
 from hecate.models.agent_deployment import AgentDeploymentModel
 from hecate.models.agent_principal import AgentPrincipalModel
@@ -118,6 +126,14 @@ class TaskControlError(Exception):
 
 class TaskControlNotFoundError(TaskControlError):
     """Missing/foreign-workspace resource (404 semantics)."""
+
+
+class TaskResultWithheldError(TaskControlError):
+    """Current identity authority does not permit release to the original initiator."""
+
+
+class ReconciliationAuthorizationError(TaskControlError):
+    """A persisted, active workspace administrator is required for reconciliation."""
 
 
 class TaskControlValidationError(TaskControlError):
@@ -2825,6 +2841,21 @@ class TaskControlService:
             except (AttributeError, TypeError, ValueError) as exc:
                 await self._transition_rejected(record.command_id)
                 return str(exc)
+        if isinstance(self._store, SqlDurableStore):
+            linkage = await asyncio.to_thread(self._store.run_for_task, t_ref)
+            wake_input = await asyncio.to_thread(self._store.get_task_input, t_ref) or {}
+            authority = await read_task_authority(
+                self._db,
+                workspace_id=workspace_id,
+                task_id=uuid.UUID(t_ref.id),
+                run_id=uuid_or_none(linkage.id) if linkage is not None else None,
+                verified_system_trigger=verified_system_trigger(wake_input),
+            )
+            if authority.reason:
+                if authority.revoked:
+                    await fail_revoked_task(self._store, current, authority)
+                    await self._transition_rejected(record.command_id)
+                return authority.reason
         wake_payload = dict(payload)
         approval_deadline: str | None = None
         approval_clock: Callable[[], datetime] | None = None
@@ -3475,20 +3506,24 @@ class TaskControlService:
     # reconciliation
     # ------------------------------------------------------------------
 
-    async def pending_reconciliation(self, workspace_id: uuid.UUID) -> dict[str, Any]:
-        """Read-only view of unconverged facts (lazy command expiry aside)."""
-        records = await asyncio.to_thread(self._store.list_tasks, {TaskLifecycleState.RECONCILIATION_REQUIRED})
-        tasks = [
-            {
-                "task_ref": record.task_ref.to_dict(),
-                "revision": record.revision,
-                "recorded_at": record.recorded_at,
-                "last_error": record.extra.get("last_error"),
-                "dispatch_attempts": record.extra.get("dispatch_attempts"),
-            }
-            for record in records
-            if str((record.extra or {}).get("workspace_id")) == str(workspace_id)
-        ]
+    async def pending_reconciliation(
+        self, workspace_id: uuid.UUID, *, actor_user_id: uuid.UUID | None = None
+    ) -> dict[str, Any]:
+        """Read unconverged workspace facts and audit administrator access."""
+        if actor_user_id is not None and not await is_workspace_admin(self._db, workspace_id, actor_user_id):
+            raise ReconciliationAuthorizationError("An active workspace administrator is required.")
+        if self._backend == POSTGRES_BACKEND:
+            if not isinstance(self._store, SqlDurableStore):
+                raise ReconciliationLedgerUnavailableError("Reconciliation records are temporarily unavailable.")
+            tasks, actions = await list_reconciliation(self._db, self._store, workspace_id)
+        else:
+            records = await asyncio.to_thread(self._store.list_tasks, {TaskLifecycleState.RECONCILIATION_REQUIRED})
+            tasks = [
+                reconciliation_task_summary(record)
+                for record in records
+                if str(record.extra.get("workspace_id")) == str(workspace_id)
+            ]
+            actions = []
         expired_commands: list[dict[str, Any]] = []
         for record in await asyncio.to_thread(self._recorder.list_pending_commands, str(workspace_id)):
             if _expired(record.expires_at):
@@ -3502,13 +3537,22 @@ class TaskControlService:
                         "task_ref": record.task_ref.to_dict(),
                     }
                 )
-        actions = await self._reconciliation_actions(workspace_id, tasks)
         relay_status = None
         if self._relay is not None:
             try:
                 relay_status = await asyncio.to_thread(self._relay.status)
             except Exception:  # noqa: BLE001 — a relay status read never breaks the view
                 logger.exception("relay status read failed")
+        if actor_user_id is not None:
+            await registry_audit(
+                self._db,
+                workspace_id=workspace_id,
+                action="task_reconciliation_read",
+                resource_type="workspace",
+                resource_id=workspace_id,
+                detail={"tasks": len(tasks), "actions": len(actions), "ledger_source": self._ledger_source},
+                actor=actor_user_id,
+            )
         return {
             "workspace_id": str(workspace_id),
             "tasks": tasks,
@@ -3517,48 +3561,6 @@ class TaskControlService:
             "ledger_source": self._ledger_source,
             "event_relay": relay_status,
         }
-
-    async def _reconciliation_actions(
-        self, workspace_id: uuid.UUID, tasks: list[dict[str, Any]]
-    ) -> list[dict[str, Any]]:
-        """Per-action verdicts for reconciliation tasks (core ledger binding).
-
-        The stub ledger carries no rows and returns an empty list — a
-        labeled absence, not a scan result.
-
-        M2-T1b: actions from EVERY attempt are projected, not just the
-        newest run — a successor run must never hide the original pending
-        writes of its predecessor (plan §4.5/§6.6). The same action
-        (stable ledger identity) is reported once, attributed to the run
-        that owns it.
-        """
-
-        if not tasks or self._backend != POSTGRES_BACKEND or not hasattr(self._store, "list_run_actions"):
-            return []
-        actions: list[dict[str, Any]] = []
-        for entry in tasks:
-            try:
-                task_id = uuid.UUID(entry["task_ref"]["id"])
-            except (KeyError, ValueError):
-                continue
-            try:
-                task = await self._get_task(workspace_id, task_id)
-            except TaskControlNotFoundError:
-                continue  # foreign/unresolvable task refs are not surfaced
-            runs = await self._registry.list_runs_for_task(task.id, workspace_id)
-            if not runs:
-                continue
-            seen_actions: set[str] = set()
-            for run in runs:  # attempt order; the newest run may inherit nothing
-                run_actions = await asyncio.to_thread(self._store.list_run_actions, run_row_ref(run))
-                for action in run_actions:
-                    key = str(action.get("action_key") or action.get("execution_id") or "")
-                    if key and key in seen_actions:
-                        continue
-                    if key:
-                        seen_actions.add(key)
-                    actions.append({"task_id": str(task.id), "run_id": str(run.id), **action})
-        return actions
 
     # ------------------------------------------------------------------
     # helpers
@@ -3608,6 +3610,19 @@ class TaskControlService:
         semantics).
         """
         await self._get_task(workspace_id, task_id)
+
+    async def assert_task_result_access(
+        self, workspace_id: uuid.UUID, task_id: uuid.UUID, actor_user_id: uuid.UUID | None
+    ) -> None:
+        """Withhold business results from an original initiator who lost authority."""
+        if actor_user_id is None or not isinstance(self._store, SqlDurableStore):
+            return
+        task = await self._get_task(workspace_id, task_id)
+        if uuid_or_none(task.initiator_ref.get("initiator")) != actor_user_id:
+            return
+        authority = await read_task_authority(self._db, workspace_id=workspace_id, task_id=task_id)
+        if authority.reason is not None:
+            raise TaskResultWithheldError("Current authority does not permit release of this task's results.")
 
     async def _default_deployment(self, agent_id: uuid.UUID, workspace_id: uuid.UUID) -> AgentDeploymentModel | None:
         row = await self._db.execute(

@@ -31,9 +31,10 @@ import json
 import logging
 import uuid
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from hecate_durable.storage import SqlDurableStore
 from hecate_runtime.action_ledger import tool_arguments_digest
 from hecate_runtime.tool_call_executor import AcceptedToolCallOutcome, ToolCallExecutor
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -77,6 +78,7 @@ from hecate.execution.dispatch_waits import (
 from hecate.execution.dispatch_waits import (
     TimerWaitSignalError as TimerWaitSignalError,
 )
+from hecate.execution.governance_revocation import uuid_or_none
 from hecate.execution.task_authorization import TaskAuthorizationPolicy
 from hecate.execution.task_input import human_input_contract, input_wait_timeout
 from hecate.execution.task_run_registry import TaskRunRegistry
@@ -85,6 +87,7 @@ from hecate.execution.timer_wait import (
     timer_wait_declaration,
     timer_wait_policy,
 )
+from hecate.execution.wake_authorization import fail_revoked_task, read_task_authority, verified_system_trigger
 from hecate.execution.workflow_child import WorkflowChildTaskAdapter, WorkflowPlan
 from hecate.models.agent import AgentModel
 from hecate.models.run import RunModel
@@ -468,10 +471,62 @@ class PlatformTaskDispatcher:
         if db is not None:
             # Inline (in-request) dispatch: run on the caller's session so
             # the execution lands on the same database the request used.
-            await self._run(task_ref, db, record, context, lease=lease)
+            if await self._authorize_continuation(db, task_ref, record, context, payload, lease):
+                await self._run(task_ref, db, record, context, lease=lease)
             return
         async with self._db() as session:
-            await self._run(task_ref, session, record, context, lease=lease)
+            if await self._authorize_continuation(session, task_ref, record, context, payload, lease):
+                await self._run(task_ref, session, record, context, lease=lease)
+
+    async def _authorize_continuation(
+        self,
+        db: AsyncSession,
+        task_ref: BackendRef,
+        record: TaskStateRecord,
+        context: _DispatchContext,
+        payload: dict[str, Any],
+        lease: Any,
+    ) -> bool:
+        if not isinstance(self._store, SqlDurableStore) or lease is None or record.revision == 0:
+            return True
+        run_ref = await asyncio.to_thread(self._store.run_for_task, task_ref)
+        if run_ref is None:
+            # The execution path owns registration repair before running work.
+            return True
+        authority = await read_task_authority(
+            db,
+            workspace_id=context.workspace_id,
+            task_id=context.task_id,
+            run_id=uuid_or_none(run_ref.id),
+            verified_system_trigger=verified_system_trigger(payload),
+        )
+        if authority.reason is None:
+            return True
+        current = await asyncio.to_thread(self._store.get_task_state, task_ref)
+        if (
+            current is None
+            or current.lifecycle_state is not TaskLifecycleState.RUNNING
+            or current.revision != record.revision + 1
+        ):
+            return False
+        if authority.revoked:
+            await fail_revoked_task(self._store, current, authority, lease=lease)
+            return False
+        # A transient authority hold does not spend the retry budget or
+        # reopen a previously consumed wait.
+        await asyncio.to_thread(
+            self._store.apply_task_state,
+            task_ref,
+            TaskLifecycleState.QUEUED,
+            expected_revision=current.revision,
+            extra_update={
+                "dispatch_starts": int(record.extra.get("dispatch_starts", 0)),
+                "next_dispatch_at": (datetime.now(UTC) + timedelta(seconds=5)).isoformat(),
+                "authority_hold_reason": authority.reason,
+            },
+            lease=lease,
+        )
+        return False
 
     def _validate_step_artifacts(
         self,

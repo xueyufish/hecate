@@ -1634,12 +1634,15 @@ class SqlDurableStore(DurableTaskStore, ControlCommandRecorder, ActionLedger):
         *,
         after: tuple[str, str, str] | None = None,
         limit: int = 32,
+        workspace_id: str | None = None,
     ) -> tuple[list[TaskStateRecord], tuple[str, str, str] | None]:
         """Read a bounded keyset page for the platform wait reconciler."""
         if limit < 1:
             raise ValueError("task page limit must be positive")
         position = tuple_(TaskStateRow.created_at, TaskStateRow.task_issuer, TaskStateRow.task_id)
         query = select(TaskStateRow).where(TaskStateRow.lifecycle_state.in_([state.value for state in states]))
+        if workspace_id is not None:
+            query = query.where(TaskStateRow.workspace_id == workspace_id)
         if after is not None:
             query = query.where(position > tuple_(*after))
         query = query.order_by(TaskStateRow.created_at, TaskStateRow.task_issuer, TaskStateRow.task_id).limit(limit)
@@ -2343,6 +2346,63 @@ class SqlDurableStore(DurableTaskStore, ControlCommandRecorder, ActionLedger):
                 )
             ).first()
         return row[0] if row is not None else None
+
+    def list_pending_reconciliation_actions(
+        self, workspace_id: str, *, after: str | None = None, limit: int = 128
+    ) -> list[tuple[TaskStateRecord, BackendRef, dict[str, Any]]]:
+        """Read one workspace's unresolved external effects, independent of task lifecycle.
+
+        An explicit unknown write or a claimed non-replayable write without
+        an outcome requires reconciliation. A mere intent, a safely replayable
+        unfinished action, or a definite receipt does not. This operational
+        view does not change the ledger's conservative retry policy.
+        """
+        if limit < 1:
+            raise ValueError("reconciliation page limit must be positive")
+        query = (
+            select(TaskStateRow, ActionIntentRow, ActionOutcomeRow.outcome, ActionOutcomeRow.recorded_at)
+            .join(
+                ActionIntentRow,
+                (ActionIntentRow.task_issuer == TaskStateRow.task_issuer)
+                & (ActionIntentRow.task_id == TaskStateRow.task_id),
+            )
+            .outerjoin(ActionOutcomeRow, ActionOutcomeRow.action_key == ActionIntentRow.action_key)
+            .where(
+                TaskStateRow.workspace_id == workspace_id,
+                ActionIntentRow.run_issuer.is_not(None),
+                ActionIntentRow.run_id.is_not(None),
+                ActionIntentRow.side_effect_class != ToolSideEffectClass.READONLY.value,
+                (ActionOutcomeRow.outcome == ActionOutcome.UNKNOWN.value)
+                | (
+                    ActionOutcomeRow.action_key.is_(None)
+                    & (ActionIntentRow.claim_token > 0)
+                    & (ActionIntentRow.side_effect_class != ToolSideEffectClass.IDEMPOTENT_WRITE.value)
+                ),
+            )
+            .order_by(ActionIntentRow.action_key)
+            .limit(limit)
+        )
+        if after is not None:
+            query = query.where(ActionIntentRow.action_key > after)
+        with self._read_session() as session:
+            actions = []
+            for task, intent, outcome, outcome_at in session.execute(query):
+                state = ActionLedgerState.OUTCOME_UNKNOWN if outcome is not None else ActionLedgerState.CLAIMED
+                action = {
+                    "action_key": intent.action_key,
+                    "state": state.value,
+                    "pending_reconciliation": True,
+                    "intent": _intent_of(intent).to_dict(),
+                    "active_claim": intent.active,
+                    "execution_id": intent.execution_id,
+                    "tool_call_id": intent.tool_call_id,
+                    "claimed_at": intent.claimed_at,
+                }
+                if outcome is not None:
+                    action["last_outcome"] = {"action_key": intent.action_key, "outcome": outcome}
+                    action["outcome_recorded_at"] = outcome_at
+                actions.append((_task_record_of(task), _run_ref(intent.run_issuer, intent.run_id), action))
+            return actions
 
     def list_run_actions(self, run_ref: BackendRef) -> list[dict[str, Any]]:
         """Reconciliation view: every action of one run with its verdict.
