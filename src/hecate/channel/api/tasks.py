@@ -412,11 +412,6 @@ async def _task_read_gate(
         ensure_workspace_role(ctx, WorkspaceRole.VIEWER)
     except WorkspaceRoleRequiredError as exc:
         raise _error("FORBIDDEN", exc.message, status.HTTP_403_FORBIDDEN) from exc
-    if task_id is not None:
-        try:
-            await service.assert_task_result_access(workspace_id, task_id, ctx.user_id)
-        except Exception as exc:  # noqa: BLE001 — narrowed by _map_service_error
-            raise _map_service_error(exc) from exc
     return workspace_id
 
 
@@ -442,7 +437,7 @@ async def get_task(task_id: uuid.UUID, service: ServiceDep, ctx: AuthDep) -> dic
     """Task detail: responsibility record, lifecycle projection, runs."""
     workspace_id = await _task_read_gate(ctx, service, task_id)
     try:
-        return await service.get_task_detail(workspace_id, task_id)
+        return await service.get_task_detail(workspace_id, task_id, actor_user_id=ctx.user_id)
     except Exception as exc:  # noqa: BLE001 — narrowed by _map_service_error
         raise _map_service_error(exc) from exc
 
@@ -516,6 +511,10 @@ async def get_task_approval(task_id: uuid.UUID, service: ServiceDep, ctx: AuthDe
     workspace_id = await _task_read_gate(ctx, service, task_id)
     from hecate.execution.approval_decision import ApprovalDecisionService
 
+    try:
+        await service.assert_task_result_access(workspace_id, task_id, ctx.user_id)
+    except Exception as exc:  # noqa: BLE001 — narrowed by _map_service_error
+        raise _map_service_error(exc) from exc
     return await ApprovalDecisionService.of(service).get_approval_view(
         workspace_id,
         task_id,
@@ -773,7 +772,7 @@ async def list_task_runs(task_id: uuid.UUID, service: ServiceDep, ctx: AuthDep) 
     """All execution attempts of one task."""
     workspace_id = await _task_read_gate(ctx, service, task_id)
     try:
-        detail = await service.get_task_detail(workspace_id, task_id)
+        detail = await service.get_task_detail(workspace_id, task_id, actor_user_id=ctx.user_id)
     except Exception as exc:  # noqa: BLE001 — narrowed by _map_service_error
         raise _map_service_error(exc) from exc
     return {"items": detail["runs"]}

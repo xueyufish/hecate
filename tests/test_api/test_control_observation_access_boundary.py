@@ -5,7 +5,8 @@ Covers the read gate on the three control-observation REST entries
 ``GET /api/reconciliation/pending``): an active workspace first (403
 ``NO_WORKSPACE``, unchanged — workspace-less and system-scope identities
 never gain a global query), then resource visibility where a resource is
-addressed (unified 404), then the server-side VIEWER floor. The gate
+addressed (unified 404), then the applicable workspace role. Command
+receipts require VIEWER and reconciliation requires an active ADMIN. The gate
 precedes command listing and state changes (the single-command visibility
 check may perform a pure recorder lookup), the single-read lazy expiry and the
 reconciliation expiry sweep, so every rejected request is side-effect
@@ -55,6 +56,7 @@ from hecate.models.organization import OrganizationModel
 from hecate.models.platform_event import PlatformEventModel
 from hecate.models.run import RunModel
 from hecate.models.task import TaskModel
+from hecate.models.user import UserModel
 from hecate.models.workspace import WorkspaceModel
 from hecate.models.workspace_member import WorkspaceMemberModel, WorkspaceRole
 from tests.conftest import DEFAULT_WORKSPACE_ID
@@ -101,7 +103,15 @@ def _system_ctx() -> AuthContext:
 async def env(db_session, auth_context, tmp_path, monkeypatch):
     """W1 task under an SQL suite with swappable auth and observed reads."""
     agent = AgentModel(workspace_id=DEFAULT_WORKSPACE_ID, name="observation-boundary")
-    db_session.add(agent)
+    db_session.add_all(
+        [
+            agent,
+            UserModel(id=auth_context.user_id, email="control-observer@example.com", hashed_password="test"),
+            WorkspaceMemberModel(
+                user_id=auth_context.user_id, workspace_id=DEFAULT_WORKSPACE_ID, role=WorkspaceRole.ADMIN
+            ),
+        ]
+    )
     await db_session.flush()
     version = AgentVersionModel(
         agent_id=agent.id,
@@ -247,17 +257,18 @@ async def env(db_session, auth_context, tmp_path, monkeypatch):
 
 @pytest.fixture
 async def second_workspace(db_session):
-    """A second organization + workspace with a viewer member."""
+    """A second organization and workspace with its own administrator."""
     user_id = uuid.uuid4()
+    db_session.add(UserModel(id=user_id, email="foreign-observer@example.com", hashed_password="test"))
     org = OrganizationModel(name="Org foreign", slug=f"org-foreign-{uuid.uuid4().hex[:8]}", owner_id=user_id)
     db_session.add(org)
     await db_session.flush()
     ws = WorkspaceModel(org_id=org.id, name="ws-foreign", slug=f"ws-foreign-{uuid.uuid4().hex[:8]}")
     db_session.add(ws)
     await db_session.flush()
-    db_session.add(WorkspaceMemberModel(user_id=user_id, workspace_id=ws.id, role=WorkspaceRole.VIEWER))
+    db_session.add(WorkspaceMemberModel(user_id=user_id, workspace_id=ws.id, role=WorkspaceRole.ADMIN))
     await db_session.commit()
-    return ws, replace(_ctx_for(ws, WorkspaceRole.VIEWER), user_id=user_id)
+    return ws, replace(_ctx_for(ws, WorkspaceRole.ADMIN), user_id=user_id)
 
 
 def _as(env: dict[str, Any], ctx: AuthContext) -> None:
@@ -350,12 +361,12 @@ async def _persistent_snapshot(env: dict[str, Any]) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Authorized parity: VIEWER reads exactly what EDITOR and ADMIN read
+# Command receipt parity and reconciliation authorization
 # ---------------------------------------------------------------------------
 
 
-async def test_all_three_entries_succeed_identically_for_every_read_role(env):
-    """VIEWER, EDITOR and ADMIN get identical bodies on all three entries."""
+async def test_command_read_parity_and_reconciliation_admin_gate(env):
+    """Keep receipt parity for read roles and require an administrator for reconciliation."""
     _seed_command(env, "cmd-open")
     _seed_command(env, "cmd-applied")
     env["store"].transition("cmd-applied", CommandState.APPLIED)
@@ -366,22 +377,17 @@ async def test_all_three_entries_succeed_identically_for_every_read_role(env):
         listing = await _list_commands(env, env["task"].id)
         single = await _read_command(env, "cmd-open")
         pending = await _pending(env)
-        assert listing.status_code == single.status_code == pending.status_code == 200, (
-            role,
-            listing.text,
-            single.text,
-            pending.text,
-        )
-        per_role[role.value] = {
-            "list": listing.json(),
-            "single": single.json(),
-            "pending": pending.json(),
-        }
+        assert listing.status_code == single.status_code == 200, (role, listing.text, single.text)
+        if role is WorkspaceRole.ADMIN:
+            assert pending.status_code == 200, pending.text
+            assert any(entry["task_ref"]["id"] == str(env["task"].id) for entry in pending.json()["tasks"])
+        else:
+            assert pending.status_code == 403, pending.text
+        per_role[role.value] = {"list": listing.json(), "single": single.json()}
     roles = (WorkspaceRole.VIEWER, WorkspaceRole.EDITOR, WorkspaceRole.ADMIN)
     viewer, editor, admin = (per_role[role.value] for role in roles)
     assert viewer == editor == admin
     assert {item["command_id"] for item in viewer["list"]["items"]} == {"cmd-open", "cmd-applied"}
-    assert any(entry["task_ref"]["id"] == str(env["task"].id) for entry in viewer["pending"]["tasks"])
 
 
 # ---------------------------------------------------------------------------
@@ -570,6 +576,11 @@ async def test_authorized_reads_keep_recorded_and_lazy_expiry_semantics(env, sec
     assert _command_states(env)["cmd-lapsed"] == "expired"
 
     pending = await _pending(env)
+    if role is not WorkspaceRole.ADMIN:
+        assert pending.status_code == 403, pending.text
+        assert _command_states(env)["cmd-sweep"] == "requested"
+        assert "relay.status" not in env["calls"]
+        return
     assert pending.status_code == 200, pending.text
     swept = {entry["command_id"] for entry in pending.json()["commands"]}
     assert "cmd-sweep" in swept
@@ -585,7 +596,7 @@ async def test_authorized_reads_keep_recorded_and_lazy_expiry_semantics(env, sec
 
 
 async def test_reconciliation_is_scoped_to_the_callers_workspace(env, second_workspace):
-    """A foreign viewer queries their own workspace, never W1's facts."""
+    """A foreign administrator queries only their own workspace."""
     past = datetime.now(UTC) - timedelta(days=1)
     _seed_command(env, "cmd-w1-lapsed", expires_at=past)
     _seed_reconciliation_task(env)

@@ -954,10 +954,14 @@ class TaskControlService:
     # queries
     # ------------------------------------------------------------------
 
-    async def get_task_detail(self, workspace_id: uuid.UUID, task_id: uuid.UUID) -> dict[str, Any]:
-        """Task responsibility record + lifecycle projection + runs (+ wait info)."""
+    async def get_task_detail(
+        self, workspace_id: uuid.UUID, task_id: uuid.UUID, *, actor_user_id: uuid.UUID | None = None
+    ) -> dict[str, Any]:
+        """Read the task's lifecycle and any authorized Run projections."""
         task = await self._get_task(workspace_id, task_id)
         runs = await self._registry.list_runs_for_task(task.id, workspace_id)
+        if runs and actor_user_id is not None:
+            await self.assert_task_result_access(workspace_id, task_id, actor_user_id)
         t_ref = task_ref_of(task.id)
         record = await asyncio.to_thread(self._store.get_task_state, t_ref)
         detail: dict[str, Any] = {
