@@ -42,6 +42,7 @@ from hecate.models.audit import AuditLogModel
 from hecate.models.organization import OrganizationModel
 from hecate.models.user import UserModel
 from hecate.models.workspace import WorkspaceModel
+from hecate.models.workspace_member import WorkspaceMemberModel, WorkspaceRole
 
 
 @pytest.fixture(autouse=True)
@@ -103,15 +104,19 @@ async def _org_and_user(db_session) -> tuple[OrganizationModel, UserModel]:
     return org, user
 
 
+async def _register_governed_principal(db_session, agent):
+    org, user = await _org_and_user(db_session)
+    db_session.add(WorkspaceMemberModel(workspace_id=ZERO_WS, user_id=user.id, role=WorkspaceRole.ADMIN))
+    await db_session.flush()
+    return await PrincipalRegistry(db_session).register(agent.id, org.id, user.id, registered_by=user.id)
+
+
 # --- principal registry -------------------------------------------------
 
 
 async def test_register_resolves_owner_and_org(db_session) -> None:
     agent = await _agent(db_session)
-    org, user = await _org_and_user(db_session)
-    registry = PrincipalRegistry(db_session)
-
-    principal = await registry.register(agent.id, org.id, user.id, registered_by=user.id)
+    principal = await _register_governed_principal(db_session, agent)
 
     assert principal.lifecycle is PrincipalLifecycle.ACTIVE
     assert principal.workspace_id == ZERO_WS
@@ -147,15 +152,17 @@ async def test_register_rejects_second_principal_and_inactive_owner(db_session) 
 
 async def test_lifecycle_transitions_and_terminal_revocation(db_session) -> None:
     agent = await _agent(db_session)
-    org, user = await _org_and_user(db_session)
     registry = PrincipalRegistry(db_session)
-    principal = await registry.register(agent.id, org.id, user.id)
+    principal = await _register_governed_principal(db_session, agent)
+    sponsor_id = principal.owner_user_id
 
     suspended = await registry.transition(
-        principal.id, PrincipalLifecycle.SUSPENDED, actor_id=user.id, workspace_id=ZERO_WS
+        principal.id, PrincipalLifecycle.SUSPENDED, actor_id=sponsor_id, workspace_id=ZERO_WS
     )
     assert suspended.lifecycle is PrincipalLifecycle.SUSPENDED
-    reactivated = await registry.transition(principal.id, PrincipalLifecycle.ACTIVE, workspace_id=ZERO_WS)
+    reactivated = await registry.transition(
+        principal.id, PrincipalLifecycle.ACTIVE, workspace_id=ZERO_WS, actor_id=sponsor_id
+    )
     assert reactivated.lifecycle is PrincipalLifecycle.ACTIVE
     revoked = await registry.transition(principal.id, PrincipalLifecycle.REVOKED, workspace_id=ZERO_WS)
 
@@ -182,6 +189,7 @@ async def test_persona_string_never_creates_principal(db_session) -> None:
 
 async def test_same_version_two_backends_and_backend_ref(db_session) -> None:
     agent = await _agent(db_session)
+    await _register_governed_principal(db_session, agent)
     version = await _version(db_session, agent)
     registry = DeploymentRegistry(db_session)
 
@@ -212,6 +220,7 @@ async def test_same_version_two_backends_and_backend_ref(db_session) -> None:
 
 async def test_language_metadata_does_not_change_standing(db_session) -> None:
     agent = await _agent(db_session)
+    await _register_governed_principal(db_session, agent)
     await _version(db_session, agent)
     registry = DeploymentRegistry(db_session)
 
@@ -241,6 +250,7 @@ async def test_language_metadata_does_not_change_standing(db_session) -> None:
 
 async def test_hosted_config_unverified_sentinel_and_validation(db_session) -> None:
     agent = await _agent(db_session)
+    await _register_governed_principal(db_session, agent)
     await _version(db_session, agent)
     registry = DeploymentRegistry(db_session)
 
@@ -333,6 +343,7 @@ async def test_snapshot_validation_rejects_bad_shape_and_axis_mismatch(db_sessio
 
 async def test_default_flag_is_unique_per_agent_and_audited(db_session) -> None:
     agent = await _agent(db_session)
+    await _register_governed_principal(db_session, agent)
     await _version(db_session, agent)
     registry = DeploymentRegistry(db_session)
     first = await registry.register(
@@ -373,6 +384,7 @@ async def test_revoked_principal_blocks_new_deployments(db_session) -> None:
 
 async def test_workspace_isolation_is_indistinguishable(db_session) -> None:
     agent = await _agent(db_session)
+    await _register_governed_principal(db_session, agent)
     await _version(db_session, agent)
     registry = DeploymentRegistry(db_session)
     deployment = await registry.register(

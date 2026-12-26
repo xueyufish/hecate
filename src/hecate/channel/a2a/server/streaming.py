@@ -10,6 +10,7 @@ from hecate.channel.a2a.types import (
     TaskArtifactUpdateEvent,
     TaskStatusUpdateEvent,
 )
+from hecate.channel.ai_disclosure import disclosure_metadata
 
 
 def format_sse_event(event_type: str, data: dict[str, Any]) -> str:
@@ -41,18 +42,18 @@ def task_to_status_event(task: Task, final: bool = False) -> str:
         status=task.status,
         final=final,
     )
-    return format_sse_event(
-        "task/status",
-        {
-            "taskId": event.task_id,
-            "contextId": event.context_id,
-            "status": {
-                "state": event.status.state.value,
-                "message": event.status.message.__dict__ if event.status.message else None,
-            },
-            "final": event.final,
+    payload = {
+        "taskId": event.task_id,
+        "contextId": event.context_id,
+        "status": {
+            "state": event.status.state.value,
+            "message": event.status.message.__dict__ if event.status.message else None,
         },
-    )
+        "final": event.final,
+    }
+    if final and (disclosure := disclosure_metadata({})):
+        payload["metadata"] = disclosure
+    return format_sse_event("task/status", payload)
 
 
 def task_to_artifact_event(task: Task, artifact_index: int = -1, last_chunk: bool = False) -> str:

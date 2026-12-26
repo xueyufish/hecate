@@ -22,13 +22,14 @@ import uuid
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from hecate_runtime.eventstore import EventStore
 from hecate_runtime.session_state import SessionStateStore
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from hecate.channel.ai_disclosure import disclose_chat
 from hecate.channel.api.v1.chat import (
     ChatCompletionRequest,
     ChatMessage,
@@ -126,6 +127,7 @@ async def chat_completion_for_agent(
     event_store: Annotated[EventStore, Depends(get_event_store)],
     session_state_store: Annotated[SessionStateStore, Depends(get_session_state_store)],
     http_request: Request,
+    http_response: Response,
 ):
     """Invoke a Hecate agent via an OpenAI-compatible chat completions body.
 
@@ -188,9 +190,9 @@ async def chat_completion_for_agent(
             if isinstance(result, StreamingResponse):
                 result.headers["X-Queue-Position"] = str(lock_info["queue_position"])
                 result.headers["X-Queue-Wait-Ms"] = str(lock_info["wait_ms"])
-                return hold_lock_over_stream(lock_ctx, result)
+                return disclose_chat(hold_lock_over_stream(lock_ctx, result), http_response)
             await lock_ctx.__aexit__(None, None, None)
-            return result
+            return disclose_chat(result, http_response)
         except TimeoutError:
             raise HTTPException(
                 status_code=408,
@@ -202,7 +204,7 @@ async def chat_completion_for_agent(
                     }
                 },
             ) from None
-    return await _process_chat(
+    result = await _process_chat(
         chat_request,
         db,
         ctx.user_id,
@@ -213,3 +215,4 @@ async def chat_completion_for_agent(
         preloaded_agent=agent,
         cancel_check=_disconnect_check(http_request),
     )
+    return disclose_chat(result, http_response)

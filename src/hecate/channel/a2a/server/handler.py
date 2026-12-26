@@ -15,6 +15,7 @@ from hecate.channel.a2a.types import (
     TaskState,
     TaskStatus,
 )
+from hecate.channel.ai_disclosure import disclosure_metadata
 
 logger = logging.getLogger(__name__)
 
@@ -139,5 +140,5 @@ class A2ARequestHandler:
                 }
                 for m in task.history
             ],
-            "metadata": task.metadata,
+            "metadata": disclosure_metadata(task.metadata),
         }

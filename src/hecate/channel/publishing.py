@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from hecate.core.composition.principal_identity import lock_channel_agent, require_published_channel_authority
 from hecate.models.agent import AgentModel
 from hecate.models.agent_version import AgentVersionModel
 from hecate.models.channels import (
@@ -67,6 +68,8 @@ class ChannelPublishingService:
     ) -> ChannelModel:
         """Create a channel after validating the publish/pin constraints."""
         agent = await self._get_agent(agent_id)
+        if agent.workspace_id != workspace_id:
+            raise ValueError("agent does not belong to the publishing workspace")
         if agent.published_version is None:
             raise ValueError(
                 f"Agent {agent_id} has no published version — commit and publish one before creating a channel"
@@ -78,6 +81,12 @@ class ChannelPublishingService:
         status = "active" if channel_type in WIRED_CHANNEL_TYPES else "unwired"
         if channel_type == "im" and not (config or {}).get("provider"):
             raise ValueError("im channels require config.provider (the IM adapter name)")
+
+        if status == "active":
+            await lock_channel_agent(self.db, workspace_id=workspace_id, agent_id=agent_id)
+            await require_published_channel_authority(
+                self.db, workspace_id=workspace_id, agent_id=agent_id, actor_id=created_by
+            )
 
         channel = ChannelModel(
             workspace_id=workspace_id,
@@ -124,6 +133,8 @@ class ChannelPublishingService:
         pinned_version: int | None = None,
         config: dict | None = None,
         status: str | None = None,
+        actor_id: uuid.UUID | None = None,
+        workspace_id: uuid.UUID,
     ) -> ChannelModel:
         """Update channel metadata or repoint its binding.
 
@@ -131,6 +142,15 @@ class ChannelPublishingService:
         exists; switching to ``published`` clears ``pinned_version``.
         """
         channel = await self.get_channel(channel_id)
+        if channel.workspace_id != workspace_id:
+            raise ValueError(f"Channel {channel_id} not found")
+        if (status or channel.status) == "active" and any(
+            value is not None for value in (status, bind_mode, pinned_version, config)
+        ):
+            await lock_channel_agent(self.db, workspace_id=workspace_id, agent_id=channel.agent_id)
+            await require_published_channel_authority(
+                self.db, workspace_id=channel.workspace_id, agent_id=channel.agent_id, actor_id=actor_id
+            )
 
         effective_mode = bind_mode or channel.bind_mode
         if effective_mode == "pinned":

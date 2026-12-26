@@ -21,6 +21,7 @@ from hecate.execution.deployment_registry import DeploymentRegistry, DeploymentR
 from hecate.execution.governance_revocation import KillSwitchStateUnavailableError, read_freeze_verdict
 from hecate.execution.kill_switch import KillSwitchService
 from hecate.execution.managed_channel import KillSwitchFrozenError, ManagedDeliveryService
+from hecate.execution.principal_registry import PrincipalRegistry
 from hecate.models.agent import AgentModel
 from hecate.models.agent_deployment import AccessMode, AgentDeploymentModel, BackendType
 from hecate.models.agent_principal import AgentPrincipalModel
@@ -237,6 +238,12 @@ async def test_deployment_registry_refuses_writes_on_frozen_scopes(db_session):
     await _seed_workspace(db_session)
     agent, deployment = await _seed_agent(db_session)
     agent_id, deployment_id = agent.id, deployment.id  # ids survive later rollbacks
+    principals = PrincipalRegistry(db_session)
+    principal = await principals.get_active_for_agent(agent_id)
+    assert principal is not None
+    await principals.replace_sponsor(principal.id, workspace_id=WS, sponsor_id=ADMIN, actor_id=ADMIN)
+    await db_session.commit()
+
     registry = DeploymentRegistry(db_session)
     assert await registry.freeze_reason(WS, agent_id=agent_id, deployment_id=deployment_id) is None
     assert await registry.freeze_reason(uuid.uuid4()) is None  # another tenant is unaffected

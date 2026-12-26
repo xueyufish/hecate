@@ -9,9 +9,11 @@ from hecate.core.config import settings
 
 
 @pytest.fixture(autouse=True)
-def _enable_scim(monkeypatch: pytest.MonkeyPatch) -> None:
+async def _enable_scim(monkeypatch: pytest.MonkeyPatch, default_org, db_session) -> None:
     monkeypatch.setattr(settings, "SCIM_ENABLED", True)
     monkeypatch.setattr(settings, "SCIM_BEARER_TOKEN", "test-scim-token")
+    monkeypatch.setattr(settings, "SCIM_ORGANIZATION_ID", default_org.id)
+    await db_session.commit()
 
 
 @pytest.fixture()

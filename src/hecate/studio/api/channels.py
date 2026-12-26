@@ -135,6 +135,8 @@ async def update_channel(
             pinned_version=data.pinned_version,
             config=data.config,
             status=data.status,
+            actor_id=ctx.user_id,
+            workspace_id=ctx.workspace_id or uuid.UUID(int=0),
         )
     except ValueError as e:
         if _is_entity_missing(e):
