@@ -65,7 +65,7 @@ from hecate_durable.contracts.references import BackendRef, RefKind, require_kin
 from hecate_durable.credential_guard import redact_plaintext_credentials
 from hecate_durable.seams import ActionLedger, ControlCommandRecorder, DurableTaskStore
 from hecate_durable.storage.eventlog import EventPage, SqlEventLog
-from hecate_durable.storage.lease import LeaseHandle, LeaseManager, task_dispatch_lease_key
+from hecate_durable.storage.lease import LeaseHandle, LeaseManager, StaleFenceError, task_dispatch_lease_key
 from hecate_durable.storage.models import (
     ActionIntentRow,
     ActionOutcomeRow,
@@ -1954,6 +1954,9 @@ class SqlDurableStore(DurableTaskStore, ControlCommandRecorder, ActionLedger):
         claim_token: int | None = None,
         result_payload: Any = None,
         lease: LeaseHandle | None = None,
+        dispatch_lease: LeaseHandle | None = None,
+        dispatch_task_ref: BackendRef | None = None,
+        dispatch_run_guard: Callable[[TaskStateRow, BackendRef, str], None] | None = None,
     ) -> None:
         """Record the real outcome; ``claim_token`` enables late-receipt fencing.
 
@@ -1966,12 +1969,28 @@ class SqlDurableStore(DurableTaskStore, ControlCommandRecorder, ActionLedger):
         A dispatch ``lease`` instead confirms an unfinished idempotent action
         from host-owned facts. Platform Agent child recovery consumes this
         path; it never grants a retry of an unknown external effect.
+
+        A claimed dispatch settlement additionally supplies its Task and
+        dispatch lease. The optional Run guard verifies an authorized
+        adoption against the locked Task and the intent's original Run.
         """
 
         if lease is not None and claim_token is not None:
             raise ValueError("choose a claim token or a host confirmation lease")
+        if dispatch_lease is not None:
+            if lease is not None or claim_token is None or dispatch_task_ref is None:
+                raise ValueError("dispatch settlement requires a Task and claim token")
+        elif dispatch_task_ref is not None or dispatch_run_guard is not None:
+            raise ValueError("dispatch settlement requires its dispatch lease")
         if claim_token is not None:
-            self._record_outcome_fenced(outcome, claim_token=claim_token, result_payload=result_payload)
+            self._record_outcome_fenced(
+                outcome,
+                claim_token=claim_token,
+                result_payload=result_payload,
+                dispatch_lease=dispatch_lease,
+                dispatch_task_ref=dispatch_task_ref,
+                dispatch_run_guard=dispatch_run_guard,
+            )
             return
         with self._session() as session, session.begin():
             if lease is not None:
@@ -2017,15 +2036,53 @@ class SqlDurableStore(DurableTaskStore, ControlCommandRecorder, ActionLedger):
                     },
                 )
 
-    def _record_outcome_fenced(self, outcome: ActionOutcomeRecord, *, claim_token: int, result_payload: Any) -> None:
-        fenced = False
+    def _record_outcome_fenced(
+        self,
+        outcome: ActionOutcomeRecord,
+        *,
+        claim_token: int,
+        result_payload: Any,
+        dispatch_lease: LeaseHandle | None,
+        dispatch_task_ref: BackendRef | None,
+        dispatch_run_guard: Callable[[TaskStateRow, BackendRef, str], None] | None,
+    ) -> None:
         try:
             with self._session() as session, session.begin():
+                task = None
+                if dispatch_lease is not None and dispatch_task_ref is not None:
+                    # Match the lease -> Task lock order of dispatch and metadata writers.
+                    self.leases.assert_valid(session, dispatch_lease)
+                    if dispatch_task_ref.kind != RefKind.TASK or dispatch_lease.lease_key != task_dispatch_lease_key(
+                        dispatch_task_ref.issuer_domain, dispatch_task_ref.id
+                    ):
+                        raise ValueError("dispatch lease belongs to another Task")
+                    task = session.get(
+                        TaskStateRow, (dispatch_task_ref.issuer_domain, dispatch_task_ref.id), with_for_update=True
+                    )
+                    if task is None or task.lifecycle_state not in (
+                        TaskLifecycleState.QUEUED.value,
+                        TaskLifecycleState.RUNNING.value,
+                    ):
+                        raise StaleFenceError(
+                            dispatch_lease.lease_key, dispatch_lease.fencing_token, dispatch_lease.fencing_token
+                        )
                 intent = session.execute(
                     select(ActionIntentRow).where(ActionIntentRow.action_key == outcome.action_key).with_for_update()
                 ).scalar_one_or_none()
                 if intent is None:
                     raise KeyError(f"action {outcome.action_key!r} has no recorded intent")
+                if task is not None and dispatch_lease is not None:
+                    task_ref, run_ref = _intent_linkage(intent)
+                    if task_ref != dispatch_task_ref or run_ref is None:
+                        raise ValueError("action intent belongs to another Task or has no Run")
+                    if dispatch_run_guard is not None:
+                        dispatch_run_guard(task, run_ref, outcome.action_key)
+                    elif (task.run_issuer, task.run_id) != (run_ref.issuer_domain, run_ref.id):
+                        raise ValueError("action intent belongs to another Run")
+                    if intent.claim_holder != dispatch_lease.holder:
+                        raise _FencedRejectionError
+                    # The action lock can itself wait. Recheck expiry before consuming the claim.
+                    self.leases.assert_valid(session, dispatch_lease)
                 taken = session.execute(
                     update(ActionIntentRow)
                     .where(
@@ -2037,16 +2094,26 @@ class SqlDurableStore(DurableTaskStore, ControlCommandRecorder, ActionLedger):
                     .execution_options(synchronize_session=False)
                 )
                 if taken.rowcount != 1:
-                    fenced = True
                     raise _FencedRejectionError
                 self._write_outcome(session, intent, outcome, result_payload)
         except _FencedRejectionError:
-            pass
-        if fenced:
             self._journal_late_outcome(outcome, claim_token=claim_token)
-            raise LateOutcomeError(outcome.action_key, claim_token)
+            raise LateOutcomeError(outcome.action_key, claim_token) from None
+        except StaleFenceError:
+            self._journal_late_outcome(outcome, claim_token=claim_token, dispatch_lease=dispatch_lease)
+            raise
 
-    def _journal_late_outcome(self, outcome: ActionOutcomeRecord, *, claim_token: int) -> None:
+    def journal_late_dispatch_receipt(self, action_key: str, outcome: ActionOutcome, lease: LeaseHandle) -> None:
+        """Keep the disposition of a late response without persisting its content."""
+        self._journal_late_outcome(ActionOutcomeRecord(action_key=action_key, outcome=outcome), dispatch_lease=lease)
+
+    def _journal_late_outcome(
+        self,
+        outcome: ActionOutcomeRecord,
+        *,
+        claim_token: int | None = None,
+        dispatch_lease: LeaseHandle | None = None,
+    ) -> None:
         """Journal the rejected late receipt as an event; never touch state."""
 
         try:
@@ -2057,18 +2124,25 @@ class SqlDurableStore(DurableTaskStore, ControlCommandRecorder, ActionLedger):
                 task_ref, run_ref = _intent_linkage(intent)
                 if task_ref is None or run_ref is None:
                     return
+                if dispatch_lease is not None and dispatch_lease.lease_key != task_dispatch_lease_key(
+                    task_ref.issuer_domain, task_ref.id
+                ):
+                    return
+                payload = {
+                    "action_key": outcome.action_key,
+                    "outcome": outcome.outcome.value,
+                    "stale_claim_token": claim_token,
+                    "current_claim_token": intent.claim_token,
+                    "active": intent.active,
+                }
+                if dispatch_lease is not None:
+                    payload["stale_dispatch_token"] = dispatch_lease.fencing_token
                 self.events.emit(
                     session,
                     task_ref=task_ref,
                     run_ref=run_ref,
                     event_type="late_outcome_rejected",
-                    payload={
-                        "action_key": outcome.action_key,
-                        "outcome": outcome.outcome.value,
-                        "stale_claim_token": claim_token,
-                        "current_claim_token": intent.claim_token,
-                        "active": intent.active,
-                    },
+                    payload=payload,
                 )
         except SQLAlchemyError:
             logger.exception("Could not journal late outcome for %s", outcome.action_key)

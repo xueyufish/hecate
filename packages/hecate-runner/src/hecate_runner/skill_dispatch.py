@@ -1,11 +1,17 @@
-"""The signed binding and model-facing input for a managed Skill script."""
+"""The signed binding and live output contract for a managed Skill script."""
 
 from __future__ import annotations
 
+import json
+import math
 import re
 from dataclasses import asdict, dataclass
 from typing import Any
 from uuid import UUID
+
+from jsonschema import Draft202012Validator
+from referencing import Registry
+from referencing.exceptions import Unresolvable
 
 MANAGED_SKILL_TOOL = "execute_skill_script"
 MANAGED_SKILL_PATH = "/managed/host/skill-script"
@@ -48,6 +54,35 @@ class ManagedSkillBinding:
     def to_dict(self) -> dict[str, str]:
         """Return the target binding for the management channel."""
         return asdict(self)
+
+
+def _reject_nonfinite_json(value: str) -> Any:
+    raise ValueError("non-finite JSON value")
+
+
+def _parse_finite_json_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("non-finite JSON number")
+    return number
+
+
+def managed_skill_output_matches(content: str, schema: dict | bool) -> bool:
+    """Validate one deterministic stdout representation without exposing violations."""
+    value: Any = content
+    if not isinstance(schema, dict) or schema.get("type") != "string":
+        try:
+            value = json.loads(content, parse_constant=_reject_nonfinite_json, parse_float=_parse_finite_json_float)
+        except ValueError:
+            # Plain stdout is a string. Structured types still reject it.
+            pass
+        except RecursionError:
+            return False
+    try:
+        return Draft202012Validator(schema, registry=Registry()).is_valid(value)
+    except (Unresolvable, RecursionError, ValueError, TypeError, OverflowError, re.error):
+        # Resolution and validator errors can carry instance values.
+        return False
 
 
 MANAGED_SKILL_INPUT_SCHEMA: dict[str, Any] = {

@@ -818,6 +818,8 @@ class ToolCallExecutor:
                 result=result,
                 error=error,
             )
+        except ExecutionStoppedError:
+            raise
         except Exception as exc:
             if strict:
                 raise ExecutionStoppedError(
@@ -1281,6 +1283,8 @@ class ToolCallExecutor:
                     args=arguments,
                     context=tool_context,
                 )
+        except ExecutionStoppedError:
+            raise
         except Exception as e:
             logger.warning("Tool '%s' execution failed: %s", name, e)
             if span_ctx:
@@ -1290,6 +1294,17 @@ class ToolCallExecutor:
             # have completed remotely) — recorded as unknown so recovery
             # sends the case to human review instead of blindly retrying.
             status = RECEIPT_UNKNOWN if _is_indeterminate_error(e) else RECEIPT_FAILED
+            if self._action_hook is not None and session_key:
+                await self._mirror_outcome(
+                    session_key=session_key,
+                    execution_id=execution_id,
+                    tc_id=tc_id,
+                    tool_name=name,
+                    arguments_digest=arguments_digest,
+                    status=status,
+                    error=str(e)[:500],
+                    strict=accepted is not None,
+                )
             if self._event_store and execution_context:
                 from hecate_runtime.eventstore import CURRENT_LOG_SCHEMA_VERSION
 
@@ -1311,17 +1326,6 @@ class ToolCallExecutor:
                             "log_schema_version": CURRENT_LOG_SCHEMA_VERSION,
                         },
                     )
-                )
-            if self._action_hook is not None and session_key:
-                await self._mirror_outcome(
-                    session_key=session_key,
-                    execution_id=execution_id,
-                    tc_id=tc_id,
-                    tool_name=name,
-                    arguments_digest=arguments_digest,
-                    status=status,
-                    error=str(e)[:500],
-                    strict=accepted is not None,
                 )
             if status == RECEIPT_UNKNOWN:
                 raise ExecutionStoppedError("needs_review", str(e), action_ref=execution_id) from e
@@ -1351,6 +1355,20 @@ class ToolCallExecutor:
 
             if name in MEMORY_TOOL_NAMES and execution_context is not None:
                 execution_context["memory_retrieval_low_signal"] = True
+        if self._action_hook is not None and session_key:
+            recorded_digest = await self._mirror_outcome(
+                session_key=session_key,
+                execution_id=execution_id,
+                tc_id=tc_id,
+                tool_name=name,
+                arguments_digest=arguments_digest,
+                status=RECEIPT_SUCCEEDED,
+                result=result,
+                strict=accepted is not None,
+            )
+            if accepted is not None:
+                accepted.result_digest = recorded_digest
+
         if self._event_store and execution_context:
             import hashlib as _hashlib
 
@@ -1376,20 +1394,6 @@ class ToolCallExecutor:
                     },
                 )
             )
-        if self._action_hook is not None and session_key:
-            recorded_digest = await self._mirror_outcome(
-                session_key=session_key,
-                execution_id=execution_id,
-                tc_id=tc_id,
-                tool_name=name,
-                arguments_digest=arguments_digest,
-                status=RECEIPT_SUCCEEDED,
-                result=result,
-                strict=accepted is not None,
-            )
-            if accepted is not None:
-                accepted.result_digest = recorded_digest
-
         if span_ctx:
             await self._port.end_span(
                 span_ctx.span_id,

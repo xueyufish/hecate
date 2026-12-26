@@ -378,7 +378,7 @@ class RunnerConfig:
     # (runner.json ``tool_output_schemas``). Deliberately NOT part of the
     # execution-definition digest: it gates result consumption, not admission,
     # so persisted frozen definitions stay valid across upgrades.
-    tool_output_schemas: dict[str, dict] = field(default_factory=dict)
+    tool_output_schemas: dict[str, dict | bool] = field(default_factory=dict)
     # Explicit agent-controller-loop opt-in (runner.json ``controller_loop``):
     # execution drives the shared graph-free controller whose continuation is
     # the durable accepted-decision chain, instead of the fixed preview graph.
@@ -572,8 +572,18 @@ def _load_config(profile_dir: Path) -> RunnerConfig:
         errors.append("harness must be 'controller' or 'deepagents'")
     elif harness == "deepagents" and not controller_loop:
         errors.append("harness 'deepagents' requires controller_loop")
-    if not isinstance(output_schemas, dict) or not all(isinstance(v, dict) for v in output_schemas.values()):
+    if not isinstance(output_schemas, dict) or not all(
+        isinstance(schema, dict) or (name == MANAGED_SKILL_TOOL and isinstance(schema, bool))
+        for name, schema in output_schemas.items()
+    ):
         errors.append("tool_output_schemas must be an object of JSON Schemas")
+    elif MANAGED_SKILL_TOOL in output_schemas:
+        schema = output_schemas[MANAGED_SKILL_TOOL]
+        try:
+            _check_local_schema_refs(schema)
+            Draft202012Validator.check_schema(schema)
+        except (ProfileError, SchemaError, RecursionError):
+            errors.append("managed Skill output must use a valid JSON Schema with local references")
     if not isinstance(allowlist, list) or any(not isinstance(name, str) or not name for name in allowlist):
         errors.append("tool_allowlist must be an array of non-empty strings")
     elif len(allowlist) != len(set(allowlist)):
@@ -747,7 +757,7 @@ class Profile:
     shutdown_token: str
     entry_content: bytes
     tool_schemas: dict[str, dict]
-    tool_output_schemas: dict[str, dict] = field(default_factory=dict)
+    tool_output_schemas: dict[str, dict | bool] = field(default_factory=dict)
     governance: GovernanceLocalConfig = field(default_factory=GovernanceLocalConfig)
     # Set only under strict artifact admission (--artifact-trust): the
     # verified publisher/key facts of the signed manifest. Absent means

@@ -16,14 +16,16 @@ import httpx
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from hecate_durable.credential_guard import redact_plaintext_credentials
 from hecate_durable.storage import SqlDurableStore
 from hecate_durable.storage.lease import task_dispatch_lease_key
-from hecate_durable.storage.models import LeaseRow, LocalApprovalRow
+from hecate_durable.storage.models import ActionIntentRow, LeaseRow, LocalApprovalRow
 from hecate_runner.artifact_signing import DEEPAGENTS_BACKEND_TYPE, DEEPAGENTS_COMPAT_VERSION, sign_manifest
 from hecate_runner.managed import managed_run_ref, managed_task_ref
 from hecate_runner.skill_dispatch import MANAGED_SKILL_INPUT_SCHEMA, MANAGED_SKILL_TOOL
 from hecate_runtime.action_ledger import tool_arguments_digest
-from sqlalchemy import select
+from sqlalchemy import create_engine, select, text
+from sqlalchemy.engine import make_url
 
 from hecate.contracts.execution.identity import IdentityChain, WorkloadIdentity
 from hecate.contracts.execution.references import deployment_ref, run_ref, task_ref
@@ -423,6 +425,12 @@ def controlled_image() -> None:
         "restart",
         "first_release",
         "final_release",
+        "takeover_first_release",
+        "takeover_final_release",
+        "schema_valid",
+        "schema_rejected",
+        "schema_and_revoked",
+        "schema_and_takeover",
         "shrink",
         "race",
         "version_drift",
@@ -440,12 +448,14 @@ async def test_signed_managed_runner_executes_frozen_skill_once(
     tmp_path,
     monkeypatch,
     caplog,
+    record_property,
     fault,
 ) -> None:
     revoke_before_recovery = fault == "restart"
-    withheld = fault in {"first_release", "final_release", "shrink", "race"}
+    takeover_fault = fault in {"takeover_first_release", "takeover_final_release", "schema_and_takeover"}
+    withheld = fault in {"first_release", "final_release", "shrink", "race", "schema_rejected", "schema_and_revoked"}
     refused = fault in {"pre_dispatch", "version_drift"}
-    stops_without_result = withheld or refused or fault in {"unknown", "failed"}
+    stops_without_result = takeover_fault or withheld or refused or fault in {"unknown", "failed"}
     caplog.set_level("INFO", logger="hecate.execution.runner_skill")
     monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
     monkeypatch.setenv("HECATE_TEST_HOST_SENTINEL", "test-host-only")
@@ -461,18 +471,46 @@ async def test_signed_managed_runner_executes_frozen_skill_once(
     original_dispatch = ToolRegistry.execute_sandbox
     original_release = _ProductionRuntimePort.authorize_tool_receipt
     release_count = 0
+    takeover_evidence = {}
+    takeover = None
 
     async def authorize_release(self, name, args, context=None):
-        nonlocal release_count
+        nonlocal release_count, takeover
         if name == MANAGED_SKILL_TOOL:
             release_count += 1
-            if fault == "first_release" and release_count == 1 or fault == "final_release" and release_count == 2:
+            if (
+                fault == "first_release"
+                and release_count == 1
+                or fault in {"final_release", "schema_and_revoked"}
+                and release_count == 2
+            ):
                 monkeypatch.setattr(settings, "GATEWAY_RESOURCE_GRANTS", {})
             if fault == "shrink" and release_count == 2:
                 narrowed = deepcopy(settings.GATEWAY_RESOURCE_GRANTS)
                 narrowed[CONNECTOR][0]["release_fields"] = []
                 monkeypatch.setattr(settings, "GATEWAY_RESOURCE_GRANTS", narrowed)
-        return await original_release(self, name, args, context)
+        released = await original_release(self, name, args, context)
+        takeover_release = 1 if fault == "takeover_first_release" else 2
+        if name == MANAGED_SKILL_TOOL and takeover_fault and release_count == takeover_release:
+            assert released and exits == [0] and len(requests) == 1
+            local_task = managed_task_ref(delivery_id)
+            lease_key = task_dispatch_lease_key(local_task.issuer_domain, local_task.id)
+            store = SqlDurableStore(host_url)
+            try:
+                with store.session_factory() as session:
+                    prior = session.get(LeaseRow, lease_key)
+                    intent = session.get(ActionIntentRow, invocation)
+                    assert prior is not None and intent is not None and intent.active
+                    holder, token = prior.holder, prior.fencing_token
+                    takeover_evidence["claim_token"] = intent.claim_token
+                assert store.leases.release(lease_key, holder, fencing_token=token)
+                next_holder = holder if fault == "takeover_final_release" else "test-successor"
+                takeover = store.leases.acquire(lease_key, next_holder, 120)
+                assert takeover is not None and takeover.fencing_token > token
+                takeover_evidence.update(original_token=token, new_token=takeover.fencing_token)
+            finally:
+                store.dispose()
+        return released
 
     async def dispatch(self, name, args, context=None):
         if name == MANAGED_SKILL_TOOL:
@@ -575,7 +613,24 @@ async def test_signed_managed_runner_executes_frozen_skill_once(
             )
             ledger_url = os.getenv("HECATE_TEST_MANAGED_SKILL_LEDGER_DATABASE") or host_url
             custom_offload = tmp_path / "custom-offload"
-            offload_config = {"offload_dir": str(custom_offload)} if withheld else {}
+            offload_config = {"offload_dir": str(custom_offload)} if withheld or takeover_fault else {}
+
+            def sign_profile(profile: Path) -> Path:
+                if fault.startswith("schema_"):
+                    config_path = profile / "runner.json"
+                    config = json.loads(config_path.read_text(encoding="utf-8"))
+                    schema = {"not": {}}
+                    if fault == "schema_valid":
+                        schema = {
+                            "type": "object",
+                            "required": ["eligible"],
+                            "properties": {"eligible": {"type": "boolean"}},
+                            "additionalProperties": False,
+                        }
+                    config["tool_output_schemas"] = {MANAGED_SKILL_TOOL: schema}
+                    config_path.write_text(json.dumps(config), encoding="utf-8")
+                return _sign(profile)
+
             runner, business, fallback_calls = await asyncio.to_thread(
                 runner_harness.start_runner,
                 tmp_path,
@@ -600,8 +655,19 @@ async def test_signed_managed_runner_executes_frozen_skill_once(
                     "offload_threshold_bytes": 1,
                     **offload_config,
                 },
-                sign_profile=_sign,
+                sign_profile=sign_profile,
             )
+            if ledger_url != host_url:
+                reader = create_engine(ledger_url)
+                try:
+                    with reader.connect() as connection:
+                        assert connection.scalar(text("SELECT current_user")) != make_url(host_url).username
+                        assert connection.scalar(text("SELECT has_table_privilege('durable_action_intent', 'SELECT')"))
+                        assert not connection.scalar(
+                            text("SELECT has_table_privilege('durable_action_intent', 'UPDATE')")
+                        )
+                finally:
+                    reader.dispose()
             enrollment = await sc08._wait_enrollment(sessions)
             monkeypatch.setenv("HECATE_MANAGED_SKILL_STORES", json.dumps({str(enrollment): ledger_url}))
             await sc08._opt_in(sessions, enrollment)
@@ -640,7 +706,7 @@ async def test_signed_managed_runner_executes_frozen_skill_once(
                 forged = await client.post("/managed/host/skill-script", json={**wire, "fencing_token": 1})
                 assert forged.status_code == 422
             assert requests == []
-            offload = custom_offload if withheld else runner.profile_dir / "offload"
+            offload = custom_offload if offload_config else runner.profile_dir / "offload"
             offload.mkdir(parents=True, exist_ok=True)
             probe = offload / "fixture" / "known-copy.bin"
             probe.parent.mkdir()
@@ -705,7 +771,41 @@ async def test_signed_managed_runner_executes_frozen_skill_once(
             store = SqlDurableStore(host_url)
             try:
                 local_task = managed_task_ref(delivery_id)
-                if revoke_before_recovery:
+                if takeover_fault:
+                    origin = managed_run_ref(delivery_id)
+                    async with asyncio.timeout(45):
+                        while True:
+                            late = [
+                                event.payload
+                                for event in store.read_events(origin, limit=500).events
+                                if (
+                                    event.payload.get("event_type") == "late_outcome_rejected"
+                                    and event.payload.get("action_key") == invocation
+                                )
+                            ]
+                            if late:
+                                break
+                            await asyncio.sleep(0.05)
+                    assert takeover is not None
+                    expected_fences, _ = redact_plaintext_credentials(
+                        {
+                            "stale_dispatch_token": takeover_evidence["original_token"],
+                            "current_claim_token": takeover_evidence["claim_token"],
+                        }
+                    )
+                    for name, value in expected_fences.items():
+                        assert late[-1][name] == value
+                    assert late[-1]["outcome"] == "succeeded"
+                    assert store.recovery(invocation).last_outcome is None
+                    assert store.get_task_state(local_task).lifecycle_state.value == "running"
+                    assert not tool_messages and offload_files() == set()
+                    await asyncio.to_thread(runner.stop, kill=True)
+                    assert store.leases.release(
+                        takeover.lease_key, takeover.holder, fencing_token=takeover.fencing_token
+                    )
+                    runner = await asyncio.to_thread(runner.restart, kill_previous=True)
+                    expected = "reconciliation_required"
+                elif revoke_before_recovery:
                     earlier_model_calls = len(model_turns)
                     await asyncio.to_thread(runner.stop, kill=True)
                     monkeypatch.setattr(settings, "GATEWAY_RESOURCE_GRANTS", {})
@@ -741,8 +841,11 @@ async def test_signed_managed_runner_executes_frozen_skill_once(
                 expected_action = (
                     "failed" if refused or fault == "failed" else "unknown" if fault == "unknown" else "succeeded"
                 )
-                assert recovery.last_outcome.outcome.value == expected_action
-                if withheld:
+                if takeover_fault:
+                    assert recovery.last_outcome is None
+                else:
+                    assert recovery.last_outcome.outcome.value == expected_action
+                if withheld or takeover_fault:
                     assert not tool_messages
                     assert "fixture-private" not in caplog.text
                     assert '"eligible": true' not in caplog.text
@@ -766,7 +869,7 @@ async def test_signed_managed_runner_executes_frozen_skill_once(
                     )
                     assert approval_row is not None
                     assert approval_row.consumed_by_invocation_id == invocation
-                if fault == "first_release":
+                if fault in {"first_release", "schema_rejected"}:
                     await asyncio.to_thread(runner.stop, kill=True)
                     prior_model_turns = len(model_turns)
                     runner = await asyncio.to_thread(runner.restart, kill_previous=True)
@@ -775,6 +878,19 @@ async def test_signed_managed_runner_executes_frozen_skill_once(
                     assert exits == [0]
                     assert len(requests) == 1
                     assert offload_files() == set()
+                if takeover_fault or fault.startswith("schema_"):
+                    observation = {
+                        **takeover_evidence,
+                        "execution_id": invocation,
+                        "sandbox_exit_codes": exits,
+                        "downstream_requests": len(requests),
+                        "authoritative_outcome": recovery.last_outcome.outcome.value if recovery.last_outcome else None,
+                        "task_lifecycle": lifecycle,
+                        "model_tool_messages": len(tool_messages),
+                        "offload_files": len(offload_files()),
+                        "consumed_approvals": 1,
+                    }
+                    record_property("managed_skill_observation", json.dumps(observation))
             finally:
                 store.dispose()
     finally:

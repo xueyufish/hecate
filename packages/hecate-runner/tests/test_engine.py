@@ -656,3 +656,50 @@ class TestWakeGrantApprovalRef:
         )
         consumed = await runtime._consume_wake_grant(state, "submit_inventory_update", "d1", {"domain": "domain_a"})
         assert consumed is True
+
+
+@pytest.mark.parametrize(
+    ("schema", "expected"),
+    [(None, "ok"), ({"type": "object"}, "ok"), ({"not": {}}, "succeeded_withheld")],
+)
+async def test_managed_skill_validates_live_content_before_disclosure(engine, monkeypatch, schema, expected):
+    from dataclasses import replace
+    from unittest.mock import AsyncMock
+
+    from hecate_durable.contracts.references import BackendRef, RefKind
+    from hecate_durable.storage.lease import LeaseHandle
+    from hecate_runner.engine import RunState
+    from hecate_runner.skill_dispatch import MANAGED_SKILL_TOOL, ManagedSkillBinding
+
+    engine, *_ = engine
+    monkeypatch.setattr(
+        engine,
+        "_profile",
+        replace(
+            engine._profile,
+            managed_skill=ManagedSkillBinding("test:1", "a" * 64, "frozen/scripts/test.py"),
+            tool_output_schemas={MANAGED_SKILL_TOOL: schema} if schema is not None else {},
+        ),
+    )
+    monkeypatch.setattr(engine, "_renew_dispatch_lease", lambda state: None)
+    channel = AsyncMock()
+    channel.dispatch_skill_script.return_value = {"status": "ok", "content": '{"eligible": true}'}
+    monkeypatch.setattr(engine, "_skill_channel", channel)
+    task = BackendRef(RefKind.TASK, "test", "task")
+    run = BackendRef(RefKind.RUN, "test", "run")
+    state = RunState(
+        run_id="run",
+        status="running",
+        principal="reader",
+        domains=("domain_a",),
+        managed=True,
+        task_ref=task,
+        run_ref=run,
+        controller_lease=LeaseHandle("dispatch:test:task", "worker", 1, ""),
+    )
+    result = await engine._dispatch_skill_script(
+        state,
+        {"invocation_id": "action", "approval_ref": "approval", "ledger_owned": True, "_runner_skill_origin": run},
+    )
+    assert result == {"status": expected}
+    assert state.live_skill_results == ({"action": '{"eligible": true}'} if expected == "ok" else {})

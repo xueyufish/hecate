@@ -225,6 +225,31 @@ Skill 工具响应。恢复过程中，如果 checkpoint 可能携带过去的 S
 共享 RuntimePort 签名、托管请求、动作账本枚举和数据库结构保持兼容。
 旧 Runner 会把无法识别的扣留响应视为需要对账。
 
+#### 动作结算所有权
+
+受 dispatch lease 约束的账本 Hook 在同一事务中锁定租约、Task 和原动作，校验 lease holder、fencing token、过期时间、Task 与 Run 关联、claim holder 及 active claim token，再消费 claim 并写入结果。PostgreSQL 使用行锁，SQLite 使用写事务的 `BEGIN IMMEDIATE`。宿主确认幂等动作仍使用独立的确认路径。合法 successor 按 Task 持久化的待处理引用验证原 Run、工作区和动作身份，继续沿用原 claim 与审批语义。
+
+失权是执行停止信号。旧 worker 丢弃实时 Skill 内容并退出执行。回执晚到时，可保留关联原动作的 `late_outcome_rejected` 事件，内容限于结果类别和 fencing 信息。接管者在缺乏足以确认权威结果的证据时进入对账，已经发出的非幂等调用保持一次。
+
+#### 实时 Skill 输出契约
+
+Runner 在确认当前租约、平台允许释放、stdout 类型及字节上限后，按 `tool_output_schemas.execute_skill_script` 校验实际输出。无配置时继续交付受控字符串。顶层 `type: string` 直接校验原始 stdout。其余 Schema 优先把有效 JSON 映射为对象、数组、字符串或标量。普通非 JSON stdout 作为字符串处理，结构化类型要求由 Schema 判定。每次只校验一次映射，组合 Schema 与本地引用仍按 Draft 2020-12 处理。无效配置在加载时拒绝，引用解析不访问外部网络。
+
+| 执行事实 | 结算时拥有 dispatch lease 和 claim | 实时披露条件 | 权威结果及后续 |
+| --- | --- | --- | --- |
+| 已成功 | 是 | 当前授权和 Schema 均通过 | `succeeded`，实时回执一次交付 |
+| 已成功 | 是 | 当前授权或 Schema 拒绝 | `succeeded`，仅记录 `succeeded_withheld` 并安全停止 |
+| 已成功 | 否 | 任意 | 保留脱敏迟到证据，由接管者判定或对账 |
+| 副作用未知 | 是 | 任意 | 保持待对账，禁止自动重派 |
+
+账本和执行证据保存状态，不保存实时 stdout。Schema 拒绝诊断只记录稳定分类及动作标识。成功但扣留后的重启使用原账本结果，保护型输出不进入普通 Offload。
+
+#### 接管和输出契约验证
+
+在真实签名 Runner、隔离 worker、Docker Skill Sandbox 和 HTTP 参考服务下，首次和最终回执复核后分别完成不同 holder 与同名 holder 换代。SQLite 和隔离 PostgreSQL 的故障注入中，dispatch fencing token 均从 2 变为 3，原 claim token 为 1，Sandbox 退出码为 0，下游请求和审批消费各一次。接管前后均无旧 worker 的权威结果、模型工具消息或 Offload 文件，合法重启后进入对账。PostgreSQL 并发测试还验证独立进程无法在结算事务提交前更新 lease 行，并验证事务失败后 claim 和 outcome 一起回滚。
+
+SQLite 和 PostgreSQL 上的匹配 Schema 均产生一次模型工具消息并正常完成；拒绝全部 Schema 的组合中，业务仍成功，账本保留扣留状态，模型工具消息及 Offload 均为零，重启无重派。PostgreSQL 场景使用独立 Runner 写入身份，平台读取身份有 SELECT 权限且无 UPDATE 权限。独立 worker 镜像中的实现文件已与测试工作树逐一核对摘要。
+
 ### 原 Run 的冻结能力
 
 派发使用原 Run 的 `AgentVersion`、配置及资源清单，并与工作区、Agent、部署的不可变版本和 Task Catalog 核对。
