@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import shutil
 import subprocess
+import traceback
 import uuid
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from time import monotonic
 
 import httpx
 import pytest
@@ -118,6 +121,57 @@ def _sign(profile: Path) -> Path:
     return trust
 
 
+def _install_approval_audit(host_url: str) -> None:
+    store = SqlDurableStore(host_url)
+    try:
+        with store.session_factory() as session:
+            session.execute(
+                text(
+                    "CREATE TABLE IF NOT EXISTS test_skill_approval_audit "
+                    "(approval_ref TEXT NOT NULL, invocation_id TEXT NOT NULL)"
+                )
+            )
+            if session.get_bind().dialect.name == "postgresql":
+                session.execute(
+                    text(
+                        "CREATE OR REPLACE FUNCTION test_skill_approval_audit_insert() RETURNS trigger "
+                        "LANGUAGE plpgsql AS $$ BEGIN INSERT INTO test_skill_approval_audit "
+                        "VALUES (NEW.approval_ref, NEW.consumed_by_invocation_id); RETURN NEW; END; $$"
+                    )
+                )
+                session.execute(
+                    text(
+                        "CREATE OR REPLACE TRIGGER test_skill_approval_transition AFTER UPDATE "
+                        "ON durable_local_approvals FOR EACH ROW WHEN "
+                        "(OLD.consumed_by_invocation_id IS NULL AND NEW.consumed_by_invocation_id IS NOT NULL) "
+                        "EXECUTE FUNCTION test_skill_approval_audit_insert()"
+                    )
+                )
+            else:
+                session.execute(
+                    text(
+                        "CREATE TRIGGER IF NOT EXISTS test_skill_approval_transition AFTER UPDATE "
+                        "ON durable_local_approvals WHEN "
+                        "OLD.consumed_by_invocation_id IS NULL AND NEW.consumed_by_invocation_id IS NOT NULL "
+                        "BEGIN INSERT INTO test_skill_approval_audit "
+                        "VALUES (NEW.approval_ref, NEW.consumed_by_invocation_id); END"
+                    )
+                )
+            session.commit()
+    finally:
+        store.dispose()
+
+
+def _approval_transitions(store: SqlDurableStore, approval_ref: str) -> list[str]:
+    with store.session_factory() as session:
+        return list(
+            session.scalars(
+                text("SELECT invocation_id FROM test_skill_approval_audit WHERE approval_ref = :approval_ref"),
+                {"approval_ref": approval_ref},
+            )
+        )
+
+
 async def _reply(writer: asyncio.StreamWriter, body: dict) -> None:
     payload = json.dumps(body).encode()
     writer.write(
@@ -133,7 +187,7 @@ async def _reply(writer: asyncio.StreamWriter, body: dict) -> None:
 
 
 async def _seed_agent(
-    db, endpoint: str, monkeypatch, *, fail_script: bool = False
+    db, endpoint: str, monkeypatch, *, fail_script: bool = False, stdout: str | None = None
 ) -> tuple[AgentModel, AgentDeploymentModel, dict, dict]:
     package = parse_skill_package(
         _zip(
@@ -150,7 +204,8 @@ from hecate_gateway import call
 assert {{name for _, name in socket.if_nameindex()}} == {{'lo'}}
 assert 'HECATE_TEST_HOST_SENTINEL' not in os.environ
 assert sys.argv[1:] == ['approved']
-print(json.dumps(call({CONNECTOR!r}, {{'record': sys.argv[1]}})))
+result = call({CONNECTOR!r}, {{'record': sys.argv[1]}})
+print(json.dumps(result) if {stdout!r} is None else {stdout!r})
 raise SystemExit({3 if fail_script else 0})
 """,
             ),
@@ -428,6 +483,8 @@ def controlled_image() -> None:
         "takeover_first_release",
         "takeover_final_release",
         "schema_valid",
+        "schema_precision",
+        "schema_duplicate",
         "schema_rejected",
         "schema_and_revoked",
         "schema_and_takeover",
@@ -451,9 +508,23 @@ async def test_signed_managed_runner_executes_frozen_skill_once(
     record_property,
     fault,
 ) -> None:
+    started_at = monotonic()
+    run_id = uuid.uuid4().hex
+    phase = "setup"
+    database_type = "unknown"
+    consumed_by = None
     revoke_before_recovery = fault == "restart"
     takeover_fault = fault in {"takeover_first_release", "takeover_final_release", "schema_and_takeover"}
-    withheld = fault in {"first_release", "final_release", "shrink", "race", "schema_rejected", "schema_and_revoked"}
+    withheld = fault in {
+        "first_release",
+        "final_release",
+        "shrink",
+        "race",
+        "schema_rejected",
+        "schema_and_revoked",
+        "schema_precision",
+        "schema_duplicate",
+    }
     refused = fault in {"pre_dispatch", "version_drift"}
     stops_without_result = takeover_fault or withheld or refused or fault in {"unknown", "failed"}
     caplog.set_level("INFO", logger="hecate.execution.runner_skill")
@@ -607,10 +678,15 @@ async def test_signed_managed_runner_executes_frozen_skill_once(
                     f"http://127.0.0.1:{reference_socket.sockets[0].getsockname()[1]}",
                     monkeypatch,
                     fail_script=fault == "failed",
+                    stdout={
+                        "schema_precision": '{"eligible": true, "quantity": 1.0000000000000001}',
+                        "schema_duplicate": '{"eligible": true, "quantity": "old", "quantity": 1}',
+                    }.get(fault),
                 )
             host_url = os.getenv("HECATE_TEST_MANAGED_SKILL_HOST_DATABASE") or (
                 f"sqlite:///{(tmp_path / 'skill-host.db').as_posix()}"
             )
+            database_type = make_url(host_url).get_backend_name()
             ledger_url = os.getenv("HECATE_TEST_MANAGED_SKILL_LEDGER_DATABASE") or host_url
             custom_offload = tmp_path / "custom-offload"
             offload_config = {"offload_dir": str(custom_offload)} if withheld or takeover_fault else {}
@@ -627,10 +703,21 @@ async def test_signed_managed_runner_executes_frozen_skill_once(
                             "properties": {"eligible": {"type": "boolean"}},
                             "additionalProperties": False,
                         }
+                    if fault in {"schema_precision", "schema_duplicate"}:
+                        schema = {
+                            "type": "object",
+                            "required": ["eligible", "quantity"],
+                            "properties": {
+                                "eligible": {"type": "boolean"},
+                                "quantity": {"type": "integer", "maximum": 1},
+                            },
+                            "additionalProperties": False,
+                        }
                     config["tool_output_schemas"] = {MANAGED_SKILL_TOOL: schema}
                     config_path.write_text(json.dumps(config), encoding="utf-8")
                 return _sign(profile)
 
+            phase = "start_runner"
             runner, business, fallback_calls = await asyncio.to_thread(
                 runner_harness.start_runner,
                 tmp_path,
@@ -741,6 +828,8 @@ async def test_signed_managed_runner_executes_frozen_skill_once(
                         "ref_manifest": frozen.ref_manifest,
                     }
                     await db.commit()
+            phase = "approval_and_wake"
+            _install_approval_audit(host_url)
             approval = await asyncio.to_thread(
                 runner.approve_wait, wait["wait_token"], f"approve-managed-skill-{delivery_id}"
             )
@@ -754,6 +843,7 @@ async def test_signed_managed_runner_executes_frozen_skill_once(
                 approval_ref=approval,
             )
             assert result.detail == "command persisted for managed host delivery"
+            phase = "observe_delivery"
             if not stops_without_result:
                 async with asyncio.timeout(45):
                     while not tool_messages:
@@ -878,6 +968,9 @@ async def test_signed_managed_runner_executes_frozen_skill_once(
                     assert exits == [0]
                     assert len(requests) == 1
                     assert offload_files() == set()
+                phase = "verify_approval_transitions"
+                consumed_by = _approval_transitions(store, approval)
+                assert consumed_by == [invocation]
                 if takeover_fault or fault.startswith("schema_"):
                     observation = {
                         **takeover_evidence,
@@ -888,11 +981,57 @@ async def test_signed_managed_runner_executes_frozen_skill_once(
                         "task_lifecycle": lifecycle,
                         "model_tool_messages": len(tool_messages),
                         "offload_files": len(offload_files()),
-                        "consumed_approvals": 1,
+                        "approval_consumption_attempts": None,
+                        "approval_binding_verified": consumed_by == [invocation],
+                        "consumed_approvals": len(consumed_by),
+                        "sandbox_dispatches": len(sandbox_dispatches),
                     }
                     record_property("managed_skill_observation", json.dumps(observation))
             finally:
                 store.dispose()
+    except Exception as exc:
+        # Record only structured metadata. Assertion values and subprocess
+        # output can contain protected data or credentials.
+        try:
+            evidence = {
+                "scenario": fault,
+                "run_id": run_id,
+                "phase": phase,
+                "database_type": database_type,
+                "approval_transitions": len(consumed_by) if consumed_by is not None else None,
+                "elapsed_seconds": monotonic() - started_at,
+                "exception_type": type(exc).__name__,
+                "frames": [
+                    {"file": Path(frame.filename).name, "line": frame.lineno, "function": frame.name}
+                    for frame in traceback.extract_tb(exc.__traceback__)
+                ],
+                "sandbox_dispatches": len(sandbox_dispatches),
+                "sandbox_exit_codes": exits,
+                "http_requests": len(requests),
+                "model_tool_messages": len(tool_messages),
+                "worker_image": isolated_worker_image,
+            }
+
+            def git_output(*args: str) -> bytes | None:
+                try:
+                    completed = subprocess.run(["git", *args], capture_output=True, check=False, timeout=5)
+                    return completed.stdout if completed.returncode == 0 else None
+                except (OSError, subprocess.TimeoutExpired):
+                    return None
+
+            head = git_output("rev-parse", "HEAD")
+            tree = git_output("rev-parse", "HEAD^{tree}")
+            delta = git_output("diff", "--binary", "HEAD")
+            evidence["head"] = head.decode("ascii").strip() if head else None
+            evidence["head_tree"] = tree.decode("ascii").strip() if tree else None
+            evidence["tracked_delta_sha256"] = hashlib.sha256(delta).hexdigest() if delta is not None else None
+            directory = Path(".pytest_cache") / "managed-skill-failures"
+            directory.mkdir(parents=True, exist_ok=True)
+            with (directory / f"{fault}-{run_id}.json").open("x", encoding="utf-8") as output:
+                json.dump(evidence, output, indent=2)
+        except OSError:
+            pass
+        raise
     finally:
         finish_model.set()
         if runner is not None:
