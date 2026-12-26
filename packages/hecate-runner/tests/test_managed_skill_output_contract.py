@@ -35,3 +35,39 @@ from hecate_runner.skill_dispatch import managed_skill_output_matches
 )
 def test_managed_skill_output_mapping(stdout, schema, permitted):
     assert managed_skill_output_matches(stdout, schema) is permitted
+
+
+@pytest.mark.parametrize(
+    ("stdout", "schema", "permitted"),
+    [
+        ("1.0000000000000001", {"type": "integer", "maximum": 1}, False),
+        ("9007199254740993.0", {"maximum": 9007199254740992}, False),
+        ("1e-999", {"const": 0}, False),
+        ("0.29", {"multipleOf": 0.01}, True),
+        ("1e999", {"type": ["string", "number"], "maximum": 10}, False),
+        ('{"quantity":"old","quantity":1}', {"type": ["object", "string"]}, False),
+    ],
+)
+def test_managed_skill_rejects_ambiguous_output_and_preserves_exact_decimals(stdout, schema, permitted):
+    assert managed_skill_output_matches(stdout, schema) is permitted
+
+
+@pytest.mark.parametrize(
+    ("stdout", "schema", "permitted"),
+    [
+        ("1.0", {"type": "integer"}, True),
+        ("1e0", {"type": "integer"}, True),
+        ("0.291", {"multipleOf": 0.01}, False),
+        ("-1e-999", {"exclusiveMaximum": 0}, True),
+        ("1e-999", {"exclusiveMinimum": 0}, True),
+        ("[1.0,1e0]", {"uniqueItems": True}, False),
+        ("[1.0,true]", {"uniqueItems": True}, True),
+        ('[{"a":1},{"a":2}]', {"type": "array"}, True),
+        ('{"x":[{"a":1,"a":1}]}', {"type": "object"}, False),
+        (r'{"a":1,"\u0061":2}', {"anyOf": [{"type": "object"}, {"type": "string"}]}, False),
+        ("Infinity", {"type": ["number", "string"]}, False),
+        ("1e999999", {"type": ["number", "string"]}, False),
+    ],
+)
+def test_strict_managed_json_semantics(stdout, schema, permitted):
+    assert managed_skill_output_matches(stdout, schema) is permitted

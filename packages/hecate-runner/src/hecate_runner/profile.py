@@ -26,6 +26,7 @@ import math
 import os
 import uuid
 from dataclasses import dataclass, field
+from decimal import InvalidOperation
 from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
@@ -44,7 +45,12 @@ from .artifact_signing import (
     read_artifact_json,
     verify_artifact_admission,
 )
-from .skill_dispatch import MANAGED_SKILL_INPUT_SCHEMA, MANAGED_SKILL_TOOL, ManagedSkillBinding
+from .skill_dispatch import (
+    MANAGED_SKILL_INPUT_SCHEMA,
+    MANAGED_SKILL_TOOL,
+    ManagedSkillBinding,
+    load_managed_skill_output_schema,
+)
 
 if TYPE_CHECKING:
     from .deepagents import DeepAgentsHostConfig
@@ -522,7 +528,11 @@ def verify_profile_artifact(
 
 
 def _load_config(profile_dir: Path) -> RunnerConfig:
-    data = _load_json(profile_dir / "runner.json", "runner config")
+    config_path = profile_dir / "runner.json"
+    if not config_path.is_file():
+        raise ProfileError("missing profile file: runner config (runner.json)")
+    config_content = config_path.read_bytes()
+    data = _load_json_content(config_content, "runner config")
     errors: list[str] = []
 
     host = data.get("host", "127.0.0.1")
@@ -578,11 +588,12 @@ def _load_config(profile_dir: Path) -> RunnerConfig:
     ):
         errors.append("tool_output_schemas must be an object of JSON Schemas")
     elif MANAGED_SKILL_TOOL in output_schemas:
-        schema = output_schemas[MANAGED_SKILL_TOOL]
         try:
+            schema = load_managed_skill_output_schema(config_content)
+            output_schemas[MANAGED_SKILL_TOOL] = schema
             _check_local_schema_refs(schema)
             Draft202012Validator.check_schema(schema)
-        except (ProfileError, SchemaError, RecursionError):
+        except (InvalidOperation, ProfileError, SchemaError, RecursionError, ValueError, TypeError, KeyError):
             errors.append("managed Skill output must use a valid JSON Schema with local references")
     if not isinstance(allowlist, list) or any(not isinstance(name, str) or not name for name in allowlist):
         errors.append("tool_allowlist must be an array of non-empty strings")
