@@ -36,7 +36,7 @@ from hecate.contracts.execution.request import TaskAuthorizationSnapshot
 from hecate.core.composition.durable_platform import create_sync_engine, get_durable_suite
 from hecate.core.composition.entry_assembly import build_tool_registry, load_agent_tools
 from hecate.core.composition.governance import build_platform_governance
-from hecate.core.composition.runtime_port_adapter import create_runtime_port
+from hecate.core.composition.runtime_port_adapter import ManagedSkillExecution, create_runtime_port
 from hecate.execution.governance_revocation import PrincipalLifecycleRevocation
 from hecate.execution.managed_channel import (
     HostContext,
@@ -56,6 +56,9 @@ from hecate.models.agent_version import AgentVersionModel
 from hecate.models.managed_delivery import ManagedDeliveryModel
 from hecate.models.run import RunModel
 from hecate.models.standalone_enrollment import AdmissionResult, StandaloneEnrollmentModel
+from hecate.tools.gateway.connector import is_controlled_connector
+from hecate.tools.skill.governance import tool_names
+from hecate.tools.skill.loader import SkillNotAdvertisedError
 
 logger = logging.getLogger(__name__)
 MANAGED_SKILL_TOOL = "execute_skill_script"
@@ -335,12 +338,10 @@ async def _authorization(
 ) -> tuple[TaskAuthorizationSnapshot, TaskAuthorizationSurface]:
     snapshot = run.execution_snapshot or {}
     if "authorization_snapshot" not in snapshot or "authorization_surface" not in snapshot:
-        snapshot = (
-            await asyncio.to_thread(
-                get_durable_suite().store.get_task_input, BackendRef(RefKind.TASK, "hecate", str(run.task_id))
-            )
-            or {}
+        task_input = await asyncio.to_thread(
+            get_durable_suite().store.get_task_input, BackendRef(RefKind.TASK, "hecate", str(run.task_id))
         )
+        snapshot = {**(task_input or {}), **snapshot}
     admitted = TaskAuthorizationSnapshot.from_dict(snapshot.get("authorization_snapshot") or {})
     surface = TaskAuthorizationSurface.from_dict(snapshot.get("authorization_surface") or {})
     current = await PrincipalTaskAuthorizationPolicy().derive(
@@ -349,6 +350,83 @@ async def _authorization(
     if current is None or admitted != current.snapshot or surface != current.surface:
         raise _SkillRefusalError("managed Skill task authorization changed or was never frozen")
     return admitted, surface
+
+
+async def _frozen_skill_surface(
+    db: AsyncSession, original: RunModel, deployment: AgentDeploymentModel, arguments: dict[str, Any]
+) -> tuple[ControllerSkillLoader, Any]:
+    version = await db.get(AgentVersionModel, deployment.agent_version_id)
+    if (
+        version is None
+        or version.deleted
+        or version.workspace_id != original.workspace_id
+        or version.agent_id != deployment.agent_id
+    ):
+        raise _SkillRefusalError("managed Skill deployment has no immutable AgentVersion")
+    original_snapshot = original.execution_snapshot or {}
+    version_evidence = {
+        "agent_version_id": str(version.id),
+        "config_snapshot": version.config_snapshot,
+        "ref_manifest": version.ref_manifest,
+        "pinned_refs": version.pinned_refs,
+    }
+    if any(key in original_snapshot and original_snapshot[key] != value for key, value in version_evidence.items()):
+        raise _SkillRefusalError("managed Skill frozen Run conflicts with its immutable deployment version")
+    config = original_snapshot.get("config_snapshot", version.config_snapshot)
+    manifest = original_snapshot.get("ref_manifest", version.ref_manifest)
+    snapshot = {"ref_manifest": manifest, "agent_version_id": str(version.id)}
+    skill_name, _, script_path = arguments["script"].partition("/")
+    if skill_name not in (config.get("skills") or []):
+        raise _SkillRefusalError("signed managed Skill is outside the frozen AgentVersion membership")
+    # The Task catalog can narrow the published surface. Its pin must also
+    # agree with the selected entry in the original AgentVersion manifest.
+    pins = [
+        entry
+        for entry in manifest
+        if isinstance(entry, dict)
+        and entry.get("resource_type") == "skill"
+        and (entry.get("resource_id") or entry.get("name")) == skill_name
+    ]
+    if len(pins) != 1:
+        raise _SkillRefusalError("managed Skill has no unique frozen manifest pin")
+    (pin,) = pins
+    if (
+        f"{pin.get('skill_id')}:{pin.get('version')}" != arguments["skill_version"]
+        or pin.get("package_sha256") != arguments["package_sha256"]
+    ):
+        raise _SkillRefusalError("signed managed Skill conflicts with the original manifest pin")
+    catalog = await freeze_controller_skill_catalog(
+        db,
+        task_id=original.task_id,
+        workspace_id=original.workspace_id,
+        agent_id=deployment.agent_id,
+        agent_version_snapshot={**config, **snapshot},
+        # Legacy Runs missing a version ID need the original Task's independent,
+        # matching catalog before using the deployment's immutable evidence.
+        require_existing="agent_version_id" not in original_snapshot,
+    )
+    catalog_pin = catalog.pins.get(skill_name)
+    if (
+        catalog_pin is None
+        or f"{catalog_pin['skill_id']}:{catalog_pin['version']}" != arguments["skill_version"]
+        or catalog_pin.get("package_sha256") != arguments["package_sha256"]
+        or script_path not in catalog_pin["content"].get("scripts", ())
+    ):
+        raise _SkillRefusalError("signed managed Skill conflicts with the original Task catalog")
+    tool_refs = list(config.get("tools") or [])
+    loader = ControllerSkillLoader(db, catalog, tools=tool_refs, knowledge_base_ids=config.get("knowledge_base_ids"))
+    registry = build_tool_registry(db, workspace_id=original.workspace_id, skill_loader=loader)
+    definitions = await load_agent_tools(db, tool_refs, workspace_id=original.workspace_id)
+    if not await loader.advertise_script_tool(registry, definitions, set(tool_refs)):
+        raise _SkillRefusalError("managed Skill execution is outside the frozen tool surface")
+    if await validate_skill_dispatch(
+        db, original.workspace_id, config, snapshot, definitions, loader, child_input=True
+    ):
+        raise _SkillRefusalError("managed Skill capability combination is denied")
+    gateway_tools = {name for name in catalog_pin["content"].get("allowed_tools", ()) if is_controlled_connector(name)}
+    if not gateway_tools <= tool_names(definitions):
+        raise _SkillRefusalError("managed Skill Gateway tools are outside the frozen tool surface")
+    return loader, registry
 
 
 async def execute_runner_skill(
@@ -363,7 +441,7 @@ async def execute_runner_skill(
     except (_SkillRefusalError, SkillCatalogFreezeError) as exc:
         logger.info("Managed Skill authorization refused: %s", exc)
         return {"status": "authorization"}
-    except (ManagedChannelError, PermissionError, ValueError, KeyError) as exc:
+    except (ManagedChannelError, PermissionError, SkillNotAdvertisedError, ValueError, KeyError) as exc:
         logger.info("Managed Skill authorization refused (%s)", type(exc).__name__)
         return {"status": "authorization"}
     except Exception as exc:  # noqa: BLE001 - remote failures carry no sensitive infrastructure detail
@@ -386,35 +464,14 @@ async def _execute_runner_skill(
     deployment = await db.get(AgentDeploymentModel, original.deployment_id)
     if deployment is None or deployment.deleted or deployment.workspace_id != host.workspace_id:
         raise _SkillRefusalError("managed Skill deployment is unavailable")
-    version = await db.get(AgentVersionModel, deployment.agent_version_id)
-    if (
-        version is None
-        or version.deleted
-        or version.workspace_id != host.workspace_id
-        or version.agent_id != deployment.agent_id
-    ):
-        raise _SkillRefusalError("managed Skill deployment has no immutable AgentVersion")
     identity_chain = IdentityChain.from_dict(original.identity_chain)
-    if identity_chain.workload.deployment.id != str(deployment.id) or identity_chain.on_behalf_of is not None:
+    workload = identity_chain.workload.deployment
+    if (workload.issuer_domain, workload.id) != (deployment.issuer_domain, str(deployment.id)) or (
+        identity_chain.on_behalf_of is not None
+    ):
         raise _SkillRefusalError("managed Skill deployment or delegation is unsupported")
     task_authorization = await _authorization(db, original, identity_chain, deployment.agent_id)
-    config = version.config_snapshot
-    snapshot = {"ref_manifest": version.ref_manifest, "agent_version_id": str(version.id)}
-    catalog = await freeze_controller_skill_catalog(
-        db,
-        task_id=original.task_id,
-        workspace_id=host.workspace_id,
-        agent_id=deployment.agent_id,
-        agent_version_snapshot={**config, **snapshot},
-    )
-    tool_refs = list(config.get("tools") or [])
-    loader = ControllerSkillLoader(db, catalog, tools=tool_refs, knowledge_base_ids=config.get("knowledge_base_ids"))
-    registry = build_tool_registry(db, workspace_id=host.workspace_id, skill_loader=loader)
-    definitions = await load_agent_tools(db, tool_refs, workspace_id=host.workspace_id)
-    if not await loader.advertise_script_tool(registry, definitions, set(tool_refs)):
-        raise _SkillRefusalError("managed Skill execution is outside the frozen tool surface")
-    if await validate_skill_dispatch(db, host.workspace_id, config, snapshot, definitions, loader, child_input=True):
-        raise _SkillRefusalError("managed Skill capability combination is denied")
+    loader, registry = await _frozen_skill_surface(db, original, deployment, arguments)
     await db.commit()
 
     principal = {
@@ -461,6 +518,7 @@ async def _execute_runner_skill(
         governance=governance,
         skill_bundle_resolver=loader.resolve_script_bundle,
     )
+    observed = ManagedSkillExecution()
     context = {
         "invocation_id": request.invocation,
         "task_id": str(original.task_id),
@@ -473,25 +531,43 @@ async def _execute_runner_skill(
             await asyncio.sleep(0.5)
             await authority.verify()
 
-    execution = asyncio.create_task(port.tool_execute_sandbox(MANAGED_SKILL_TOOL, arguments, context))
+    execution = asyncio.create_task(
+        port.tool_execute_sandbox(MANAGED_SKILL_TOOL, arguments, {**context, "_managed_skill_execution": observed})
+    )
     watch = asyncio.create_task(watch_authority())
     try:
-        done, _ = await asyncio.wait((execution, watch), return_when=asyncio.FIRST_COMPLETED)
-        if watch in done:
-            await watch
-        result = await execution
+        await asyncio.wait((execution, watch), return_when=asyncio.FIRST_COMPLETED)
     finally:
         for operation in (execution, watch):
             if not operation.done():
                 operation.cancel()
         await asyncio.gather(execution, watch, return_exceptions=True)
-    await authority.verify()
-    await loader.resolve_script_bundle(arguments)
-    if not await port.authorize_tool_receipt(MANAGED_SKILL_TOOL, arguments, context):
-        raise _SkillRefusalError("managed Skill resource receipt is unavailable for release")
-    if not isinstance(result, dict) or result.get("exit_code") != 0:
+
+    # The sandbox records the exit code before either receipt recheck. A
+    # revocation or simultaneous watch failure can suppress disclosure while
+    # the already observed exit code still determines the execution outcome.
+    if observed.exit_code is None:
+        if not observed.entered:
+            if not execution.cancelled():
+                execution.result()  # Propagate the original pre-dispatch refusal.
+            elif not watch.cancelled():
+                watch.result()
         return {"status": "unknown"}
-    content = result.get("stdout")
-    if not isinstance(content, str) or len(content.encode("utf-8")) > MANAGED_SKILL_RESULT_BYTES:
-        return {"status": "unknown"}
-    return {"status": "ok", "content": content}
+    if observed.exit_code != 0:
+        return {"status": "failed"}
+
+    withheld = {"status": "succeeded_withheld"}
+    try:
+        if execution.cancelled() or not watch.cancelled():
+            return withheld
+        result = execution.result()
+        await authority.verify()
+        await loader.resolve_script_bundle(arguments)
+        if not await port.authorize_tool_receipt(MANAGED_SKILL_TOOL, arguments, context):
+            return withheld
+        content = result.get("stdout") if isinstance(result, dict) else None
+        if isinstance(content, str) and len(content.encode("utf-8")) <= MANAGED_SKILL_RESULT_BYTES:
+            return {"status": "ok", "content": content}
+    except Exception as exc:  # noqa: BLE001 - any failed recheck must withhold protected content
+        logger.info("Managed Skill receipt withheld (%s)", type(exc).__name__)
+    return withheld

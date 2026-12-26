@@ -100,6 +100,9 @@ def _default_render(result: Any) -> str:
         return str(result)
 
 
+_SKILL_RECEIPT_WITHHELD = "protected Skill result is unavailable for release"
+
+
 class _GatewayBusinessPort:
     """``tool_execute``-shaped adapter over the engine's governed dispatch.
 
@@ -134,7 +137,7 @@ class _GatewayBusinessPort:
 
     async def tool_execute(self, name: str, args: dict[str, Any], context: dict[str, Any] | None = None) -> Any:
         from .deepagents import OFFLOAD_READ_TOOL
-        from .skill_dispatch import MANAGED_SKILL_TOOL
+        from .skill_dispatch import MANAGED_SKILL_SUCCEEDED_WITHHELD, MANAGED_SKILL_TOOL
 
         if name == MANAGED_SKILL_TOOL and context is not None:
             context = {**context, "_runner_skill_origin": self._origin}
@@ -153,6 +156,10 @@ class _GatewayBusinessPort:
             # records it, the turn completes, and the run parks at the
             # boundary — the wake's provided input rides the next turn.
             return {"status": "input_required", "detail": outcome}
+        if name == MANAGED_SKILL_TOOL and status == MANAGED_SKILL_SUCCEEDED_WITHHELD:
+            # The accepted action executor settles a successful business
+            # return. The gateway stops before rendering its withheld receipt.
+            return outcome
         if status != "ok":
             detail = str(outcome.get("detail") or f"business tool returned {status}")
             if status in {"unknown", "needs_review", "reconciliation_required", "store_unavailable", "output_invalid"}:
@@ -697,13 +704,10 @@ class RunnerGovernedActionGateway:
             # A protected receipt is issued once to the live worker. It
             # never becomes a reusable entry in the batch result cache.
             live_content = self._state.live_skill_results.pop(ref.execution_id, None)
-            return ControlledActionResult(
-                status="succeeded" if live_content is not None else "failed",
-                content=live_content
-                if live_content is not None
-                else "protected Skill result is unavailable for release",
-                ref=ref,
-            )
+            self._engine._renew_dispatch_lease(self._state)
+            if live_content is None or self._state.cancel_requested:
+                raise OutcomeUnknownBlockError(_SKILL_RECEIPT_WITHHELD, action_ref=ref.execution_id)
+            return ControlledActionResult(status="succeeded", content=live_content, ref=ref)
         identity = self._batch_identity.get(ref.decision_step_id, self._run_ref)
         if status == "succeeded" and identity != self._run_ref and ref.execution_id in self._deferred_receipts:
             action = next(
@@ -1075,7 +1079,7 @@ class RunnerGovernedActionGateway:
 
             if action.tool == MANAGED_SKILL_TOOL:
                 if outcome.execution_id not in self._state.live_skill_results:
-                    return "withheld", "protected Skill result is unavailable for release"
+                    return "stopped", _SKILL_RECEIPT_WITHHELD
                 return "succeeded", ""
             return "succeeded", self._render(outcome.result if outcome.result is not None else {"ok": True})
         if outcome.status == "failed":

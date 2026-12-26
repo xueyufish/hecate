@@ -10,6 +10,7 @@ from uuid import UUID
 MANAGED_SKILL_TOOL = "execute_skill_script"
 MANAGED_SKILL_PATH = "/managed/host/skill-script"
 MANAGED_SKILL_RESULT_BYTES = 8192
+MANAGED_SKILL_SUCCEEDED_WITHHELD = "succeeded_withheld"
 
 
 @dataclass(frozen=True)

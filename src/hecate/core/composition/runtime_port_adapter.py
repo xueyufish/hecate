@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable
+from dataclasses import dataclass
 from inspect import iscoroutinefunction
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
@@ -71,19 +72,34 @@ class ModelBudgetAdmissionRefusedError(BudgetRefusedError):
     """The actual budget reservation failed before dispatch; no provider request was issued."""
 
 
+@dataclass
+class ManagedSkillExecution:
+    """Host-owned execution facts for one managed Skill dispatch."""
+
+    entered: bool = False
+    exit_code: int | None = None
+
+
 class _SkillSandboxDispatch:
-    def __init__(self, registry: Any, bind_receipt: Callable[[], Awaitable[None]]) -> None:
+    def __init__(
+        self, registry: Any, bind_receipt: Callable[[], Awaitable[None]], execution: ManagedSkillExecution
+    ) -> None:
         self._registry = registry
         self._bind_receipt = bind_receipt
-        self.executed = False
+        self._execution = execution
 
     async def describe(self, name: str) -> dict:
         return await self._registry.describe(name)
 
     async def execute_sandbox(self, name: str, arguments: dict, context: dict | None = None) -> Any:
         await self._bind_receipt()
-        self.executed = True
-        return await self._registry.execute_sandbox(name, arguments, context)
+        self._execution.entered = True
+        result = await self._registry.execute_sandbox(name, arguments, context)
+        if isinstance(result, dict) and result.get("timed_out") is False:
+            exit_code = result.get("exit_code")
+            if type(exit_code) is int and exit_code >= 0:
+                self._execution.exit_code = exit_code
+        return result
 
 
 class _ProductionRuntimePort(RuntimePort):
@@ -144,6 +160,8 @@ class _ProductionRuntimePort(RuntimePort):
 
             context = dict(context or {})
             context.pop("_skill_gateway", None)
+            observer = context.pop("_managed_skill_execution", None)
+            execution = observer if isinstance(observer, ManagedSkillExecution) else ManagedSkillExecution()
             if self._skill_bundle_resolver is not None:
                 identity = self._identity or {}
                 if not (identity.get("task_ref") and identity.get("run_ref") and context.get("invocation_id")):
@@ -179,14 +197,14 @@ class _ProductionRuntimePort(RuntimePort):
             async def bind_receipt() -> None:
                 await governance.bind_resource_receipt(action_key, name, args, {"skill_gateway": uses_gateway})
 
-            dispatch = _SkillSandboxDispatch(self._tool_registry, bind_receipt)
+            dispatch = _SkillSandboxDispatch(self._tool_registry, bind_receipt, execution)
             result = await governance.execute_tool(dispatch, name, args, context, sandbox_only=True)
-            if dispatch.executed and uses_gateway:
+            if execution.entered and uses_gateway:
                 self._skill_gateway_receipts[action_key] = child_receipts
             if not await self.authorize_tool_receipt(name, args, context):
                 raise PermissionError("Skill receipt withheld by current resource authorization")
             # A direct replay must never disclose a Gateway-derived result.
-            if uses_gateway and not dispatch.executed:
+            if uses_gateway and not execution.entered:
                 raise PermissionError("Previously released Gateway data cannot be replayed as Skill output")
             return result
         return await self._governance.execute_tool(self._tool_registry, name, args, context, sandbox_only=True)

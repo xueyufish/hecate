@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import uuid
+from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -17,16 +18,19 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from hecate_durable.storage import SqlDurableStore
 from hecate_durable.storage.lease import task_dispatch_lease_key
-from hecate_durable.storage.models import LeaseRow
+from hecate_durable.storage.models import LeaseRow, LocalApprovalRow
 from hecate_runner.artifact_signing import DEEPAGENTS_BACKEND_TYPE, DEEPAGENTS_COMPAT_VERSION, sign_manifest
 from hecate_runner.managed import managed_run_ref, managed_task_ref
 from hecate_runner.skill_dispatch import MANAGED_SKILL_INPUT_SCHEMA, MANAGED_SKILL_TOOL
 from hecate_runtime.action_ledger import tool_arguments_digest
+from sqlalchemy import select
 
 from hecate.contracts.execution.identity import IdentityChain, WorkloadIdentity
 from hecate.contracts.execution.references import deployment_ref, run_ref, task_ref
+from hecate.core.composition.runtime_port_adapter import _ProductionRuntimePort
 from hecate.core.config import settings
 from hecate.core.storage import InMemoryObjectStorage
+from hecate.execution import runner_skill
 from hecate.execution.managed_channel import ManagedDeliveryService, issue_channel_credential_for
 from hecate.execution.task_run_registry import TaskRunRegistry
 from hecate.models.agent import AgentModel
@@ -34,11 +38,14 @@ from hecate.models.agent_deployment import AccessMode, AgentDeploymentModel, Bac
 from hecate.models.agent_principal import AgentPrincipalModel
 from hecate.models.agent_version import AgentVersionModel
 from hecate.models.gateway_target import GatewayTargetCreateSchema, GatewayTargetKind
-from hecate.models.skill import SkillModel
+from hecate.models.run import RunModel
+from hecate.models.skill import ControllerSkillCatalogModel, SkillModel
 from hecate.models.tool import ToolModel
 from hecate.tools.gateway.targets import GatewayTargetService
+from hecate.tools.skill.loader import SkillNotAdvertisedError
 from hecate.tools.skill.package import archive_skill_package, parse_skill_package
 from hecate.tools.skill.versioning import SkillVersionService
+from hecate.tools.tool.registry import ToolRegistry
 from tests.scenarios import test_sc08_deepagents_managed_chain as sc08
 
 # These dependencies belong to the shared fixture, including when pytest
@@ -123,7 +130,9 @@ async def _reply(writer: asyncio.StreamWriter, body: dict) -> None:
         await writer.wait_closed()
 
 
-async def _seed_agent(db, endpoint: str, monkeypatch) -> tuple[AgentModel, AgentDeploymentModel, dict, dict]:
+async def _seed_agent(
+    db, endpoint: str, monkeypatch, *, fail_script: bool = False
+) -> tuple[AgentModel, AgentDeploymentModel, dict, dict]:
     package = parse_skill_package(
         _zip(
             (
@@ -140,6 +149,7 @@ assert {{name for _, name in socket.if_nameindex()}} == {{'lo'}}
 assert 'HECATE_TEST_HOST_SENTINEL' not in os.environ
 assert sys.argv[1:] == ['approved']
 print(json.dumps(call({CONNECTOR!r}, {{'record': sys.argv[1]}})))
+raise SystemExit({3 if fail_script else 0})
 """,
             ),
             root=False,
@@ -291,7 +301,7 @@ async def _deliver(db, agent, deployment, snapshot, enrollment) -> tuple[uuid.UU
         identity_chain=chain,
         backend_run_ref=run_ref("hecate", str(uuid.uuid4())),
     )
-    run.execution_snapshot = snapshot
+    run.execution_snapshot = {**run.execution_snapshot, **snapshot}
     delivery = await ManagedDeliveryService(db).queue_delivery(
         workspace_id=WS,
         enrollment_id=enrollment,
@@ -302,6 +312,93 @@ async def _deliver(db, agent, deployment, snapshot, enrollment) -> tuple[uuid.UU
     )
     await db.commit()
     return task.id, str(delivery.id)
+
+
+@pytest.mark.parametrize(
+    ("fault", "error"),
+    [
+        ("tool_missing", "frozen tool surface"),
+        ("gateway_missing", "Gateway tools"),
+        ("version", "manifest pin"),
+        ("digest", "manifest pin"),
+        ("script", "Task catalog"),
+        ("deleted", "immutable AgentVersion"),
+        ("wrong_agent", "immutable AgentVersion"),
+        ("wrong_workspace", "immutable AgentVersion"),
+        ("catalog_drift", "ownership mismatch"),
+        ("legacy_with_catalog", None),
+        ("legacy_without_catalog", "lost its Skill catalog"),
+    ],
+)
+async def test_managed_skill_preserves_original_frozen_surface(sc08_stack, monkeypatch, fault, error):
+    async with sc08_stack["session_factory"]() as db:
+        agent, deployment, binding, authorization = await _seed_agent(db, "http://127.0.0.1:9", monkeypatch)
+        chain = IdentityChain(
+            initiator=str(ADMIN),
+            principal_id=str(agent.id),
+            workload=WorkloadIdentity(deployment_ref("hecate", str(deployment.id)), "hecate:managed"),
+            audience="hecate:managed-channel",
+        )
+        registry = TaskRunRegistry(db)
+        task = await registry.create_task(goal="Read the record", initiator_ref=chain.to_dict(), workspace_id=WS)
+        run = await registry.create_run(
+            task_id=task.id,
+            workspace_id=WS,
+            deployment_id=deployment.id,
+            identity_chain=chain,
+            backend_run_ref=run_ref("hecate", str(uuid.uuid4())),
+        )
+        arguments = {**binding, "argv": []}
+        version = await db.get(AgentVersionModel, deployment.agent_version_id)
+        if fault in {"catalog_drift", "legacy_with_catalog"}:
+            await runner_skill._frozen_skill_surface(db, run, deployment, arguments)
+        if fault in {"tool_missing", "gateway_missing"}:
+            tools = [] if fault == "tool_missing" else [MANAGED_SKILL_TOOL]
+            version.config_snapshot = {**version.config_snapshot, "tools": tools}
+            run.execution_snapshot = {**run.execution_snapshot, "config_snapshot": version.config_snapshot}
+        elif fault == "version":
+            arguments["skill_version"] = arguments["skill_version"].rsplit(":", 1)[0] + ":2"
+        elif fault == "digest":
+            arguments["package_sha256"] = "d" * 64
+        elif fault == "script":
+            arguments["script"] = "pkg-skill/scripts/other.py"
+        elif fault == "deleted":
+            version.deleted = True
+        elif fault == "wrong_agent":
+            version.agent_id = uuid.uuid4()
+        elif fault == "wrong_workspace":
+            version.workspace_id = uuid.uuid4()
+        elif fault == "catalog_drift":
+            catalog = await db.scalar(
+                select(ControllerSkillCatalogModel).where(ControllerSkillCatalogModel.task_id == task.id)
+            )
+            alternate_version = AgentVersionModel(
+                agent_id=agent.id,
+                workspace_id=WS,
+                version=2,
+                content_hash="b" * 64,
+                config_snapshot=version.config_snapshot,
+                ref_manifest=version.ref_manifest,
+            )
+            db.add(alternate_version)
+            await db.flush()
+            catalog.agent_version_id = alternate_version.id
+            await db.flush()
+        elif fault.startswith("legacy"):
+            run.execution_snapshot = authorization
+        # Ownership faults simulate corrupted reads without writing an invalid
+        # FK to the fixture database. Other cases exercise real catalog rows.
+        with db.no_autoflush:
+            if error:
+                with pytest.raises(
+                    (PermissionError, runner_skill.SkillCatalogFreezeError, SkillNotAdvertisedError), match=error
+                ):
+                    await runner_skill._frozen_skill_surface(db, run, deployment, arguments)
+            else:
+                loader, _ = await runner_skill._frozen_skill_surface(db, run, deployment, arguments)
+                assert (await loader.resolve_script_bundle(arguments)).version == binding["skill_version"]
+        if fault == "catalog_drift":
+            assert catalog.agent_version_id == alternate_version.id
 
 
 @pytest.fixture
@@ -319,7 +416,21 @@ def controlled_image() -> None:
         pytest.skip("controlled Python image is unavailable")
 
 
-@pytest.mark.parametrize("revoke_before_recovery", [False, True])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "none",
+        "restart",
+        "first_release",
+        "final_release",
+        "shrink",
+        "race",
+        "version_drift",
+        "unknown",
+        "failed",
+        "pre_dispatch",
+    ],
+)
 async def test_signed_managed_runner_executes_frozen_skill_once(
     controlled_image,
     sc08_stack,
@@ -329,8 +440,12 @@ async def test_signed_managed_runner_executes_frozen_skill_once(
     tmp_path,
     monkeypatch,
     caplog,
-    revoke_before_recovery,
+    fault,
 ) -> None:
+    revoke_before_recovery = fault == "restart"
+    withheld = fault in {"first_release", "final_release", "shrink", "race"}
+    refused = fault in {"pre_dispatch", "version_drift"}
+    stops_without_result = withheld or refused or fault in {"unknown", "failed"}
     caplog.set_level("INFO", logger="hecate.execution.runner_skill")
     monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
     monkeypatch.setenv("HECATE_TEST_HOST_SENTINEL", "test-host-only")
@@ -340,6 +455,74 @@ async def test_signed_managed_runner_executes_frozen_skill_once(
     requests = []
     model_turns = []
     finish_model = asyncio.Event()
+
+    sandbox_dispatches = []
+    exits = []
+    original_dispatch = ToolRegistry.execute_sandbox
+    original_release = _ProductionRuntimePort.authorize_tool_receipt
+    release_count = 0
+
+    async def authorize_release(self, name, args, context=None):
+        nonlocal release_count
+        if name == MANAGED_SKILL_TOOL:
+            release_count += 1
+            if fault == "first_release" and release_count == 1 or fault == "final_release" and release_count == 2:
+                monkeypatch.setattr(settings, "GATEWAY_RESOURCE_GRANTS", {})
+            if fault == "shrink" and release_count == 2:
+                narrowed = deepcopy(settings.GATEWAY_RESOURCE_GRANTS)
+                narrowed[CONNECTOR][0]["release_fields"] = []
+                monkeypatch.setattr(settings, "GATEWAY_RESOURCE_GRANTS", narrowed)
+        return await original_release(self, name, args, context)
+
+    async def dispatch(self, name, args, context=None):
+        if name == MANAGED_SKILL_TOOL:
+            sandbox_dispatches.append(args["script"])
+        result = await original_dispatch(self, name, args, context)
+        if name == MANAGED_SKILL_TOOL:
+            exits.append(result["exit_code"])
+            if fault == "unknown":
+                raise TimeoutError("test lost Sandbox completion")
+        return result
+
+    monkeypatch.setattr(_ProductionRuntimePort, "authorize_tool_receipt", authorize_release)
+    monkeypatch.setattr(ToolRegistry, "execute_sandbox", dispatch)
+
+    original_verify = runner_skill._LiveSkillAuthority.verify
+    if fault == "pre_dispatch":
+
+        async def revoke_then_verify(self):
+            async with self.sessions() as session:
+                principal = await session.get(AgentPrincipalModel, self.agent_id)
+                principal.extra_metadata = {}
+                await session.commit()
+            await original_verify(self)
+
+        monkeypatch.setattr(runner_skill._LiveSkillAuthority, "verify", revoke_then_verify)
+
+    if fault == "race":
+        watch_task = None
+        end_watch = asyncio.Event()
+
+        async def verify(self):
+            if asyncio.current_task() is watch_task and end_watch.is_set():
+                raise PermissionError("test authority lost when execution completed")
+            await original_verify(self)
+
+        class WaitForBoth:
+            def __getattr__(self, name):
+                return getattr(asyncio, name)
+
+            async def wait(self, tasks, *, return_when):
+                nonlocal watch_task
+                assert return_when == asyncio.FIRST_COMPLETED
+                execution, watch_task = tasks
+                await execution
+                assert exits == [0]
+                end_watch.set()
+                return await asyncio.wait(tasks)
+
+        monkeypatch.setattr(runner_skill._LiveSkillAuthority, "verify", verify)
+        monkeypatch.setattr(runner_skill, "asyncio", WaitForBoth())
 
     async def reference(reader, writer):
         data = await reader.readuntil(b"\r\n\r\n")
@@ -382,12 +565,17 @@ async def test_signed_managed_runner_executes_frozen_skill_once(
         async with reference_socket, model_socket:
             async with sessions() as db:
                 agent, deployment, binding, snapshot = await _seed_agent(
-                    db, f"http://127.0.0.1:{reference_socket.sockets[0].getsockname()[1]}", monkeypatch
+                    db,
+                    f"http://127.0.0.1:{reference_socket.sockets[0].getsockname()[1]}",
+                    monkeypatch,
+                    fail_script=fault == "failed",
                 )
             host_url = os.getenv("HECATE_TEST_MANAGED_SKILL_HOST_DATABASE") or (
                 f"sqlite:///{(tmp_path / 'skill-host.db').as_posix()}"
             )
             ledger_url = os.getenv("HECATE_TEST_MANAGED_SKILL_LEDGER_DATABASE") or host_url
+            custom_offload = tmp_path / "custom-offload"
+            offload_config = {"offload_dir": str(custom_offload)} if withheld else {}
             runner, business, fallback_calls = await asyncio.to_thread(
                 runner_harness.start_runner,
                 tmp_path,
@@ -407,7 +595,11 @@ async def test_signed_managed_runner_executes_frozen_skill_once(
                     "endpoint": f"http://127.0.0.1:{model_socket.sockets[0].getsockname()[1]}/invoke",
                 },
                 harness="deepagents",
-                deepagents={"isolated_worker_image": isolated_worker_image, "offload_threshold_bytes": 1},
+                deepagents={
+                    "isolated_worker_image": isolated_worker_image,
+                    "offload_threshold_bytes": 1,
+                    **offload_config,
+                },
                 sign_profile=_sign,
             )
             enrollment = await sc08._wait_enrollment(sessions)
@@ -448,30 +640,67 @@ async def test_signed_managed_runner_executes_frozen_skill_once(
                 forged = await client.post("/managed/host/skill-script", json={**wire, "fencing_token": 1})
                 assert forged.status_code == 422
             assert requests == []
-            approval = await asyncio.to_thread(runner.approve_wait, wait["wait_token"], "approve-managed-skill")
+            offload = custom_offload if withheld else runner.profile_dir / "offload"
+            offload.mkdir(parents=True, exist_ok=True)
+            probe = offload / "fixture" / "known-copy.bin"
+            probe.parent.mkdir()
+            probe.write_bytes(b"detection probe")
+
+            def offload_files():
+                root = Path("\\\\?\\" + str(offload.resolve())) if os.name == "nt" else offload
+                return {path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file()}
+
+            assert offload_files() == {"fixture/known-copy.bin"}
+            probe.unlink()
+            assert offload_files() == set()
+
+            if fault == "version_drift":
+                async with sessions() as db:
+                    run = await db.scalar(select(RunModel).where(RunModel.task_id == task_id))
+                    assert run is not None
+                    frozen = AgentVersionModel(
+                        agent_id=agent.id,
+                        workspace_id=WS,
+                        version=2,
+                        content_hash="b" * 64,
+                        config_snapshot={"skills": [], "tools": []},
+                        ref_manifest=[],
+                    )
+                    db.add(frozen)
+                    await db.flush()
+                    run.execution_snapshot = {
+                        **run.execution_snapshot,
+                        "agent_version_id": str(frozen.id),
+                        "config_snapshot": frozen.config_snapshot,
+                        "ref_manifest": frozen.ref_manifest,
+                    }
+                    await db.commit()
+            approval = await asyncio.to_thread(
+                runner.approve_wait, wait["wait_token"], f"approve-managed-skill-{delivery_id}"
+            )
             if not revoke_before_recovery:
                 runner = await asyncio.to_thread(runner.restart, kill_previous=True)
             result = await sc08._issue_wake(
                 sc08_stack,
                 task_id,
-                command_id="wake-managed-skill",
+                command_id=f"wake-managed-skill-{delivery_id}",
                 wait_token=wait["wait_token"],
                 approval_ref=approval,
             )
             assert result.detail == "command persisted for managed host delivery"
-            async with asyncio.timeout(45):
-                while not tool_messages:
-                    state = await sc08._host_lifecycle_snapshot(runner, delivery_id)
-                    assert state is None or state["lifecycle"] not in (
-                        "failed",
-                        "cancelled",
-                        "reconciliation_required",
-                    ), state
-                    await asyncio.sleep(0.15)
-            assert '"eligible": true' in tool_messages[-1]["content"]
-            assert "fixture-private" not in json.dumps(tool_messages)
-            assert requests == [b"GET /lookup/approved HTTP/1.1"]
-            assert fallback_calls == []
+            if not stops_without_result:
+                async with asyncio.timeout(45):
+                    while not tool_messages:
+                        state = await sc08._host_lifecycle_snapshot(runner, delivery_id)
+                        assert state is None or state["lifecycle"] not in (
+                            "failed",
+                            "cancelled",
+                            "reconciliation_required",
+                        ), state
+                        await asyncio.sleep(0.15)
+                assert '"eligible": true' in tool_messages[-1]["content"]
+                assert "fixture-private" not in json.dumps(tool_messages)
+                assert "object_ref" not in tool_messages[-1]["content"]
 
             store = SqlDurableStore(host_url)
             try:
@@ -489,24 +718,63 @@ async def test_signed_managed_runner_executes_frozen_skill_once(
                     assert store.leases.release(lease_key, holder, fencing_token=token)
                     runner = await asyncio.to_thread(runner.restart, kill_previous=True)
                     expected = "reconciliation_required"
+                elif stops_without_result:
+                    expected = "reconciliation_required"
                 else:
                     expected = "succeeded"
-                async with asyncio.timeout(20):
-                    while store.get_task_state(local_task).lifecycle_state.value != expected:
+                async with asyncio.timeout(45):
+                    while True:
+                        lifecycle = store.get_task_state(local_task).lifecycle_state.value
+                        if lifecycle in {"succeeded", "reconciliation_required", "failed", "cancelled"}:
+                            assert lifecycle == expected, (lifecycle, requests)
+                            break
                         await asyncio.sleep(0.05)
                 if revoke_before_recovery:
                     assert len(model_turns) == earlier_model_calls
                     assert requests == [b"GET /lookup/approved HTTP/1.1"]
-                assert not any((runner.profile_dir / "offload").rglob("*.json"))
+                assert requests == ([] if refused else [b"GET /lookup/approved HTTP/1.1"])
+                assert fallback_calls == []
+                assert sandbox_dispatches == ([] if refused else [binding["script"]])
+                assert exits == ([] if refused else [3 if fault == "failed" else 0])
+                assert offload_files() == set()
                 recovery = store.recovery(invocation)
-                assert recovery.last_outcome.outcome.value == "succeeded"
+                expected_action = (
+                    "failed" if refused or fault == "failed" else "unknown" if fault == "unknown" else "succeeded"
+                )
+                assert recovery.last_outcome.outcome.value == expected_action
+                if withheld:
+                    assert not tool_messages
+                    assert "fixture-private" not in caplog.text
+                    assert '"eligible": true' not in caplog.text
+                    runner_log = (runner.workdir / "runner.log").read_text(encoding="utf-8", errors="replace")
+                    assert "fixture-private" not in runner_log
+                    assert '"eligible": true' not in runner_log
                 run = store.run_for_task(managed_task_ref(delivery_id))
                 origin = managed_run_ref(delivery_id)
                 assert origin.id == original_run
                 assert run != origin
                 (action,) = store.list_run_actions(origin)
                 assert action["execution_id"] == invocation
-                assert action["result_payload"] == {"status": "ok"}
+                if not stops_without_result or withheld:
+                    assert action["result_payload"] == {"status": "succeeded_withheld" if withheld else "ok"}
+                if stops_without_result:
+                    assert "fixture-private" not in json.dumps(action["result_payload"])
+                    assert '"eligible": true' not in json.dumps(action["result_payload"])
+                with store.session_factory() as session:
+                    approval_row = session.scalar(
+                        select(LocalApprovalRow).where(LocalApprovalRow.approval_ref == approval)
+                    )
+                    assert approval_row is not None
+                    assert approval_row.consumed_by_invocation_id == invocation
+                if fault == "first_release":
+                    await asyncio.to_thread(runner.stop, kill=True)
+                    prior_model_turns = len(model_turns)
+                    runner = await asyncio.to_thread(runner.restart, kill_previous=True)
+                    assert (await sc08._host_lifecycle_snapshot(runner, delivery_id))["lifecycle"] == expected
+                    assert len(model_turns) == prior_model_turns
+                    assert exits == [0]
+                    assert len(requests) == 1
+                    assert offload_files() == set()
             finally:
                 store.dispose()
     finally:
