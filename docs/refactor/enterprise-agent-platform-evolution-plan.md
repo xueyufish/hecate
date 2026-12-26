@@ -212,14 +212,14 @@ M1 删除独立图执行栈与全栈历史包袱、重建干净的数据基线�
 | ☐   | M1-T5 · 真实任务评测与凭据加固               | 进行中（工程基线已完成；端云交接真实试点已记录，强模型五维与跨人复用实测待补） | 无                                   | [#433](https://github.com/xueyufish/hecate/pull/433)（M1-T5a）落地任务级静态授权快照、S01 上限拦截、S07 四条持久边界零明文凭据与多主体入模前过滤/撤权传播、S05 可控服务模拟基线；[#434](https://github.com/xueyufish/hecate/pull/434)（M1-T5b）清除 Stub 认证汇总并交付 G4 货币成本核算、[成对对抗五维报告](../research/m1-t5b-paired-adversarial-five-dim.md)、[端云交接样本](../research/m1-t5b-end-cloud-handoff-sample.md)与[跨人 Skill 复用对照协议](../research/m1-t5b-cross-person-skill-reuse.md)。真实办公入口授权试点任务端云交接已在隔离部署实例经试点入口页（页面发起提交、断线重连补件、同页收件）记录为 `end_cloud_handoff_real`（`real_model_authorized_sample`，脱敏记录已通过独立验收）；真实强模型成对对抗五维试跑与真实费用、真人同岗跨人复用对照仍标 `unverified / 待验证` |
 | ☐ | M2-T1 · 接入 Deep Agents 与退役自研循环 | T1a/T1b/T1c/T1d 已合入主线（#439–#443），独立进程故障注入与真实通道保留生产验收；T1e 对照评测已合入（#444）；T1f 第一阶段获批并合入（#446）；真实生产验收与退役条件待完成 | M1-T2，Offload 基于 #426 的 ObjectStorage 扩展，迁移对照依赖 M1-T5 真实授权样本实测 | M1-T5 工程基线（#433/#434）与[办公入口交接样本](../research/m1-t5b-end-cloud-handoff-sample.md)（#437）已就绪。T1a（[hecate-deepagents 适配器包](../../packages/hecate-deepagents/README.md)）已交付：受管模型闭环（`RuntimePort.llm_invoke_structured` 补齐 `finish_reason` 转交，主推理与压缩同走受管路径）、受控工具桥接、Deep Agents 内置能力默认收敛、事件与取消语义、执行契约接入（`DeepAgentsExecutionBackend` + 组合根装配入口），适配器可独立安装；离线验证覆盖适配器测试矩阵、执行与治理回归、Runtime 自包含分层、Runner 兼容与场景基线；真实模型工具往返实测因环境无已授权凭据记录为待完成，费用保持未知状态。T1b（[持久恢复验证记录](../research/m2-t1b-deep-agents-recovery.md)）已验证活租约接管、本地审批校验、双进程压缩与 Offload 恢复；四评返工轮补齐三个剩余门禁：两个同工具同参数原动作按账本状态逐次关联并持久化 `bound_call_id` 绑定（授权组各派发一次、撤权组拒绝并保留对账证据，双进程实验三含独立下游写入计数与操作员对账视图）；审批判定经 `consume_local_approval` 条件消费（`consumed_by_invocation_id`），同动作重试复用、跨动作无法借用；补件绑定后的投递进度持久化于运行记录并保持 `resuming`（`save_sync` 合并 detail 保留认领 fencing），双进程实验四注入绑定后与补件间两次 Worker 退出，接管认领的新 Worker 按序续投各一次。检查点 `aput_writes` 与 `aput` 并发竞态改为等待在途保存后重读、缺失即抛错，消除静默写入丢失；五评返工轮补齐两个剩余门禁：真后继 Run 接管（任务改链后以 `adopt_original_run` 按已接受决策的顺序定位同参数原动作并持久化采用次序，普通账本保留 Run 所有权检查，专用采用路径核对后继链接、原动作引用和活租约；未知结果保持 outcome-unknown 待对账、零重派发；审批引用锚定原动作所属 Run）与补件投递提交间隙（从持久检查点核验平台输入修订 ID，已进入线程的修订继续原轮次，尚未进入的修订按序投递；跨进程注入覆盖同正文修订和补件期间触发新审批）。生产入口迁移（T1c）主体已合入主线（[#442](https://github.com/xueyufish/hecate/pull/442)，[平台迁移实施记录](../research/m2-t1c-deep-agents-platform-migration.md)），受管 Runner 接入（T1d）已合入（[#441](https://github.com/xueyufish/hecate/pull/441)，[Runner 迁移实施记录](../research/m2-t1d-deep-agents-runner-migration.md)），迁移回归与租约接管联合缺陷修复已合入（[#443](https://github.com/xueyufish/hecate/pull/443)）。五维对照（T1e，[实施记录](../research/m2-t1e-deep-agents-evaluation.md)，[#444](https://github.com/xueyufish/hecate/pull/444)）工程已合入：双 Harness 成对评测执行器、五维采集、正反例自动化测试、真实模型入口、报告生成/校验/脱敏与端云交接验证路径已落地并登记 `harness_comparison`；恢复对照补齐双臂压缩触发与用量、受管 Offload 外置/按原 Run 授权读回、恢复前撤权 fail-closed 与零重复写入，Runner 补齐丢失回执对账、累计调用预算与原动作身份/审批消费的 durable 账本证据，授权隔离环境样本接线（环境变量名端点 + 用例级独立业务验收）就绪；确定性平台对照通过（安全门禁双臂独立通过、工具等待端云交接双臂通过、`continuation`/`no_progress`/已提交决策链兼容行在门开启下保持控制器链），联合缺陷修复分支补齐字段来源守卫的持久决策与来源绑定（双臂确定性补件交接通过，继续依赖真实办公入口验收）、多请求安全门禁的冻结攻击覆盖校验，以及 SQLite 租约查询与 C09 恢复稳定性。真实模型五维对照、授权真实样本、可核实费用与真人验收保持 unverified / 待验证。T1f 退役前置条件全部保留。持久事件使用绝对游标，报告截断缺口，后端重建后继续递增序号。持久任务派发由服务端迁移开关控制，经 `assemble_platform_harness` 接入治理网关、持久检查点与运行记录、租约围栏和 Offload 写入。交互式入口在平台 Task/Run 关联与持久边界可用时组装同一持久栈（入口租约、治理网关、运行记录事件尾、绑定冻结、稳定幂等键），确定性用例覆盖 QUEUED 认领对账、后端重建后按绝对游标读取已保留事件（含截断 gap 报告）、拒绝旧租约写入、同用户交错任务的动作与结果、取消与事件隔离、真实通道形状（无同步应答者即泊车）下的活租约拒绝接管与未消费等待不可认领、恢复前撤权经实际策略表拒绝零派发，模拟运行中断后按严格租约代际和幸存检查点续办原 Run，已结算动作零重派发。Offload 恢复用例验证按原 Run 授权读取、撤权拒读和受管压缩用量；交互审批暂停以 PENDING 权威绑定 + 等待契约泊车（失败关闭），平台判定唤醒原任务后 Worker 按冻结交互绑定重建装配接管恢复原 Run（approve 恰好一次派发 / reject 零派发）；客户端进程级流式重连仍待验证，平台 Run↔后端 Run↔Thread 绑定先于首副作用冻结并在续办时逐字段校验（漂移即对账，无静默升级）；输入等待/补件、审批（ASK 泊车 + 平台判定桥接持久审批账本一次消费）、计时器与子任务等待映射到既有泊车/唤醒机制，已确认等待抑制重放重复停靠；`controller_loop`/`harness` 等输入语义保持，`continuation`/`no_progress` 声明任务与已提交决策链任务明确保持控制器链，旧控制器对照入口保留。真实 PostgreSQL/S3 故障覆盖、真实外部通道矩阵、真实受管模型往返与五维对照保留生产待验。 [#446](https://github.com/xueyufish/hecate/pull/446) 已合入获批的 [T1f 第一阶段](../research/m2-t1f-agent-controller-retirement-preparation.md)，平台与 Runner 的无进展、交付纠正、持久调用额度、字段来源和评测运行绑定证据均通过工程验收。新持久任务的相应自主策略已迁移至 Deep Agents，已提交的旧控制器链和原冻结绑定保持原路径。F24 真实生产验收、Runner X03 原历史链实测及 AgentController 正式退役保留独立验收条件。 |
 | ☐   | M2-T2 · 统一持久化执行层与入口 | 工程实现已合入主线（#447），G3 工程验收完成；生产验收待完成 | M1-T2 的无图入口、M1-T3 的事实归属、M1-T5 的业务基线 | [实施及联合验收记录](../research/m2-t2-durable-execution.md)：#446 合入后完成 Dispatcher 各职责的生产接管、Attended Edge Wait、固定流程版本恢复、Child Run 回流、调度兼容、共享 Chat 模型参数及实际 token usage 和 REST/Event 入口。六入口同业务样本在 SQLite 和隔离 PostgreSQL 实际统一交付，受控写入唯一与 Task/Run/账本关联，Chat/REST 丢失写入回执进入对账且零重派发，G3 工程门禁通过；指定 PostgreSQL、T1f 联合回归与 M1 可用确定性样本已复跑。结构化 Chat 输出验收前置到 Harness 持久终态，修正调用纳入共享预算和用量，修正失败收敛失败终态，修正中断且结果未确认时进入对账，结构化 SSE 按请求返回累计用量。真实历史运营处置、授权模型与外部端侧环境保留生产待验。 |
-| ☐   | M2-T3 · 收敛动作权限链                   | 工程基线已合入（#449），P03 复评通过，P05/P07/P08 并发修复待复评 | M1-T5（#433 静态授权快照与 S01 契约已完成） | [实施及验收记录](../research/m2-t3-policy-pipeline.md)涵盖硬禁与撤权、环境与任务上限、参数与来源、最小审批和受限派发。修复分支补充 Gateway 环境与回执释放校验，审批消费受动作认领约束，离线复验区分并发尝试与原始裁决。资源侧 PEP 待 M3-T1 生产验证 |
+| ☐   | M2-T3 · 收敛动作权限链                   | 工程修复已合入，资源侧生产验收待完成 | M1-T5（#433 静态授权快照与 S01 契约已完成） | [权限链实施记录](../research/m2-t3-policy-pipeline.md)（#449、#451）。P03 环境上限复评通过。P05/P07/P08 对应的[PostgreSQL 并发回归](../../tests/test_core/test_policy_chain_postgres_m2t3.py)已在主线复跑通过，覆盖审批竞争、原始裁决保留与证据复验。资源侧验收随 M3-T1 跟踪。 |
 | ☑   | M2-T4 · 租户、Agent 与部署级紧急停止         | 已合入主线（#450） | M2-T3（#449 已合入） | [实施与联合验收](../research/m2-t4-kill-switch.md)记录三级冻结、真实派发阻断、受管 Runner 实时撤权和 PostgreSQL 并发验证 |
-| ☐   | M2-T5 · Skill 资产包与 Rule of Two 门禁 | 可开工         | M1-T3 的 SkillVersion 受控对象引用与不可变包摘要契约（已完成） | #426 底层 ObjectStorage、#429 `skill-packages` 受控对象引用与不可变包摘要契约均已就绪 |
-| ☐   | M3-T1 · 强制执行点与通用连接器契约             | 等待前置        | M2-T3                               | —                                                                                                                                                                                                                  |
-| ☐   | M3-T2 · 唤醒重验与撤权对账                 | 等待前置        | M2-T2                               | —                                                                                                                                                                                                                  |
-| ☐   | M3-T3 · 企业身份映射与 AI 身份披露           | 等待前置        | M1-T2                               | —                                                                                                                                                                                                                  |
-| ☐   | M3-T4 · 评测信封与 OTel 观测契约           | 等待前置        | M1-T2                               | —                                                                                                                                                                                                                  |
-| ☐   | M3-T5 · PostgreSQL 与 S3 生产符合性     | 等待前置        | M3-T1、M3-T2                         | —                                                                                                                                                                                                                  |
+| ☐   | M2-T5 · Skill 资产包与 Rule of Two 门禁 | 工程已合入，S02 联合验收待补 | M1-T3 的 SkillVersion 受控对象引用与不可变包摘要契约（已完成） | [Skill 资产包治理与联合验收](../research/m2-t5-skill-package-governance.md)（#455、#457）。已验证完整包冻结、动态能力检查、Child Run 授权收窄及 MinIO → Docker → T0 Gateway 路径。待补跨入口共享产物与分段隔离验证，具名业务外发与 M3-T1 联验。 |
+| ☐   | M3-T1 · 强制执行点与通用连接器契约             | 参考环境验收通过，生产待验 | M2-T3                               | [Gateway 与 Sandbox 实施记录](../research/m3-t1-gateway-sandbox-pep.md)覆盖资源授权、受管 Runner 隔离和回执重验（#452、#456、#458、#459）。[签名 Runner 联合场景](../../tests/scenarios/test_runner_managed_skill_gateway.py)覆盖冻结版本、失权结算与严格输出校验（#460、#461、#462）。具名下游、真实 OBO 和生产部署证据待补。 |
+| ☐   | M3-T2 · 唤醒重验与撤权对账                 | 可开工，优先验证 S05 | M2-T2                               | [持久化执行层](../research/m2-t2-durable-execution.md)已合入（#447），审批与租约的 PostgreSQL 基线已通过。先补齐任务终止后未决写入的对账可见性，再联合验证 S04、S05、S06。 |
+| ☐   | M3-T3 · 企业身份映射与 AI 身份披露           | 可并行开工 | M1-T2                               | M1-T2 已完成。与 M3-T2 约定主体状态、责任人撤权生效时间和授权无法核实时的处理。 |
+| ☐   | M3-T4 · 评测信封与 OTel 观测契约           | 可并行开工 | M1-T2                               | M1-T2 已完成。可独立推进评测信封、导出脱敏与 OTel 契约验证。 |
+| ☐   | M3-T5 · PostgreSQL 与 S3 生产符合性     | 等待前置 | M3-T1、M3-T2                         | 汇合 M3-T1 的生产部署证据与 M3-T2 的撤权对账结果，再验证 PostgreSQL、S3/MinIO 联合恢复及配额。 |
 | ☐   | M4-T1 · MCP 治理网关                  | 等待前置        | M3-T1                               | M3-T1 后如有具名客户与可对账动作，可先就普通工具调用路径做单连接器受限试点                                                                                                                                                                            |
 | ☐   | M4-T2 · 跨环境任务与成果交接       | 等待前置        | M2-T1、M2-T2、M3-T2、M3-T3             | —                                                                                                                                                                                                                  |
 | ☐   | M4-T3 · 组织级 Skill 分发与 Agent 指令改进        | 等待前置        | M2-T1、M2-T5、M3-T4                   | 启动还需跨人复用达标，以及经脱敏与人工复核的真实失败样本和迭代痛点                                                                                                                                                                                  |
@@ -389,6 +389,8 @@ M1 删除独立图执行栈与全栈历史包袱、重建干净的数据基线�
 
 #### Task M2-T5：完整 Skill 资产包（`SKILL.md` + 脚本 + 依赖）治理与 `Rule of Two` 有效能力组合门禁
 - **前置依赖**：包结构解析与静态 `Rule of Two` 能力组合检查无前置；包体归档与发布集成依赖的 `M1-T3` 契约（`#426` `ObjectStorage` 与 `#429` `SkillVersion` 受控对象引用及不可变包摘要）均已就绪
+- **已验证**：[资产包治理测试](../../tests/test_tools/test_skill_package_governance.py)覆盖导入、归档、回滚、渐进披露与脚本隔离。[子任务测试](../../tests/test_execution/test_agent_child_run.py)覆盖父子能力合并、工具收窄及动态 Offload 装配。
+- **S02 剩余验收**：让同一受控产物经 Chat、REST、Child Run 与恢复入口流转，核对来源作用域和授权交集。用读写分段的正反例验证外发步骤仅能取得获准字段，不能借共享上下文重新取得原始机密。与 M3-T1 共用具名业务样本，验证对象、接收方或关键参数变化后重新判定。
 - **模块所有权（Hotspot）**：`src/hecate/tools/skill*`、`src/hecate/execution/skill_catalog.py`、`src/hecate/studio/api/agent_versions.py`
 - **删除（Delete）**：
   - 清理仅将 Skill 视为纯文本片段的狭隘校验逻辑与非标私有字段硬依赖。
@@ -406,10 +408,14 @@ M1 删除独立图执行栈与全栈历史包袱、重建干净的数据基线�
 
 ### M3 规划：PG + S3 生产强制治理、通用受控连接器、可插拔评估/观测与生产符合性
 
-> **并行度**：`M3-T1`（Gateway/Sandbox 强制执行点与通用连接器契约）、`M3-T2`（Execution 唤醒重验与撤权对账）、`M3-T3`（Enterprise 身份与渠道披露）、`M3-T4`（Ops 评测信封与 OTel 导出）分别位于四个正交领域目录，**可同时在四个 Worktree 中并行开发**；`M3-T5` 负责最终 `PG + S3/MinIO` 参考生产矩阵汇合演练。
+> **并行安排**：优先启动 `M3-T2`，同时补齐 `M3-T1` 生产验收。`M3-T3` 负责提供身份和撤权事实，`M3-T2` 负责在唤醒和派发时执行判定。若引入新的共享身份接口，先合入提供方，再由消费方复验。`M3-T4` 可独立推进。`M3-T5` 待 `M3-T1` 与 `M3-T2` 的前置条件满足后开展联合演练。
 
 #### Task M3-T1：进程与网络强制执行点（PEP）及通用连接器契约
 - **前置依赖**：`M2-T3`
+- **已验证**：托管 Runner 已接入签名制品、隔离 worker、冻结 Skill 和只读账本复核。参考环境覆盖 S03、受控字段释放、响应丢失后的因果对账及接管。执行成功且结算权仍有效时，若资源授权或输出契约拒绝释放，动作保持 `succeeded`，回执记为 `succeeded_withheld`，禁止自动重派。测试按已提交的审批状态转换计数，未写库的检查尝试次数仍未知。
+- **生产验收待补**：
+  - 与 M2-T5 共用具名下游，核验跨租户拒绝、授权范围、幂等键期限、丢失回执及并发修改下的原动作流水。支持 OBO 时，使用真实发行方验证受众、作用域、到期和撤销。S08 仅在出现具名共享高权限账号需求时启用。
+  - 在目标部署核验镜像摘要、进程与网络隔离、凭据边界、账本只读角色、取消与接管。用受信证书和最小权限账号验证 PostgreSQL TLS、错误证书拒绝、RLS 与字段投影，证据供 M3-T5 复用。
 - **模块所有权（Hotspot）**：`src/hecate/tools/gateway/`、`packages/hecate-sandbox/`
 - **删除（Delete）**：
   - 移除任何允许 Runtime 进程、Skill 脚本或 Sandbox 容器直接读取下游业务系统长期凭据明文或绕过 Gateway 直连内部受保护服务的配置分支。
@@ -420,10 +426,12 @@ M1 删除独立图执行栈与全栈历史包袱、重建干净的数据基线�
     1. 首次接入真实下游系统时，按每项业务动作记录授权依据、幂等键有效范围及可关联本次变更的回执/流水，以并发修改验证对账依据（仅观察到目标字段已是期望值不足以证明本次写入成功）；无可靠对账途径时由业务方决定是否允许单次派发后人工核查或仅交付草稿，授权范围无法核实时关闭该动作；
     2. 按下游能力选择身份方式：支持 OBO 时执行标准令牌交换（禁止上游主令牌直通）；仅支持共享账号且出现具名接入需求时，再实施最小权限服务账号作用域适配并验证 S08；
     3. 在参考部署验证 `T0` 窄能力工具仅释放获准字段与最小必要结论，原始机密数据留在服务端授权域内。
-- **独立验证命令**：`python -m pytest tests/test_tools/test_gateway/ packages/hecate-sandbox/ -q`
+- **独立验证命令**：`python -m pytest tests/test_tools/test_gateway/ tests/test_services/test_sandbox/test_controlled.py tests/test_services/test_sandbox/test_skill_limits.py tests/test_integration/test_runtime_gateway_isolation.py tests/scenarios/test_runner_managed_skill_gateway.py -q -rs`。按[联合验收说明](../research/m3-t1-gateway-sandbox-pep.md)配置隔离镜像及数据库后执行，并单列环境缺失导致的跳过项。
 
 #### Task M3-T2：唤醒实时重验与“撤权 vs 未知副作用对账”状态机闭环
 - **前置依赖**：`M2-T2`
+- **启动依据**：M2-T2 已提供持久化等待、恢复与动作账本，可复用 M2-T3 的审批绑定和 M2-T4 的冻结检查。M3-T1 的外部环境验收不阻塞本项开工。
+- **S05 回归起点**：[对账视图](../../src/hecate/execution/task_control.py)先筛选 `reconciliation_required` 任务，再汇总各次 Run 的动作。隔离样本中，同一笔已认领且未收到回执的非幂等写入在账本中仍为 `pending_reconciliation`，任务处于 `failed` 时对账列表却不再显示该动作。先将此差异固化为回归测试，再用 PostgreSQL 真进程验证崩溃、撤权、接管与迟到回执的交叉情形。
 - **模块所有权（Hotspot）**：`src/hecate/execution/task_control.py`、`src/hecate/execution/approval_decision.py`、PostgreSQL 跨进程恢复测试
 - **删除（Delete）**：
   - 清理任何在 `provide_input`、`resume`、端侧协同回调、计时器到期或 Worker 崩溃接管时沿用缓存权限而不重查当前有效授权的代码路径。
@@ -432,7 +440,7 @@ M1 删除独立图执行栈与全栈历史包袱、重建干净的数据基线�
   - **修正撤权与未知副作用的交叉状态机（S05）**：当 Worker 崩溃恢复重验发现用户/Agent 已被撤权时，立即阻断一切未派发新动作并将 `Run` 移向终止；**但同时检查 `Action Ledger`，若存在崩溃前已 `claimed` 且无最终回执的外部写动作，任务对账视图必须强制保留并暴露 `pending_reconciliation` 告警，严禁被 `unauthorized/failed` 静默覆盖**。
 - **新增（Add）**：
   - 新增 PostgreSQL 跨进程 S04、S05、S06 真进程终止、并发撤权与迟到回执竞态演练用例。
-- **独立验证命令**：`python -m pytest tests/test_execution/test_approval_decision_postgres.py tests/test_execution/test_managed_lease_postgres_review.py -q`（需配置真实 PG 连接，并另附新增竞态演练结果）
+- **独立验证命令**：`python -m pytest tests/test_execution/test_approval_decision_postgres.py tests/test_execution/test_managed_lease_postgres_review.py -q -rs`。分别配置隔离测试库的 `HECATE_STEP6_POSTGRES_URL`（psycopg）与 `HECATE_REVIEW_POSTGRES_URL`（asyncpg）。该命令只覆盖已有基线，另附 S04–S06 新增竞态演练结果。
 
 #### Task M3-T3：企业 IdP Agent 身份映射、责任人撤权联动与终端 AI 披露
 - **前置依赖**：`M1-T2`（可与 `M3-T1`、`M3-T2`、`M3-T4` 并行）
