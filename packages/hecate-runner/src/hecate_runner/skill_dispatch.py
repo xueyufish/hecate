@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
-import math
 import re
 from dataclasses import asdict, dataclass
+from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from typing import Any
 from uuid import UUID
 
@@ -60,11 +61,80 @@ def _reject_nonfinite_json(value: str) -> Any:
     raise ValueError("non-finite JSON value")
 
 
-def _parse_finite_json_float(value: str) -> float:
-    number = float(value)
-    if not math.isfinite(number):
-        raise ValueError("non-finite JSON number")
-    return number
+def _exact_json_number(token: str) -> int | Fraction:
+    # Bound both conversion and the expansion of decimal exponents.
+    if len(token) > 4096:
+        raise ValueError("JSON number exceeds supported size")
+    value = Decimal(token)
+    exponent = value.as_tuple().exponent
+    if not isinstance(exponent, int) or abs(exponent) > 4096 or value.adjusted() > 308:
+        raise ValueError("JSON number exceeds supported range")
+    exact = Fraction(value)
+    return exact.numerator if exact.denominator == 1 else exact
+
+
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON member")
+        result[key] = value
+    return result
+
+
+def _exact_schema_values(value: Any) -> Any:
+    if isinstance(value, float):
+        return _exact_json_number(str(value))
+    if isinstance(value, dict):
+        return {key: _exact_schema_values(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_exact_schema_values(item) for item in value]
+    return value
+
+
+class _SchemaPairs(list[tuple[str, Any]]):
+    """Preserve object members until the managed schema subtree is selected."""
+
+
+class _SchemaNumber(str):
+    """Preserve numeric tokens during managed schema selection."""
+
+
+def load_managed_skill_output_schema(content: bytes) -> dict | bool | None:
+    """Read the configured managed output schema with its exact numeric values."""
+    raw = json.loads(
+        content,
+        object_pairs_hook=_SchemaPairs,
+        parse_float=_SchemaNumber,
+        parse_int=_SchemaNumber,
+        parse_constant=_SchemaNumber,
+    )
+    sections = [value for key, value in raw if key == "tool_output_schemas"]
+    managed = [
+        value
+        for section in sections
+        if isinstance(section, _SchemaPairs)
+        for key, value in section
+        if key == MANAGED_SKILL_TOOL
+    ]
+    if not managed:
+        return None
+    if len(sections) != 1 or len(managed) != 1:
+        raise ValueError("duplicate managed Skill output configuration")
+    (schema,) = managed
+
+    def convert(value: Any) -> Any:
+        if isinstance(value, _SchemaNumber):
+            return _exact_json_number(value)
+        if isinstance(value, _SchemaPairs):
+            return {key: convert(item) for key, item in _unique_json_object(value).items()}
+        if isinstance(value, list):
+            return [convert(item) for item in value]
+        return value
+
+    if not isinstance(schema, (_SchemaPairs, bool)):
+        raise ValueError("managed Skill output schema must be an object or boolean")
+    return convert(schema)
 
 
 def managed_skill_output_matches(content: str, schema: dict | bool) -> bool:
@@ -72,15 +142,21 @@ def managed_skill_output_matches(content: str, schema: dict | bool) -> bool:
     value: Any = content
     if not isinstance(schema, dict) or schema.get("type") != "string":
         try:
-            value = json.loads(content, parse_constant=_reject_nonfinite_json, parse_float=_parse_finite_json_float)
-        except ValueError:
+            value = json.loads(
+                content,
+                parse_constant=_reject_nonfinite_json,
+                parse_float=_exact_json_number,
+                parse_int=_exact_json_number,
+                object_pairs_hook=_unique_json_object,
+            )
+        except json.JSONDecodeError:
             # Plain stdout is a string. Structured types still reject it.
             pass
-        except RecursionError:
+        except (InvalidOperation, RecursionError, ValueError):
             return False
     try:
-        return Draft202012Validator(schema, registry=Registry()).is_valid(value)
-    except (Unresolvable, RecursionError, ValueError, TypeError, OverflowError, re.error):
+        return Draft202012Validator(_exact_schema_values(schema), registry=Registry()).is_valid(value)
+    except (InvalidOperation, Unresolvable, RecursionError, ValueError, TypeError, OverflowError, re.error):
         # Resolution and validator errors can carry instance values.
         return False
 

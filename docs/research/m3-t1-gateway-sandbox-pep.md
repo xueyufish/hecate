@@ -269,3 +269,29 @@ SQLite 和 PostgreSQL 上的匹配 Schema 均产生一次模型工具消息并�
 隔离 PostgreSQL 复跑回执撤权和版本冲突，平台使用单独的 SELECT 身份读取 Runner 账本。
 隔离 MinIO 复跑原生 MinIO 和 S3 兼容备份路径。Windows 上需要短临时目录运行归档长文件名用例，
 本机权限限制的符号链接用例由跨平台 CI 补验。
+
+### Strict managed Skill output validation
+
+An explicit top-level string schema validates raw stdout. Otherwise the Runner
+parses stdout as JSON and uses ordinary text only after a JSON syntax error.
+Duplicate decoded object keys and unsupported numeric values withhold output.
+JSON numbers and managed schema constraints are validated using exact rational
+arithmetic with bounded token lengths and decimal exponents. The Runner
+preserves the original stdout for valid releases.
+
+The managed gateway scenario uses a test-only database trigger to record
+committed approval consumption transitions. The observation distinguishes
+these transitions from sandbox dispatches and HTTP requests. Approval check
+attempts lack a separate test counter. Failing scenario runs store a unique JSON
+record with stack locations and operation counts in the pytest cache.
+
+The audit trigger fires on committed updates from an unconsumed approval to a
+bound invocation. This includes updates from other Runner processes using the
+same test database. Approval checks that return without updating the database
+cannot be inferred from these events, so the attempt count is reported as
+unknown. A measured zero has meaning only when the observer was installed.
+
+Failure records include the database dialect, run identifier, last tracked
+phase, commit and tree, and a digest of tracked worktree changes. Exceptions
+are represented by type and stack locations. The evidence omits exception
+messages, subprocess output, raw identifiers, and connection configuration.
