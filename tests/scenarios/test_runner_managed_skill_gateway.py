@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
+import subprocess
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -302,8 +304,24 @@ async def _deliver(db, agent, deployment, snapshot, enrollment) -> tuple[uuid.UU
     return task.id, str(delivery.id)
 
 
+@pytest.fixture
+def controlled_image() -> None:
+    docker = shutil.which("docker")
+    if (
+        docker is None
+        or subprocess.run(
+            [docker, "image", "inspect", "python:3.12-slim-bookworm"],
+            capture_output=True,
+            check=False,
+            timeout=10,
+        ).returncode
+    ):
+        pytest.skip("controlled Python image is unavailable")
+
+
 @pytest.mark.parametrize("revoke_before_recovery", [False, True])
 async def test_signed_managed_runner_executes_frozen_skill_once(
+    controlled_image,
     sc08_stack,
     isolated_worker_image,
     runner_constraints,
