@@ -250,10 +250,11 @@ class PrincipalLifecycleRevocation(RevocationView):
             # contract, as the db-less composition always has, and leave the
             # scope checks to assemblies that wire a readable session.
             return await super().check_action(context)
+        authority_reason = None
         try:
             binding = await self._task_binding(context.task_ref)
             if binding is not None:
-                bound_workspace, bound_deployment = binding
+                bound_workspace, bound_deployment, bound_run = binding
                 if workspace_id not in (None, bound_workspace) or deployment_id not in (None, bound_deployment):
                     return REVOCATION_UNVERIFIED
                 workspace_id, deployment_id = bound_workspace, bound_deployment
@@ -261,9 +262,12 @@ class PrincipalLifecycleRevocation(RevocationView):
                 if task_id is not None:
                     from hecate.execution.wake_authorization import read_task_authority
 
-                    authority = await read_task_authority(self._db, workspace_id=workspace_id, task_id=task_id)
-                    if authority.reason:
+                    authority = await read_task_authority(
+                        self._db, workspace_id=workspace_id, task_id=task_id, run_id=bound_run
+                    )
+                    if authority.revoked:
                         return authority.reason
+                    authority_reason = authority.reason
             if deployment_id is not None:
                 owner = await self._deployment_owner(deployment_id)
                 if owner is None:
@@ -285,9 +289,9 @@ class PrincipalLifecycleRevocation(RevocationView):
         except Exception:  # noqa: BLE001 — an unreadable binding or revocation is unverified
             logger.warning("action revocation state unreadable for workspace %s", workspace_id)
             return REVOCATION_UNVERIFIED
-        return verdict.reason
+        return verdict.reason or authority_reason
 
-    async def _task_binding(self, task_ref: str | None) -> tuple[uuid.UUID, uuid.UUID] | None:
+    async def _task_binding(self, task_ref: str | None) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID] | None:
         """Load the persisted workspace and deployment of a platform task attempt."""
         task_id = uuid_or_none(task_ref)
         if task_id is None or self._db is None:
@@ -296,13 +300,13 @@ class PrincipalLifecycleRevocation(RevocationView):
 
         row = (
             await self._db.execute(
-                select(RunModel.workspace_id, RunModel.deployment_id)
+                select(RunModel.workspace_id, RunModel.deployment_id, RunModel.id)
                 .where(RunModel.task_id == task_id, RunModel.deleted.is_(False))
                 .order_by(RunModel.attempt_no.desc())
                 .limit(1)
             )
         ).first()
-        return (row.workspace_id, row.deployment_id) if row else None
+        return (row.workspace_id, row.deployment_id, row.id) if row else None
 
     async def _deployment_owner(self, deployment_id: uuid.UUID) -> tuple[uuid.UUID, uuid.UUID] | None:
         from hecate.models.agent_deployment import AgentDeploymentModel

@@ -6,15 +6,21 @@ import asyncio
 import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from importlib import import_module
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING
 from uuid import UUID
 
+from hecate_durable.storage.models import TaskStateRow
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from hecate.contracts.execution.durable import InvalidTaskTransitionError, TaskLifecycleState, TaskStateRecord
 from hecate.execution.governance_revocation import uuid_or_none
+from hecate.execution.principal_status import (
+    SPONSOR_ROLES,
+    AuthorityState,
+    PrincipalAuthoritySnapshot,
+    read_principal_authority,
+)
 from hecate.models.agent_deployment import AgentDeploymentModel
 from hecate.models.agent_principal import AgentPrincipalModel, PrincipalLifecycle
 from hecate.models.run import RunModel
@@ -30,37 +36,6 @@ _MAX_OBSERVATION_AGE = timedelta(minutes=1)
 UNVERIFIED = "revocation_unverified"
 
 
-class _AuthorityFacts(Protocol):
-    """Identity provider attributes consumed at the durable execution boundary."""
-
-    workspace_id: UUID
-    agent_id: UUID
-    principal_id: UUID
-    initiator_user_id: UUID | None
-    sponsor_user_id: UUID | None
-    principal_state: str
-    initiator_state: str
-    sponsor_state: str
-    initiator_role: str | None
-    sponsor_role: str | None
-    observed_at: datetime
-    valid_until: datetime | None
-
-
-class AuthorityReader(Protocol):
-    """Read authoritative identity facts for a server-owned task binding."""
-
-    async def __call__(
-        self,
-        db: AsyncSession,
-        *,
-        workspace_id: UUID,
-        agent_id: UUID,
-        principal_id: UUID,
-        initiator_user_id: UUID | None,
-    ) -> _AuthorityFacts: ...
-
-
 @dataclass(frozen=True, slots=True)
 class WakeAuthority:
     """An identity decision that either permits further checks, holds or terminates."""
@@ -69,37 +44,30 @@ class WakeAuthority:
     revoked: bool = False
 
 
-def _production_reader() -> AuthorityReader | None:
-    # Phase one can run while HECA-36 owns and delivers the authority module.
-    # A missing reader must hold any task admitted with a protected grant.
-    name = "hecate.execution.principal_status"
-    try:
-        return cast(AuthorityReader, import_module(name).read_principal_authority)
-    except ModuleNotFoundError as exc:
-        if exc.name != name:
-            raise
-        return None
-
-
-def _decide(facts: _AuthorityFacts, *, initiator_required: bool, now: datetime) -> WakeAuthority:
+def _decide(facts: PrincipalAuthoritySnapshot, *, initiator_required: bool, now: datetime) -> WakeAuthority:
     states = {"principal": facts.principal_state, "sponsor": facts.sponsor_state}
     if initiator_required:
         states["initiator"] = facts.initiator_state
     for subject, state in states.items():
-        if state == "revoked":
+        if state is AuthorityState.REVOKED:
             return WakeAuthority(f"{subject}_revoked", revoked=True)
     for subject, state in states.items():
-        if state == "suspended":
+        if state is AuthorityState.SUSPENDED:
             return WakeAuthority(f"{subject}_suspended")
-        if state != "active":
+    if any(code.endswith("_evidence_expired") for code in facts.reason_codes):
+        return WakeAuthority("identity_evidence_expired")
+    if "authority_unavailable" in facts.reason_codes:
+        return WakeAuthority(UNVERIFIED)
+    for subject, state in states.items():
+        if state is not AuthorityState.ACTIVE:
             return WakeAuthority(f"{subject}_unverified")
-    if facts.sponsor_user_id is None or facts.sponsor_role not in set(WorkspaceRole):
+    if facts.sponsor_user_id is None or facts.sponsor_role not in SPONSOR_ROLES:
         return WakeAuthority("sponsor_membership_unverified")
     observed = facts.observed_at
     expires = facts.valid_until
-    if observed.utcoffset() is None or (expires is not None and expires.utcoffset() is None):
+    if observed.utcoffset() is None or expires is None or expires.utcoffset() is None:
         return WakeAuthority(UNVERIFIED)
-    if observed > now or now - observed > _MAX_OBSERVATION_AGE or (expires is not None and now >= expires):
+    if observed > now or now - observed > _MAX_OBSERVATION_AGE or now >= expires:
         return WakeAuthority("identity_evidence_expired")
     if initiator_required and facts.initiator_role not in (WorkspaceRole.EDITOR, WorkspaceRole.ADMIN):
         return WakeAuthority("initiator_role_insufficient")
@@ -112,8 +80,6 @@ async def read_task_authority(
     workspace_id: UUID,
     task_id: UUID,
     run_id: UUID | None = None,
-    verified_system_trigger: bool = False,
-    reader: AuthorityReader | None = None,
 ) -> WakeAuthority:
     """Resolve the original identity binding and re-read current authority.
 
@@ -124,7 +90,7 @@ async def read_task_authority(
     try:
         task = (
             await db.execute(
-                select(TaskModel.initiator_ref).where(
+                select(TaskModel.initiator_ref, TaskModel.issuer_domain).where(
                     TaskModel.id == task_id, TaskModel.workspace_id == workspace_id, TaskModel.deleted.is_(False)
                 )
             )
@@ -168,35 +134,48 @@ async def read_task_authority(
             return WakeAuthority(UNVERIFIED)
         principal = (
             await db.execute(
-                select(AgentPrincipalModel.id, AgentPrincipalModel.lifecycle).where(
+                select(
+                    AgentPrincipalModel.id,
+                    AgentPrincipalModel.lifecycle,
+                    AgentPrincipalModel.deleted,
+                    AgentPrincipalModel.sponsor_bound_at,
+                    AgentPrincipalModel.identity_provider,
+                    AgentPrincipalModel.idp_subject,
+                ).where(
                     AgentPrincipalModel.agent_id == deployment,
                     AgentPrincipalModel.workspace_id == workspace_id,
-                    AgentPrincipalModel.deleted.is_(False),
                 )
             )
         ).one_or_none()
         chain = original.identity_chain
-        principal_bound = principal is not None and str(principal.id) == chain.get("principal_id")
-        if principal_bound and principal.lifecycle is PrincipalLifecycle.REVOKED:
-            return WakeAuthority("principal_revoked", revoked=True)
-        provider = reader or _production_reader()
         protected = (original.execution_snapshot or {}).get("authorization_snapshot") is not None
-        if provider is None and principal_bound and principal.lifecycle is PrincipalLifecycle.SUSPENDED:
-            return WakeAuthority("principal_suspended")
-        if provider is None and not protected:
-            # The pre-M3 legacy scope keeps its existing execution policy.
-            return WakeAuthority()
+        legacy = principal is not None and not (
+            protected
+            or principal.sponsor_bound_at is not None
+            or principal.identity_provider is not None
+            or principal.idp_subject is not None
+        )
         if (
-            provider is None
-            or principal is None
+            principal is None
             or str(principal.id) != chain.get("principal_id")
             or any(task.initiator_ref.get(name) != chain.get(name) for name in ("initiator", "principal_id"))
         ):
             return WakeAuthority(UNVERIFIED)
+        if principal.deleted or principal.lifecycle is PrincipalLifecycle.REVOKED:
+            return WakeAuthority("principal_revoked", revoked=True)
+        if legacy:
+            # HECA-36 leaves preexisting, ungoverned principals unbound.
+            # Explicit grants and enterprise bindings always use live authority.
+            if principal.lifecycle is PrincipalLifecycle.SUSPENDED:
+                return WakeAuthority("principal_suspended")
+            return WakeAuthority()
         initiator = uuid_or_none(chain.get("initiator"))
-        if initiator is None and (chain.get("initiator") is not None or not verified_system_trigger):
+        if initiator is None and (
+            chain.get("initiator") is not None
+            or not await _has_system_trigger(db, task.issuer_domain, task_id, workspace_id, original.id, chain)
+        ):
             return WakeAuthority("initiator_unverified")
-        facts = await provider(
+        facts = await read_principal_authority(
             db, workspace_id=workspace_id, agent_id=deployment, principal_id=principal.id, initiator_user_id=initiator
         )
         if (facts.workspace_id, facts.agent_id, facts.principal_id, facts.initiator_user_id) != (
@@ -207,17 +186,36 @@ async def read_task_authority(
         ):
             return WakeAuthority(UNVERIFIED)
         verdict = _decide(facts, initiator_required=initiator is not None, now=datetime.now(UTC))
-        if not verdict.revoked and principal.lifecycle is PrincipalLifecycle.SUSPENDED:
-            return WakeAuthority("principal_suspended")
+        if verdict.reason is not None:
+            logger.info("Task %s authority decision %s (facts %s)", task_id, verdict.reason, facts.reason_codes)
         return verdict
     except Exception:  # noqa: BLE001 — authority errors hold execution
         logger.warning("Could not verify authority for task %s", task_id)
         return WakeAuthority(UNVERIFIED)
 
 
-def verified_system_trigger(payload: dict[str, object]) -> bool:
-    """Recognize trusted event or scheduler stamps from the stored submission."""
-    return bool(payload.get("event_trigger") or payload.get("schedule_trigger"))
+async def _has_system_trigger(
+    db: AsyncSession,
+    issuer: str,
+    task_id: UUID,
+    workspace_id: UUID,
+    original_run_id: UUID,
+    identity: dict[str, object],
+) -> bool:
+    # Submission only persists these stamps for the trusted scheduler or event entry.
+    payload = await db.scalar(
+        select(TaskStateRow.input_payload).where(
+            TaskStateRow.task_issuer == issuer,
+            TaskStateRow.task_id == str(task_id),
+            TaskStateRow.workspace_id == str(workspace_id),
+        )
+    )
+    return bool(
+        isinstance(payload, dict)
+        and payload.get("platform_run_id") == str(original_run_id)
+        and payload.get("identity_chain") == identity
+        and (payload.get("event_trigger") or payload.get("schedule_trigger"))
+    )
 
 
 async def fail_revoked_task(

@@ -91,7 +91,7 @@ from hecate.execution.task_run_registry import (
     TaskRunRegistry,
     TaskRunRegistryError,
 )
-from hecate.execution.wake_authorization import fail_revoked_task, read_task_authority, verified_system_trigger
+from hecate.execution.wake_authorization import fail_revoked_task, read_task_authority
 from hecate.models.agent import AgentModel
 from hecate.models.agent_deployment import AgentDeploymentModel
 from hecate.models.agent_principal import AgentPrincipalModel
@@ -2843,13 +2843,11 @@ class TaskControlService:
                 return str(exc)
         if isinstance(self._store, SqlDurableStore):
             linkage = await asyncio.to_thread(self._store.run_for_task, t_ref)
-            wake_input = await asyncio.to_thread(self._store.get_task_input, t_ref) or {}
             authority = await read_task_authority(
                 self._db,
                 workspace_id=workspace_id,
                 task_id=uuid.UUID(t_ref.id),
                 run_id=uuid_or_none(linkage.id) if linkage is not None else None,
-                verified_system_trigger=verified_system_trigger(wake_input),
             )
             if authority.reason:
                 if authority.revoked:

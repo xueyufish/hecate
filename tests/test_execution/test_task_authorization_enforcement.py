@@ -34,7 +34,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 
 from hecate.contracts.execution.request import TaskAuthorizationSnapshot
 from hecate.execution.task_authorization import (
@@ -52,6 +52,7 @@ from hecate.models.agent_version import AgentVersionModel
 from hecate.models.approval import ApprovalAuthorityModel
 from hecate.models.run import RunModel
 from hecate.models.tool import ToolModel
+from hecate.models.workspace_member import WorkspaceMemberModel, WorkspaceRole
 from tests.test_execution.conftest import HARNESS_OWNER as OWNER
 from tests.test_execution.conftest import HARNESS_WS as WS
 
@@ -206,6 +207,8 @@ async def authorized_agent(harness):
     authorization metadata and a version declaring both tools."""
     async with harness["session_factory"]() as db:
         principal = await db.get(AgentPrincipalModel, harness["agent_id"])
+        principal.sponsor_bound_at = datetime.now(UTC)
+        db.add(WorkspaceMemberModel(workspace_id=WS, user_id=OWNER, role=WorkspaceRole.EDITOR))
         principal.extra_metadata = {
             "task_authorization": {
                 "max_grantable_scope": ["docs:read"],
@@ -979,6 +982,15 @@ class TestRealExecutorRegression:
         zero and the task completes."""
         result = await _submit(harness, "board notes summary")
         task_ref = result.task_ref
+        # Promote the original initiator after admission. The approved tool
+        # sees current membership; the out-of-scope write sees the old ceiling.
+        async with harness["session_factory"]() as db:
+            await db.execute(
+                update(WorkspaceMemberModel)
+                .where(WorkspaceMemberModel.workspace_id == WS, WorkspaceMemberModel.user_id == OWNER)
+                .values(role=WorkspaceRole.ADMIN)
+            )
+            await db.commit()
 
         from hecate_durable.worker import DurableWorker
 

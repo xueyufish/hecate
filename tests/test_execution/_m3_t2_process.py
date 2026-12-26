@@ -6,8 +6,7 @@ import asyncio
 import json
 import os
 import sys
-from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
+from datetime import datetime
 from uuid import UUID
 
 import httpx
@@ -22,10 +21,8 @@ from hecate.contracts.execution.durable import (
     ControlCommandKind,
     ToolSideEffectClass,
 )
-from hecate.execution import wake_authorization
 from hecate.execution.task_control import TaskControlService, task_ref_of
 from hecate.execution.task_dispatcher import PlatformTaskDispatcher
-from hecate.models.user import UserModel
 from tests.test_execution._agent_child_db import open_store_and_sessions
 
 CRASH_EXIT = 73
@@ -48,26 +45,6 @@ async def main() -> None:
             await run_approval(sessions, mode, raw_task_id, payload)
             return
         if mode == "wake-with-initiator-status":
-
-            async def reader(db, *, workspace_id, agent_id, principal_id, initiator_user_id):
-                user = await db.get(UserModel, initiator_user_id)
-                now = datetime.now(UTC)
-                return SimpleNamespace(
-                    workspace_id=workspace_id,
-                    agent_id=agent_id,
-                    principal_id=principal_id,
-                    initiator_user_id=initiator_user_id,
-                    sponsor_user_id=UUID(int=42),
-                    principal_state="active",
-                    initiator_state="active" if user is not None and user.active else "revoked",
-                    sponsor_state="active",
-                    initiator_role="editor",
-                    sponsor_role="editor",
-                    observed_at=now,
-                    valid_until=now + timedelta(seconds=30),
-                )
-
-            wake_authorization._production_reader = lambda: reader
             state = await asyncio.to_thread(store.get_task_state, task_ref)
             payload = await asyncio.to_thread(store.get_task_input, task_ref)
             assert state is not None and payload is not None
@@ -89,7 +66,7 @@ async def main() -> None:
                         "pid": os.getpid(),
                         "command": issued.record.state.value,
                         "state": final.lifecycle_state.value,
-                        "reason": final.extra.get("last_error"),
+                        "reason": issued.detail,
                         "wait_consumed": final.extra["wait"]["consumed"],
                     }
                 )

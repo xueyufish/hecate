@@ -87,7 +87,7 @@ from hecate.execution.timer_wait import (
     timer_wait_declaration,
     timer_wait_policy,
 )
-from hecate.execution.wake_authorization import fail_revoked_task, read_task_authority, verified_system_trigger
+from hecate.execution.wake_authorization import fail_revoked_task, read_task_authority
 from hecate.execution.workflow_child import WorkflowChildTaskAdapter, WorkflowPlan
 from hecate.models.agent import AgentModel
 from hecate.models.run import RunModel
@@ -471,11 +471,11 @@ class PlatformTaskDispatcher:
         if db is not None:
             # Inline (in-request) dispatch: run on the caller's session so
             # the execution lands on the same database the request used.
-            if await self._authorize_continuation(db, task_ref, record, context, payload, lease):
+            if await self._authorize_continuation(db, task_ref, record, context, lease):
                 await self._run(task_ref, db, record, context, lease=lease)
             return
         async with self._db() as session:
-            if await self._authorize_continuation(session, task_ref, record, context, payload, lease):
+            if await self._authorize_continuation(session, task_ref, record, context, lease):
                 await self._run(task_ref, session, record, context, lease=lease)
 
     async def _authorize_continuation(
@@ -484,7 +484,6 @@ class PlatformTaskDispatcher:
         task_ref: BackendRef,
         record: TaskStateRecord,
         context: _DispatchContext,
-        payload: dict[str, Any],
         lease: Any,
     ) -> bool:
         if not isinstance(self._store, SqlDurableStore) or lease is None or record.revision == 0:
@@ -498,7 +497,6 @@ class PlatformTaskDispatcher:
             workspace_id=context.workspace_id,
             task_id=context.task_id,
             run_id=uuid_or_none(run_ref.id),
-            verified_system_trigger=verified_system_trigger(payload),
         )
         if authority.reason is None:
             return True

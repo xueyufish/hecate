@@ -25,6 +25,7 @@ from hecate.models.agent_version import AgentVersionModel
 from hecate.models.organization import OrganizationModel
 from hecate.models.user import UserModel
 from hecate.models.workspace import WorkspaceModel
+from hecate.models.workspace_member import WorkspaceMemberModel, WorkspaceRole
 from tests.test_execution._agent_child_db import child_environment
 from tests.test_execution._m3_t2_approval_process import save_approval
 from tests.test_execution._m3_t2_process import ACTION_KEY, CRASH_EXIT
@@ -37,6 +38,27 @@ pytestmark = [
     ),
     pytest.mark.timeout(160),
 ]
+
+
+@pytest.fixture(autouse=True)
+async def enterprise_binding(harness):
+    sponsor = uuid4()
+    async with harness["session_factory"]() as db:
+        db.add(UserModel(id=sponsor, email="m3t2-sponsor@example.com", hashed_password=uuid4().hex))
+        await db.flush()
+        db.add_all(
+            [
+                WorkspaceMemberModel(user_id=sponsor, workspace_id=WS, role=WorkspaceRole.ADMIN),
+                WorkspaceMemberModel(user_id=OWNER, workspace_id=WS, role=WorkspaceRole.EDITOR),
+            ]
+        )
+        await db.execute(
+            update(AgentPrincipalModel)
+            .where(AgentPrincipalModel.agent_id == harness["agent_id"])
+            .values(owner_user_id=sponsor, sponsor_bound_at=datetime.now(UTC))
+        )
+        await db.commit()
+    return sponsor
 
 
 async def _run_process(harness, mode: str, task_id: UUID, **env_overrides: str) -> tuple[int, dict[str, Any]]:
@@ -67,6 +89,7 @@ async def _unrelated_control_submission(db, service):
         )
     )
     await db.flush()
+    db.add(WorkspaceMemberModel(user_id=owner_id, workspace_id=workspace_id, role=WorkspaceRole.ADMIN))
     agent = AgentModel(workspace_id=workspace_id, name="Control agent")
     db.add(agent)
     await db.flush()
@@ -76,7 +99,11 @@ async def _unrelated_control_submission(db, service):
     db.add_all(
         (
             AgentPrincipalModel(
-                agent_id=agent.id, workspace_id=workspace_id, organization_id=org_id, owner_user_id=owner_id
+                agent_id=agent.id,
+                workspace_id=workspace_id,
+                organization_id=org_id,
+                owner_user_id=owner_id,
+                sponsor_bound_at=datetime.now(UTC),
             ),
             AgentDeploymentModel(
                 agent_id=agent.id,
@@ -104,7 +131,10 @@ async def _unrelated_control_submission(db, service):
     return workspace_id, UUID(control.task_ref.id)
 
 
-async def test_s05_crash_recovery_keeps_revoked_tasks_write_visible(harness, monkeypatch, record_property):
+@pytest.mark.parametrize("revoked_subject", ["principal", "sponsor"])
+async def test_s05_crash_recovery_keeps_revoked_tasks_write_visible(
+    harness, monkeypatch, record_property, enterprise_binding, revoked_subject
+):
     """The restarted platform worker fails the task while the action stays unresolved."""
     monkeypatch.setattr("hecate.execution.task_control._spawn_background", lambda coroutine: coroutine.close())
     store = harness["store"]
@@ -146,11 +176,18 @@ async def test_s05_crash_recovery_keeps_revoked_tasks_write_visible(harness, mon
         assert in_flight.pending_reconciliation and in_flight.last_outcome is None
 
         async with harness["session_factory"]() as db:
-            await db.execute(
-                update(AgentPrincipalModel)
-                .where(AgentPrincipalModel.agent_id == harness["agent_id"])
-                .values(lifecycle=PrincipalLifecycle.REVOKED)
-            )
+            if revoked_subject == "sponsor":
+                await db.execute(
+                    update(WorkspaceMemberModel)
+                    .where(WorkspaceMemberModel.workspace_id == WS, WorkspaceMemberModel.user_id == enterprise_binding)
+                    .values(deleted=True, deleted_at=datetime.now(UTC))
+                )
+            else:
+                await db.execute(
+                    update(AgentPrincipalModel)
+                    .where(AgentPrincipalModel.agent_id == harness["agent_id"])
+                    .values(lifecycle=PrincipalLifecycle.REVOKED, lifecycle_changed_at=datetime.now(UTC))
+                )
             await db.commit()
         harness["clock"].advance(600)
         (recover_exit, recovered), (late_exit, late) = await asyncio.gather(
@@ -162,7 +199,7 @@ async def test_s05_crash_recovery_keeps_revoked_tasks_write_visible(harness, mon
         assert recovered["pid"] != crashed["pid"]
         assert late["pid"] != crashed["pid"]
         assert recovered["state"] == "failed"
-        assert recovered["reason"] == "principal_revoked"
+        assert recovered["reason"] == f"{revoked_subject}_revoked"
         assert recovered["dispatch_starts"] == 2
         assert late["late_receipt_rejected"]
         assert late["old_claim_rejected"]
@@ -193,8 +230,9 @@ async def test_s05_crash_recovery_keeps_revoked_tasks_write_visible(harness, mon
     record_property("claim_token", crashed["claim_token"])
 
 
-async def test_s04_waiting_user_revocation_is_read_in_new_process(harness, monkeypatch):
-    """The resumed process reads committed user state through a test-only authority provider."""
+@pytest.mark.parametrize("permanent", [False, True])
+async def test_s04_waiting_user_revocation_is_read_in_new_process(harness, monkeypatch, permanent):
+    """A new process reads the committed authority and cannot consume the parked wait."""
     monkeypatch.setattr("hecate.execution.task_control._spawn_background", lambda coroutine: coroutine.close())
     store = harness["store"]
     async with harness["session_factory"]() as db:
@@ -222,14 +260,21 @@ async def test_s04_waiting_user_revocation_is_read_in_new_process(harness, monke
         },
     )
     async with harness["session_factory"]() as db:
-        await db.execute(update(UserModel).where(UserModel.id == OWNER).values(active=False))
+        if permanent:
+            await db.execute(
+                update(WorkspaceMemberModel)
+                .where(WorkspaceMemberModel.workspace_id == WS, WorkspaceMemberModel.user_id == OWNER)
+                .values(deleted=True, deleted_at=datetime.now(UTC))
+            )
+        else:
+            await db.execute(update(UserModel).where(UserModel.id == OWNER).values(active=False))
         await db.commit()
     exit_code, result = await _run_process(harness, "wake-with-initiator-status", UUID(submission.task_ref.id))
     assert exit_code == 0
     assert result["pid"] != os.getpid()
-    assert result["state"] == "failed"
-    assert result["command"] == "rejected"
-    assert result["reason"] == "initiator_revoked"
+    assert result["state"] == ("failed" if permanent else "waiting_input")
+    assert result["command"] == ("rejected" if permanent else "requested")
+    assert result["reason"] == ("initiator_revoked" if permanent else "initiator_suspended")
     assert result["wait_consumed"] is False
     pending = await asyncio.to_thread(store.list_pending_reconciliation_actions, str(WS))
     assert pending == []

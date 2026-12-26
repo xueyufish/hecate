@@ -44,7 +44,7 @@ from hecate.execution.timer_wait import (
     timer_wait_declaration,
     timer_wait_policy,
 )
-from hecate.execution.wake_authorization import fail_revoked_task, read_task_authority, verified_system_trigger
+from hecate.execution.wake_authorization import fail_revoked_task, read_task_authority
 
 logger = logging.getLogger(__name__)
 
@@ -166,7 +166,6 @@ class TimerWaitWaker:
                     workspace_id=workspace_id,
                     task_id=task_id,
                     run_id=run_id,
-                    verified_system_trigger=verified_system_trigger(payload),
                 )
                 if authority.reason:
                     if authority.revoked:
