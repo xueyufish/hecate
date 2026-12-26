@@ -332,3 +332,32 @@ def test_managed_output_schema_preserves_exact_tokens(tmp_path, _shutdown_env, s
     configured = load_profile(profile_dir).config.tool_output_schemas["execute_skill_script"]
     assert managed_skill_output_matches("1.0000000000000001", configured)
     assert not managed_skill_output_matches("1.0000000000000002", configured)
+
+
+@pytest.mark.parametrize(
+    "members",
+    [
+        '"tool_output_schemas":{"execute_skill_script":true},"tool_output_schemas":{}',
+        '"tool_output_schemas":{},"tool_output_schemas":{"execute_skill_script":true}',
+        '"tool_output_schemas":{"execute_skill_script":true,"execute_skill_script":false}',
+        '"tool_output_schemas":{"execute_skill_script":false,"execute_skill_script":true}',
+    ],
+)
+def test_duplicate_managed_output_configuration_is_rejected(tmp_path, _shutdown_env, members):
+    profile_dir = _write_profile(tmp_path)
+    path = profile_dir / "runner.json"
+    content = path.read_text(encoding="utf-8").rstrip()
+    path.write_text(content[:-1] + "," + members + "}", encoding="utf-8")
+    with pytest.raises(ProfileError, match="valid JSON Schema with local references"):
+        load_profile(profile_dir)
+
+
+def test_ordinary_output_configuration_retains_last_member(tmp_path, _shutdown_env):
+    profile_dir = _write_profile(tmp_path)
+    path = profile_dir / "runner.json"
+    content = path.read_text(encoding="utf-8").rstrip()
+    path.write_text(
+        content[:-1] + ',"tool_output_schemas":{},"tool_output_schemas":{"query_inventory":{"type":"object"}}}',
+        encoding="utf-8",
+    )
+    assert load_profile(profile_dir).config.tool_output_schemas == {"query_inventory": {"type": "object"}}

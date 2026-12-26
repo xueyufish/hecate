@@ -100,7 +100,7 @@ class _SchemaNumber(str):
     """Preserve numeric tokens during managed schema selection."""
 
 
-def load_managed_skill_output_schema(content: bytes) -> dict | bool:
+def load_managed_skill_output_schema(content: bytes) -> dict | bool | None:
     """Read the configured managed output schema with its exact numeric values."""
     raw = json.loads(
         content,
@@ -109,12 +109,19 @@ def load_managed_skill_output_schema(content: bytes) -> dict | bool:
         parse_int=_SchemaNumber,
         parse_constant=_SchemaNumber,
     )
-    schemas = _unique_json_object([(key, value) for key, value in raw if key == "tool_output_schemas"])[
-        "tool_output_schemas"
+    sections = [value for key, value in raw if key == "tool_output_schemas"]
+    managed = [
+        value
+        for section in sections
+        if isinstance(section, _SchemaPairs)
+        for key, value in section
+        if key == MANAGED_SKILL_TOOL
     ]
-    schema = _unique_json_object([(key, value) for key, value in schemas if key == MANAGED_SKILL_TOOL])[
-        MANAGED_SKILL_TOOL
-    ]
+    if not managed:
+        return None
+    if len(sections) != 1 or len(managed) != 1:
+        raise ValueError("duplicate managed Skill output configuration")
+    (schema,) = managed
 
     def convert(value: Any) -> Any:
         if isinstance(value, _SchemaNumber):
@@ -125,6 +132,8 @@ def load_managed_skill_output_schema(content: bytes) -> dict | bool:
             return [convert(item) for item in value]
         return value
 
+    if not isinstance(schema, (_SchemaPairs, bool)):
+        raise ValueError("managed Skill output schema must be an object or boolean")
     return convert(schema)
 
 

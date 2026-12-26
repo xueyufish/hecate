@@ -587,12 +587,13 @@ def _load_config(profile_dir: Path) -> RunnerConfig:
         for name, schema in output_schemas.items()
     ):
         errors.append("tool_output_schemas must be an object of JSON Schemas")
-    elif MANAGED_SKILL_TOOL in output_schemas:
+    else:
         try:
             schema = load_managed_skill_output_schema(config_content)
-            output_schemas[MANAGED_SKILL_TOOL] = schema
-            _check_local_schema_refs(schema)
-            Draft202012Validator.check_schema(schema)
+            if schema is not None:
+                _check_local_schema_refs(schema)
+                Draft202012Validator.check_schema(schema)
+                output_schemas[MANAGED_SKILL_TOOL] = schema
         except (InvalidOperation, ProfileError, SchemaError, RecursionError, ValueError, TypeError, KeyError):
             errors.append("managed Skill output must use a valid JSON Schema with local references")
     if not isinstance(allowlist, list) or any(not isinstance(name, str) or not name for name in allowlist):
