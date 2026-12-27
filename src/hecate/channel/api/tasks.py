@@ -246,12 +246,15 @@ def _map_service_error(exc: Exception) -> HTTPException:
         KillSwitchError,
         KillSwitchTargetNotFoundError,
     )
+    from hecate.execution.reconciliation_projection import ReconciliationLedgerUnavailableError
     from hecate.execution.task_control import (
         KillSwitchRefusedError,
+        ReconciliationAuthorizationError,
         SubmissionConflictError,
         TaskControlError,
         TaskControlNotFoundError,
         TaskControlValidationError,
+        TaskResultWithheldError,
     )
 
     if isinstance(exc, TaskControlNotFoundError):
@@ -262,6 +265,10 @@ def _map_service_error(exc: Exception) -> HTTPException:
         return _error("NOT_FOUND", str(exc), status.HTTP_404_NOT_FOUND)
     if isinstance(exc, KillSwitchAuthorizationError):
         return _error("FORBIDDEN", str(exc), status.HTTP_403_FORBIDDEN)
+    if isinstance(exc, (ReconciliationAuthorizationError, TaskResultWithheldError)):
+        return _error("FORBIDDEN", str(exc), status.HTTP_403_FORBIDDEN)
+    if isinstance(exc, ReconciliationLedgerUnavailableError):
+        return _error("RECONCILIATION_UNAVAILABLE", str(exc), status.HTTP_503_SERVICE_UNAVAILABLE)
     if isinstance(exc, SubmissionConflictError):
         return _error("IDEMPOTENCY_CONFLICT", str(exc), status.HTTP_409_CONFLICT)
     if isinstance(exc, KillSwitchConflictError):
@@ -430,7 +437,7 @@ async def get_task(task_id: uuid.UUID, service: ServiceDep, ctx: AuthDep) -> dic
     """Task detail: responsibility record, lifecycle projection, runs."""
     workspace_id = await _task_read_gate(ctx, service, task_id)
     try:
-        return await service.get_task_detail(workspace_id, task_id)
+        return await service.get_task_detail(workspace_id, task_id, actor_user_id=ctx.user_id)
     except Exception as exc:  # noqa: BLE001 — narrowed by _map_service_error
         raise _map_service_error(exc) from exc
 
@@ -504,6 +511,10 @@ async def get_task_approval(task_id: uuid.UUID, service: ServiceDep, ctx: AuthDe
     workspace_id = await _task_read_gate(ctx, service, task_id)
     from hecate.execution.approval_decision import ApprovalDecisionService
 
+    try:
+        await service.assert_task_result_access(workspace_id, task_id, ctx.user_id)
+    except Exception as exc:  # noqa: BLE001 — narrowed by _map_service_error
+        raise _map_service_error(exc) from exc
     return await ApprovalDecisionService.of(service).get_approval_view(
         workspace_id,
         task_id,
@@ -761,7 +772,7 @@ async def list_task_runs(task_id: uuid.UUID, service: ServiceDep, ctx: AuthDep) 
     """All execution attempts of one task."""
     workspace_id = await _task_read_gate(ctx, service, task_id)
     try:
-        detail = await service.get_task_detail(workspace_id, task_id)
+        detail = await service.get_task_detail(workspace_id, task_id, actor_user_id=ctx.user_id)
     except Exception as exc:  # noqa: BLE001 — narrowed by _map_service_error
         raise _map_service_error(exc) from exc
     return {"items": detail["runs"]}
@@ -777,13 +788,17 @@ async def _run_read_gate(ctx: AuthContext, service: TaskControlService, run_id: 
     """
     workspace_id = _workspace_id(ctx)
     try:
-        await service.assert_run_observable(workspace_id=workspace_id, run_id=run_id)
+        run = await service.assert_run_observable(workspace_id=workspace_id, run_id=run_id)
     except Exception as exc:  # noqa: BLE001 — narrowed by _map_service_error
         raise _map_service_error(exc) from exc
     try:
         ensure_workspace_role(ctx, WorkspaceRole.VIEWER)
     except WorkspaceRoleRequiredError as exc:
         raise _error("FORBIDDEN", exc.message, status.HTTP_403_FORBIDDEN) from exc
+    try:
+        await service.assert_task_result_access(workspace_id, run.task_id, ctx.user_id)
+    except Exception as exc:  # noqa: BLE001 — narrowed by _map_service_error
+        raise _map_service_error(exc) from exc
     return workspace_id
 
 
@@ -877,6 +892,8 @@ async def stream_run_events(
     never cancels or wakes the executing run.
     """
     workspace_id = await _run_read_gate(ctx, service, run_id)
+    run = await service.assert_run_observable(workspace_id=workspace_id, run_id=run_id)
+    task_id = run.task_id
     # API-key authentication flushes last_used_at. Release that request
     # transaction before a fresh recheck tries to touch the same key;
     # otherwise the long-lived stream holds its own verifier's row lock.
@@ -893,6 +910,10 @@ async def stream_run_events(
 
         async def recheck() -> None:
             await recheck_stream_access(token=token, bound_ctx=ctx, workspace_id=workspace_id, run_id=run_id)
+            try:
+                await service.assert_task_result_access(workspace_id, task_id, ctx.user_id)
+            except Exception as exc:  # noqa: BLE001 — narrowed by _map_service_error
+                raise RunStreamAccessError(_map_service_error(exc).status_code) from exc
 
         guard = PeriodicAccessGuard(recheck, RECHECK_INTERVAL_SECONDS)
         stream = service.stream_run_events(workspace_id, run_id, cursor=cursor, access_guard=guard)
@@ -943,18 +964,16 @@ async def get_command(command_id: str, service: ServiceDep, ctx: AuthDep) -> dic
 
 @reconciliation_router.get("/pending")
 async def pending_reconciliation(service: ServiceDep, ctx: AuthDep) -> dict[str, Any]:
-    """Read-only view of unconverged facts in this workspace.
-
-    The VIEWER floor runs before the service query, so rejected callers
-    never trigger the lazy expiry sweep or the relay status read.
-    """
+    """Read the workspace's pending reconciliation as an active administrator."""
     workspace_id = _workspace_id(ctx)
     try:
-        ensure_workspace_role(ctx, WorkspaceRole.VIEWER)
+        ensure_workspace_role(ctx, WorkspaceRole.ADMIN)
     except WorkspaceRoleRequiredError as exc:
         raise _error("FORBIDDEN", exc.message, status.HTTP_403_FORBIDDEN) from exc
+    if ctx.is_system_scope or ctx.user_id is None:
+        raise _error("FORBIDDEN", "A workspace administrator identity is required.", status.HTTP_403_FORBIDDEN)
     try:
-        return await service.pending_reconciliation(workspace_id)
+        return await service.pending_reconciliation(workspace_id, actor_user_id=ctx.user_id)
     except Exception as exc:  # noqa: BLE001 — narrowed by _map_service_error
         raise _map_service_error(exc) from exc
 

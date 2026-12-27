@@ -143,13 +143,10 @@ async def _serve_task_routes(
     from hecate.core.deps import get_db
     from hecate.enterprise.auth.token import create_access_token
     from hecate.execution.event_relay import PlatformOutboxProjector
-    from hecate.models.workspace_member import WorkspaceMemberModel, WorkspaceRole
+    from hecate.models.workspace_member import WorkspaceRole
     from tests.scenarios.tools.managed_platform import serve_over_tcp, stop_tcp_server
 
     sessions = environment.session_factory
-    async with sessions() as db:
-        db.add(WorkspaceMemberModel(user_id=owner_id, workspace_id=workspace_id, role=WorkspaceRole.EDITOR))
-        await db.commit()
 
     async def request_db() -> AsyncIterator[Any]:
         async with sessions() as session:

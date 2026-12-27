@@ -438,35 +438,39 @@ async def test_definition_digest_drift_refuses_resume(
 async def test_admission_drift_refuses_before_resume_gate(
     harness, llm_stub, tool_executor, tooled_agent, monkeypatch
 ) -> None:
-    """Admission drift (revoked principal) refuses BEFORE the gate is consulted."""
+    """Revocation stops recovery before resume and preserves the settled action."""
     from hecate.models.agent_principal import AgentPrincipalModel, PrincipalLifecycle
 
-    result = await _submit(harness, "admission drift")
+    result = await _submit(harness, "principal revoked before continuation")
     task_ref = result.task_ref
     await _crash_first_dispatch(harness, llm_stub, task_ref, monkeypatch, park=False)
+    store = harness["store"]
+    settled_actions = store.list_run_actions(result.run_ref)
+    assert [action["last_outcome"]["outcome"] for action in settled_actions] == ["succeeded"]
 
     async with harness["session_factory"]() as db:
         principal = await db.get(AgentPrincipalModel, harness["agent_id"])
         principal.lifecycle = PrincipalLifecycle.REVOKED
         await db.commit()
 
-    # Gate open on purpose: if admission failed to precede the resume gate,
-    # execution would proceed and the model-call count would grow.
+    # Allow the model to proceed if revocation fails to stop continuation.
     llm_stub.gate.set()
     calls_before = len(llm_stub.calls)
     harness["clock"].advance(300.0)
     from hecate_durable.worker import DurableWorker
 
-    worker = DurableWorker(harness["store"], _platform_dispatcher(harness), leases=harness["store"].leases)
+    worker = DurableWorker(store, _platform_dispatcher(harness), leases=store.leases)
     await worker.reconcile()
 
-    state = harness["store"].get_task_state(task_ref)
-    assert state.lifecycle_state.value == "reconciliation_required", state.extra
-    assert "admission no longer valid" in (state.extra or {}).get("reconciliation_reason", "")
+    state = store.get_task_state(task_ref)
+    assert state.lifecycle_state.value == "failed", state.extra
+    assert state.extra["last_error"] == "principal_revoked"
     assert len(llm_stub.calls) == calls_before, "revoked principal must not resume"
     assert len(tool_executor.calls) == 1
     runs = await _run_rows(harness, uuid.UUID(task_ref.id))
-    assert len(runs) == 1
+    assert [str(run.id) for run in runs] == [result.run_ref.id]
+    assert store.list_run_actions(result.run_ref) == settled_actions
+    assert store.list_pending_reconciliation_actions(str(WS)) == []
 
 
 @_PG_SKIP

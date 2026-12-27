@@ -624,10 +624,8 @@ async def test_harness_asks_once_and_rechecks_approval_on_resume(harness_real, l
     denials = [row for row in rows if row.action_ref == ask.action_ref and row.decision == "deny"]
     # Either recovery guard may fire first, both before any consumption or
     # dispatch: the gateway's authoritative preflight records the revocation
-    # against the ORIGINAL action identity, or the dispatcher's resume
-    # admission re-validation stops the pass before the harness is assembled
-    # again (the principal is no longer active -> reconciliation on the same
-    # identity).
+    # against the original action identity, or the dispatcher's live authority
+    # check terminates the task before the harness is assembled again.
     if denials:
         denial = denials[-1]
         assert (denial.decision, denial.decision_layer, denial.violation) == (
@@ -638,11 +636,8 @@ async def test_harness_asks_once_and_rechecks_approval_on_resume(harness_real, l
         assert denial.action_ref == ask.action_ref
     else:
         assert revocation == "principal_revoked"
-        assert record.lifecycle_state is TaskLifecycleState.RECONCILIATION_REQUIRED, (
-            record.extra,
-            [(row.decision, row.decision_layer, row.violation, row.action_ref) for row in rows],
-        )
-        assert "principal is not active" in str(record.extra)
+        assert record.lifecycle_state is TaskLifecycleState.FAILED, record.extra
+        assert record.extra["last_error"] == revocation
     assert env["business"].calls == [], "zero dispatch after the revocation"
     binding = await _approval(env["session_factory"], str(contract.get("approval_ref")))
     assert binding is not None and binding.consumed_by_invocation_id is None, "the approval was never consumed"

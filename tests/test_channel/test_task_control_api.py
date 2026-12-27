@@ -16,6 +16,7 @@ from collections.abc import AsyncGenerator
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from hecate.channel.api.tasks import (
@@ -34,6 +35,8 @@ from hecate.models.agent import AgentModel
 from hecate.models.agent_deployment import AccessMode, AgentDeploymentModel, BackendType
 from hecate.models.agent_principal import AgentPrincipalModel
 from hecate.models.agent_version import AgentVersionModel
+from hecate.models.audit import AuditLogModel
+from hecate.models.user import UserModel
 from tests.conftest import DEFAULT_WORKSPACE_ID, test_session_factory
 
 
@@ -236,14 +239,34 @@ async def test_command_requires_payload_schema(client: AsyncClient, db_session, 
     assert response.status_code == 422
 
 
-async def test_reconciliation_endpoint_labels_stub_ledger(client: AsyncClient, db_session, entry_stub):
+async def test_reconciliation_endpoint_labels_stub_ledger(
+    client: AsyncClient, db_session, entry_stub, workspace_member_fixture, test_user_id
+):
     agent_id = await _seed_agent(db_session)
     await client.post("/api/tasks", json=_body(agent_id))
+    db_session.add(
+        UserModel(id=test_user_id, email="reconciliation-admin@example.com", hashed_password=uuid.uuid4().hex)
+    )
+    await db_session.flush()
     response = await client.get("/api/reconciliation/pending")
     assert response.status_code == 200
     body = response.json()
     assert body["ledger_source"] == "stub"
     assert body["actions"] == []
+    audit = await db_session.scalar(select(AuditLogModel).where(AuditLogModel.action == "task_reconciliation_read"))
+    assert audit is not None
+    assert audit.user_id == test_user_id
+    assert audit.workspace_id == DEFAULT_WORKSPACE_ID
+    assert audit.metadata_["actions"] == 0
+
+
+async def test_reconciliation_endpoint_rejects_stale_admin_context(client: AsyncClient, db_session):
+    """An administrator assertion without current membership cannot read the ledger."""
+    response = await client.get("/api/reconciliation/pending")
+    assert response.status_code == 403
+    assert (
+        await db_session.scalar(select(AuditLogModel).where(AuditLogModel.action == "task_reconciliation_read")) is None
+    )
 
 
 async def test_sse_stream_renders_until_terminal(client: AsyncClient, db_session, entry_stub):

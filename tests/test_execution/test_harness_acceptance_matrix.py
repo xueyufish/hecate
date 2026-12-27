@@ -664,7 +664,12 @@ async def test_end_cloud_handoff_write_once_and_inbox_delivery(harness_env, monk
     """Disconnected REST submission, one controlled write, and the original Run inbox."""
     from httpx import AsyncClient
 
+    from hecate.models.workspace_member import WorkspaceMemberModel, WorkspaceRole
     from tests.scenarios.baseline.controller_host_trusted_field_platform import _inbox_notice, _serve_task_routes
+
+    async with harness_env["session_factory"]() as db:
+        db.add(WorkspaceMemberModel(user_id=OWNER, workspace_id=WS, role=WorkspaceRole.EDITOR))
+        await db.commit()
 
     portal_closed = asyncio.Event()
 
@@ -1474,9 +1479,12 @@ async def test_dispatch_entry_offload_read_recovers_by_original_run(harness_env,
 
     from hecate.models.agent_principal import AgentPrincipalModel
     from hecate.models.agent_version import AgentVersionModel
+    from hecate.models.workspace_member import WorkspaceMemberModel, WorkspaceRole
 
     async with sessions() as db:
         principal = await db.get(AgentPrincipalModel, harness_env["agent_id"])
+        principal.sponsor_bound_at = datetime.now(UTC)
+        db.add(WorkspaceMemberModel(user_id=principal.owner_user_id, workspace_id=WS, role=WorkspaceRole.ADMIN))
         principal.extra_metadata = {
             "task_authorization": {
                 "max_grantable_scope": ["orders"],

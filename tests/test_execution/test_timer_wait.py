@@ -754,3 +754,29 @@ async def test_foreign_issuer_timer_wait_is_untouched(harness) -> None:  # noqa:
     record = await _record_of(harness, t)
     assert record.lifecycle_state is TaskLifecycleState.WAITING_INPUT
     assert record.extra["wait"]["consumed"] is False
+
+
+async def test_timer_expiry_does_not_wake_revoked_principal(harness, readonly_poll_tool) -> None:  # noqa: F811
+    """The due timer retains its original wait and the worker makes no new call."""
+    from sqlalchemy import update
+
+    from hecate.models.agent_principal import AgentPrincipalModel, PrincipalLifecycle
+
+    _ = readonly_poll_tool
+    port = _TimerPollPort()
+    _, task_ref, _, worker = await _parked_timer_task(harness, port)
+    previous_calls = (port.model_calls, len(port.business_calls))
+    async with harness["session_factory"]() as db:
+        await db.execute(
+            update(AgentPrincipalModel)
+            .where(AgentPrincipalModel.agent_id == harness["agent_id"])
+            .values(lifecycle=PrincipalLifecycle.REVOKED)
+        )
+        await db.commit()
+    assert await _timer_waker(harness, clock=lambda: datetime.now(UTC) + timedelta(seconds=60)).wake_once() == 0
+    await worker.reconcile()
+    state = await _record_of(harness, task_ref)
+    assert state.lifecycle_state is TaskLifecycleState.FAILED
+    assert not state.extra["wait"]["consumed"]
+    assert state.extra["last_error"] == "principal_revoked"
+    assert (port.model_calls, len(port.business_calls)) == previous_calls

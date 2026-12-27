@@ -1326,7 +1326,6 @@ async def _trusted_inbox_stack(tmp_path, monkeypatch, case: str, *, hold_at_star
         async with sessions() as db:
             db.add(UserModel(id=viewer, email="trusted-viewer@example.com", hashed_password="unused"))
             db.add(UserModel(id=bystander, email="trusted-bystander@example.com", hashed_password="unused"))
-            db.add(WorkspaceMemberModel(user_id=submitter, workspace_id=workspace, role=WorkspaceRole.EDITOR))
             db.add(WorkspaceMemberModel(user_id=viewer, workspace_id=workspace, role=WorkspaceRole.VIEWER))
             db.add(WorkspaceMemberModel(user_id=bystander, workspace_id=workspace, role=WorkspaceRole.EDITOR))
             await db.commit()
