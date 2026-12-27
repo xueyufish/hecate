@@ -159,28 +159,16 @@ async def mcp_env(monkeypatch: pytest.MonkeyPatch, db_session: AsyncSession, aut
     db_session.add(agent)
     await db_session.flush()
     # Default builtin deployment so the entry correlation opens a run.
+    from hecate.execution.principal_registry import PrincipalRegistry
     from hecate.models.agent_deployment import AccessMode, AgentDeploymentModel, BackendType
-    from hecate.models.agent_principal import AgentPrincipalModel
     from hecate.models.agent_version import AgentVersionModel
     from hecate.models.user import UserModel
+    from hecate.models.workspace_member import WorkspaceMemberModel
 
     version = AgentVersionModel(
         agent_id=agent.id, version=1, config_snapshot={"model": "stub-model"}, content_hash="a" * 64
     )
     db_session.add(version)
-    await db_session.flush()
-    user = UserModel(email=f"owner-{agent.id}@example.com", hashed_password=uuid.uuid4().hex)
-    db_session.add(user)
-    await db_session.flush()
-    db_session.add(
-        AgentPrincipalModel(
-            id=agent.id,
-            agent_id=agent.id,
-            workspace_id=ZERO_WS,
-            organization_id=ZERO_WS,
-            owner_user_id=user.id,
-        )
-    )
     await db_session.flush()
     db_session.add(
         AgentDeploymentModel(
@@ -213,6 +201,13 @@ async def mcp_env(monkeypatch: pytest.MonkeyPatch, db_session: AsyncSession, aut
     if await db_session.get(WorkspaceModel, ZERO_WS) is None:
         db_session.add(WorkspaceModel(id=ZERO_WS, org_id=ZERO_WS, name="bundled", slug="bundled"))
         await db_session.flush()
+
+    user = UserModel(id=auth_context.user_id, email="mcp-caller@example.com", hashed_password=uuid.uuid4().hex)
+    db_session.add(user)
+    await db_session.flush()
+    db_session.add(WorkspaceMemberModel(workspace_id=ZERO_WS, user_id=user.id, role=WorkspaceRole.ADMIN))
+    await db_session.flush()
+    await PrincipalRegistry(db_session).register(agent.id, ZERO_WS, user.id, registered_by=user.id)
 
     monkeypatch.setattr(mcp_server, "_auth", _fake_auth)
     monkeypatch.setattr(entry_assembly, "build_tool_registry", _build)

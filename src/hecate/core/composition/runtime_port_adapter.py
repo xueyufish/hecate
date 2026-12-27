@@ -122,6 +122,7 @@ class _ProductionRuntimePort(RuntimePort):
         governance: Any = None,
         identity: dict[str, Any] | None = None,
         skill_bundle_resolver: Callable[[dict[str, Any]], Awaitable[Any]] | None = None,
+        execution_check: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self._db = db
         self._llm_service = llm_service
@@ -148,11 +149,14 @@ class _ProductionRuntimePort(RuntimePort):
         # currently granted source scopes.
         self._identity = identity
         self._skill_bundle_resolver = skill_bundle_resolver
+        self._execution_check = execution_check
         self._skill_gateway_receipts: dict[str, list[tuple[str, dict, dict]]] = {}
         self._resource_receipt_tools: set[str] = set()
 
     async def tool_execute_sandbox(self, name: str, args: dict, context: dict[str, Any] | None = None) -> Any:
         """Authorize and dispatch using the registry's concrete sandbox outlet."""
+        if self._execution_check is not None:
+            await self._execution_check()
         if self._tool_registry is None or not isinstance(self._governance, PlatformGovernance):
             raise RuntimeError("sandbox dispatch requires platform governance and a tool registry")
         if name == "execute_skill_script":
@@ -491,6 +495,8 @@ class _ProductionRuntimePort(RuntimePort):
         Returns:
             The tool's return value.
         """
+        if self._execution_check is not None:
+            await self._execution_check()
         if self._tool_registry is None:
             raise RuntimeError("ToolRegistry not configured in RuntimePort")
         if self._governance is None:
@@ -725,6 +731,8 @@ class _ProductionRuntimePort(RuntimePort):
             if connector_grant(tool_name, args, identity, SERVER_ENVIRONMENT) != grant:
                 raise PermissionError("Connector grant changed before runtime dispatch")
             await governance.bind_resource_receipt(action_key, tool_name, args, grant.receipt_basis())
+            if self._execution_check is not None:
+                await self._execution_check()
             return await catalog.call_federated_tool(
                 tool_name, args, identity.workspace_id, False, identity_headers(identity), grant=grant
             )
@@ -924,6 +932,7 @@ def create_runtime_port(
     identity: dict[str, Any] | None = None,
     governance: Any = None,
     skill_bundle_resolver: Callable[[dict[str, Any]], Awaitable[Any]] | None = None,
+    execution_check: Callable[[], Awaitable[None]] | None = None,
 ) -> RuntimePort:
     """Create a production RuntimePort adapter.
 
@@ -940,6 +949,7 @@ def create_runtime_port(
             ``on_behalf_of``, ``delegation_id``, ``data_domains``,
             ``deployment_id``) attributed to tool calls.
         skill_bundle_resolver: Optional server-owned resolver for the frozen Task's Skill scripts.
+        execution_check: Optional live authority check at tool dispatch boundaries.
         governance: Optional pre-built governance facade; when omitted the
             platform default is assembled from settings (mode ``audit``).
 
@@ -964,4 +974,5 @@ def create_runtime_port(
         governance=governance,
         identity=identity,
         skill_bundle_resolver=skill_bundle_resolver,
+        execution_check=execution_check,
     )

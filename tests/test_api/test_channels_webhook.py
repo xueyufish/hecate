@@ -189,10 +189,19 @@ async def test_signed_payload_normalized_and_enqueued(monkeypatch: pytest.Monkey
     IM route resolution is stubbed here (its semantics are covered by
     ``test_im_route_*`` below); this test keeps asserting normalization.
     """
+    from uuid import UUID
+
     from hecate.channel.publishing import ResolvedChannelTarget
 
     class _Channel:
         name = "feishu-main"
+        id = UUID(int=43)
+        workspace_id = UUID(int=44)
+
+    async def _authorized(self):
+        return None
+
+    monkeypatch.setattr("hecate.channel.api.v1.channels.ChannelExecutionAuthority.check", _authorized)
 
     async def _resolve_im_route(self: object, provider_name: str) -> object:
         return ResolvedChannelTarget(
@@ -220,7 +229,7 @@ async def test_signed_payload_normalized_and_enqueued(monkeypatch: pytest.Monkey
     )
     # We patch IMMessageBus.enqueue to assert behavior without running workers.
     bus = IMMessageBus()
-    enqueue_calls: list[tuple[object, object, object, str, object]] = []
+    enqueue_calls = []
     bus.attach_workflow_service(MagicMock())
     original_enqueue = bus.enqueue
 
@@ -232,9 +241,19 @@ async def test_signed_payload_normalized_and_enqueued(monkeypatch: pytest.Monkey
         channel_capabilities=None,
         agent_id=None,
         agent_version=None,
+        publishing_channel_id=None,
     ):
         enqueue_calls.append(
-            (canonical_message, adapter, workspace_id, chat_id, channel_capabilities, agent_id, agent_version)
+            (
+                canonical_message,
+                adapter,
+                workspace_id,
+                chat_id,
+                channel_capabilities,
+                agent_id,
+                agent_version,
+                publishing_channel_id,
+            )
         )
         # Don't actually queue to avoid running the consumer loop in tests.
 
@@ -250,7 +269,11 @@ async def test_signed_payload_normalized_and_enqueued(monkeypatch: pytest.Monkey
         assert resp.json() == {"ok": True}
         assert len(adapter.received) == 1
         assert len(enqueue_calls) == 1
-        canonical, captured_adapter, workspace_id, chat_id, caps, routed_agent, routed_version = enqueue_calls[0]
+        canonical, captured_adapter, workspace_id, chat_id, caps, routed_agent, routed_version, channel_id = (
+            enqueue_calls[0]
+        )
+        assert workspace_id == _Channel.workspace_id
+        assert channel_id == _Channel.id
         assert captured_adapter is adapter
         assert canonical.channel_id == "feishu"
         assert canonical.user_id == "ou_abc"

@@ -9,8 +9,9 @@ Wraps LiteLLM for model-agnostic LLM invocations with support for:
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -136,6 +137,28 @@ class LLMService:
 
         return "gpt-4o"
 
+    @staticmethod
+    async def _complete(before_dispatch: Callable[[], Awaitable[None]] | None, **kwargs: Any) -> Any:
+        if before_dispatch is None:
+            return await _get_litellm().acompletion(**kwargs)
+        retries = max(0, kwargs.pop("num_retries", 0))
+        for attempt in range(retries + 1):
+            await before_dispatch()
+            try:
+                return await _get_litellm().acompletion(**kwargs, num_retries=0, max_retries=0)
+            except Exception as exc:
+                status = getattr(exc, "status_code", None)
+                transient = (
+                    isinstance(exc, (TimeoutError, ConnectionError))
+                    or status in (408, 429)
+                    or isinstance(status, int)
+                    and status >= 500
+                )
+                if attempt == retries or not transient or getattr(exc, "terminal_execution", False):
+                    raise
+                await asyncio.sleep(min(0.25 * 2 ** min(attempt, 4), 4))
+        raise AssertionError("provider retry loop exhausted")
+
     async def chat(
         self,
         messages: list[dict[str, Any]],
@@ -146,6 +169,9 @@ class LLMService:
         routing_config: dict[str, Any] | None = None,
         timeout: float | None = None,
         num_retries: int | None = None,
+        *,
+        before_dispatch: Callable[[], Awaitable[None]] | None = None,
+        _allow_fallback: bool = True,
     ) -> LLMResponse:
         """Invoke a chat completion.
 
@@ -158,6 +184,7 @@ class LLMService:
             routing_config: Optional routing configuration for model selection.
             timeout: Request timeout in seconds (provider-level override).
             num_retries: Number of retries on failure (provider-level override).
+            before_dispatch: Optional terminal authority check before each provider attempt.
 
         Returns:
             LLMResponse with content, tool_calls, and usage.
@@ -174,13 +201,16 @@ class LLMService:
         # elsewhere" without paying for the doomed request.
         if self._breaker is not None and self._breaker.is_open(resolved_model):
             logger.warning("Circuit open for model %s; falling back", resolved_model)
-            if self.fallback_models:
-                return await self._try_fallback(messages, tools, temperature, max_tokens, timeout, num_retries)
+            if self.fallback_models and _allow_fallback:
+                return await self._try_fallback(
+                    messages, tools, temperature, max_tokens, timeout, num_retries, before_dispatch
+                )
             msg = f"Circuit open for model {resolved_model} and no fallback models configured"
             raise RuntimeError(msg)
 
         try:
-            response = await _get_litellm().acompletion(
+            response = await self._complete(
+                before_dispatch,
                 model=resolved_model,
                 messages=messages,
                 tools=tools,
@@ -205,11 +235,15 @@ class LLMService:
                 finish_reason=choice.finish_reason,
             )
         except Exception as e:
+            if getattr(e, "terminal_execution", False):
+                raise
             logger.warning(f"LLM call failed for model {resolved_model}: {e}")
             if self._breaker is not None:
                 self._breaker.record_failure(resolved_model)
-            if self.fallback_models:
-                return await self._try_fallback(messages, tools, temperature, max_tokens, timeout, num_retries)
+            if self.fallback_models and _allow_fallback:
+                return await self._try_fallback(
+                    messages, tools, temperature, max_tokens, timeout, num_retries, before_dispatch
+                )
             raise
 
     async def chat_stream(
@@ -222,6 +256,9 @@ class LLMService:
         routing_config: dict[str, Any] | None = None,
         timeout: float | None = None,
         num_retries: int | None = None,
+        *,
+        before_dispatch: Callable[[], Awaitable[None]] | None = None,
+        _allow_fallback: bool = True,
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Stream chat completion chunks.
 
@@ -234,6 +271,7 @@ class LLMService:
             routing_config: Optional routing configuration for model selection.
             timeout: Request timeout in seconds (provider-level override).
             num_retries: Number of retries on failure (provider-level override).
+            before_dispatch: Optional terminal authority check before each provider attempt.
 
         Yields:
             dict with chunk data (content delta, tool_calls, etc.).
@@ -247,18 +285,20 @@ class LLMService:
 
         if self._breaker is not None and self._breaker.is_open(resolved_model):
             logger.warning("Circuit open for model %s; falling back (stream)", resolved_model)
-            if self.fallback_models:
+            if self.fallback_models and _allow_fallback:
                 async for chunk in self._try_fallback_stream(
-                    messages, tools, temperature, max_tokens, timeout, num_retries
+                    messages, tools, temperature, max_tokens, timeout, num_retries, before_dispatch
                 ):
                     yield chunk
                 return
             msg = f"Circuit open for model {resolved_model} and no fallback models configured"
             raise RuntimeError(msg)
 
+        yielded = False
         try:
             try:
-                response = await _get_litellm().acompletion(
+                response = await self._complete(
+                    before_dispatch,
                     model=resolved_model,
                     messages=messages,
                     tools=tools,
@@ -268,10 +308,13 @@ class LLMService:
                     stream_options={"include_usage": True},
                     **litellm_kwargs,
                 )
-            except Exception:
+            except Exception as exc:
+                if getattr(exc, "terminal_execution", False):
+                    raise
                 # Some providers/proxies reject unknown stream options — retry
                 # without usage collection rather than failing the call.
-                response = await _get_litellm().acompletion(
+                response = await self._complete(
+                    before_dispatch,
                     model=resolved_model,
                     messages=messages,
                     tools=tools,
@@ -294,6 +337,7 @@ class LLMService:
                     if cached is not None:
                         usage_payload["cache_read_tokens"] = cached
                 if chunk.choices:
+                    yielded = True
                     delta = chunk.choices[0].delta
                     yield {
                         "content": delta.content if delta else None,
@@ -301,16 +345,19 @@ class LLMService:
                         "finish_reason": chunk.choices[0].finish_reason,
                     }
             if usage_payload is not None:
+                yielded = True
                 # Terminal usage chunk — consumed by callers that do cost
                 # accounting; providers without usage support simply omit it.
                 yield {"content": None, "tool_calls": None, "finish_reason": None, "usage": usage_payload}
             if self._breaker is not None:
                 self._breaker.record_success(resolved_model)
         except Exception as e:
+            if getattr(e, "terminal_execution", False):
+                raise
             logger.warning(f"LLM streaming failed for model {resolved_model}: {e}")
             if self._breaker is not None:
                 self._breaker.record_failure(resolved_model)
-            if self.fallback_models:
+            if self.fallback_models and _allow_fallback and not (before_dispatch and yielded):
                 async for chunk in self._try_fallback_stream(
                     messages,
                     tools,
@@ -318,6 +365,7 @@ class LLMService:
                     max_tokens,
                     timeout,
                     num_retries,
+                    before_dispatch,
                 ):
                     yield chunk
             else:
@@ -331,8 +379,12 @@ class LLMService:
         max_tokens: int | None,
         timeout: float | None = None,
         num_retries: int | None = None,
+        before_dispatch: Callable[[], Awaitable[None]] | None = None,
     ) -> LLMResponse:
         """Try fallback models in order."""
+        fallback_options: dict[str, Any] = (
+            {"before_dispatch": before_dispatch, "_allow_fallback": False} if before_dispatch else {}
+        )
         for fallback_model in self.fallback_models:
             try:
                 logger.info(f"Trying fallback model: {fallback_model}")
@@ -344,8 +396,11 @@ class LLMService:
                     max_tokens,
                     timeout=timeout,
                     num_retries=num_retries,
+                    **fallback_options,
                 )
             except Exception as e:
+                if getattr(e, "terminal_execution", False):
+                    raise
                 logger.warning(f"Fallback model {fallback_model} also failed: {e}")
                 continue
         raise RuntimeError("All models failed")
@@ -358,8 +413,12 @@ class LLMService:
         max_tokens: int | None,
         timeout: float | None = None,
         num_retries: int | None = None,
+        before_dispatch: Callable[[], Awaitable[None]] | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Try fallback models for streaming."""
+        fallback_options: dict[str, Any] = (
+            {"before_dispatch": before_dispatch, "_allow_fallback": False} if before_dispatch else {}
+        )
         for fallback_model in self.fallback_models:
             try:
                 logger.info(f"Trying fallback model for streaming: {fallback_model}")
@@ -371,10 +430,13 @@ class LLMService:
                     max_tokens,
                     timeout=timeout,
                     num_retries=num_retries,
+                    **fallback_options,
                 ):
                     yield chunk
                 return
             except Exception as e:
+                if getattr(e, "terminal_execution", False):
+                    raise
                 logger.warning(f"Fallback model {fallback_model} also failed: {e}")
                 continue
         raise RuntimeError("All models failed")

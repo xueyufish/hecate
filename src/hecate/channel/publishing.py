@@ -187,6 +187,8 @@ class ChannelPublishingService:
         self,
         channel_id: uuid.UUID,
         version_override: int | None = None,
+        *,
+        workspace_id: uuid.UUID | None = None,
     ) -> ResolvedChannelTarget:
         """Resolve a channel invocation to ``(channel, agent_id, version)``.
 
@@ -196,6 +198,8 @@ class ChannelPublishingService:
         rejected — they have no invocation surface.
         """
         channel = await self.get_channel(channel_id)
+        if workspace_id is not None and channel.workspace_id != workspace_id:
+            raise ValueError(f"Channel {channel_id} not found")
         if channel.status == "unwired":
             raise ValueError(f"Channel '{channel.name}' type '{channel.type}' has no invocation surface")
         if channel.status == "disabled":

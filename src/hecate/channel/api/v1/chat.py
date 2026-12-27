@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from hecate.channel._execution_authority import authorize_http_agent, check_http_authority
 from hecate.channel.ai_disclosure import disclose_chat
 from hecate.core.auth_context import AuthContext
 from hecate.core.composition.entry_assembly import (
@@ -32,6 +33,7 @@ from hecate.core.composition.entry_assembly import (
 )
 from hecate.core.composition.governance import BudgetRefusedError
 from hecate.core.composition.memory_policy import narrowed_tool_names
+from hecate.core.composition.principal_identity import AuthorityToolRegistry, ChannelExecutionAuthority
 from hecate.core.database import get_db
 from hecate.core.deps_event_store import get_event_store
 from hecate.core.deps_state_store import get_session_state_store
@@ -190,6 +192,7 @@ async def create_chat_completion(
     from fastapi import HTTPException
 
     raw_agent = await _load_raw_chat_agent(db, ctx, request.agent_id)
+    authority = await authorize_http_agent(db, ctx, raw_agent) if raw_agent is not None else None
     effective_workspace = raw_agent.workspace_id if raw_agent is not None else ctx.workspace_id
     session_id = request.session_id
 
@@ -219,6 +222,7 @@ async def create_chat_completion(
                     session_state_store,
                     dlp_scanner,
                     raw_agent=raw_agent,
+                    authority=authority,
                     cancel_check=_disconnect_check(http_request),
                 )
             except BaseException:
@@ -251,6 +255,7 @@ async def create_chat_completion(
             session_state_store,
             dlp_scanner,
             raw_agent=raw_agent,
+            authority=authority,
             cancel_check=_disconnect_check(http_request),
         )
         return disclose_chat(result, http_response)
@@ -289,8 +294,11 @@ async def _process_chat(
     preloaded_agent: AgentModel | None = None,
     raw_agent: AgentModel | None = None,
     cancel_check: Any | None = None,
+    authority: ChannelExecutionAuthority | None = None,
 ) -> dict | StreamingResponse | JSONResponse:
     """Render terminal conditions consistently on both chat execution paths."""
+    if authority is not None:
+        await check_http_authority(authority)
     if request.stream and request.output_schema is not None:
 
         async def validated_stream():
@@ -305,6 +313,7 @@ async def _process_chat(
                 dlp_scanner,
                 preloaded_agent=preloaded_agent,
                 raw_agent=raw_agent,
+                authority=authority,
                 cancel_check=cancel_check,
             )
             if isinstance(result, JSONResponse):
@@ -329,7 +338,7 @@ async def _process_chat(
             include_usage = bool(request.stream_options and request.stream_options.include_usage)
             yield _format_done_chunk(result["model"], result.get("usage") if include_usage else None)
 
-        return StreamingResponse(_stop_safe_stream(validated_stream()), media_type="text/event-stream")
+        return StreamingResponse(_stop_safe_stream(validated_stream(), authority), media_type="text/event-stream")
     from hecate.execution.controller_entry import RetiredFeatureError
 
     try:
@@ -343,6 +352,7 @@ async def _process_chat(
             dlp_scanner,
             preloaded_agent=preloaded_agent,
             raw_agent=raw_agent,
+            authority=authority,
             cancel_check=cancel_check,
         )
     except (
@@ -367,6 +377,7 @@ async def _process_chat_impl(
     preloaded_agent: AgentModel | None = None,
     raw_agent: AgentModel | None = None,
     cancel_check: Any | None = None,
+    authority: ChannelExecutionAuthority | None = None,
 ) -> dict | StreamingResponse | JSONResponse:
     """Process a chat completion request via WorkflowExecutionService.
 
@@ -471,13 +482,16 @@ async def _process_chat_impl(
         build_platform_governance,
     )
 
+    # The existing policy facade's agent_principal field carries the Agent ID.
+    # The live identity provider resolves the distinct Principal primary key.
+    governance_agent_id = str(agent.id) if agent is not None else None
     governance = build_platform_governance(
         db,
         workspace_id=workspace_id or (agent.workspace_id if agent else None),
         agent_id=agent.id if agent else None,
-        identity={"actor": str(user_id), "agent_principal": str(agent.id) if agent else None},
+        identity={"actor": str(user_id), "agent_principal": governance_agent_id},
     )
-    call_llm = _CheckedModelService(GovernedModelService(llm_service, governance), cancel_check)
+    call_llm = _CheckedModelService(GovernedModelService(llm_service, governance), cancel_check, authority)
 
     # Guardrails are assembled once for the shared execution entry and
     # use the agent and workspace's policies.
@@ -560,18 +574,21 @@ async def _process_chat_impl(
             workspace_id=agent.workspace_id if agent is not None else workspace_id or uuid.UUID(int=0),
         )
 
-        engine_model = _CheckedModelService(llm_service, cancel_check)
+        if authority is not None:
+            tool_registry = AuthorityToolRegistry(tool_registry, authority)
+        engine_model = _CheckedModelService(llm_service, cancel_check, authority)
         port = create_runtime_port(
             db,
             engine_model,
             tool_registry=tool_registry,
+            execution_check=authority.check if authority is not None else None,
             workspace_id=workspace_id or (agent.workspace_id if agent is not None else None),
             agent_id=agent.id if agent is not None else None,
             identity={
                 # Verified entry identity: subject from the server-side auth
                 # context, agent attribution from the resolved agent row.
                 "actor": str(user_id),
-                "agent_principal": str(agent.id) if agent is not None else None,
+                "agent_principal": governance_agent_id,
             },
         )
 
@@ -711,7 +728,7 @@ async def _process_chat_impl(
                 yield _format_done_chunk(effective_model, usage if include_usage else None)
 
             return StreamingResponse(
-                _stop_safe_stream(_stream_with_workflow()),
+                _stop_safe_stream(_stream_with_workflow(), authority),
                 media_type="text/event-stream",
             )
 
@@ -815,7 +832,8 @@ async def _process_chat_impl(
                     num_retries=provider_cfg.get("num_retries"),
                     model_service=call_llm,
                     include_usage=include_usage,
-                )
+                ),
+                authority,
             ),
             media_type="text/event-stream",
         )
@@ -1084,11 +1102,13 @@ def _as_loop_stop(exc: Exception | ApprovalWaitSignal) -> _LoopStopError:
     return stop
 
 
-async def _stop_safe_stream(source):
+async def _stop_safe_stream(source, authority: ChannelExecutionAuthority | None = None):
     from hecate.execution.controller_entry import RetiredFeatureError
 
     try:
         async for chunk in source:
+            if authority is not None:
+                await authority.check()
             yield chunk
     except (
         ApprovalWaitSignal,
@@ -1116,12 +1136,17 @@ async def _stop_safe_stream(source):
 class _CheckedModelService:
     """Check cancellation and classify budget refusal at every model boundary."""
 
-    def __init__(self, service: Any, cancel_check: Any = None) -> None:
+    def __init__(
+        self, service: Any, cancel_check: Any = None, authority: ChannelExecutionAuthority | None = None
+    ) -> None:
         self._service = service
         self._cancel_check = cancel_check
+        self._authority = authority
         self._last_messages: list[dict[str, Any]] = []
 
     async def _check(self) -> None:
+        if self._authority is not None:
+            await self._authority.check()
         if self._cancel_check is not None:
             signal = self._cancel_check()
             if inspect.isawaitable(signal):
@@ -1132,18 +1157,27 @@ class _CheckedModelService:
     async def chat(self, **kwargs: Any) -> Any:
         """Check the caller before invoking a metered non-streaming round."""
         await self._check()
+        if self._authority is not None and self._authority.principal_id is not None:
+            kwargs["before_dispatch"] = self._check
         self._last_messages = list(kwargs.get("messages") or [])
         try:
-            return await self._service.chat(**kwargs)
+            response = await self._service.chat(**kwargs)
+            if self._authority is not None:
+                await self._authority.check()
+            return response
         except BudgetRefusedError as exc:
             raise _LoopStopError("budget_exhausted", str(exc)) from exc
 
     async def chat_stream(self, **kwargs: Any):
         """Handle budget refusal raised while the provider generator advances."""
         await self._check()
+        if self._authority is not None and self._authority.principal_id is not None:
+            kwargs["before_dispatch"] = self._check
         self._last_messages = list(kwargs.get("messages") or [])
         try:
             async for chunk in self._service.chat_stream(**kwargs):
+                if self._authority is not None:
+                    await self._authority.check()
                 yield chunk
         except BudgetRefusedError as exc:
             raise _LoopStopError("budget_exhausted", str(exc)) from exc

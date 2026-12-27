@@ -23,6 +23,11 @@ from hecate.channel.a2a.types import (
     TaskState,
     TaskStatus,
 )
+from hecate.core.composition.principal_identity import (
+    AuthorityModelService,
+    AuthorityToolRegistry,
+    ChannelExecutionAuthority,
+)
 from hecate.models.agent import AgentModel
 
 logger = logging.getLogger(__name__)
@@ -179,6 +184,13 @@ class HecateAgentExecutor:
         from hecate.core.composition.runtime_port_adapter import create_runtime_port
         from hecate.execution.entry_service import CorrelationInput, EntryExecutionService
 
+        authority = ChannelExecutionAuthority(
+            self._db,
+            workspace_id=agent.workspace_id,
+            agent_id=agent.id,
+            require_principal=True,
+        )
+        await authority.check()
         session_id = uuid.uuid4()
         tool_registry = None
         effective_tools: list[dict[str, Any]] = []
@@ -208,8 +220,9 @@ class HecateAgentExecutor:
         )
         port = create_runtime_port(
             self._db,
-            llm_service,
-            tool_registry=tool_registry,
+            AuthorityModelService(llm_service, authority),
+            tool_registry=AuthorityToolRegistry(tool_registry, authority) if tool_registry else None,
+            execution_check=authority.check,
             workspace_id=agent.workspace_id,
             agent_id=agent.id,
             identity={
@@ -254,6 +267,7 @@ class HecateAgentExecutor:
             # Fail-open correlation: the protocol result stays unchanged;
             # the missing registration is explicit in logs, never claimed.
             logger.warning("A2A entry correlation missing (%s)", outcome.correlation.reason)
+        await authority.check()
         result = outcome.result
         if not isinstance(result, dict):
             msg = f"Expected dict result for A2A execution, got {type(result)}"

@@ -141,3 +141,88 @@ async def test_postgres_revalidation_observes_committed_revocation_and_blocks_ac
         assert (
             await reader.scalar(select(AgentDeploymentModel.id).where(AgentDeploymentModel.agent_id == agent)) is None
         )
+
+
+async def test_postgres_scim_confirmation_racing_disable_cannot_restore_authority(pg_identity, monkeypatch):
+    """A delayed trusted positive response cannot outlive a committed restrictive event."""
+    import httpx
+    from fastapi import FastAPI
+    from hecate_enterprise.scim.authority import DirectoryProof
+    from hecate_enterprise.scim.users import router
+
+    from hecate.core.config import settings
+    from hecate.core.database import get_db
+    from hecate.models.audit import AuditLogModel
+
+    factory, org, workspace, sponsor, (agent, _) = pg_identity
+    async with factory.begin() as db:
+        principal = await PrincipalRegistry(db).register(agent, org, sponsor, registered_by=sponsor)
+        principal_id = principal.id
+        user = await db.get(UserModel, sponsor)
+        user.scim_organization_id = org
+        user.scim_subject = "concurrency-subject"
+        user.scim_valid_until = datetime.now(UTC) + timedelta(minutes=2)
+
+    monkeypatch.setattr(settings, "SCIM_ENABLED", True)
+    monkeypatch.setattr(settings, "SCIM_ORGANIZATION_ID", org)
+    monkeypatch.setattr(settings, "SCIM_BEARER_TOKEN", "pg-scim-test")
+    read_proof = asyncio.Event()
+    return_proof = asyncio.Event()
+
+    async def delayed_lookup(organization_id, subject):
+        proof = DirectoryProof(
+            organization_id=organization_id,
+            subject=subject,
+            version=7,
+            active=True,
+            effective_at=datetime.now(UTC),
+            valid_until=datetime.now(UTC) + timedelta(minutes=5),
+        )
+        read_proof.set()
+        await return_proof.wait()
+        return proof
+
+    monkeypatch.setattr("hecate_enterprise.scim.authority._lookup_proof", delayed_lookup)
+
+    async def test_db():
+        async with factory.begin() as db:
+            yield db
+
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[get_db] = test_db
+    endpoint = f"/scim/v2/Users/{sponsor}"
+    async with (
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+            headers={"Authorization": "Bearer pg-scim-test"},
+        ) as client,
+        asyncio.TaskGroup() as group,
+    ):
+        confirmation = group.create_task(client.post(f"{endpoint}/authority-confirmation"))
+        await asyncio.wait_for(read_proof.wait(), timeout=5)
+        try:
+            disabled = await client.patch(
+                endpoint, json={"Operations": [{"op": "replace", "path": "active", "value": False}]}
+            )
+            assert disabled.status_code == 200
+            async with factory() as db:
+                facts = await read_principal_authority(
+                    db, workspace_id=workspace, agent_id=agent, principal_id=principal_id, initiator_user_id=None
+                )
+                assert facts.sponsor_state is AuthorityState.SUSPENDED
+        finally:
+            return_proof.set()
+        assert (await confirmation).json() == {"decision": "precedes_restriction"}
+
+    async with factory() as db:
+        row = await db.get(UserModel, sponsor)
+        assert not row.active and row.scim_valid_until is None and row.scim_source_version is None
+        audit = await db.scalar(
+            select(AuditLogModel).where(
+                AuditLogModel.resource_id == sponsor,
+                AuditLogModel.action == "SCIM_DIRECTORY_CONFIRMATION",
+            )
+        )
+        assert audit.metadata_["version"] == 7 and audit.metadata_["decision"] == "precedes_restriction"

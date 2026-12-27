@@ -77,31 +77,74 @@ M3-T2 在每次唤醒和派发边界重查事实。已确认撤权优先进入�
 `entry_service.py` 的 Agent ID 回退和 `task_control.py` 的 `platform-system` 回退均应纳入
 消费端原始绑定核验。已认领但未知副作用的 S04/S05 联合验证随 M3-T2 进行。
 
+## 渠道执行重验
+
+已启用的 Published、Pinned 渠道和版本覆盖请求，使用服务端解析的 Workspace、Agent、
+Principal 和 Sponsor。同一身份检查适用于指定生产 Agent 的 HTTP Chat、已绑定发布渠道的 IM
+消息、A2A 和 MCP Chat。HTTP 使用已经认证的调用者身份，签名 IM 和服务端 A2A 使用受信的
+渠道或部署绑定。未发布且没有 Principal 的 Studio 草稿仍可按原有授权试跑。
+
+HTTP 在解析成功和等待会话锁结束后重验。IM 在解析发布路由和工作者出队时重验。
+模型轮次、输出校验重试、每次实际 provider 重试或 fallback 和工具派发均重新读取当前授权。受治理的模型调用由应用控制重试次数，并关闭 SDK 的内部重试。流式响应已经发出时，后续受限内容停止
+发送，HTTP SSE 返回稳定的 authority_unavailable 终止原因。已交付的消息保留。
+执行检查不取得发布时的行锁，认证或数据库读取失败会阻断生产执行。公开拒绝信息不包含 Sponsor、
+目录 subject 或治理内部标识。既有工具策略仍使用其 Agent ID 字段，权威查询以独立解析的
+AgentPrincipalModel.id 为准。
+
 ## SCIM、撤权与时效
 
-SCIM bearer 在部署配置中绑定 `SCIM_ORGANIZATION_ID`。新建用户持久绑定该组织，
-查询、更新、停用与删除限定在该范围。为部署启用同步时，IdP 通过明确的 `active` 断言续期，
-通过 PATCH 或 DELETE 立即缩小权限。同一 Sponsor 的所有 Agent 在下一次已提交权威读取时体现
-变化。原有无归属 SCIM 用户先通过租户核准补录或重新配置后进入托管范围。
+SCIM bearer 由 SCIM_ORGANIZATION_ID 限定组织。首次成功的新账号供应仍建立一次有界的初始
+证据。普通 SCIM PUT、PATCH 的 active=true 事件可重复提交，只有独立的可信确认可以更新期限。
+active=false 及 DELETE 仍立即限制执行，删除保持终态。对 Active、Suspended、Revoked 和
+Unverified 的消费规则维持兼容，新增 {initiator,sponsor}_enrollment_pending 表明账户由可信历史
+映射识别、组织认领尚未完成。显式停用或撤销的限制优先。
 
-SCIM 停用记录平台实际生效时间，保留原始停用事实并阻止旧活动断言清除停用。
-SCIM 删除保留终止状态。治理人员可通过显式换绑为 Agent 指定另一个健康 Sponsor。
-本地账户在已有管理权限下恢复后按当前角色和登记重查，Principal 的永久撤销保持终态。
-IdP 暂不可用时，观测窗口和外部证据期限一起限制使用。已确认的 Principal 撤权优先于 Sponsor
-证据不全。
+### 历史身份认领
+
+1. 升级到 007_scim_evidence。迁移保留历史 sso_id、external_id、已有 SCIM 组织、到期时间及停用
+   事实。它仅为受验证的目录绑定增加组织内唯一索引，并保留未确认的重复历史映射。
+2. 从组织认可的历史映射或当前企业目录取得本地用户 UUID 与稳定目录 subject 的配对。将核准的配对
+   作为 SCIM_LEGACY_BINDINGS JSON 对象部署到 SCIM_ORGANIZATION_ID 对应的实例。邮箱、单独的
+   sso_id 或 external_id 只适合查找候选人。所有应用副本必须部署相同的映射，未完成的配对需保留。
+3. 使用目标 Workspace 当前管理员凭据调用 GET /scim/v2/Users/legacy-enrollment 预检。
+   返回本地 UUID 和启用状态，支持 offset 和 limit。该请求可用于逐页检查候选人，无数据库写入。
+4. 核对组织、Workspace 和目录证据后，向 POST /scim/v2/Users/{id}/legacy-enrollment 提交
+   {"confirm":true}。响应 state=enrolled 表示成功或已完成。state=conflict 表示已有组织、
+   目录 subject 或配对存在冲突。管理员需先核查目录，修正或撤回错误配对，再重试。
+5. 历史未归属账号成功认领后，其证据期限为空，须完成目录确认才可作为有效 Sponsor。
+   已停用账号保留停用事实。已绑定同组织但缺少规范 subject 的账号也可经该入口补录，并保留原期限。
+   认领后通常的 SCIM 停用、删除可按组织范围执行。操作保存本地账号、管理员和 Workspace 审计，
+   响应及审计决策不返回目录 subject、邮箱或凭据。
+
+### 同步模式和续期
+
+标准 SCIM 推送处理属性、供应和限制性更新。对需要持续执行的账号，连接器在证据到期前使用同一组织的
+SCIM bearer 调用 POST /scim/v2/Users/{id}/authority-confirmation。请求无需提交事件正文。
+平台使用 SCIM_DIRECTORY_CONFIRMATION_URL 指定的专用 HTTPS 目录确认服务和单独的
+SCIM_DIRECTORY_CONFIRMATION_TOKEN，向该服务 POST organization_id 和 subject。
+响应须包含同一 organization_id 和 subject、严格递增的 version、布尔 active，以及带时区的
+effective_at 和 valid_until。连接器的权威服务应提供本次当前状态证明和单调版本。同一账号的
+周期性确认可返回相同业务状态，续期需要新版本和新鲜的生效时间。目录切换前要核对其 subject
+和版本连续性。
+
+确认时锁定用户并比较最后接受的源版本和生效时间。重复、乱序、未来生效及已过期的正面证明无权改变当前
+期限。没有版本的限制性事件仍被执行，并阻止更早的正面证据恢复权限。正面确认不能恢复已删除账号。
+本地单独停用的账号先经既有管理流程恢复。证据截止取 source valid_until 与
+effective_at 加 SCIM_EVIDENCE_MAX_AGE_SECONDS 的较早者。连接器故障、错误组织、无可信来源或
+证据耗尽期间，受管身份保持未核实或更严格状态。恢复可信来源后提交新确认。重放客户端时间、请求头或
+旧正面事件无法更新期限。SCIM_DIRECTORY_CONFIRMATION_TOKEN 独立于入站 SCIM bearer。
+
+SCIM_DIRECTORY_CONFIRMATION 审计记录配置来源、版本、源生效时间、观察时间、证据期限和处理决定，
+且不持久化原始请求、Bearer Token 或完整 IdP 声明。业务侧通过同一权威快照观察已提交的停用和撤权。
 
 | 配置 | 默认值和行为 |
 | --- | --- |
-| `SCIM_EVIDENCE_MAX_AGE_SECONDS` | 900 秒。连接器活动断言续期周期需短于证据上限。 |
-| `AGENT_IDENTITY_MAX_AGE_SECONDS` | 300 秒。有效期还受 IdP 返回的 token 到期时间约束，由可信服务调度续期。 |
-| 权威读取窗口 | 30 秒。消费方按每个授权边界实时读，过期点使用 UTC 的 `<=` 比较。 |
-| 时钟偏差 | 统一 UTC，过期判定零宽限。生产部署需校准平台和 IdP 时钟。 |
+| SCIM_EVIDENCE_MAX_AGE_SECONDS | 证据时间上限，默认 900 秒。 |
+| AGENT_IDENTITY_MAX_AGE_SECONDS | 默认 300 秒，同时受 NHI 令牌到期时间约束。 |
+| 权威读取窗口 | 30 秒，执行授权边界重新读取当前事实。 |
+| 时钟偏差 | 比较使用 UTC，统一平台与目录时钟，过期以边界时刻为准。 |
 
-受控 ASGI SCIM 请求记录从 PATCH 发起到首次受限快照为 15.945 毫秒，从 PATCH 响应到快照
-为 4.618 毫秒。测量通过真实路由、bearer 验证、提交及新查询完成。
-测试台数字只代表本地样本。生产 IdP 同步周期、网络延迟和撤权传播时限需要在授权的真实环境测量。
-NHI introspection 目前通过受控 HTTP transport 验证。对已下发 NHI 证据，管理员可直接暂停或永久
-撤销 Principal，未收到撤权事件的证据最迟在自身期限失效。
+目录请求失败会使同一源版本的旧证据失效。并发提交的更新源版本保留原证据。真实企业 IdP、IM 平台、业务租户和生产撤权传播 SLA 为 **production unverified**。
 
 ## 对外 AI 披露
 
@@ -193,3 +236,21 @@ M3-T3 先合入 main，M3-T2 随后接入并验证运行中撤权和未知副作
 
 
 最终代码调整后复跑受影响身份、Chat、IM、A2A、生产通道和评估门禁测试，102 项通过，退出码 0。
+
+
+## 缺陷修复验收证据
+
+| 验收项 | 本地证据 |
+| --- | --- |
+| RB01、RB23、RB35 | 在未改生产代码的基线上运行定向回归。活跃渠道停用后仍返回 HTTP 200，模型被调用一次。旧形状账号收到 HTTP 404，Sponsor 仍为 ACTIVE。重复活动断言把已过期的证据更新到未来。 |
+| RB02–RB14 | test_channel_publishing 覆盖 Published、Pinned、版本覆盖、流式和非流式、会话排队、移除成员、降级角色、Principal 暂停及撤销、NHI 和 SCIM 到期、数据库故障，以及 provider 重试前的检查。停用后的新调用返回 HTTP 403，模型次数为零。已开始的流返回原有 HTTP 200，撤权后的内容由 SSE 终止事件替代。 |
+| RB15–RB22 | 两类直接 Agent Chat、IM 出队、A2A 普通与 SSE 拒绝、MCP 运行和协议披露回归。IM 已收到的 HTTP ACK 保留，后续工作流派发次数为零。A2A 任务状态为 failed，模型及工具派发次数为零。 |
+| RB24–RB34 | test_m3_t3_scim_enrollment 与历史身份测试覆盖待认领、管理员权限、组织绑定、重复映射冲突、幂等认领、脱敏和审计。实际 PATCH 停用成功、DELETE 后保留终态。 |
+| RB36–RB46 | test_m3_t3_scim_freshness 验证重复、乱序、未来时间、组织错误、在线确认、来源故障和新版本续期。并发 PostgreSQL 测试用独立连接提交停用；延迟到达的旧正面证明保留 Suspended，并记录来源版本和 precedes_restriction。 |
+| RB47–RB50 | 隔离 PostgreSQL 的 Alembic 空库和带历史账号的 005→006→007 分阶段测试，检查既有正面证据、停用事实和新索引，单 head 为 007_scim_evidence。 |
+| RB51–RB53 | read_principal_authority 的签名及快照字段保持兼容。M3-T2 继续消费相同四态和 reason_codes，SCIM 存储及来源证据由身份提供方封装。 |
+| RB54 | 由独立评审者核对待发布 Git Tree。 |
+
+下一阶段以经评审、并入 main 的本任务提交为准。Agent A 通过 read_principal_authority 消费
+enrollment_pending、evidence_expired 和现有四态。用户与渠道的原始服务端绑定继续作为调用输入。
+集成环境使用独立测试专用数据库和模拟目录。真实目录提供方和生产传播时限保持待验。

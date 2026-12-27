@@ -15,14 +15,19 @@ Covers:
 from __future__ import annotations
 
 import uuid
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from hecate_llm.service import LLMResponse
 from httpx import AsyncClient
+from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 
 from hecate.channel.ai_disclosure import AI_GENERATED_HEADER
 from hecate.execution.principal_registry import PrincipalRegistry
 from hecate.models.agent import AgentModel
+from hecate.models.agent_principal import AgentPrincipalModel, PrincipalLifecycle
 from hecate.models.user import UserModel
 from hecate.models.workspace import WorkspaceModel
 from hecate.models.workspace_member import WorkspaceMemberModel, WorkspaceRole
@@ -30,13 +35,18 @@ from tests.conftest import test_session_factory as _db_factory
 
 
 @pytest.fixture(name="channel_sponsor")
-async def channel_sponsor(default_workspace, db_session):
+async def channel_sponsor(default_workspace, db_session, test_user_id):
     """Seed a current administrator for production channel fixtures."""
     sponsor = UserModel(email="channel-sponsor@example.com", hashed_password=uuid.uuid4().hex)
-    db_session.add(sponsor)
+    db_session.add_all(
+        [sponsor, UserModel(id=test_user_id, email="channel-caller@example.com", hashed_password=uuid.uuid4().hex)]
+    )
     await db_session.flush()
     db_session.add(
         WorkspaceMemberModel(workspace_id=default_workspace.id, user_id=sponsor.id, role=WorkspaceRole.ADMIN)
+    )
+    db_session.add(
+        WorkspaceMemberModel(workspace_id=default_workspace.id, user_id=test_user_id, role=WorkspaceRole.ADMIN)
     )
     await db_session.commit()
     return sponsor.id
@@ -332,3 +342,191 @@ async def test_channel_activation_and_reenabling_require_a_current_sponsor(clien
     disabled = await client.put(endpoint, json={"status": "active"})
     assert disabled.status_code == 400
     assert (await client.get(endpoint)).json()["status"] == "disabled"
+
+
+@pytest.mark.parametrize(
+    "binding,stream,override",
+    [({}, False, ""), ({"bind_mode": "pinned", "pinned_version": 1}, True, "?version=1")],
+)
+async def test_active_channel_rechecks_sponsor_before_model(
+    client, channel_sponsor, monkeypatch, binding, stream, override
+):
+    agent = await _create_agent(client, channel_sponsor)
+    await _commit(client, agent["id"])
+    await _publish(client, agent["id"], 1)
+    opened = await _create_channel(client, agent["id"], **binding)
+    assert opened.status_code == 201
+    endpoint = f"/v1/channels/{opened.json()['id']}/chat/completions{override}"
+    model = AsyncMock(
+        return_value=LLMResponse(
+            content='{"answer":"ok"}',
+            model="gpt-4o",
+            finish_reason="stop",
+            usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        )
+    )
+    monkeypatch.setattr("hecate.channel.api.v1.chat.llm_service.chat", model)
+    body = {
+        "messages": [{"role": "user", "content": "Hello"}],
+        "stream": stream,
+        "output_schema": {"type": "object", "properties": {"answer": {"type": "string"}}},
+    }
+    allowed = await client.post(endpoint, json=body)
+    assert allowed.status_code == 200, allowed.text
+    assert model.await_count == 1
+    model.reset_mock()
+
+    async with _db_factory.begin() as db:
+        sponsor = await db.get(UserModel, channel_sponsor)
+        sponsor.active = False
+
+    denied = await client.post(endpoint, json=body)
+    assert (denied.status_code, model.await_count) == (403, 0)
+    assert str(channel_sponsor) not in denied.text
+
+
+@pytest.mark.parametrize("raw", [False, True])
+async def test_direct_production_chat_refuses_invalid_sponsor(client, channel_sponsor, monkeypatch, raw):
+    agent = await _create_agent(client, channel_sponsor)
+    await _commit(client, agent["id"])
+    await _publish(client, agent["id"], 1)
+    model = AsyncMock()
+    monkeypatch.setattr("hecate.channel.api.v1.chat.llm_service.chat", model)
+    async with _db_factory.begin() as db:
+        member = await db.get(
+            WorkspaceMemberModel,
+            (await db.scalar(select(WorkspaceMemberModel.id).where(WorkspaceMemberModel.user_id == channel_sponsor))),
+        )
+        member.role = WorkspaceRole.VIEWER
+    payload = {"messages": [{"role": "user", "content": "Hello"}]}
+    if raw:
+        endpoint = "/v1/chat/completions"
+        payload.update({"agent_id": agent["id"], "model": "ignored"})
+    else:
+        endpoint = f"/v1/agents/{agent['id']}/chat/completions"
+    denied = await client.post(endpoint, json=payload)
+    assert (denied.status_code, model.await_count) == (403, 0)
+
+
+async def test_published_channel_rechecks_when_session_lock_is_released(client, channel_sponsor, monkeypatch):
+    import asyncio
+
+    from hecate.studio.session_lock import session_lock_manager
+
+    agent = await _create_agent(client, channel_sponsor)
+    await _commit(client, agent["id"])
+    await _publish(client, agent["id"], 1)
+    opened = await _create_channel(client, agent["id"])
+    endpoint = f"/v1/channels/{opened.json()['id']}/chat/completions"
+    model = AsyncMock()
+    monkeypatch.setattr("hecate.channel.api.v1.chat.llm_service.chat", model)
+    session_id = str(uuid.uuid4())
+    payload = {"messages": [{"role": "user", "content": "Hello"}], "session_id": session_id}
+
+    async def wait_for_queue():
+        while session_lock_manager.get_queue_position(session_id) != 2:
+            await asyncio.sleep(0.01)
+
+    async with asyncio.TaskGroup() as group, session_lock_manager.acquire(session_id):
+        request = group.create_task(client.post(endpoint, json=payload))
+        await asyncio.wait_for(wait_for_queue(), timeout=5)
+        async with _db_factory.begin() as db:
+            sponsor = await db.get(UserModel, channel_sponsor)
+            sponsor.active = False
+    assert (request.result().status_code, model.await_count) == (403, 0)
+
+
+async def test_channel_stream_stops_releasing_content_after_revocation(client, channel_sponsor, monkeypatch):
+    agent = await _create_agent(client, channel_sponsor)
+    await _commit(client, agent["id"])
+    await _publish(client, agent["id"], 1)
+    opened = await _create_channel(client, agent["id"])
+    endpoint = f"/v1/channels/{opened.json()['id']}/chat/completions"
+    model_calls = []
+
+    async def provider(**kwargs):
+        model_calls.append(kwargs)
+        yield {"content": "allowed-before-revocation"}
+        async with _db_factory.begin() as db:
+            sponsor = await db.get(UserModel, channel_sponsor)
+            sponsor.active = False
+        yield {"content": "protected-after-revocation"}
+
+    monkeypatch.setattr("hecate.channel.api.v1.chat.llm_service.chat_stream", provider)
+    response = await client.post(endpoint, json={"messages": [{"role": "user", "content": "Hello"}], "stream": True})
+    assert response.status_code == 200 and len(model_calls) == 1
+    assert "allowed-before-revocation" in response.text
+    assert "protected-after-revocation" not in response.text
+    assert "authority_unavailable" in response.text
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_provider_retry_rechecks_live_authority(client, channel_sponsor, monkeypatch, stream):
+    from types import SimpleNamespace
+
+    agent = await _create_agent(client, channel_sponsor)
+    await _commit(client, agent["id"])
+    await _publish(client, agent["id"], 1)
+    opened = await _create_channel(client, agent["id"])
+    endpoint = f"/v1/channels/{opened.json()['id']}/chat/completions"
+    attempts = []
+
+    async def provider(**kwargs):
+        attempts.append(kwargs)
+        async with _db_factory.begin() as db:
+            sponsor = await db.get(UserModel, channel_sponsor)
+            sponsor.active = False
+        raise ConnectionError("retryable provider failure")
+
+    monkeypatch.setattr("hecate_llm.service._get_litellm", lambda: SimpleNamespace(acompletion=provider))
+    monkeypatch.setattr(
+        "hecate.channel.api.v1.chat._get_provider_config",
+        AsyncMock(return_value={"num_retries": 2}),
+    )
+    denied = await client.post(endpoint, json={"messages": [{"role": "user", "content": "Hello"}], "stream": stream})
+    assert denied.status_code == (200 if stream else 409)
+    assert "authority_unavailable" in denied.text
+    assert len(attempts) == 1
+    assert attempts[0]["num_retries"] == attempts[0]["max_retries"] == 0
+
+
+@pytest.mark.parametrize(
+    "condition",
+    ["member_removed", "principal_suspended", "principal_revoked", "nhi_expired", "scim_expired", "unavailable"],
+)
+async def test_published_channel_fails_closed_for_restricted_facts(client, channel_sponsor, monkeypatch, condition):
+    agent = await _create_agent(client, channel_sponsor)
+    await _commit(client, agent["id"])
+    await _publish(client, agent["id"], 1)
+    opened = await _create_channel(client, agent["id"])
+    endpoint = f"/v1/channels/{opened.json()['id']}/chat/completions"
+    model = AsyncMock()
+    monkeypatch.setattr("hecate.channel.api.v1.chat.llm_service.chat", model)
+    async with _db_factory.begin() as db:
+        principal = await db.scalar(
+            select(AgentPrincipalModel).where(AgentPrincipalModel.agent_id == uuid.UUID(agent["id"]))
+        )
+        if condition == "member_removed":
+            member = await db.scalar(
+                select(WorkspaceMemberModel).where(WorkspaceMemberModel.user_id == channel_sponsor)
+            )
+            member.deleted = True
+        elif condition == "principal_suspended":
+            principal.lifecycle = PrincipalLifecycle.SUSPENDED
+        elif condition == "principal_revoked":
+            principal.lifecycle = PrincipalLifecycle.REVOKED
+        elif condition == "nhi_expired":
+            principal.identity_provider = "https://test.example"
+            principal.idp_subject = "nhi-test"
+            principal.idp_valid_until = datetime.now(UTC) - timedelta(seconds=1)
+        elif condition == "scim_expired":
+            sponsor = await db.get(UserModel, channel_sponsor)
+            sponsor.scim_organization_id = principal.organization_id
+            sponsor.scim_valid_until = datetime.now(UTC) - timedelta(seconds=1)
+        else:
+            monkeypatch.setattr(
+                "hecate.core.composition.principal_identity.read_principal_authority",
+                AsyncMock(side_effect=OperationalError("select", {}, RuntimeError("injected read failure"))),
+            )
+    denied = await client.post(endpoint, json={"messages": [{"role": "user", "content": "Hello"}]})
+    assert (denied.status_code, model.await_count) == (403, 0)

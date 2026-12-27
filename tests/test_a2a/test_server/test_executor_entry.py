@@ -19,14 +19,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 import hecate.core.composition.entry_assembly as entry_assembly
 from hecate.channel.a2a.server.handler import A2ARequestHandler
+from hecate.execution.principal_registry import PrincipalRegistry
 from hecate.models.agent import AgentModel
 from hecate.models.agent_deployment import AccessMode, AgentDeploymentModel, BackendType
-from hecate.models.agent_principal import AgentPrincipalModel
 from hecate.models.agent_version import AgentVersionModel
 from hecate.models.run import RunModel
 from hecate.models.task import TaskModel
 from hecate.models.tool import ToolModel
 from hecate.models.user import UserModel
+from hecate.models.workspace import WorkspaceModel
+from hecate.models.workspace_member import WorkspaceMemberModel, WorkspaceRole
 
 TOOL_NAME = "stub_calculator"
 TOOL_ARGS = '{"a": 2, "b": 3}'
@@ -175,6 +177,13 @@ async def _agent_with_tool(
     )
     db_session.add(agent)
     await db_session.flush()
+    workspace = await db_session.get(WorkspaceModel, workspace_id)
+    user = UserModel(email=f"owner-{agent.id}@example.com", hashed_password=uuid.uuid4().hex)
+    db_session.add(user)
+    await db_session.flush()
+    db_session.add(WorkspaceMemberModel(workspace_id=workspace_id, user_id=user.id, role=WorkspaceRole.ADMIN))
+    await db_session.flush()
+    await PrincipalRegistry(db_session).register(agent.id, workspace.org_id, user.id, registered_by=user.id)
     # The tool is a workspace-level resource shared by its agents: same-named
     # duplicate rows make the name-keyed registry lookup ambiguous.
     existing_tool = (await db_session.execute(select(ToolModel).where(ToolModel.name == TOOL_NAME))).scalars().first()
@@ -196,19 +205,6 @@ async def _agent_with_tool(
             agent_id=agent.id, version=1, config_snapshot={"model": "stub-model"}, content_hash="a" * 64
         )
         db_session.add(version)
-        await db_session.flush()
-        user = UserModel(email=f"owner-{agent.id}@example.com", hashed_password=uuid.uuid4().hex)
-        db_session.add(user)
-        await db_session.flush()
-        db_session.add(
-            AgentPrincipalModel(
-                id=agent.id,
-                agent_id=agent.id,
-                workspace_id=workspace_id,
-                organization_id=workspace_id,
-                owner_user_id=user.id,
-            )
-        )
         await db_session.flush()
         db_session.add(
             AgentDeploymentModel(
@@ -345,8 +341,6 @@ async def test_out_of_scope_agent_is_never_selected(
     db_session: AsyncSession, default_workspace, default_org, llm: StubLLMService, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """An agent outside the configured scope must not be picked as a global fallback."""
-    from hecate.models.workspace import WorkspaceModel
-
     await _agent_with_tool(db_session, default_workspace.id, with_deployment=False)
     other_ws = WorkspaceModel(org_id=default_org.id, name="A2A other ws", slug=f"a2a-other-{uuid.uuid4().hex[:8]}")
     db_session.add(other_ws)
@@ -448,3 +442,26 @@ async def test_provider_failure_maps_to_failed_task_without_internals(
     assert text == "Execution failed"
     assert "llm down" not in text
     assert "/path/to/db" not in text
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a2a_revoked_sponsor_stops_model_and_tool_dispatch(
+    db_session, a2a_scope, llm: StubLLMService, tool_executor: StubToolExecutor, stream
+) -> None:
+    from hecate.channel.a2a.server.app import _handle_streaming
+
+    agent = await _agent_with_tool(db_session, a2a_scope.id)
+    sponsor = await db_session.scalar(select(UserModel).where(UserModel.email == f"owner-{agent.id}@example.com"))
+    sponsor.active = False
+    await db_session.flush()
+    if stream:
+        handler = A2ARequestHandler(db_session)
+        response = await _handle_streaming({"message": {"role": "user", "parts": [{"text": "hello"}]}}, handler)
+        events = [event async for event in response.body_iterator]
+        assert any('"failed"' in event for event in events)
+    else:
+        result = await _send_message(db_session, "hello")
+        assert result["task"]["status"]["state"] == "failed"
+    assert llm.chat_calls == []
+    assert llm.stream_calls == []
+    assert tool_executor.calls == []

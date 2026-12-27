@@ -238,3 +238,53 @@ async def test_expired_sponsor_evidence_preserves_principal_revocation(db_sessio
     assert revoked.principal_state is AuthorityState.REVOKED
     assert revoked.sponsor_state is AuthorityState.UNVERIFIED
     assert revoked.revoked_at == principal.lifecycle_changed_at
+
+
+async def test_duplicate_scim_active_does_not_refresh_expired_evidence(
+    client, db_session, default_workspace, monkeypatch
+):
+    monkeypatch.setattr(settings, "SCIM_ENABLED", True)
+    monkeypatch.setattr(settings, "SCIM_BEARER_TOKEN", "test-workload-directory")
+    monkeypatch.setattr(settings, "SCIM_ORGANIZATION_ID", default_workspace.org_id)
+    headers = {"Authorization": "Bearer test-workload-directory"}
+    await db_session.commit()
+    created = await client.post("/scim/v2/Users", json={"userName": "replay@example.com"}, headers=headers)
+    assert created.status_code == 201
+    user_id = UUID(created.json()["id"])
+    endpoint = f"/scim/v2/Users/{user_id}"
+    active = {"Operations": [{"op": "replace", "path": "active", "value": True}]}
+    assert (await client.patch(endpoint, json=active, headers=headers)).status_code == 200
+    user = await db_session.get(UserModel, user_id)
+    expired = datetime.now(UTC) - timedelta(seconds=1)
+    user.scim_valid_until = expired
+    await db_session.commit()
+    replay = await client.patch(endpoint, json=active, headers=headers)
+    assert replay.status_code == 200
+    await db_session.refresh(user)
+    assert user.scim_valid_until.replace(tzinfo=UTC) == expired
+
+
+async def test_mapped_legacy_scim_sponsor_is_pending_until_claimed(client, db_session, authority_context, monkeypatch):
+    principal, sponsor, _ = authority_context
+    sponsor.sso_id = "legacy-sso"
+    sponsor.external_id = "legacy-subject"
+    await db_session.commit()
+    monkeypatch.setattr(settings, "SCIM_ENABLED", True)
+    monkeypatch.setattr(settings, "SCIM_BEARER_TOKEN", "test-workload-directory")
+    monkeypatch.setattr(settings, "SCIM_ORGANIZATION_ID", principal.organization_id)
+    monkeypatch.setitem(settings.__dict__, "SCIM_LEGACY_BINDINGS", {sponsor.id: "legacy-subject"})
+    headers = {"Authorization": "Bearer test-workload-directory"}
+    updated = await client.patch(
+        f"/scim/v2/Users/{sponsor.id}",
+        headers=headers,
+        json={"Operations": [{"op": "replace", "path": "active", "value": False}]},
+    )
+    facts = await read_principal_authority(
+        db_session,
+        workspace_id=principal.workspace_id,
+        agent_id=principal.agent_id,
+        principal_id=principal.id,
+        initiator_user_id=None,
+    )
+    assert (updated.status_code, facts.sponsor_state) == (404, AuthorityState.UNVERIFIED)
+    assert "sponsor_enrollment_pending" in facts.reason_codes

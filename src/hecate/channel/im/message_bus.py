@@ -30,12 +30,16 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from contextlib import AsyncExitStack
 from typing import Any
+from uuid import UUID
 
 from hecate.channel.adapter import ChannelBase
 from hecate.channel.ai_disclosure import disclose_text
 from hecate.channel.capabilities import ChannelCapabilities
 from hecate.channel.types import CanonicalMessage
+from hecate.core.composition.principal_identity import ChannelExecutionAuthority
+from hecate.core.database import async_session_factory
 
 logger = logging.getLogger(__name__)
 
@@ -110,6 +114,7 @@ class IMMessageBus:
         channel_capabilities: ChannelCapabilities,
         agent_id: Any | None = None,
         agent_version: int | None = None,
+        publishing_channel_id: UUID | None = None,
     ) -> None:
         """Enqueue an inbound message for background processing.
 
@@ -129,6 +134,7 @@ class IMMessageBus:
             capabilities=channel_capabilities,
             agent_id=agent_id,
             agent_version=agent_version,
+            publishing_channel_id=publishing_channel_id,
         )
         await self._queue.put(envelope)
 
@@ -176,16 +182,30 @@ class IMMessageBus:
             return
         messages = self._to_messages(envelope.message)
         try:
-            result = await self._workflow_service.execute(
-                messages=messages,
-                agent_id=envelope.agent_id,
-                agent_version=envelope.agent_version,
-                session_id=None,
-                channel_id=envelope.message.channel_id,
-                channel_capabilities=envelope.capabilities,
-                user_id=envelope.message.user_id,
-                workspace_id=envelope.workspace_id,
-            )
+            async with AsyncExitStack() as stack:
+                authority = None
+                if envelope.publishing_channel_id is not None:
+                    db = await stack.enter_async_context(async_session_factory())
+                    authority = ChannelExecutionAuthority(
+                        db,
+                        workspace_id=envelope.workspace_id,
+                        agent_id=envelope.agent_id,
+                        channel_id=envelope.publishing_channel_id,
+                    )
+                    await authority.check()
+                result = await self._workflow_service.execute(
+                    messages=messages,
+                    agent_id=envelope.agent_id,
+                    agent_version=envelope.agent_version,
+                    session_id=None,
+                    channel_id=envelope.message.channel_id,
+                    channel_capabilities=envelope.capabilities,
+                    user_id=envelope.message.user_id,
+                    workspace_id=envelope.workspace_id,
+                    **({"execution_authority": authority} if authority is not None else {}),
+                )
+                if authority is not None:
+                    await authority.check()
         except Exception as exc:  # noqa: BLE001
             logger.exception(
                 "Workflow execute failed for IM message id=%s channel=%s: %s",
@@ -283,6 +303,7 @@ class _Envelope:
         "capabilities",
         "chat_id",
         "message",
+        "publishing_channel_id",
         "workspace_id",
     )
 
@@ -295,6 +316,7 @@ class _Envelope:
         capabilities: ChannelCapabilities,
         agent_id: Any | None,
         agent_version: int | None = None,
+        publishing_channel_id: UUID | None = None,
     ) -> None:
         self.message = message
         self.adapter = adapter
@@ -303,3 +325,4 @@ class _Envelope:
         self.capabilities = capabilities
         self.agent_id = agent_id
         self.agent_version = agent_version
+        self.publishing_channel_id = publishing_channel_id

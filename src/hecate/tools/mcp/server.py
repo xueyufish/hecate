@@ -114,9 +114,21 @@ async def _chat_via_entry(
 
     from hecate.core.composition.entry_assembly import build_tool_registry, load_agent_tools
     from hecate.core.composition.guardrail_platform import assemble_guardrails
+    from hecate.core.composition.principal_identity import (
+        AuthorityModelService,
+        AuthorityToolRegistry,
+        ChannelExecutionAuthority,
+    )
     from hecate.core.composition.runtime_port_adapter import create_runtime_port
     from hecate.execution.entry_service import CorrelationInput, EntryExecutionService
 
+    authority = ChannelExecutionAuthority(
+        db,
+        workspace_id=agent.workspace_id,
+        agent_id=agent.id,
+        initiator_user_id=None if ctx.is_system_scope else ctx.user_id,
+    )
+    await authority.check()
     event_store = _get_shared_event_store()
     checkpoint_store = _get_shared_session_state_store()
 
@@ -142,8 +154,9 @@ async def _chat_via_entry(
 
     port = create_runtime_port(
         db,
-        llm_service,
-        tool_registry=tool_registry,
+        AuthorityModelService(llm_service, authority),
+        tool_registry=AuthorityToolRegistry(tool_registry, authority) if tool_registry is not None else None,
+        execution_check=authority.check,
         workspace_id=agent.workspace_id,
         agent_id=agent.id,
         identity={"actor": str(ctx.user_id) if ctx.user_id else "", "agent_principal": str(agent.id)},
@@ -184,6 +197,7 @@ async def _chat_via_entry(
         ),
         **execute_kwargs,
     )
+    await authority.check()
     result = outcome.result
     if not isinstance(result, dict):
         return json.dumps({"error": "unexpected execution result shape"})

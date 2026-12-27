@@ -33,11 +33,18 @@ class IMEntryExecutionAdapter:
             load_agent_tools,
         )
         from hecate.core.composition.guardrail_platform import assemble_guardrails
+        from hecate.core.composition.principal_identity import (
+            AuthorityModelService,
+            AuthorityToolRegistry,
+            ChannelExecutionAuthority,
+            ChannelExecutionDeniedError,
+        )
         from hecate.core.composition.runtime_port_adapter import create_runtime_port
         from hecate.core.database import async_session_factory
         from hecate.execution.entry_service import CorrelationInput, EntryExecutionService
         from hecate.models.agent import AgentModel
 
+        authority = kwargs.pop("execution_authority", None)
         agent_id = kwargs.get("agent_id")
         workspace_id = kwargs.get("workspace_id")
         session_id = kwargs.get("session_id") or uuid.uuid4()
@@ -53,6 +60,12 @@ class IMEntryExecutionAdapter:
                 row = await db.execute(select(AgentModel).where(AgentModel.id == agent_uuid, ~AgentModel.deleted))
                 agent = row.scalar_one_or_none()
             effective_workspace = workspace_id if workspace_id is not None else (agent.workspace_id if agent else None)
+            if agent_uuid is not None:
+                if agent is None or effective_workspace != agent.workspace_id:
+                    raise ChannelExecutionDeniedError()
+                if authority is None:
+                    authority = ChannelExecutionAuthority(db, workspace_id=agent.workspace_id, agent_id=agent.id)
+                await authority.check()
 
             tool_registry = None
             effective_tools: list[dict[str, Any]] = []
@@ -80,8 +93,11 @@ class IMEntryExecutionAdapter:
 
             port = create_runtime_port(
                 db,
-                llm_service,
-                tool_registry=tool_registry,
+                AuthorityModelService(llm_service, authority) if authority is not None else llm_service,
+                tool_registry=AuthorityToolRegistry(tool_registry, authority)
+                if tool_registry is not None and authority is not None
+                else tool_registry,
+                execution_check=authority.check if authority is not None else None,
                 workspace_id=effective_workspace,
                 agent_id=agent.id if agent else None,
                 identity={
@@ -116,6 +132,8 @@ class IMEntryExecutionAdapter:
                 correlation=correlation,
                 **kwargs,
             )
+            if authority is not None:
+                await authority.check()
             if not outcome.correlated:
                 logger.warning(
                     "IM entry correlation missing (%s)",
