@@ -254,3 +254,94 @@ M3-T3 先合入 main，M3-T2 随后接入并验证运行中撤权和未知副作
 下一阶段以经评审、并入 main 的本任务提交为准。Agent A 通过 read_principal_authority 消费
 enrollment_pending、evidence_expired 和现有四态。用户与渠道的原始服务端绑定继续作为调用输入。
 集成环境使用独立测试专用数据库和模拟目录。真实目录提供方和生产传播时限保持待验。
+
+## HECA-39 多来源限制与目录确认
+
+P1-04 的独立复评发现，首次停用后的正面证明可跨过后续停用并错误放行 Channel 与 Durable。P1-05 的复评发现，原本由本地管理员停用的账号在追加 SCIM 停用后可被目录确认错误恢复。修复前结果见 HECA-39 任务书 §4.2、§5.2。
+
+- `scim_disabled_at` 保存本次目录限制最早的已知生效时间。`scim_last_restriction_at` 保存本次目录限制的最新边界。普通 SCIM 停用采用服务端观察时间，可信负面证明采用来源生效时间。乱序的负面证明无法降低最新边界。
+- `local_restricted` 独立表达本地限制。`local_disabled_at` 保存有记录的生效时间。添加或解除任一来源的限制时，同一事务投影 `active`。删除优先，待认领和证据过期仍由正式身份快照表达为 `UNVERIFIED`。
+- 可信正面证明必须通过组织、主体、版本和来源生效时间校验，且生效时间严格晚于当前最新限制边界。UTC 比较保留微秒精度，相等拒绝。可信证明的期限取来源有效期和部署证据上限的较小值。普通 `active=true` 不恢复或续期。
+- 目录请求在获取用户写锁前完成。回调通过 PostgreSQL 行锁刷新账号、校验组织与主体，再应用更新和审计。审计保存裁决、版本、证据期限及限制时间。`read_principal_authority()` 继续以一次读取提供原签名、四态及原因码。Sponsor、Initiator 的 `revoked_at` 取适用限制中最早已知的生效时间。
+
+### 历史账号和人工恢复
+
+`008_scim_restrictions` 接续 `007_scim_evidence`。迁移保持组织、主体、版本、期限和索引，保留已停用账号的目录事实，并为旧停用记录保守保留本地限制。旧版可能已丢失本地限制来源或后续目录停用时间，迁移用空 `local_disabled_at` 表示未知时间。已删除账号继续停用。部署时先停旧版身份写入方，再运行迁移并启用新版。
+
+部署操作员可在隔离的管理会话中用以下只读查询列出待核验账号。由具备全局账号治理权限的操作员核对租户归属、本地停用审批和目录记录，记录批准人、账号 ID 与变更单。
+
+```sql
+SELECT id, scim_organization_id, scim_disabled_at, scim_last_restriction_at
+FROM users
+WHERE local_restricted AND local_disabled_at IS NULL AND NOT deleted
+ORDER BY id;
+```
+
+确认后，在平台受信任的操作员进程内执行以下事务。`sessions` 是当前部署配置的异步会话工厂，操作员和审计组织 ID 来自已核验的变更单。
+
+```python
+from hecate_enterprise.scim.restrictions import set_local_restriction
+
+async with sessions.begin() as db:
+    changed = await set_local_restriction(
+        db, user_id, restricted=False, operator_id=operator_id, audit_org_id=audit_org_id
+    )
+```
+
+如果账号已受 SCIM 管理，解除未知来源的本地限制会在核验时建立一个新的目录边界，并清除旧证据。由组织的 SCIM 集成在目录确认身份可用后请求可信证明，其生效时间须晚于该边界。核对 `LOCAL_USER_RESTRICTION_CHANGED` 和 `SCIM_DIRECTORY_CONFIRMATION` 审计及最终身份快照。待认领账号仍须执行正常认领流程。
+
+降级前保留数据库备份和限制清单，并暂停应用写入。迁移会拒绝在存在生效中的目录限制或 SCIM 账号本地限制时降级，防止旧版丢失来源和最新时间。普通本地停用在旧版仍通过 `active=false` 保留，独立时间须从备份和审计恢复。需要回滚而受限制阻止时，保持新版数据库并修复或恢复经核对的备份。
+
+### RC 验收映射
+
+| 编号 | 状态 | 验证证据 |
+| --- | --- | --- |
+| RC01 | PASS | 任务书 §4.2 修复前复评，`test_live_directory_confirmation_is_scoped_ordered_and_audited` 定向回归。 |
+| RC02–RC08 | PASS | `test_live_directory_confirmation_is_scoped_ordered_and_audited`，覆盖首次和重复停用、最早与最新时间、两次限制间及等时证明、仅更新鲜的证明恢复。 |
+| RC09–RC12 | PASS | 同一 SCIM 时效用例覆盖版本及来源时间倒退、普通更新、未来时间、过期、无效窗口与组织主体校验。 |
+| RC13 | PASS | 任务书 §5.2 修复前复评，独立限制用例和联合场景覆盖修复。 |
+| RC14–RC19 | PASS | `test_local_release_preserves_directory_and_deletion`、PostgreSQL `local_overlap`、Durable 联合场景覆盖独立写入、两个解除顺序与恢复。 |
+| RC20 | PASS | `test_role_downgrade_and_expired_idp_evidence_leave_wait_retryable` 与 `test_m3_t3_principal_status.py` 验证证据过期继续暂停执行。 |
+| RC21–RC23 | PASS | `test_local_release_preserves_directory_and_deletion` 和 SCIM 时效用例覆盖幂等、删除终态与本地登录。 |
+| RC24 | PASS | 身份筛选回归，另由本地独立限制用例验证密码签发和刷新。 |
+| RC25–RC28 | PASS | 隔离 PostgreSQL 上单 head、空库及两次 `upgrade head`，`test_single_head_and_upgrade_twice_is_idempotent` 和 `test_baseline_schema_matches_both_metadatas`。 |
+| RC29–RC34 | PASS | `test_scim_evidence_upgrades_legacy_rows_and_preserves_existing_restrictions` 和 `test_release_of_unknown_local_restriction_requires_new_directory_proof`。 |
+| RC35–RC38 | PASS | `test_postgres_scim_confirmation_racing_disable_cannot_restore_authority` 针对 `latest_boundary`、`local_overlap`、`monotonic_version` 各五轮，覆盖回滚。 |
+| RC39–RC42 | PASS | SCIM 时效、认领回归及独立事务审计。 |
+| RC43–RC45 | PASS | `test_m3_t3_principal_status.py`、PostgreSQL 用例在同一快照验证 Sponsor 和 Initiator。 |
+| RC46–RC48 | PASS | `test_joint_scim_sponsor_authority_controls_initial_dispatch_and_durable_wake` 与 `test_initial_dispatch_holds_disabled_sponsor`。 |
+| RC49–RC52 | PASS | `test_managed_wake_checks_platform_before_pull_apply_and_resume` 及联合 Durable、审批回归，覆盖重启、幂等和单次受控业务执行。 |
+| RC53 | PASS | `test_confirmed_sponsor_revocation_wins_over_expired_initiator_evidence` 和永久撤销 Runner 场景。 |
+| RC54 | PASS | `test_m3_t2_postgres.py` 的 S04、S05 三类主体、S06 及独立审批和租约专项。 |
+| RC55 | NOT RUN | 对照上一节 RB01–RB54。Channel 与协议、SCIM、MCP、迁移及查询证据见本节，RB54 等待最终独立评审。 |
+| RC56 | NOT RUN | 对照 M3-T2 文档 RA01–RA50。实时授权、Managed Runner、联合回归、隔离 PostgreSQL 见本节，RA50 等待最终独立评审。 |
+| RC57 | PASS | `scripts/dev.py check all`、Runner 分层和契约回归及下列执行记录。 |
+| RC58 | NOT RUN | 已核对单 checkout、单任务分支及线性迁移。PR 在发布步骤创建。 |
+| RC59 | PASS | 本节提供模型、历史核验、人工恢复、回滚及脱敏证据。 |
+| RC60 | NOT RUN | 待独立评审最终 HEAD 和 Tree，再发布和验证 CI。 |
+
+### 联合验收与运行记录
+
+- J01、J02 通过正式 SCIM 路由、Channel 执行授权和 Durable 唤醒。两次限制之间的证明返回 `precedes_restriction`。目录限制清除后本地限制仍阻止 Channel 和 Durable，唤醒保持 `requested`，令牌未消费，业务派发计数未增加。
+- J03 使用受管平台路由和真实宿主。限制生效后，从平台拉取的命令仅可补交回执，先前拉到的命令无法消费令牌。重启后再次查授权，恢复后仅执行一次业务动作。
+- J04 原始 Task 和 Run 保留。暂停期间保持令牌，合法恢复后消费一次。原始 Initiator、撤销优先级、审批重验与永久撤销由对应 Durable 和 Runner 回归验证。
+- J05 使用隔离 PostgreSQL 复验 S04、S05 和 S06。S05 分别覆盖 Principal、Sponsor 和原始 Initiator。测试验证审批消费、租约、fencing、迟到回执和未决副作用对账。
+
+通过当前 checkout 的 Python 3.12 虚拟环境执行任务书 §12。各组有交集，计数独立记录。
+
+| 命令组 | 退出码 | 结果 |
+| --- | --- | --- |
+| §12.1 环境初始化、安装 hooks、`doctor` | 0 | 依赖与检查环境就绪。 |
+| §12.2 SCIM 与身份专项（含独立限制测试） | 0 | 22 通过。 |
+| §12.2 广泛身份回归 | 0 | 240 通过，33 跳过，1,511 未选中。21 项 PostgreSQL 用例由隔离数据库组覆盖，其余 12 项由专用绑定测试覆盖。 |
+| JWT、API Key、密码、工作区切换及 OIDC/SAML/LDAP | 0 | 68 通过。 |
+| §12.3 Channel 及协议 | 0 | 90 通过。 |
+| §12.4 M3-T2 与 Managed Runner 联合回归 | 0 | 103 通过。 |
+| §12.5 Runner、分层和契约 | 0 | 65 通过。 |
+| §12.6 `alembic heads` 与两次 `alembic upgrade head` | 0 | 单 head `008_scim_restrictions`，两次升级成功。 |
+| §12.6 PostgreSQL 执行、审批、租约及身份竞态 | 0 | 46 通过，包括 15 项身份时序测试和 S04、S05 三类主体、S06。首轮误用 `asyncpg` 运行需要同步 `psycopg` 的执行夹具，退出 1（24 通过，22 项初始化错误）。更正夹具连接后全组通过。 |
+| §12.6 PostgreSQL 迁移和漂移 | 0 | 4 通过，包括带 `007_scim_evidence` 历史数据的升级。 |
+| §12.6 MCP（独立空 PostgreSQL） | 0 | 8 通过。 |
+| §12.8 `scripts/dev.py check all`、`git diff --check origin/main` | 0 | Ruff、格式、mypy 和 Git 空白检查通过。首轮 Ruff 发现一处测试上下文嵌套，合并上下文后复验通过。 |
+
+生产企业 IdP、具名租户和生产撤权传播时延待验证。
