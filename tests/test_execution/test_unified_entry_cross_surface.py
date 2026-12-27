@@ -29,6 +29,7 @@ from hecate.execution.event_relay import PlatformOutboxProjector
 from hecate.execution.scheduling.executors import AgentExecutor
 from hecate.execution.task_control import task_ref_of
 from hecate.models.agent import AgentModel
+from hecate.models.agent_principal import AgentPrincipalModel
 from hecate.models.agent_version import AgentVersionModel
 from hecate.models.quota import QuotaModel
 from hecate.models.run import RunModel
@@ -151,6 +152,9 @@ async def report_entry(harness, monkeypatch):
     monkeypatch.setattr(tasks_api, "get_durable_suite", lambda: suite)
     async with factory() as db:
         agent = await db.get(AgentModel, harness["agent_id"])
+        principal = await db.scalar(select(AgentPrincipalModel).where(AgentPrincipalModel.agent_id == agent.id))
+        assert principal is not None
+        principal.sponsor_bound_at = datetime.now(UTC)
         agent.tools = [TOOL]
         agent.model_config_db = {"model": "stub"}
         version = await db.scalar(select(AgentVersionModel).where(AgentVersionModel.agent_id == agent.id))

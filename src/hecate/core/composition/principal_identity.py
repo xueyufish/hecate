@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from inspect import iscoroutinefunction
 from uuid import UUID
 
 from hecate_runtime.errors import ExecutionStoppedError
@@ -235,7 +236,7 @@ class AuthorityToolRegistry:
         """Recheck authority and preserve the registry's receipt protocol."""
         await self._authority.check()
         dispatch = getattr(self._registry, "execute_with_receipt_binding", None)
-        if dispatch is None:
+        if not iscoroutinefunction(dispatch):
             return await self._registry.execute(name, args, context)
         return await dispatch(name, args, context, bind)
 
