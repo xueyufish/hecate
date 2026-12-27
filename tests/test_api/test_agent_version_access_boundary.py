@@ -366,10 +366,10 @@ async def test_system_scope_bypasses_boundary(client: AsyncClient, db_session: A
 # ---------------------------------------------------------------------------
 
 
-async def test_require_gate_block_and_force_receipt_survive_boundary(
+async def test_require_gate_rejects_missing_evidence_through_access_boundary(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:
-    """Publish keeps gate semantics: require blocks, force writes a receipt."""
+    """Require mode creates no receipt for missing evidence, including force requests."""
     ws, editor_ctx = await _workspace_with_role(db_session, "ws-owner", WorkspaceRole.EDITOR)
     _, viewer_ctx = await _workspace_with_role(db_session, "ws-other", WorkspaceRole.VIEWER)
     agent = await _seed_agent(db_session, ws.id, versions=1)
@@ -386,7 +386,7 @@ async def test_require_gate_block_and_force_receipt_survive_boundary(
         assert blocked.json()["detail"]["error"]["code"] == "EVALUATION_GATE_BLOCKED"
 
         forced = await http.post(f"/api/agents/{agent.id}/publish/1", json={"force": True})
-        assert forced.status_code == 200, forced.text
+        assert forced.status_code == 409, forced.text
 
     async with _client_as(client, viewer_ctx) as http:
         _assert_not_found(await http.get(f"/api/agents/{agent.id}/publications"))
@@ -395,9 +395,8 @@ async def test_require_gate_block_and_force_receipt_survive_boundary(
         history = await http.get(f"/api/agents/{agent.id}/publications")
         assert history.status_code == 200, history.text
         body = history.json()
-        assert body["total"] == 1
-        assert body["items"][0]["outcome"] == "force_bypassed"
-        assert body["items"][0]["candidate_run_id"] is None
+        assert body["total"] == 0
+        assert body["items"] == []
 
 
 async def test_gate_off_receipt_outcome_unchanged(client: AsyncClient, db_session: AsyncSession) -> None:

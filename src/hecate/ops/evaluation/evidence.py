@@ -6,6 +6,7 @@ import math
 import uuid
 from collections import defaultdict
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import select
@@ -62,6 +63,7 @@ class ScopedEvidence:
     signal: GateSignalResult
     metrics: set[str] = field(default_factory=set)
     scores: list[tuple[str, str, float]] = field(default_factory=list)
+    score_ids: list[uuid.UUID] = field(default_factory=list)
 
     @property
     def averages(self) -> dict[str, float]:
@@ -119,15 +121,22 @@ def _scope_sets(scope: Any) -> tuple[set[str], set[str], set[str]]:
     return items - exemptions, metrics, exemptions
 
 
-async def load_scoped_evidence(db: AsyncSession, run: EvaluationRunModel | None) -> ScopedEvidence:
+async def load_scoped_evidence(
+    db: AsyncSession,
+    run: EvaluationRunModel | None,
+    *,
+    lock: bool = False,
+    scope_override: dict[str, Any] | None = None,
+) -> ScopedEvidence:
     """Fail closed on unknown scope and require trusted scores for every active pair."""
     if run is None:
         return _failure("missing_matching_evaluation")
-    if run.evaluation_scope is None:
+    scope = scope_override if scope_override is not None else run.evaluation_scope
+    if scope is None:
         return _failure("missing_evaluation_scope")
     try:
-        items, metrics, exemptions = _scope_sets(run.evaluation_scope)
-        if run.evaluation_scope["dataset_snapshot_hash"] != (run.dataset_snapshot or {}).get("hash"):
+        items, metrics, exemptions = _scope_sets(scope)
+        if scope["dataset_snapshot_hash"] != (run.dataset_snapshot or {}).get("hash"):
             raise ValueError("evaluation_scope_snapshot_mismatch")
     except (ValueError, TypeError, AttributeError) as exc:
         reason = str(exc)
@@ -143,28 +152,38 @@ async def load_scoped_evidence(db: AsyncSession, run: EvaluationRunModel | None)
         )
 
     # Query by run identity without large IN lists; verify membership against the frozen sets in memory.
-    rows = (
-        await db.execute(
-            select(
-                EvaluationScoreModel.item_id,
-                EvaluationScoreModel.metric_name,
-                EvaluationScoreModel.value,
-            ).where(
-                EvaluationScoreModel.run_id == run.id,
-                EvaluationScoreModel.workspace_id == run.workspace_id,
-                EvaluationScoreModel.source == "deterministic",
-                ~EvaluationScoreModel.deleted,
-                EvaluationScoreModel.value >= 0,
-                EvaluationScoreModel.value <= 1,
-            )
+    statement = (
+        select(
+            EvaluationScoreModel.id,
+            EvaluationScoreModel.item_id,
+            EvaluationScoreModel.metric_name,
+            EvaluationScoreModel.value,
         )
-    ).all()
-    scores = [
-        (str(item), metric, float(value))
-        for item, metric, value in rows
-        if str(item) in items and metric in metrics and math.isfinite(value)
-    ]
-    covered = {(item, metric) for item, metric, _value in scores}
+        .where(
+            EvaluationScoreModel.run_id == run.id,
+            EvaluationScoreModel.workspace_id == run.workspace_id,
+            EvaluationScoreModel.source == "deterministic",
+            ~EvaluationScoreModel.deleted,
+        )
+        .order_by(EvaluationScoreModel.id)
+    )
+    rows = (await db.execute(statement.with_for_update(read=True) if lock else statement)).all()
+    scores: list[tuple[str, str, float]] = []
+    score_ids: list[uuid.UUID] = []
+    covered: set[tuple[str, str]] = set()
+    seen: set[tuple[str, str]] = set()
+    duplicate = False
+    for score_id, item, metric, value in rows:
+        pair = (str(item), metric)
+        if pair[0] not in items or metric not in metrics:
+            continue
+        duplicate = duplicate or pair in seen
+        seen.add(pair)
+        if not math.isfinite(value) or not 0 <= value <= 1 or pair in covered:
+            continue
+        covered.add(pair)
+        score_ids.append(score_id)
+        scores.append((pair[0], metric, value))
     missing_count = len(items) * len(metrics) - len(covered)
     missing_samples = []
     if missing_count:
@@ -183,6 +202,18 @@ async def load_scoped_evidence(db: AsyncSession, run: EvaluationRunModel | None)
         "missing_count": missing_count,
         "missing_samples": missing_samples,
     }
-    if missing_count:
+    if duplicate:
+        detail["reason"] = "duplicate_evaluation_score"
+    elif missing_count:
         detail["reason"] = "incomplete_evaluation_evidence"
-    return ScopedEvidence(GateSignalResult("evidence_coverage", True, not missing_count, detail), metrics, scores)
+    return ScopedEvidence(
+        GateSignalResult("evidence_coverage", True, not missing_count and not duplicate, detail),
+        metrics,
+        scores,
+        score_ids,
+    )
+
+
+def stored_utc(value: datetime) -> datetime:
+    """Restore UTC on timestamps read back from SQLite, which strips offsets."""
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)

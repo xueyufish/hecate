@@ -269,7 +269,11 @@ async def trigger_task_run(
         raise _forbidden(e) from e
     svc = EvaluationTaskService(db)
     try:
-        run = await svc.trigger_run(task_id, workspace_id=task.workspace_id)
+        run = await svc.trigger_run(
+            task_id,
+            workspace_id=task.workspace_id,
+            evidence_actor_id=ctx.user_id if not ctx.is_system_scope else None,
+        )
     except EvaluationTaskNotFoundError as exc:
         raise _not_found() from exc
     except EvaluationTaskValidationError as exc:

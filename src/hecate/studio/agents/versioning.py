@@ -31,6 +31,7 @@ import json
 import logging
 import uuid
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import func, select
@@ -42,7 +43,6 @@ from hecate.core.composition.principal_identity import require_following_channel
 from hecate.core.deps_workspace import WorkspaceRole, ensure_workspace_role
 from hecate.models.agent import AgentModel
 from hecate.models.agent_version import AgentPublicationModel, AgentPublicationReadSchema, AgentVersionModel
-from hecate.models.evaluation import EvaluationRunModel
 
 logger = logging.getLogger(__name__)
 
@@ -767,80 +767,60 @@ class AgentVersionService:
         actor_user_id: uuid.UUID | None = None,
         auth_context: AuthContext | None = None,
     ) -> dict[str, Any]:
-        """Publish a committed version: move the ``published_version`` pointer.
+        """Publish a committed version with a transactional evidence receipt."""
+        from hecate.ops.evaluation.publish_gate import evaluate_publication_gate
+        from hecate.ops.evaluation.result_reader import ResultEvidence, read_publication_evidence
 
-        With ``evaluation_gate`` in ``mode=require``, a failing enabled
-        signal raises :class:`AgentPublishEvaluationGateBlockedError`
-        unless ``force`` bypasses it (bypass recorded in the audit log).
-        Publish never mutates the snapshot. API callers must supply their
-        auth context; omitted contexts are reserved for trusted internal calls.
-
-        Raises:
-            ValueError: If agent or version not found (including an agent
-                outside the caller's workspace).
-            WorkspaceRoleRequiredError: If the caller's role is below editor.
-            AgentPublishEvaluationGateBlockedError: On a require-gate
-                rejection.
-        """
-        agent = await self._get_agent(agent_id)
+        # Serialize the pointer and policy with other publications of this asset.
+        agent = await self.db.scalar(
+            select(AgentModel)
+            .where(AgentModel.id == agent_id, ~AgentModel.deleted)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if agent is None:
+            raise ValueError(f"Agent {agent_id} not found")
         self._ensure_access(agent, auth_context, minimum_role=WorkspaceRole.EDITOR)
-        record = await self._get_version(agent.id, version)
-        if record is None:
+        record = await self._get_version(agent.id, version, lock=True)
+        if record is None or record.workspace_id != agent.workspace_id:
             raise ValueError(f"Version {version} not found for agent {agent_id}")
 
         await self._check_skill_governance(agent, record.config_snapshot, copy.deepcopy(record.ref_manifest))
-
-        gate_result = None
-        gate_blocking = False
-        candidate_id = None
-        candidate_hash = None
-        baseline_id = None
-        baseline_hash = None
-        # Freeze the input before evaluation awaits can observe later edits.
-        gate_config_snapshot = copy.deepcopy(agent.evaluation_gate)
-        gate_config = self._resolve_gate_config(gate_config_snapshot)
-        if gate_config.mode != "off":
-            # step11: the gate consumes only runs bound to the version being
-            # published; unbound or other-version runs never qualify, and a
-            # missing match blocks require-mode instead of borrowing evidence.
-            candidate_run = await self._latest_completed_run(agent.id, version)
-            baseline_run = (
-                await self._latest_completed_run(agent.id, agent.published_version)
-                if gate_config.block_on_regression and agent.published_version is not None
-                else None
-            )
-            candidate_id = candidate_run.id if candidate_run else None
-            candidate_hash = candidate_run.agent_config_hash if candidate_run else None
-            baseline_id = baseline_run.id if baseline_run else None
-            baseline_hash = baseline_run.agent_config_hash if baseline_run else None
-            gate_result = await self._evaluate_gate(gate_config, candidate_run, baseline_run)
-            gate_blocking = gate_result.blocking
-            if gate_blocking and not force:
-                report = self._gate_report(gate_result, bypassed=False)
-                if candidate_run is None:
-                    # Make the missing-match cause explicit instead of only
-                    # the gate's generic no-candidate signal detail.
-                    report["missing_matching_evaluation"] = {"version": version}
-                raise AgentPublishEvaluationGateBlockedError(
-                    "publish rejected by evaluation_gate",
-                    report,
-                    gate_result,
-                )
-
         await require_following_channel_authority(
             self.db, workspace_id=agent.workspace_id, agent_id=agent.id, actor_id=actor_user_id
         )
 
-        bypassed = gate_blocking and force
-        if bypassed:
-            if actor_user_id is None:
-                raise ValueError("force publish requires an actor for the bypass audit")
-            await self._record_gate_bypass(agent, version, actor_user_id, gate_result)
+        gate_config_snapshot = copy.deepcopy(agent.evaluation_gate)
+        gate_config = self._resolve_gate_config(gate_config_snapshot)
+        candidate = ResultEvidence()
+        baseline = ResultEvidence()
+        gate_result = None
+        bypassed = False
+        if gate_config.mode != "off":
+            candidate = await read_publication_evidence(
+                self.db, record, candidate=True, check_drift=gate_config.block_on_drift
+            )
+            if gate_config.block_on_regression and agent.published_version is not None:
+                baseline_target = await self._get_version(agent.id, agent.published_version, lock=True)
+                if baseline_target is not None and baseline_target.workspace_id == agent.workspace_id:
+                    baseline = await read_publication_evidence(self.db, baseline_target, candidate=False)
 
-        # step11: write the publication receipt in the same transaction as
-        # successful publish, including publishing the current version again.
-        # Identities and gate configuration were frozen from the decision inputs
-        # before evaluation; later edits must not reinterpret a past publish.
+            now = datetime.now(UTC)
+            if candidate.envelope is not None and not candidate.envelope.is_current(now):
+                candidate = ResultEvidence(reason="evaluation_evidence_expired")
+            if baseline.envelope is not None and not baseline.envelope.is_current(now):
+                baseline = ResultEvidence(reason="evaluation_evidence_expired")
+
+            gate_result = evaluate_publication_gate(gate_config, candidate, baseline)
+            bypassed = force is True and gate_result.quality_waivable and actor_user_id is not None
+            if gate_result.blocking and not bypassed:
+                report = self._gate_report(gate_result, bypassed=False)
+                if candidate.reason == "missing_matching_evaluation":
+                    report["missing_matching_evaluation"] = {"version": version}
+                raise AgentPublishEvaluationGateBlockedError("publish rejected by evaluation_gate", report, gate_result)
+
+        candidate_envelope = candidate.envelope
+        baseline_envelope = baseline.envelope
         if gate_config.mode == "off":
             outcome = "gate_off"
         elif bypassed:
@@ -852,15 +832,26 @@ class AgentVersionService:
         report_snapshot = (
             self._gate_report(gate_result, bypassed=bypassed) if gate_result is not None else {"mode": "off"}
         )
+        if candidate_envelope is not None:
+            report_snapshot["candidate_evidence"] = {
+                "schema_version": candidate_envelope.schema_version,
+                "result_id": str(candidate_envelope.result_id),
+                "valid_until": candidate_envelope.valid_until.isoformat(),
+                "evidence_refs": [str(ref) for ref in candidate_envelope.evidence_refs],
+            }
+        if bypassed and actor_user_id is not None and candidate_envelope is not None and gate_result is not None:
+            await self._record_gate_bypass(
+                agent, version, actor_user_id, gate_result, candidate_envelope, report_snapshot
+            )
         self.db.add(
             AgentPublicationModel(
                 agent_id=agent.id,
                 version=version,
                 agent_config_hash=record.content_hash,
-                candidate_run_id=candidate_id,
-                candidate_run_hash=candidate_hash,
-                baseline_run_id=baseline_id,
-                baseline_run_hash=baseline_hash,
+                candidate_run_id=candidate_envelope.result_id if candidate_envelope else None,
+                candidate_run_hash=candidate_envelope.asset_config_digest if candidate_envelope else None,
+                baseline_run_id=baseline_envelope.result_id if baseline_envelope else None,
+                baseline_run_hash=baseline_envelope.asset_config_digest if baseline_envelope else None,
                 gate_config=gate_config_snapshot,
                 gate_report=copy.deepcopy(report_snapshot),
                 outcome=outcome,
@@ -871,11 +862,24 @@ class AgentVersionService:
 
         agent.published_version = version
         await self.db.flush()
+        if gate_config.mode == "require":
+            now = datetime.now(UTC)
+            expired_candidate = candidate_envelope is not None and not candidate_envelope.is_current(now)
+            expired_baseline = baseline_envelope is not None and not baseline_envelope.is_current(now)
+            if expired_candidate or expired_baseline:
+                stale = ResultEvidence(reason="evaluation_evidence_expired")
+                failure = evaluate_publication_gate(
+                    gate_config, stale if expired_candidate else candidate, stale if expired_baseline else baseline
+                )
+                await self.db.rollback()
+                raise AgentPublishEvaluationGateBlockedError(
+                    "publish rejected by evaluation_gate", self._gate_report(failure, bypassed=False), failure
+                )
 
         logger.info("Published version %s for agent %s", version, agent_id)
-        detail = self._version_detail(record, agent.published_version)
+        detail = self._version_detail(record, version)
         if gate_result is not None:
-            detail["evaluation_report"] = self._gate_report(gate_result, bypassed=bypassed)
+            detail["evaluation_report"] = report_snapshot
         return detail
 
     async def list_publications(
@@ -1223,15 +1227,15 @@ class AgentVersionService:
             raise ValueError(f"Agent {agent.id} not found")
         ensure_workspace_role(auth_context, minimum_role)
 
-    async def _get_version(self, agent_id: uuid.UUID, version: int) -> AgentVersionModel | None:
-        result = await self.db.execute(
-            select(AgentVersionModel).where(
-                AgentVersionModel.agent_id == agent_id,
-                AgentVersionModel.version == version,
-                ~AgentVersionModel.deleted,
-            )
+    async def _get_version(self, agent_id: uuid.UUID, version: int, *, lock: bool = False) -> AgentVersionModel | None:
+        statement = select(AgentVersionModel).where(
+            AgentVersionModel.agent_id == agent_id,
+            AgentVersionModel.version == version,
+            ~AgentVersionModel.deleted,
         )
-        return result.scalar_one_or_none()
+        if lock:
+            statement = statement.with_for_update(read=True).execution_options(populate_existing=True)
+        return await self.db.scalar(statement)
 
     async def refresh_version(self, record: AgentVersionModel) -> None:
         await self.db.refresh(record)
@@ -1304,96 +1308,6 @@ class AgentVersionService:
 
         return _resolve(raw)
 
-    async def _evaluate_gate(self, config, candidate_run, baseline_run=None):
-        """Evaluate scores and enforce version-bound evidence independently of signals."""
-        from hecate.ops.evaluation.publish_gate import GateSignalResult, evaluate_gate, live_dataset_hash
-
-        dataset_hash = (
-            await live_dataset_hash(self.db, candidate_run.dataset_id)
-            if config.block_on_drift and candidate_run is not None
-            else None
-        )
-        result = await evaluate_gate(self.db, config, candidate_run, baseline_run, dataset_hash)
-        if (
-            config.block_on_drift
-            and candidate_run is not None
-            and not (candidate_run.dataset_snapshot or {}).get("hash")
-        ):
-            for signal in result.signals:
-                if signal.name == "block_on_drift":
-                    signal.passed = False
-                    signal.detail["reason"] = "missing_dataset_snapshot"
-        result.signals.append(
-            GateSignalResult(
-                name="version_binding",
-                enabled=True,
-                passed=candidate_run is not None,
-                detail={
-                    "candidate_run_id": str(candidate_run.id) if candidate_run else None,
-                    "reason": None if candidate_run else "missing_matching_evaluation",
-                },
-            )
-        )
-        from hecate.ops.evaluation.evidence import load_scoped_evidence
-        from hecate.ops.evaluation.publish_gate import REGRESSION_DELTA
-
-        evidence = await load_scoped_evidence(self.db, candidate_run)
-        result.signals.append(evidence.signal)
-        result.has_deterministic_scores = bool(evidence.scores)
-        result.deterministic_metric_averages = evidence.averages
-        result.deterministic_pass_rate = None
-        # Apply the shared scoring rules to exactly the active frozen pairs.
-        # Exemptions and out-of-scope rows must not change the quality verdict.
-        threshold = (candidate_run.summary or {}).get("threshold") if candidate_run else None
-        for signal in result.signals:
-            if signal.name == "min_pass_rate":
-                if not evidence.scores:
-                    signal.passed = False
-                    signal.detail = {"reason": "no_deterministic_scores", "min_pass_rate": config.min_pass_rate}
-                elif threshold is not None:
-                    rate = evidence.pass_rate(float(threshold))
-                    result.deterministic_pass_rate = rate
-                    signal.passed = rate >= config.min_pass_rate
-                    signal.detail = {
-                        "min_pass_rate": config.min_pass_rate,
-                        "threshold": float(threshold),
-                        "deterministic_pass_rate": rate,
-                    }
-        if config.block_on_regression:
-            baseline = await load_scoped_evidence(self.db, baseline_run)
-            for signal in result.signals:
-                if signal.name != "block_on_regression":
-                    continue
-                if not evidence.signal.passed:
-                    signal.passed = False
-                    signal.detail = {"reason": "incomplete_candidate_evidence"}
-                elif not baseline.signal.passed:
-                    signal.passed = False
-                    signal.detail = {
-                        "reason": "missing_matching_baseline"
-                        if baseline_run is None
-                        else "incomplete_baseline_evidence",
-                        "coverage": baseline.signal.detail,
-                    }
-                elif evidence.metrics != baseline.metrics:
-                    signal.passed = False
-                    signal.detail = {"reason": "incompatible_evaluation_metrics"}
-                else:
-                    averages = evidence.averages
-                    regressions = [
-                        {
-                            "metric_name": metric,
-                            "baseline": value,
-                            "candidate": averages[metric],
-                            "drop": value - averages[metric],
-                        }
-                        for metric, value in baseline.averages.items()
-                        if averages[metric] < value * (1.0 - REGRESSION_DELTA)
-                    ]
-                    signal.passed = not regressions
-                    signal.detail = {"regressions": regressions}
-        return result
-
     @staticmethod
     def _gate_report(gate_result, bypassed: bool) -> dict:
         from hecate.ops.evaluation.publish_gate import result_to_report_payload as _render
@@ -1402,53 +1316,22 @@ class AgentVersionService:
         report["passed"] = not bypassed and all(s.passed for s in gate_result.signals)
         return report
 
-    async def _latest_completed_run(
-        self,
-        agent_id: uuid.UUID,
-        version: int | None = None,
-    ) -> EvaluationRunModel | None:
-        """Read immutable run-owned bindings, never mutable task configuration."""
-        agent = await self._get_agent(agent_id)
-        conditions: list[Any] = [
-            EvaluationRunModel.agent_id == agent_id,
-            EvaluationRunModel.agent_version.is_not(None),
-            EvaluationRunModel.status == "completed",
-            ~EvaluationRunModel.deleted,
-            EvaluationRunModel.workspace_id == agent.workspace_id,
-            EvaluationRunModel.agent_snapshot.is_not(None),
-        ]
-        if version is not None:
-            record = await self._get_version(agent_id, version)
-            if record is None or record.workspace_id != agent.workspace_id:
-                return None
-            conditions.extend(
-                [
-                    EvaluationRunModel.agent_version == version,
-                    EvaluationRunModel.agent_config_hash == record.content_hash,
-                ]
-            )
-        result = await self.db.execute(
-            select(EvaluationRunModel)
-            .where(*conditions)
-            .order_by(EvaluationRunModel.completed_at.desc(), EvaluationRunModel.id.desc())
-            .limit(1)
-        )
-        return result.scalar_one_or_none()
-
     async def _record_gate_bypass(
         self,
         agent: AgentModel,
         version: int,
         actor_user_id: uuid.UUID,
         gate_result,
+        envelope,
+        report: dict[str, Any],
     ) -> None:
-        """Persist a require-gate bypass to the audit log (1.3.20)."""
+        """Persist a verified quality waiver with its authoritative evidence."""
         from hecate.models.audit import AuditLogModel
 
         failing_signals = [s.name for s in gate_result.signals if not s.passed]
         self.db.add(
             AuditLogModel(
-                org_id=agent.workspace_id,
+                org_id=envelope.organization_id,
                 workspace_id=agent.workspace_id,
                 user_id=actor_user_id,
                 action="AGENT_EVALUATION_GATE_BYPASS",
@@ -1457,9 +1340,12 @@ class AgentVersionService:
                 success=True,
                 metadata_={
                     "version": version,
+                    "evaluation_result_id": str(envelope.result_id),
+                    "evidence_refs": [str(ref) for ref in envelope.evidence_refs],
+                    "publication_decision": "force_bypassed",
                     "failing_signals": failing_signals,
                     "deterministic_pass_rate": gate_result.deterministic_pass_rate,
-                    "evaluation_report": self._gate_report(gate_result, bypassed=True),
+                    "evaluation_report": copy.deepcopy(report),
                 },
             )
         )

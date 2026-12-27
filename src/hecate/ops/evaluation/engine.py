@@ -34,6 +34,10 @@ from hecate.models.evaluation import (
     RunStatus,
 )
 from hecate.ops.evaluation.evaluator import Evaluator
+from hecate.ops.evaluation.evidence import freeze_evaluation_scope, load_scoped_evidence
+from hecate.ops.evaluation.observation import deterministic_pass_rate_observation
+from hecate.ops.evaluation.result_reader import tool_configuration_digest
+from hecate.ops.evaluation.snapshot import build_snapshot
 from hecate.ops.evaluation.types import (
     AnswerSource,
     EvalInput,
@@ -242,6 +246,10 @@ class EvaluationEngine:
         await self.db.flush()
 
         try:
+            tool_digest = None
+            if run.agent_version is not None and run.evidence_actor_id is not None:
+                tool_digest = await tool_configuration_digest(self.db, run)
+
             # Fetch all non-deleted items for the dataset, or use the
             # caller-supplied frozen set (7.3b version-bound runs — the
             # named version is authoritative, so neither the live query
@@ -253,6 +261,8 @@ class EvaluationEngine:
                     EvaluationItemModel.dataset_id == dataset_id,
                     ~EvaluationItemModel.deleted,
                 )
+                if run.agent_version is not None:
+                    stmt = stmt.where(EvaluationItemModel.workspace_id == run.workspace_id)
                 result = await self.db.execute(stmt)
                 items = list(result.scalars().all())
 
@@ -260,6 +270,14 @@ class EvaluationEngine:
                 if tags:
                     wanted = set(tags)
                     items = [it for it in items if any(t in wanted for t in (it.tags or []))]
+
+            if run.agent_version is not None and run.dataset_snapshot is None:
+                entries, content_hash = build_snapshot(items)
+                run.dataset_snapshot = {
+                    "items": entries,
+                    "hash": content_hash,
+                    "captured_at": run.started_at.isoformat(),
+                }
 
             if run.agent_version is not None and not items:
                 raise ValueError("version-bound evaluation requires at least one item")
@@ -282,12 +300,10 @@ class EvaluationEngine:
             # any answer generation — the publish gate checks coverage against
             # exactly this set, so later task/dataset/draft edits cannot move
             # it. Live (unbound) runs keep their legacy no-scope behavior.
+            scope = freeze_evaluation_scope(
+                items, evaluators, exempted_item_ids, (run.dataset_snapshot or {}).get("hash")
+            )
             if run.agent_version is not None:
-                from hecate.ops.evaluation.evidence import freeze_evaluation_scope
-
-                scope = freeze_evaluation_scope(
-                    items, evaluators, exempted_item_ids, (run.dataset_snapshot or {}).get("hash")
-                )
                 if run.evaluation_scope is not None and run.evaluation_scope != scope:
                     raise ValueError("evaluation_scope_conflict: cannot replace a frozen evaluation scope")
                 if run.evaluation_scope is None:
@@ -380,8 +396,21 @@ class EvaluationEngine:
             run.completed_at = datetime.now(UTC)
             await self.db.flush()
 
+            evidence = await load_scoped_evidence(self.db, run, scope_override=scope)
+            threshold = (run.summary or {}).get("threshold")
+            observation = (
+                deterministic_pass_rate_observation(
+                    run.id, run.completed_at, evidence.pass_rate(threshold if threshold is not None else 1.0)
+                )
+                if evidence.signal.passed and evidence.scores
+                else None
+            )
+            if tool_digest is not None and tool_digest != await tool_configuration_digest(self.db, run):
+                tool_digest = None
             return EvaluationRunResult(
                 run_id=run.id,
+                observation=observation,
+                tool_config_digest=tool_digest,
                 dataset_id=dataset_id,
                 item_scores=item_scores,
                 metric_averages=metric_averages,

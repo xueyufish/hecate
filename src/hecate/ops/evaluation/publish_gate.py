@@ -1,35 +1,18 @@
-"""Publish evaluation gate (7.3a).
-
-A gate decides whether a workflow version's latest evaluation run is fit
-to be published. The decision is purely deterministic: only scores with
-``source="deterministic"`` participate. LLM-judge and human scores are
-kept on the same run row for general observability but never gate a
-publish — their non-determinism would inject noise into CI signals.
-
-Single source of truth: :func:`evaluate_gate` consumes the gate
-configuration plus the candidate and baseline runs and returns a
-structured verdict. The studio publish service composes the verdict
-into the ``evaluation_report`` and into the publish-time 409 response.
-"""
+"""Publication quality policy for verified deterministic evaluation evidence."""
 
 from __future__ import annotations
 
-import logging
 import uuid
+from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
 
-from hecate.models.evaluation import (
-    EvaluationItemModel,
-    EvaluationRunModel,
-    EvaluationScoreModel,
-)
-from hecate.ops.evaluation.snapshot import compute_content_hash, serialize_snapshot_item
-
-logger = logging.getLogger(__name__)
+    from hecate.models.evaluation import EvaluationRunModel
+    from hecate.ops.evaluation.result_envelope import EvaluationResultEnvelopeV1
+    from hecate.ops.evaluation.result_reader import ResultEvidence
 
 # Match the regression margin used in :meth:`EvaluationEngine._build_summary`
 # so the gate and the on-run report speak the same regression semantics.
@@ -84,6 +67,12 @@ class GateResult:
     @property
     def blocking(self) -> bool:
         return self.mode == "require" and any(not s.passed for s in self.signals)
+
+    @property
+    def quality_waivable(self) -> bool:
+        """Allow waivers only for quality failures computed from complete evidence."""
+        failures = [signal for signal in self.signals if not signal.passed]
+        return self.blocking and all(signal.detail.get("quality_failure") is True for signal in failures)
 
 
 # --- Configuration helpers -------------------------------------------------
@@ -150,137 +139,129 @@ async def evaluate_gate(
     baseline_run: EvaluationRunModel | None,
     live_dataset_hash: str | None,
 ) -> GateResult:
-    """Compute the gate verdict for a publish attempt.
+    """Evaluate pre-envelope reports with the legacy read adapter."""
+    from hecate.ops.evaluation.result_reader import evaluate_legacy_gate
 
-    Always returns a populated :class:`GateResult` — the publish service
-    uses the verdict to render the report and (under ``require``) decide
-    whether to reject with 409.
-    """
-    if config.mode == "off":
-        return GateResult(
-            mode="off",
-            signals=[],
-            deterministic_pass_rate=None,
-            deterministic_metric_averages={},
-            dataset_drift=None,
-            has_deterministic_scores=False,
+    return await evaluate_legacy_gate(db, config, candidate_run, baseline_run, live_dataset_hash)
+
+
+async def live_dataset_hash(db: AsyncSession, dataset_id: uuid.UUID) -> str:
+    """Read the content-only dataset hash for compatibility callers."""
+    from hecate.ops.evaluation.result_reader import live_dataset_hash as read_hash
+
+    return await read_hash(db, dataset_id)
+
+
+def _metric_averages(envelope: EvaluationResultEnvelopeV1) -> dict[str, float]:
+    values: dict[str, list[float]] = defaultdict(list)
+    for score in envelope.metrics:
+        values[score.metric].append(score.value)
+    return {metric: sum(scores) / len(scores) for metric, scores in values.items()}
+
+
+def _pass_rate(envelope: EvaluationResultEnvelopeV1, threshold: float) -> float:
+    passes: dict[uuid.UUID, bool] = {}
+    for score in envelope.metrics:
+        passes[score.item_id] = passes.get(score.item_id, True) and score.value >= threshold
+    return sum(passes.values()) / envelope.coverage.required_items
+
+
+def evaluate_publication_gate(
+    config: GateSignalConfig,
+    candidate: ResultEvidence,
+    baseline: ResultEvidence | None,
+) -> GateResult:
+    """Decide publication using verified evidence and explicit verification failures."""
+    envelope = candidate.envelope
+    signals = [
+        GateSignalResult(
+            "version_binding",
+            True,
+            envelope is not None,
+            {
+                "candidate_run_id": str(envelope.result_id) if envelope else None,
+                "reason": candidate.reason,
+            },
+        ),
+        GateSignalResult(
+            "evidence_coverage",
+            True,
+            envelope is not None,
+            envelope.coverage.model_dump() if envelope else candidate.coverage_detail or {"reason": candidate.reason},
+        ),
+    ]
+    averages = _metric_averages(envelope) if envelope else {}
+    rate = None
+    if config.min_pass_rate is not None:
+        threshold = envelope.threshold if envelope else None
+        detail: dict[str, Any] = {"min_pass_rate": config.min_pass_rate}
+        if envelope is None:
+            detail["reason"] = candidate.reason
+        elif threshold is None:
+            detail["reason"] = "no_threshold"
+        else:
+            rate = _pass_rate(envelope, threshold)
+            detail.update(
+                threshold=threshold, deterministic_pass_rate=rate, quality_failure=rate < config.min_pass_rate
+            )
+        signals.append(
+            GateSignalResult("min_pass_rate", True, rate is not None and rate >= config.min_pass_rate, detail)
         )
 
-    averages, has_det = await _deterministic_metric_averages(db, candidate_run)
-    drift = _dataset_drift(candidate_run, live_dataset_hash) if config.block_on_drift else None
-    signals: list[GateSignalResult] = []
-
-    if config.min_pass_rate is not None:
-        if not has_det:
-            signals.append(
-                GateSignalResult(
-                    name="min_pass_rate",
-                    enabled=True,
-                    passed=False,
-                    detail={"reason": "no_deterministic_scores", "min_pass_rate": config.min_pass_rate},
-                )
-            )
-        else:
-            threshold = _threshold(candidate_run)
-            if threshold is None:
-                signals.append(
-                    GateSignalResult(
-                        name="min_pass_rate",
-                        enabled=True,
-                        passed=False,
-                        detail={
-                            "reason": "no_threshold",
-                            "min_pass_rate": config.min_pass_rate,
-                        },
-                    )
-                )
-            else:
-                pass_rate, _passed, _active = await _per_item_deterministic_passes(db, candidate_run, threshold)
-                signals.append(
-                    GateSignalResult(
-                        name="min_pass_rate",
-                        enabled=True,
-                        passed=pass_rate >= config.min_pass_rate,
-                        detail={
-                            "min_pass_rate": config.min_pass_rate,
-                            "deterministic_pass_rate": pass_rate,
-                            "threshold": threshold,
-                        },
-                    )
-                )
-
     if config.block_on_regression:
-        if not has_det:
+        baseline_envelope = baseline.envelope if baseline else None
+        if envelope is None or baseline_envelope is None:
+            baseline_reason = baseline.reason if baseline else None
+            reason = (
+                "incomplete_candidate_evidence"
+                if envelope is None
+                else "missing_matching_baseline"
+                if baseline_reason in (None, "missing_matching_evaluation")
+                else "incomplete_baseline_evidence"
+            )
+            detail = {"reason": reason, "baseline_evidence_reason": baseline_reason}
+            signals.append(GateSignalResult("block_on_regression", True, False, detail))
+        elif set(averages) != set(baseline_envelope.evaluation_scope.required_metrics):
             signals.append(
-                GateSignalResult(
-                    name="block_on_regression",
-                    enabled=True,
-                    passed=False,
-                    detail={"reason": "no_deterministic_scores"},
-                )
+                GateSignalResult("block_on_regression", True, False, {"reason": "incompatible_evaluation_metrics"})
             )
         else:
-            regressions = await _deterministic_regressions(db, averages, baseline_run)
+            regressions = [
+                {
+                    "metric_name": name,
+                    "baseline": current,
+                    "candidate": averages[name],
+                    "drop": current - averages[name],
+                }
+                for name, current in _metric_averages(baseline_envelope).items()
+                if averages[name] < current * (1.0 - REGRESSION_DELTA)
+            ]
             signals.append(
                 GateSignalResult(
-                    name="block_on_regression",
-                    enabled=True,
-                    passed=not regressions,
-                    detail={"regressions": regressions},
+                    "block_on_regression",
+                    True,
+                    not regressions,
+                    {"regressions": regressions, "quality_failure": bool(regressions)},
                 )
             )
 
     if config.block_on_drift:
-        signals.append(
-            GateSignalResult(
-                name="block_on_drift",
-                enabled=True,
-                passed=drift is None,
-                detail=drift or {},
-            )
-        )
-
+        detail = candidate.drift or ({"reason": candidate.reason} if envelope is None else {})
+        signals.append(GateSignalResult("block_on_drift", True, envelope is not None and not candidate.drift, detail))
     if config.require_run:
-        signals.append(
-            GateSignalResult(
-                name="require_run",
-                enabled=True,
-                passed=candidate_run is not None,
-                detail={"candidate_run_id": str(candidate_run.id) if candidate_run else None},
-            )
-        )
-
+        signals.append(GateSignalResult("require_run", True, envelope is not None, {"reason": candidate.reason}))
     if config.require_dataset_version:
+        dataset_version = envelope.dataset_version if envelope else None
+        named_version = isinstance(dataset_version, uuid.UUID)
         signals.append(
             GateSignalResult(
-                name="require_dataset_version",
-                enabled=True,
-                passed=candidate_run is not None and candidate_run.dataset_version_id is not None,
-                detail={
-                    "dataset_version_id": (
-                        str(candidate_run.dataset_version_id)
-                        if candidate_run and candidate_run.dataset_version_id
-                        else None
-                    )
-                },
+                "require_dataset_version",
+                True,
+                named_version,
+                {"dataset_version_id": str(dataset_version) if named_version else None},
             )
         )
-
-    pass_rate_out: float | None = None
-    if config.min_pass_rate is not None and has_det:
-        for signal in signals:
-            if signal.name == "min_pass_rate" and "deterministic_pass_rate" in signal.detail:
-                pass_rate_out = float(signal.detail["deterministic_pass_rate"])
-                break
-
-    return GateResult(
-        mode=config.mode,
-        signals=signals,
-        deterministic_pass_rate=pass_rate_out,
-        deterministic_metric_averages=averages if has_det else {},
-        dataset_drift=drift,
-        has_deterministic_scores=has_det,
-    )
+    return GateResult(config.mode, signals, rate, averages, candidate.drift, envelope is not None)
 
 
 def result_to_report_payload(result: GateResult, bypassed: bool) -> dict:
@@ -304,133 +285,3 @@ def result_to_report_payload(result: GateResult, bypassed: bool) -> dict:
         if signal.name == "block_on_regression" and signal.detail.get("regressions"):
             payload["regressions"] = signal.detail["regressions"]
     return payload
-
-
-# --- Deterministic scoring (the core invariant) -----------------------------
-
-
-def _threshold(run: EvaluationRunModel | None) -> float | None:
-    """The effective threshold persisted on the run summary (D9)."""
-    if run is None:
-        return None
-    value = (run.summary or {}).get("threshold")
-    return None if value is None else float(value)
-
-
-async def _deterministic_metric_averages(
-    db: AsyncSession,
-    run: EvaluationRunModel | None,
-) -> tuple[dict[str, float], bool]:
-    """Average of ``source='deterministic'`` scores per metric (negative values excluded)."""
-    if run is None:
-        return {}, False
-    stmt = select(
-        EvaluationScoreModel.metric_name,
-        EvaluationScoreModel.value,
-    ).where(
-        EvaluationScoreModel.run_id == run.id,
-        EvaluationScoreModel.source == "deterministic",
-        EvaluationScoreModel.value >= 0,
-    )
-    rows = (await db.execute(stmt)).all()
-    if not rows:
-        return {}, False
-    by_metric: dict[str, list[float]] = {}
-    for metric_name, value in rows:
-        by_metric.setdefault(metric_name, []).append(float(value))
-    return {metric: sum(values) / len(values) for metric, values in by_metric.items()}, True
-
-
-async def _per_item_deterministic_passes(
-    db: AsyncSession,
-    run: EvaluationRunModel,
-    threshold: float,
-) -> tuple[float, int, int]:
-    """Compute ``(pass_rate, passed_items, active_items)`` over deterministic scores.
-
-    An item passes when every deterministic score on it meets the
-    threshold; ``active_items`` is the count of items that received at
-    least one deterministic score.
-    """
-    stmt = select(
-        EvaluationScoreModel.item_id,
-        EvaluationScoreModel.value,
-    ).where(
-        EvaluationScoreModel.run_id == run.id,
-        EvaluationScoreModel.source == "deterministic",
-        EvaluationScoreModel.value >= 0,
-    )
-    rows = (await db.execute(stmt)).all()
-    by_item: dict[uuid.UUID, list[float]] = {}
-    for item_id, value in rows:
-        by_item.setdefault(item_id, []).append(float(value))
-    if not by_item:
-        return 0.0, 0, 0
-    passed = sum(1 for values in by_item.values() if all(v >= threshold for v in values))
-    active = len(by_item)
-    return (passed / active) if active else 0.0, passed, active
-
-
-async def _deterministic_regressions(
-    db: AsyncSession,
-    candidate_averages: dict[str, float],
-    baseline_run: EvaluationRunModel | None,
-) -> list[dict]:
-    """Compare deterministic metric averages versus the baseline run."""
-    if baseline_run is None:
-        return []
-    baseline_avgs, _ = await _deterministic_metric_averages(db, baseline_run)
-    regressions: list[dict] = []
-    for metric, baseline_value in baseline_avgs.items():
-        candidate_value = candidate_averages.get(metric)
-        if candidate_value is None:
-            continue
-        if candidate_value < baseline_value * (1.0 - REGRESSION_DELTA):
-            regressions.append(
-                {
-                    "metric_name": metric,
-                    "baseline": baseline_value,
-                    "candidate": candidate_value,
-                    "drop": baseline_value - candidate_value,
-                }
-            )
-    return regressions
-
-
-# --- Drift -----------------------------------------------------------------
-
-
-def _dataset_drift(run: EvaluationRunModel | None, live_dataset_hash: str | None) -> dict | None:
-    """Compute ``dataset_drift`` between the run's snapshot and the live dataset."""
-    if run is None:
-        return None
-    snapshot = run.dataset_snapshot or {}
-    snapshot_hash = snapshot.get("hash")
-    if not snapshot_hash or live_dataset_hash is None:
-        return None
-    if snapshot_hash == live_dataset_hash:
-        return None
-    snapshot_ids = {str(row.get("id")) for row in snapshot.get("items", []) if row.get("id")}
-    # ``changed_item_ids`` is the symmetric difference of snapshot and
-    # live item sets; the full live-id set is fetched by the caller if
-    # it wants a more precise list — gate only needs to know it
-    # diverged, not what changed.
-    return {
-        "snapshot_hash": str(snapshot_hash),
-        "current_hash": str(live_dataset_hash),
-        "snapshot_item_count": len(snapshot_ids),
-    }
-
-
-async def live_dataset_hash(db: AsyncSession, dataset_id: uuid.UUID) -> str:
-    """Content hash of the dataset's live items (matches runner snapshot hash)."""
-    stmt = (
-        select(EvaluationItemModel)
-        .where(
-            EvaluationItemModel.dataset_id == dataset_id,
-            ~EvaluationItemModel.deleted,
-        )
-        .order_by(EvaluationItemModel.created_at.asc(), EvaluationItemModel.id.asc())
-    )
-    items = list((await db.execute(stmt)).scalars().all())
-    return compute_content_hash([serialize_snapshot_item(item) for item in items])

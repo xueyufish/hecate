@@ -354,6 +354,8 @@ class EvaluationTaskService:
         self,
         task_id: uuid.UUID,
         workspace_id: uuid.UUID,
+        *,
+        evidence_actor_id: uuid.UUID | None = None,
     ) -> EvaluationRunModel:
         """Create a ``queued`` run for an offline task.
 
@@ -374,6 +376,7 @@ class EvaluationTaskService:
             "evaluator_configs": list(task.evaluator_configs or []),
             "status": RunStatus.PENDING.value,
             "workspace_id": task.workspace_id,
+            "evidence_actor_id": evidence_actor_id,
         }
         if task.config.get("answer_source") == "workflow":
             run_kwargs["workflow_id"] = uuid.UUID(str(task.config["workflow_id"]))
