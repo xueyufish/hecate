@@ -41,6 +41,7 @@ from hecate.studio.agents.versioning import (
     AgentVersionService,
     canonical_hash,
 )
+from tests.test_services.test_evaluation.evidence_fixtures import seal_fixture_run
 
 _PASSING_VALUE = 0.9
 _DEFAULT_THRESHOLD = 0.8
@@ -121,6 +122,7 @@ async def _seed_bound_run(
         )
     )
     await db.flush()
+    await seal_fixture_run(db, run)
     return run
 
 
@@ -208,7 +210,8 @@ async def test_atomicity_receipt_failure_fails_publish(client, db_session: Async
     await _commit_version(db_session, agent)
     await db_session.commit()
     if force:
-        await _set_gate(client, str(agent_id), {"mode": "require", "require_run": True})
+        await _seed_bound_run(db_session, agent, 1, value=0.0)
+        await _set_gate(client, str(agent_id), {"mode": "require", "min_pass_rate": 0.8})
 
     def violate_constraint(mapper, connection, target):
         # Exercise a real SQL constraint failure after the bypass audit flush.
@@ -236,7 +239,8 @@ async def test_atomicity_receipt_failure_fails_publish(client, db_session: Async
 async def test_force_outcome_and_bypass_audit_coexist(client, db_session: AsyncSession) -> None:
     agent = await _seed_agent(client, db_session)
     await _commit_version(db_session, agent)
-    await _set_gate(client, str(agent.id), {"mode": "require", "require_run": True})
+    run = await _seed_bound_run(db_session, agent, 1, value=0.0)
+    await _set_gate(client, str(agent.id), {"mode": "require", "min_pass_rate": 0.8})
 
     forced = await _publish(client, str(agent.id), 1, force=True)
     assert forced.status_code == 200, forced.text
@@ -245,7 +249,8 @@ async def test_force_outcome_and_bypass_audit_coexist(client, db_session: AsyncS
     listed = await _publications(client, str(agent.id))
     receipt = listed.json()["items"][0]
     assert receipt["outcome"] == "force_bypassed"
-    assert receipt["candidate_run_id"] is None  # no matching run existed
+    assert receipt["candidate_run_id"] == str(run.id)
+    assert receipt["gate_report"]["candidate_evidence"]["result_id"] == str(run.id)
     audit_rows = (
         (
             await db_session.execute(
@@ -400,10 +405,10 @@ async def test_missing_workspace_requires_explicit_system_scope(
         app.dependency_overrides[get_auth_context] = original
     expected = 200 if allowed else 404
     assert history.status_code == expected, history.text
-    assert published.status_code == expected, published.text
+    assert published.status_code == (409 if allowed else 404), published.text
     read = await client.get(f"/api/agents/{agent.id}")
-    assert read.json()["published_version"] == (2 if allowed else 1)
-    assert (await _publications(client, str(agent.id))).json()["total"] == (2 if allowed else 1)
+    assert read.json()["published_version"] == 1
+    assert (await _publications(client, str(agent.id))).json()["total"] == 1
 
 
 async def test_cross_workspace_publish_cannot_create_receipt(client, db_session: AsyncSession) -> None:
@@ -426,16 +431,18 @@ async def test_receipt_freezes_decision_inputs_before_evaluation(client, db_sess
     gate = {"mode": "require", "require_run": True, "min_pass_rate": 0.8}
     await _set_gate(client, str(agent.id), gate)
     await db_session.refresh(agent)
-    service = AgentVersionService(db_session)
-    evaluate = service._evaluate_gate
+    from hecate.ops.evaluation import result_reader
 
-    async def evaluate_then_edit(config, candidate, baseline):
-        result = await evaluate(config, candidate, baseline)
+    service = AgentVersionService(db_session)
+    read = result_reader.read_publication_evidence
+
+    async def evaluate_then_edit(*args, **kwargs):
+        result = await read(*args, **kwargs)
         agent.evaluation_gate = {"mode": "off"}
         await _seed_bound_run(db_session, agent, 1, value=1.0)
         return result
 
-    monkeypatch.setattr(service, "_evaluate_gate", evaluate_then_edit)
+    monkeypatch.setattr(result_reader, "read_publication_evidence", evaluate_then_edit)
     published = await service.publish_version(agent.id, 1)
     await db_session.commit()
     receipt = (await _publications(client, str(agent.id))).json()["items"][0]
@@ -469,7 +476,7 @@ async def test_republication_appends_and_history_never_evaluates(client, db_sess
     async def unexpected_evaluation(*args, **kwargs):
         raise AssertionError("History must not evaluate the current gate")
 
-    monkeypatch.setattr(AgentVersionService, "_evaluate_gate", unexpected_evaluation)
+    monkeypatch.setattr("hecate.ops.evaluation.result_reader.read_publication_evidence", unexpected_evaluation)
     body = (await _publications(client, str(agent.id))).json()
     assert body["total"] == 2
     assert len({row["id"] for row in body["items"]}) == 2

@@ -37,12 +37,14 @@ from hecate.models.evaluation import (
 from hecate.models.skill import SkillModel
 from hecate.ops.evaluation.engine import EvaluationEngine
 from hecate.ops.evaluation.format_evaluators import ExactMatchEvaluator
+from hecate.ops.evaluation.result_reader import read_publication_evidence
 from hecate.studio.agents.versioning import (
     AgentVersionExecutionDefinition,
     AgentVersionService,
     build_execution_definition,
     canonical_hash,
 )
+from tests.test_services.test_evaluation.evidence_fixtures import seal_fixture_run
 
 _PASSING_VALUE = 0.9
 _DEFAULT_THRESHOLD = 0.8
@@ -142,6 +144,7 @@ async def _seed_bound_run(
             )
         )
     await db.flush()
+    await seal_fixture_run(db, run)
     return run
 
 
@@ -342,7 +345,7 @@ async def test_engine_binds_version_and_completes(client, db_session: AsyncSessi
         "item_ids": [str(_item.id)],
         "required_metrics": ["exact_match"],
         "exempted_item_ids": [],
-        "dataset_snapshot_hash": None,
+        "dataset_snapshot_hash": run.dataset_snapshot["hash"],
     }
     assert len(calls) == 1  # Stored dataset answers cannot count as executing the bound version.
     with pytest.raises(ValueError, match="completed evaluation run"):
@@ -554,14 +557,17 @@ async def test_task_retarget_cannot_transfer_run_identity(client, db_session: As
     first.persona = "new draft"
     await db_session.flush()
     service = AgentVersionService(db_session)
-    assert (await service._latest_completed_run(first.id, 1)).id == run.id
-    assert await service._latest_completed_run(second.id, 1) is None
+    target = await service._get_version(first.id, 1)
+    foreign = await service._get_version(second.id, 1)
+    assert (await read_publication_evidence(db_session, target, candidate=True)).envelope.result_id == run.id
+    assert (await read_publication_evidence(db_session, foreign, candidate=True)).envelope is None
     task.deleted = True
     await db_session.flush()
-    assert (await service._latest_completed_run(first.id, 1)).id == run.id
+    assert (await read_publication_evidence(db_session, target, candidate=True)).reason == "evaluation_task_unavailable"
+    task.deleted = False
     run.agent_config_hash = "0" * 64
     await db_session.flush()
-    assert await service._latest_completed_run(first.id, 1) is None
+    assert (await read_publication_evidence(db_session, target, candidate=True)).envelope is None
 
 
 async def test_task_update_preserves_changes_and_clears_version(client, db_session: AsyncSession, monkeypatch) -> None:
@@ -636,7 +642,8 @@ async def test_regression_uses_published_version_baseline(
 async def test_force_audit_failure_does_not_move_publish_pointer(client, db_session: AsyncSession, monkeypatch) -> None:
     agent = await _seed_agent(client, db_session)
     await _commit_version(db_session, agent)
-    agent.evaluation_gate = {"mode": "require", "require_run": True}
+    await _seed_bound_run(db_session, agent, 1, values=[0.0])
+    agent.evaluation_gate = {"mode": "require", "min_pass_rate": 0.8}
     await db_session.flush()
     service = AgentVersionService(db_session)
 
@@ -710,6 +717,7 @@ async def test_actual_engine_execution_uses_frozen_skill_and_config(
     assert "frozen persona" in system
     assert "frozen instructions" in system
     assert "changed" not in system
+    await seal_fixture_run(db_session, run)
     agent.evaluation_gate = {"mode": "require", "min_pass_rate": 1.0}
     await db_session.flush()
     published = await _publish(client, agent.id, version)
@@ -891,6 +899,8 @@ async def test_bound_run_drift_gate_uses_current_dataset(client, db_session: Asy
     if state != "missing_snapshot":
         run.dataset_snapshot = {"items": items, "hash": content_hash}
         run.evaluation_scope = {**run.evaluation_scope, "dataset_snapshot_hash": content_hash}
+    else:
+        run.dataset_snapshot = None
     if state == "changed":
         item.query = "changed after evaluation"
     agent.evaluation_gate = {"mode": "require", "block_on_drift": True}
@@ -1099,6 +1109,7 @@ async def _seed_scoped_run(
             )
         )
     await db.flush()
+    await seal_fixture_run(db, run)
     return run, items
 
 
@@ -1306,7 +1317,7 @@ async def test_historical_run_without_scope_unverifiable(client, db_session: Asy
     assert _coverage_signal(warned.json()["evaluation_report"])["passed"] is False
 
 
-async def test_force_bypasses_incomplete_with_audit(client, db_session: AsyncSession) -> None:
+async def test_force_rejects_incomplete_without_bypass_audit(client, db_session: AsyncSession) -> None:
     agent = await _seed_agent(client, db_session)
     await _commit_version(db_session, agent)
     await _commit_version(db_session, agent)
@@ -1320,14 +1331,14 @@ async def test_force_bypasses_incomplete_with_audit(client, db_session: AsyncSes
 
     await _set_require_gate(client, str(agent.id))
     forced = await _publish(client, str(agent.id), 2, force=True)
-    assert forced.status_code == 200, forced.text
-    report = forced.json()["evaluation_report"]
-    assert report["bypassed_by_force"] is True
+    assert forced.status_code == 409, forced.text
+    report = forced.json()["detail"]["error"]["details"]["evaluation_report"]
+    assert report["bypassed_by_force"] is False
     assert _coverage_signal(report)["passed"] is False
     audit_rows = await db_session.execute(
         AuditLogModel.__table__.select().where(AuditLogModel.workspace_id == agent.workspace_id)
     )
-    assert audit_rows.mappings().all(), "force bypass must persist an audit record"
+    assert not any(row["action"] == "AGENT_EVALUATION_GATE_BYPASS" for row in audit_rows.mappings())
 
 
 async def test_engine_live_run_has_no_scope(client, db_session: AsyncSession) -> None:
@@ -1541,23 +1552,21 @@ async def test_scope_freezes_tags_exemptions_and_only_deterministic_metrics(clie
     dataset, first = await _seed_dataset_with_answer(db_session, agent)
     first.tags = ["smoke"]
     second = EvaluationItemModel(
-        dataset_id=dataset.id, query="second", tags=["smoke"], known_bad=False, workspace_id=agent.workspace_id
+        dataset_id=dataset.id, query="second", tags=["smoke"], known_bad=True, workspace_id=agent.workspace_id
     )
-    skipped = EvaluationItemModel(dataset_id=dataset.id, query="skip", tags=["other"], workspace_id=agent.workspace_id)
+    skipped = EvaluationItemModel(
+        dataset_id=dataset.id, query="skip", tags=["other"], known_bad=True, workspace_id=agent.workspace_id
+    )
     db_session.add_all([second, skipped])
     await db_session.flush()
+    from hecate.ops.evaluation.snapshot import build_snapshot
+
+    entries, digest = build_snapshot(sorted([first, second, skipped], key=lambda item: (item.created_at, item.id)))
     run = EvaluationRunModel(
         dataset_id=dataset.id,
         status="running",
         workspace_id=agent.workspace_id,
-        dataset_snapshot={
-            "hash": "a" * 64,
-            "items": [
-                {"id": str(first.id)},
-                {"id": str(second.id), "known_bad": True},
-                {"id": str(skipped.id), "known_bad": True},
-            ],
-        },
+        dataset_snapshot={"hash": digest, "items": entries},
     )
     db_session.add(run)
     await db_session.flush()
@@ -1589,6 +1598,7 @@ async def test_scope_freezes_tags_exemptions_and_only_deterministic_metrics(clie
         summary_config={"threshold": 0.4},
     )
     assert len(calls) == 2
+    await seal_fixture_run(db_session, run)
     agent.evaluation_gate = {"mode": "require", "min_pass_rate": 0.8}
     await db_session.flush()
     response = await _publish(client, agent.id, version)

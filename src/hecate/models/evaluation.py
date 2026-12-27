@@ -208,6 +208,8 @@ class EvaluationRunModel(BaseModel):
     agent_config_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     agent_snapshot: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     evaluation_scope: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    evidence_actor_id: Mapped[uuid.UUID | None] = mapped_column(nullable=True)
+    result_envelope: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
     evaluator_configs: Mapped[list] = mapped_column(JSON, default=list)
     status: Mapped[str] = mapped_column(String(20), nullable=False, default=RunStatus.PENDING.value)
     summary: Mapped[dict | None] = mapped_column(JSON, nullable=True, default=None)

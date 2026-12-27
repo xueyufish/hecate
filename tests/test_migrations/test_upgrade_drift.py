@@ -185,13 +185,60 @@ def test_single_head_and_upgrade_twice_is_idempotent(monkeypatch: pytest.MonkeyP
     cfg = _make_config(monkeypatch)
     try:
         heads = ScriptDirectory.from_config(cfg).get_heads()
-        expected_head = "008_scim_restrictions"
+        expected_head = "009_evaluation_envelope"
         assert heads == [expected_head], f"expected only {expected_head}, got {heads}"
 
         command.upgrade(cfg, "head")
         # The second run must be a clean no-op: bookkeeping is stable and no
         # DDL re-executes (transactional DDL makes any re-run fail loudly).
         command.upgrade(cfg, "head")
+    finally:
+        asyncio.run(_drop_drift_db())
+
+
+@pytest.mark.skipif(not _pg_available(), reason="PostgreSQL not reachable; set DRIFT_ADMIN_URL or start docker compose")
+def test_evaluation_envelope_upgrade_preserves_unverified_history(monkeypatch: pytest.MonkeyPatch):
+    """Upgrade a completed historical run without filling unknown authority or validity."""
+    import asyncpg
+
+    run_id = uuid.uuid4()
+
+    async def inspect_run(*, seed: bool) -> None:
+        connection = await asyncpg.connect(
+            make_url(DRIFT_ASYNC_URL).set(drivername="postgresql").render_as_string(hide_password=False)
+        )
+        try:
+            if seed:
+                await connection.execute(
+                    """
+                    INSERT INTO evaluation_runs (id, dataset_id, workspace_id, evaluator_configs, status, completed_at)
+                    VALUES ($1, $2, $3, '["exact_match"]', 'completed', now())
+                    """,
+                    run_id,
+                    uuid.uuid4(),
+                    uuid.uuid4(),
+                )
+            else:
+                row = await connection.fetchrow(
+                    "SELECT status, completed_at, evidence_actor_id, result_envelope "
+                    "FROM evaluation_runs WHERE id = $1",
+                    run_id,
+                )
+                assert row is not None
+                assert row["status"] == "completed"
+                assert row["completed_at"] is not None
+                assert row["evidence_actor_id"] is None
+                assert row["result_envelope"] is None
+        finally:
+            await connection.close()
+
+    asyncio.run(_create_drift_db())
+    cfg = _make_config(monkeypatch)
+    try:
+        command.upgrade(cfg, "008_scim_restrictions")
+        asyncio.run(inspect_run(seed=True))
+        command.upgrade(cfg, "head")
+        asyncio.run(inspect_run(seed=False))
     finally:
         asyncio.run(_drop_drift_db())
 

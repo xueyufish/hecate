@@ -556,6 +556,12 @@ async def create_run(
     source = AnswerSource(data.answer_source)
     result = await engine.run(evaluators, data.dataset_id, answer_source=source, tags=data.tags, run=run)
 
+    if result.observation is not None:
+        from hecate.ops.evaluation.observation import emit_evaluation_observation
+
+        await db.commit()
+        emit_evaluation_observation(result.observation)
+
     # Convert result to API response
     return {
         "run_id": str(result.run_id),

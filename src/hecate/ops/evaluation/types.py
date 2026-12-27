@@ -15,7 +15,10 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from hecate.ops.evaluation.observation import EvaluationObservationV1
 
 VALID_SOURCES = ("llm_judge", "deterministic", "human")
 
@@ -165,6 +168,8 @@ class EvaluationRunResult:
     metric_averages: dict[str, float] = field(default_factory=dict)
     total_items: int = 0
     total_duration_ms: float = 0.0
+    observation: EvaluationObservationV1 | None = None
+    tool_config_digest: str | None = None
 
 
 class Timer:

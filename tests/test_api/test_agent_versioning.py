@@ -168,7 +168,7 @@ async def test_resolve_draft_vs_snapshot(db_session: AsyncSession, client: Async
         pass
 
 
-async def test_gate_require_blocks_without_runs_then_force_bypasses(client: AsyncClient) -> None:
+async def test_gate_require_blocks_without_runs_even_with_force(client: AsyncClient) -> None:
     agent = await _create_agent(client)
     agent_id = agent["id"]
     await _commit(client, agent_id)
@@ -183,10 +183,10 @@ async def test_gate_require_blocks_without_runs_then_force_bypasses(client: Asyn
     assert body["details"]["gate"]["mode"] == "require"
 
     forced = await client.post(f"/api/agents/{agent_id}/publish/1", json={"force": True})
-    assert forced.status_code == 200
+    assert forced.status_code == 409
 
     read_resp = await client.get(f"/api/agents/{agent_id}")
-    assert read_resp.json()["published_version"] == 1
+    assert read_resp.json()["published_version"] is None
 
 
 async def test_gate_warn_does_not_block(client: AsyncClient) -> None:

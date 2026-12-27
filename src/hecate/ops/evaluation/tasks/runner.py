@@ -19,7 +19,7 @@ import logging
 import uuid
 from datetime import UTC, datetime
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from hecate.models.evaluation import (
@@ -31,6 +31,9 @@ from hecate.models.evaluation import (
 )
 from hecate.ops.evaluation.engine import EvaluationEngine, get_evaluator_class
 from hecate.ops.evaluation.evaluator import Evaluator
+from hecate.ops.evaluation.evidence import load_scoped_evidence
+from hecate.ops.evaluation.observation import emit_evaluation_observation
+from hecate.ops.evaluation.result_reader import seal_builtin_result
 from hecate.ops.evaluation.snapshot import build_snapshot
 from hecate.ops.evaluation.types import AnswerSource
 
@@ -90,17 +93,29 @@ class OfflineTaskRunner:
             return
 
         async with async_session_factory() as session:
+            claimed = await session.scalar(
+                update(EvaluationRunModel)
+                .where(
+                    EvaluationRunModel.id == run_id,
+                    EvaluationRunModel.task_id == task_id,
+                    EvaluationRunModel.status == RunStatus.PENDING.value,
+                    ~EvaluationRunModel.deleted,
+                )
+                .values(status=RunStatus.RUNNING.value, started_at=datetime.now(UTC))
+                .returning(EvaluationRunModel.id)
+            )
+            if claimed is None:
+                return
+            await session.commit()
             run = await session.get(EvaluationRunModel, run_id)
             task = await session.get(EvaluationTaskModel, task_id)
-            if run is None or task is None:
-                logger.error("Task run %s (task %s) not found", run_id, task_id)
+            if run is None:
                 return
-
-            run.status = RunStatus.RUNNING.value
-            run.started_at = datetime.now(UTC)
-            await session.flush()
+            reader = OfflineTaskRunner(session)
 
             try:
+                if task is None or task.deleted or task.workspace_id != run.workspace_id:
+                    raise RuntimeError("evaluation task unavailable")
                 evaluators = self._resolve_evaluators(task)
                 if not evaluators:
                     raise RuntimeError("no evaluators could be resolved: " + ", ".join(task.evaluator_configs or []))
@@ -116,19 +131,25 @@ class OfflineTaskRunner:
                 version = None
                 if run.dataset_version_id is not None:
                     version = await session.get(EvaluationDatasetVersionModel, run.dataset_version_id)
-                    if version is None or version.deleted:
+                    if (
+                        version is None
+                        or version.deleted
+                        or version.dataset_id != run.dataset_id
+                        or version.workspace_id != run.workspace_id
+                    ):
                         raise RuntimeError(f"dataset version {run.dataset_version_id} not found for run {run_id}")
 
                 if version is not None:
                     item_count = len(version.items or [])
                 else:
-                    item_count = await self._count_items(run.dataset_id)
+                    item_count = await reader._count_items(run.dataset_id)
                 if item_count * repetitions > max_total:
                     raise CostGuardrailExceededError(
                         f"cost guardrail: {item_count} items x {repetitions} repetitions = "
                         f"{item_count * repetitions} > max_total_executions={max_total}"
                     )
 
+                snapshot: list[dict] = []
                 if version is not None:
                     frozen_items = list(version.items or [])
                     run.dataset_snapshot = {
@@ -139,7 +160,9 @@ class OfflineTaskRunner:
                         "dataset_version_name": version.name,
                     }
                 else:
-                    snapshot, snapshot_hash = await self._snapshot_dataset(run.dataset_id)
+                    snapshot, snapshot_hash = await reader._snapshot_dataset(run.dataset_id, run.workspace_id)
+                    if len(snapshot) * repetitions > max_total:
+                        raise CostGuardrailExceededError("dataset changed during cost preflight")
                     run.dataset_snapshot = {
                         "items": snapshot,
                         "hash": snapshot_hash,
@@ -161,6 +184,13 @@ class OfflineTaskRunner:
                 }
                 if version is not None:
                     run_kwargs["items_override"] = _items_from_snapshot(frozen_items, run.dataset_id)
+                elif answer_source is AnswerSource.AGENT and run_kwargs["agent_version"] is not None:
+                    selected_tags = set(config.get("tags") or [])
+                    selected = [
+                        entry for entry in snapshot if not selected_tags or selected_tags.intersection(entry["tags"])
+                    ]
+                    run_kwargs["items_override"] = _items_from_snapshot(selected, run.dataset_id)
+                run.evaluator_configs = [evaluator.name for evaluator in evaluators]
                 if answer_source == AnswerSource.WORKFLOW:
                     run_kwargs["workflow_id"] = uuid.UUID(str(config["workflow_id"]))
                     if config.get("workflow_version") is not None:
@@ -169,24 +199,35 @@ class OfflineTaskRunner:
                 if answer_source == AnswerSource.INTENT:
                     run_kwargs["intent_package"] = config.get("intent_package")
 
-                await engine.run(**run_kwargs)
-                # engine.run marked the run completed; persist its scores + summary
-                await self._append_dataset_drift(run, session)
+                result = await engine.run(**run_kwargs)
+                await reader._append_dataset_drift(run, session)
+                if run.agent_version is not None:
+                    evidence = await load_scoped_evidence(session, run)
+                    await seal_builtin_result(session, run, evidence, result.tool_config_digest)
                 await session.commit()
-            except CostGuardrailExceededError as e:
-                logger.warning("Task run %s rejected by cost guardrail: %s", run_id, e)
-                run.status = RunStatus.FAILED.value
-                run.summary = {
-                    "error": "cost_guardrail_exceeded",
-                    "message": str(e),
-                }
-                run.completed_at = datetime.now(UTC)
+            except BaseException as exc:
+                if not isinstance(exc, (Exception, asyncio.CancelledError)):
+                    raise
+                summary = None
+                if isinstance(exc, CostGuardrailExceededError):
+                    summary = {"error": "cost_guardrail_exceeded", "message": str(exc)}
+                elif run.__dict__.get("status") == RunStatus.FAILED.value:
+                    summary = run.__dict__.get("summary")
+                await session.rollback()
+                failure = {"status": RunStatus.FAILED.value, "completed_at": datetime.now(UTC), "summary": summary}
+                await session.execute(
+                    update(EvaluationRunModel)
+                    .where(EvaluationRunModel.id == run_id, EvaluationRunModel.status == RunStatus.RUNNING.value)
+                    .values(**failure)
+                )
                 await session.commit()
-            except Exception:  # noqa: BLE001 — surface error state on the run row
-                logger.exception("Task run %s failed", run_id)
-                run.status = RunStatus.FAILED.value
-                run.completed_at = datetime.now(UTC)
-                await session.commit()
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                logger.warning("Offline evaluation %s failed", run_id, exc_info=exc)
+                return
+
+            if result.observation is not None:
+                emit_evaluation_observation(result.observation)
 
     async def _count_items(self, dataset_id: uuid.UUID) -> int:
         stmt = (
@@ -199,7 +240,9 @@ class OfflineTaskRunner:
         )
         return int((await self.db.execute(stmt)).scalar_one() or 0)
 
-    async def _snapshot_dataset(self, dataset_id: uuid.UUID) -> tuple[list[dict], str]:
+    async def _snapshot_dataset(
+        self, dataset_id: uuid.UUID, workspace_id: uuid.UUID | None = None
+    ) -> tuple[list[dict], str]:
         """Return a canonical-JSON snapshot of every dataset item + content hash.
 
         Serialization and hashing live in :mod:`hecate.ops.evaluation.snapshot`
@@ -217,6 +260,8 @@ class OfflineTaskRunner:
             )
             .order_by(EvaluationItemModel.created_at.asc(), EvaluationItemModel.id.asc())
         )
+        if workspace_id is not None:
+            stmt = stmt.where(EvaluationItemModel.workspace_id == workspace_id)
         items = list((await self.db.execute(stmt)).scalars().all())
         return build_snapshot(items)
 
@@ -241,7 +286,7 @@ class OfflineTaskRunner:
         # Re-count + re-hash against the live dataset using a fresh read.
         # We use a separate session-bound query because the runner already
         # has an open session by the time we are called.
-        _, current_hash = await self._snapshot_dataset(run.dataset_id)
+        _, current_hash = await self._snapshot_dataset(run.dataset_id, run.workspace_id)
 
         if current_hash == snapshot_hash:
             return

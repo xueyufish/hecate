@@ -26,6 +26,7 @@ from dataclasses import asdict
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from pydantic import BaseModel, StrictBool
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from hecate.core.auth_context import AuthContext
@@ -244,29 +245,33 @@ async def list_agent_publications(
         raise _forbidden(e) from e
 
 
+class AgentPublishRequest(BaseModel):
+    """Optional request for a publication quality waiver."""
+
+    force: StrictBool = False
+
+
 @router.post("/agents/{agent_id}/publish/{version}")
 async def publish_agent_version(
     agent_id: uuid.UUID,
     version: int,
     db: Annotated[AsyncSession, Depends(get_db)],
     ctx: Annotated[AuthContext, Depends(get_auth_context)],
-    body: dict | None = None,
+    body: AgentPublishRequest | None = None,
 ) -> dict:
-    """Publish a version (move the ``published_version`` pointer).
+    """Publish a version and store its evidence receipt.
 
-    The optional JSON body ``{"force": true}`` overrides a require-mode
-    evaluation gate; the bypass is recorded in the audit log. A rejected
-    publish returns 409 ``EVALUATION_GATE_BLOCKED`` with the gate
-    verdict. A successful publish persists a publication receipt
-    (candidate/baseline run identity, gate snapshots, outcome) in the same
-    transaction as the pointer move.
+    A boolean force request can waive a quality threshold for a verified
+    evaluation under existing publish permissions. Missing, stale or
+    unverifiable evidence in require mode returns 409 EVALUATION_GATE_BLOCKED.
     """
     service = AgentVersionService(db)
-    force = bool((body or {}).get("force") or False)
     try:
-        return await service.publish_version(
-            agent_id, version, force=force, actor_user_id=ctx.user_id, auth_context=ctx
+        result = await service.publish_version(
+            agent_id, version, force=body.force if body else False, actor_user_id=ctx.user_id, auth_context=ctx
         )
+        await db.commit()
+        return result
     except AgentPublishEvaluationGateBlockedError as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
