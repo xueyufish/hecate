@@ -23,6 +23,7 @@ from hecate_enterprise.scim.authority import directory_subject_taken
 from hecate_enterprise.scim.authority import router as authority_router
 from hecate_enterprise.scim.filter_parser import apply_scim_filter
 from hecate_enterprise.scim.models import from_scim_user, make_error, make_list_response, to_scim_user
+from hecate_enterprise.scim.restrictions import record_directory_restriction, restriction_audit_details
 
 logger = logging.getLogger(__name__)
 
@@ -312,6 +313,7 @@ def _audit_user_state(
                 "observed_at": datetime.now(UTC).isoformat(),
                 "source": "scim",
                 "decision": decision,
+                **restriction_audit_details(user),
                 "valid_until": user.scim_valid_until.isoformat() if user.scim_valid_until else None,
             },
         )
@@ -321,10 +323,7 @@ def _audit_user_state(
 def _record_active(user: UserModel, active: bool, *, initial: bool = False) -> None:
     observed_at = datetime.now(UTC)
     if not active:
-        user.active = False
-        if user.scim_disabled_at is None:
-            user.scim_disabled_at = observed_at
-        user.scim_valid_until = None
+        record_directory_restriction(user, observed_at, initial=initial)
     elif initial:
         # Only first provisioning establishes positive evidence on this route.
         user.scim_valid_until = observed_at + timedelta(seconds=settings.SCIM_EVIDENCE_MAX_AGE_SECONDS)

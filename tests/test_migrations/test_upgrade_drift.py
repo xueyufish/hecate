@@ -185,7 +185,7 @@ def test_single_head_and_upgrade_twice_is_idempotent(monkeypatch: pytest.MonkeyP
     cfg = _make_config(monkeypatch)
     try:
         heads = ScriptDirectory.from_config(cfg).get_heads()
-        expected_head = "007_scim_evidence"
+        expected_head = "008_scim_restrictions"
         assert heads == [expected_head], f"expected only {expected_head}, got {heads}"
 
         command.upgrade(cfg, "head")
@@ -431,8 +431,20 @@ def test_scim_evidence_upgrades_legacy_rows_and_preserves_existing_restrictions(
                     disabled_at,
                     None,
                 )
+                assert blocked.local_restricted and blocked.local_disabled_at is None
+                assert blocked.scim_last_restriction_at == disabled_at
                 prior = await db.get(UserModel, verified)
-                assert (prior.active, prior.scim_valid_until, prior.scim_subject) == (True, expires_at, None)
+                assert (prior.active, prior.scim_valid_until, prior.scim_subject) == (
+                    True,
+                    expires_at,
+                    "verified-bound-subject",
+                )
+                assert (prior.scim_organization_id, prior.scim_source_version, prior.scim_source_effective_at) == (
+                    org,
+                    4,
+                    disabled_at,
+                )
+                assert not prior.local_restricted
                 db.add(UserModel(id=administrator, email="operator@example.com", hashed_password="test-only"))
                 await db.flush()
                 db.add(OrganizationModel(id=org, name="Directory", slug="directory", owner_id=administrator))
@@ -512,6 +524,15 @@ def test_scim_evidence_upgrades_legacy_rows_and_preserves_existing_restrictions(
                 id=verified,
                 org=org,
                 expires_at=expires_at,
+            )
+        )
+        command.upgrade(cfg, "007_scim_evidence")
+        asyncio.run(
+            execute_sql(
+                "UPDATE users SET scim_subject = 'verified-bound-subject', scim_source_version = 4, "
+                "scim_source_effective_at = :effective WHERE id = :id",
+                effective=disabled_at,
+                id=verified,
             )
         )
         command.upgrade(cfg, "head")

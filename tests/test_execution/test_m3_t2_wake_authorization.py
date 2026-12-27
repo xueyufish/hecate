@@ -231,10 +231,36 @@ async def test_joint_scim_sponsor_authority_controls_initial_dispatch_and_durabl
         assert (await client.post(confirmation, headers=headers)).json() == {"decision": "replayed_or_older"}
         with pytest.raises(ChannelExecutionDeniedError):
             await channel_authority.check()
-        refused = await wake(task)
-        assert refused.detail == "sponsor_suspended"
-        assert refused.record.state is CommandState.REQUESTED
-        assert not store.get_task_state(task.task_ref).extra["wait"]["consumed"]
+        from hecate_enterprise.scim.restrictions import set_local_restriction
+
+        effective_at = datetime.now(UTC)
+        source_version = 4
+        second = await client.put(
+            path, headers=headers, json={"userName": "joint-sponsor@example.com", "active": False}
+        )
+        assert second.status_code == 200 and second.json()["active"] is False
+        assert (await client.post(confirmation, headers=headers)).json() == {"decision": "precedes_restriction"}
+        before = store.get_task_state(task.task_ref)
+        for directory_restored in (False, True):
+            with pytest.raises(ChannelExecutionDeniedError):
+                await channel_authority.check()
+            refused = await wake(task)
+            assert refused.detail == "sponsor_suspended"
+            assert refused.record.state is CommandState.REQUESTED
+            state = store.get_task_state(task.task_ref)
+            assert not state.extra["wait"]["consumed"]
+            assert state.extra["dispatch_starts"] == before.extra["dispatch_starts"]
+            if not directory_restored:
+                assert await set_local_restriction(db, sponsor_id, restricted=True, operator_id=OWNER, audit_org_id=ORG)
+                await db.commit()
+                effective_at = datetime.now(UTC)
+                assert (await client.post(confirmation, headers=headers)).json() == {"decision": "accepted"}
+        assert await set_local_restriction(db, sponsor_id, restricted=False, operator_id=OWNER, audit_org_id=ORG)
+        await db.commit()
+        await channel_authority.check()
+        assert (await wake(task)).record.state is CommandState.APPLIED
+        assert store.get_task_state(task.task_ref).extra["wait"]["consumed"]
+        assert store.run_for_task(task.task_ref) == task.run_ref
 
 
 async def test_legacy_wait_checks_disabled_original_initiator(enterprise_wait):

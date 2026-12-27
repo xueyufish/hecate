@@ -624,7 +624,22 @@ async def test_managed_wake_checks_platform_before_pull_apply_and_resume(
         assert host.store.get(command.command_id) is None
         assert api.calls == []
 
+        if scim:
+            from hecate_enterprise.scim.restrictions import set_local_restriction
+
+            async with test_session_factory.begin() as db:
+                assert await set_local_restriction(db, ADMIN, restricted=True, operator_id=operator_id, audit_org_id=WS)
         await set_account_active(True)
+        if scim:
+            assert (await pull())["receipt_only"] is True
+            assert await apply(offered) is None
+            assert not host.durable.wait_of(task_ref)["consumed"]
+            assert not await host.scheduler.drain_once()
+            assert api.calls == []
+            async with test_session_factory.begin() as db:
+                assert await set_local_restriction(
+                    db, ADMIN, restricted=False, operator_id=operator_id, audit_org_id=WS
+                )
         forged = {**offered, "local_run_ref": {**offered["local_run_ref"], "id": "wrong-run"}}
         assert await host.channel.check_wake_authority(forged) == "hold"
         effect = await apply(offered)

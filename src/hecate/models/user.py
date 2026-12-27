@@ -11,7 +11,7 @@ from datetime import datetime
 
 from pydantic import BaseModel as PydanticBase
 from pydantic import ConfigDict, EmailStr, Field
-from sqlalchemy import BigInteger, Boolean, DateTime, Index, String
+from sqlalchemy import BigInteger, Boolean, DateTime, Index, String, false
 from sqlalchemy.orm import Mapped, mapped_column
 
 from hecate.models.base import BaseModel
@@ -41,6 +41,9 @@ class UserModel(BaseModel):
     scim_source_version: Mapped[int | None] = mapped_column(BigInteger)
     scim_source_effective_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     scim_disabled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    scim_last_restriction_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    local_restricted: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
+    local_disabled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     preferred_locale: Mapped[str | None] = mapped_column(String(10), nullable=True, default=None)
 
     __table_args__ = (

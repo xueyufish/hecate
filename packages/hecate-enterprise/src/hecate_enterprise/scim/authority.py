@@ -24,6 +24,13 @@ from hecate.models.user import UserModel
 from hecate.models.workspace import WorkspaceModel
 from hecate.models.workspace_member import WorkspaceMemberModel, WorkspaceRole
 from hecate_enterprise.scim.auth import verify_scim_organization
+from hecate_enterprise.scim.restrictions import (
+    preserve_local_restriction,
+    project_active,
+    record_directory_restriction,
+    restriction_audit_details,
+    utc,
+)
 
 router = APIRouter()
 Db = Annotated[AsyncSession, Depends(get_db)]
@@ -46,10 +53,6 @@ class DirectoryProof(BaseModel):
     active: StrictBool
     effective_at: AwareDatetime
     valid_until: AwareDatetime
-
-
-def _utc(value: datetime) -> datetime:
-    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
 def _audit(db: AsyncSession, user_id: UUID, org: UUID, action: str, *, actor: UUID | None = None, **details) -> None:
@@ -164,6 +167,7 @@ async def enroll_legacy_user(user_id: UUID, request: EnrollmentRequest, db: Db, 
         async with db.begin_nested():
             if user.scim_organization_id is None:
                 user.scim_valid_until = None
+            preserve_local_restriction(user)
             user.scim_organization_id = org
             user.scim_subject = subject
             _audit(db, user_id, org, "SCIM_LEGACY_ENROLLED", actor=admin.user_id, workspace_id=str(workspace))
@@ -263,9 +267,11 @@ async def confirm_directory_user(user_id: UUID, db: Db, org: DirectoryOrg) -> di
             observed_at=datetime.now(UTC).isoformat(),
         )
         return {"decision": "subject_conflict"}
+    observed = datetime.now(UTC)
+    before = restriction_audit_details(user)
     try:
         async with db.begin_nested():
-            decision = _apply_proof(user, proof, datetime.now(UTC))
+            decision = _apply_proof(user, proof, observed)
             if decision == "accepted":
                 user.scim_subject = subject
             _audit(
@@ -277,8 +283,10 @@ async def confirm_directory_user(user_id: UUID, db: Db, org: DirectoryOrg) -> di
                 source="configured_directory",
                 version=proof.version,
                 effective_at=proof.effective_at.isoformat(),
-                observed_at=datetime.now(UTC).isoformat(),
+                observed_at=observed.isoformat(),
                 valid_until=user.scim_valid_until.isoformat() if user.scim_valid_until else None,
+                prior_restriction=before,
+                **restriction_audit_details(user),
             )
             await db.flush()
     except IntegrityError:
@@ -298,8 +306,9 @@ async def confirm_directory_user(user_id: UUID, db: Db, org: DirectoryOrg) -> di
 async def _locked_binding(db: AsyncSession, org: UUID, user_id: UUID, subject: str) -> UserModel:
     user = await db.scalar(
         select(UserModel)
-        .where(UserModel.id == user_id, UserModel.scim_organization_id == org)
-        .with_for_update()
+        .join(OrganizationModel, OrganizationModel.id == UserModel.scim_organization_id)
+        .where(UserModel.id == user_id, UserModel.scim_organization_id == org, OrganizationModel.deleted.is_(False))
+        .with_for_update(of=UserModel)
         .execution_options(populate_existing=True)
     )
     if user is None or user.deleted or (user.scim_subject or user.external_id) != subject:
@@ -312,23 +321,23 @@ def _apply_proof(user: UserModel, proof: DirectoryProof, now: datetime) -> str:
         return "invalid_source_time"
     if user.scim_source_version is not None and proof.version <= user.scim_source_version:
         return "replayed_or_older"
-    if user.scim_source_effective_at is not None and proof.effective_at < _utc(user.scim_source_effective_at):
+    if user.scim_source_effective_at is not None and proof.effective_at < utc(user.scim_source_effective_at):
         return "older_source_time"
     expires = min(proof.valid_until, proof.effective_at + timedelta(seconds=settings.SCIM_EVIDENCE_MAX_AGE_SECONDS))
     if proof.active:
         if expires <= now:
             return "expired_proof"
-        if user.scim_disabled_at is not None and proof.effective_at <= _utc(user.scim_disabled_at):
+        boundary = user.scim_last_restriction_at or user.scim_disabled_at
+        if boundary is not None and proof.effective_at <= utc(boundary):
             return "precedes_restriction"
-        if not user.active and user.scim_disabled_at is None:
+        if not user.active and user.scim_disabled_at is None and not user.local_restricted:
             return "locally_inactive"
-        user.active = True
         user.scim_disabled_at = None
+        user.scim_last_restriction_at = None
         user.scim_valid_until = expires
+        project_active(user)
     else:
-        user.active = False
-        user.scim_valid_until = None
-        user.scim_disabled_at = max(proof.effective_at, _utc(user.scim_disabled_at or proof.effective_at))
+        record_directory_restriction(user, proof.effective_at)
     user.scim_source_version = proof.version
     user.scim_source_effective_at = proof.effective_at
     return "accepted"

@@ -135,7 +135,7 @@ class AuthService:
         """
         result = await db.execute(select(UserModel).where(UserModel.email == email))
         user = result.scalar_one_or_none()
-        if user is None or not verify_password(password, user.hashed_password):
+        if user is None or not user.active or user.deleted or not verify_password(password, user.hashed_password):
             raise ValueError("Invalid credentials")
 
         org_id, workspace_id, role = await self._resolve_workspace_context(db, user.id)
@@ -169,7 +169,7 @@ class AuthService:
         user_id = UUID(payload["sub"])
         result = await db.execute(select(UserModel).where(UserModel.id == user_id))
         user = result.scalar_one_or_none()
-        if user is None or not user.active:
+        if user is None or not user.active or user.deleted:
             raise ValueError("User not found")
 
         # Re-resolve membership from the database — never carry the old
@@ -196,7 +196,11 @@ class AuthService:
             ValueError: If user is not a member of the target workspace.
         """
         result = await db.execute(
-            select(WorkspaceMemberModel).where(
+            select(WorkspaceMemberModel)
+            .join(UserModel, UserModel.id == WorkspaceMemberModel.user_id)
+            .where(
+                UserModel.active.is_(True),
+                UserModel.deleted.is_(False),
                 WorkspaceMemberModel.user_id == user_id,
                 WorkspaceMemberModel.workspace_id == workspace_id,
                 WorkspaceMemberModel.deleted.is_(False),
