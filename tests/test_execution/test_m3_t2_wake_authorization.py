@@ -140,6 +140,103 @@ async def _user(db, user_id, **values):
     await db.commit()
 
 
+async def test_joint_scim_sponsor_authority_controls_initial_dispatch_and_durable_wake(
+    enterprise_wait, harness, monkeypatch
+):
+    from fastapi import FastAPI
+    from hecate_enterprise.scim.authority import DirectoryProof
+    from hecate_enterprise.scim.users import router as scim_router
+    from httpx import ASGITransport, AsyncClient
+
+    from hecate.core.auth_context import AuthContext
+    from hecate.core.composition.principal_identity import ChannelExecutionAuthority, ChannelExecutionDeniedError
+    from hecate.core.config import settings
+    from hecate.core.database import get_db
+    from hecate.core.deps_workspace import get_auth_context
+    from hecate.models.channels import ChannelModel
+
+    db, store, worker, _, sponsor_id, _, submit, wake = enterprise_wait
+    channel = ChannelModel(workspace_id=WS, agent_id=harness["agent_id"], name="joint-api", type="api", status="active")
+    db.add(channel)
+    await db.flush()
+    channel_authority = ChannelExecutionAuthority(
+        db, workspace_id=WS, agent_id=harness["agent_id"], initiator_user_id=OWNER, channel_id=channel.id
+    )
+    await _membership(db, OWNER, role=WorkspaceRole.ADMIN)
+    await _user(db, sponsor_id, external_id="joint-durable-sponsor")
+    monkeypatch.setattr(settings, "SCIM_ENABLED", True)
+    monkeypatch.setattr(settings, "SCIM_ORGANIZATION_ID", ORG)
+    monkeypatch.setattr(settings, "SCIM_BEARER_TOKEN", "joint-durable-directory")
+    monkeypatch.setattr(settings, "SCIM_LEGACY_BINDINGS", {sponsor_id: "joint-durable-sponsor"})
+
+    async def session():
+        yield db
+        await db.commit()
+
+    app = FastAPI()
+    app.include_router(scim_router)
+    app.dependency_overrides[get_db] = session
+    app.dependency_overrides[get_auth_context] = lambda: AuthContext(OWNER, ORG, WS, WorkspaceRole.ADMIN, "jwt", None)
+    path = f"/scim/v2/Users/{sponsor_id}"
+    headers = {"Authorization": "Bearer joint-durable-directory"}
+    source_version = 2
+    effective_at = datetime.now(UTC)
+
+    async def lookup(org, subject):
+        assert (org, subject) == (ORG, "joint-durable-sponsor")
+        return DirectoryProof(
+            organization_id=org,
+            subject=subject,
+            version=source_version,
+            active=True,
+            effective_at=effective_at,
+            valid_until=effective_at + timedelta(minutes=5),
+        )
+
+    monkeypatch.setattr("hecate_enterprise.scim.authority._lookup_proof", lookup)
+
+    task = await submit()
+    held = store.get_task_state(task.task_ref)
+    assert held.lifecycle_state is TaskLifecycleState.QUEUED
+    assert held.extra["authority_hold_reason"] == "sponsor_unverified"
+    assert "wait" not in held.extra
+    with pytest.raises(ChannelExecutionDeniedError):
+        await channel_authority.check()
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        claim = await client.post(f"{path}/legacy-enrollment", json={"confirm": True})
+        assert claim.status_code == 200 and claim.json() == {"state": "enrolled"}, claim.text
+        assert not await worker.dispatch_once(task.task_ref)
+        confirmation = f"{path}/authority-confirmation"
+        assert (await client.post(confirmation, headers=headers)).json() == {"decision": "accepted"}
+        await channel_authority.check()
+        assert await worker.dispatch_once(task.task_ref)
+        assert store.get_task_state(task.task_ref).lifecycle_state is TaskLifecycleState.WAITING_INPUT
+
+        await _user(db, sponsor_id, scim_valid_until=datetime.now(UTC) - timedelta(seconds=1))
+        for duplicate_or_old_version in (2, 1):
+            source_version = duplicate_or_old_version
+            assert (await client.post(confirmation, headers=headers)).json() == {"decision": "replayed_or_older"}
+            assert (await wake(task)).detail == "identity_evidence_expired"
+            assert not store.get_task_state(task.task_ref).extra["wait"]["consumed"]
+        source_version = 3
+        assert (await client.post(confirmation, headers=headers)).json() == {"decision": "accepted"}
+
+        disabled = await client.patch(
+            path, headers=headers, json={"Operations": [{"op": "replace", "path": "active", "value": False}]}
+        )
+        assert disabled.status_code == 200 and disabled.json()["active"] is False
+        replay = await client.post(f"{path}/legacy-enrollment", json={"confirm": True})
+        assert replay.status_code == 200 and replay.json() == {"state": "enrolled"}
+        assert (await client.post(confirmation, headers=headers)).json() == {"decision": "replayed_or_older"}
+        with pytest.raises(ChannelExecutionDeniedError):
+            await channel_authority.check()
+        refused = await wake(task)
+        assert refused.detail == "sponsor_suspended"
+        assert refused.record.state is CommandState.REQUESTED
+        assert not store.get_task_state(task.task_ref).extra["wait"]["consumed"]
+
+
 async def test_legacy_wait_checks_disabled_original_initiator(enterprise_wait):
     db, store, _, _, _, principal_id, submit, wake = enterprise_wait
     task = await submit()

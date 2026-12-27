@@ -17,7 +17,7 @@ import asyncio
 import json
 import time
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -103,6 +103,9 @@ async def platform(auth_context: AuthContext, secrets):
 
     app = FastAPI()
     app.include_router(managed_router)
+    from hecate_enterprise.scim.users import router as scim_router
+
+    app.include_router(scim_router)
 
     async def override_get_db():
         async with test_session_factory() as session:
@@ -457,11 +460,16 @@ def _delivery_input(sequence: int) -> dict:
 
 
 @pytest.mark.parametrize(
-    ("kind", "permanent"),
-    [(ControlCommandKind.PROVIDE_INPUT, False), (ControlCommandKind.RESUME, False), (ControlCommandKind.RESUME, True)],
+    ("kind", "permanent", "scim"),
+    [
+        (ControlCommandKind.PROVIDE_INPUT, False, False),
+        (ControlCommandKind.RESUME, False, False),
+        (ControlCommandKind.RESUME, True, False),
+        (ControlCommandKind.RESUME, False, True),
+    ],
 )
 async def test_managed_wake_checks_platform_before_pull_apply_and_resume(
-    platform, tmp_path, monkeypatch, kind, permanent
+    platform, tmp_path, monkeypatch, kind, permanent, scim
 ):
     from dataclasses import replace
 
@@ -477,7 +485,50 @@ async def test_managed_wake_checks_platform_before_pull_apply_and_resume(
     api = _BusinessApi()
     host = _Host(profile_dir, platform["transport"], api=api)
 
+    from hecate.core.config import settings
+
+    directory_user = f"/scim/v2/Users/{ADMIN}"
+    directory_headers = {"Authorization": "Bearer joint-managed-directory"}
+    source_version = 0
+
+    async def directory_request(method, path, **kwargs):
+        async with httpx.AsyncClient(transport=platform["transport"], base_url="http://test") as client:
+            return await client.request(method, path, **kwargs)
+
     async def set_account_active(active):
+        if scim and active:
+            from hecate_enterprise.scim.authority import DirectoryProof
+
+            nonlocal source_version
+            source_version += 1
+
+            async def lookup(org, subject):
+                assert (org, subject) == (WS, "joint-managed-sponsor")
+                now = datetime.now(UTC)
+                return DirectoryProof(
+                    organization_id=org,
+                    subject=subject,
+                    version=source_version,
+                    active=True,
+                    effective_at=now,
+                    valid_until=now + timedelta(minutes=5),
+                )
+
+            monkeypatch.setattr("hecate_enterprise.scim.authority._lookup_proof", lookup)
+            response = await directory_request(
+                "POST", f"{directory_user}/authority-confirmation", headers=directory_headers
+            )
+            assert response.status_code == 200 and response.json() == {"decision": "accepted"}, response.text
+            return
+        if scim:
+            response = await directory_request(
+                "PATCH",
+                directory_user,
+                headers=directory_headers,
+                json={"Operations": [{"op": "replace", "path": "active", "value": active}]},
+            )
+            assert response.status_code == 200 and response.json()["active"] is active, response.text
+            return
         async with test_session_factory() as db:
             account = await db.get(UserModel, ADMIN)
             account.active = active
@@ -497,6 +548,30 @@ async def test_managed_wake_checks_platform_before_pull_apply_and_resume(
         assert await host.channel.pull_once() == 1
         task_ref = managed_task_ref(delivery_id)
         run_ref = managed_run_ref(delivery_id)
+        if scim:
+            from hecate.models.workspace_member import WorkspaceMemberModel, WorkspaceRole
+
+            operator_id = uuid.uuid4()
+            async with test_session_factory() as db:
+                account = await db.get(UserModel, ADMIN)
+                account.external_id = "joint-managed-sponsor"
+                db.add(UserModel(id=operator_id, email="joint-operator@example.com", hashed_password=uuid.uuid4().hex))
+                await db.flush()
+                db.add(WorkspaceMemberModel(user_id=operator_id, workspace_id=WS, role=WorkspaceRole.ADMIN))
+                await db.commit()
+            overrides = platform["transport"].app.dependency_overrides
+            auth = overrides[get_auth_context]()
+            monkeypatch.setitem(overrides, get_auth_context, lambda: replace(auth, user_id=operator_id))
+            monkeypatch.setattr(settings, "SCIM_ENABLED", True)
+            monkeypatch.setattr(settings, "SCIM_BEARER_TOKEN", "joint-managed-directory")
+            monkeypatch.setattr(settings, "SCIM_ORGANIZATION_ID", WS)
+            monkeypatch.setattr(settings, "SCIM_LEGACY_BINDINGS", {ADMIN: "joint-managed-sponsor"})
+            assert not await host.scheduler.drain_once()
+            assert api.calls == []
+            claim = await directory_request("POST", f"{directory_user}/legacy-enrollment", json={"confirm": True})
+            assert claim.status_code == 200 and claim.json() == {"state": "enrolled"}, claim.text
+            assert not await host.scheduler.drain_once()
+            await set_account_active(True)
         host.store.apply_task_state(task_ref, TaskLifecycleState.RUNNING)
         token = host.durable.park_wait(task_ref, run_ref, wake_kind=kind.value, contract_ref={})
         async with test_session_factory() as db:

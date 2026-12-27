@@ -171,3 +171,37 @@ S05 报告的崩溃、接管与迟到回执进程按撤权主体分别记录。P
 - `scripts/dev.py test tests/test_execution/test_task_authorization_enforcement.py -k initial_authority_hold -q -rs --tb=short` 退出 `0`，2 项通过。过期 IdP 证据和权威查询不可用时，生产执行装配的测试模型、工具、审批登记及 Action Ledger 调用或记录均为零。
 - 规划交接的 Workflow Callback、Attended Edge、Agent Child、Workflow Approval、Approval Decision、Kill Switch 和 Policy Chain 合并回归退出 `1`，244 项通过。唯一失败用例的合成 Run 缺少可验证的发起人和 Sponsor 绑定。补齐夹具后 `scripts/dev.py test tests/test_execution/test_kill_switch_state.py -q -rs --tb=short` 退出 `0`，21 项全部通过。
 - `scripts/dev.py test tests/test_execution/test_m3_t2_postgres.py -o junit_family=xunit1 -q -rs --tb=short` 在父任务授权分支修正后退出 `0`，S04–S06 的 6 项全部通过。
+
+## HECA-37 与 HECA-38 合入后的联合验收
+
+HECA-38 通过 PR #466 合入 `main`。在原托管 worktree 将阶段一提交 `572d9d9faaa5d16c6fdb17ab1f3d7ce78921a019` rebase 到 `db4eb8c727a2d200527bca2e3ba39eaf2027f36c`，基线 Tree 为 `c84aa72a9f928139eda8d8db2a8bc1d2b29a9bec`。唯一文件交集是 `tests/test_execution/test_unified_entry_cross_surface.py`，两边夹具变更自动合并。执行侧继续调用 M3-T3 合入的正式身份查询。
+
+| 编号 | 本轮证据 |
+| --- | --- |
+| RA43 | 已核对合入后的正式身份事实查询接口，执行侧无生产代码冲突。迁移后的隔离 PostgreSQL 上 M3-T3 身份并发与撤权可见性测试通过。 |
+| RA44 | 待认领的 SCIM Sponsor 令首次 Durable 派发保持排队，受管调度器拒绝启动且工具调用为零。 |
+| RA45 | 调用正式认领端点后仍需通过来源确认。确认后可以派发，通过正式 SCIM `PATCH` 停用后，Durable 与 Managed Runner 都保留未消费的等待令牌。 |
+| RA46 | 人为过期的证据在重复或较旧的目录版本确认后仍拒绝唤醒。停用后重放认领与目录版本仍保持拒绝。 |
+| RA47 | 同一合成租户的活动渠道入口授权关口和 Durable 执行共同拒绝待认领及停用的 Sponsor，新鲜证据通过两个关口。另复跑渠道发布和 IM 路由。 |
+| RA48 | 对同一类正式 SCIM 事实完成首次派发、Durable 等待恢复、Managed Runner 拉取后应用及重启再派发验证。 |
+| RA49 | 按阶段一矩阵、共享身份接口和任务书 §11 分组复验，命令组与退出结果见下。 |
+| RA50 | 将本轮最终提交交由独立评审复核 Git Tree。 |
+
+两条新联合路径使用真实 SCIM 认领、来源确认和停用路由。仅目录查询返回合成证明，平台和受管宿主通过 ASGI 实际交换命令与回执。认领返回成功时仍保持暂缓，直到第一份有效的目录证明提交。
+
+| 复验组 | 结果 |
+| --- | --- |
+| §11.6 主体、IdP、披露、发布、IM，加统一入口交叉测试 | 66 通过，退出 0。M3-T3 PostgreSQL 独立迁移测试另有 3 通过，退出 0，Alembic 应用至 `007_scim_evidence`。 |
+| §11.2 执行、Task Control、Timer、受管与 API | 174 通过，退出 0。新增 SCIM 场景及认领、目录新鲜度合并复验 33 通过，退出 0。最终定向复验 5 通过，25 项因 `-k` 筛选未选中，退出 0。 |
+| §11.3 Runner 专项及分层、契约 | 120 通过，退出 0。 |
+| §11.5 Runner 全量 | 591 通过、3 跳过，退出 0。Windows 使用短临时路径及既有隔离镜像 `hecate-runner-isolated:heca-37`。3 项因本机账户不支持符号链接而跳过。rebase 前后 Runner 源码包与构建输入一致。 |
+| `scripts/dev.py doctor`、`scripts/dev.py check all`、`git diff --check origin/main` | 退出 0。Ruff、格式和 mypy 检查通过。 |
+| §11.4 隔离 PostgreSQL | 29 通过，退出 0。S04、S05、S06 均实际运行。 |
+| A01–A48 补充执行组 | Workflow Callback、Attended Edge、Agent Child、Workflow Approval、Approval Decision、Kill Switch 和 Policy Chain 共 245 通过，退出 0。 |
+| §11.5 Durable 全量 | 配置隔离 PostgreSQL 后 488 通过、2 跳过，退出 0。跳过的是需要 PostgreSQL 锁语义的 SQLite 参数。 |
+
+S05 在联合基线上复跑的进程、fencing 和实写计数如下。各组都验证原 Run 保留未决对账，旧 claim 与迟到回执被拒绝。
+
+- principal 组崩溃、接管、迟到回执 PID 为 `[12580, 9056, 19172]`，fencing 为 `[1, 3]`，HTTP 写入 1 次，原 claim token 为 1。
+- sponsor 组崩溃、接管、迟到回执 PID 为 `[37040, 35256, 50616]`，fencing 为 `[1, 3]`，HTTP 写入 1 次，原 claim token 为 1。
+- initiator 组崩溃、接管、迟到回执 PID 为 `[51684, 31000, 20536]`，fencing 为 `[1, 3]`，HTTP 写入 1 次，原 claim token 为 1。
