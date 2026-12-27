@@ -664,7 +664,12 @@ async def test_end_cloud_handoff_write_once_and_inbox_delivery(harness_env, monk
     """Disconnected REST submission, one controlled write, and the original Run inbox."""
     from httpx import AsyncClient
 
+    from hecate.models.workspace_member import WorkspaceMemberModel, WorkspaceRole
     from tests.scenarios.baseline.controller_host_trusted_field_platform import _inbox_notice, _serve_task_routes
+
+    async with harness_env["session_factory"]() as db:
+        db.add(WorkspaceMemberModel(user_id=OWNER, workspace_id=WS, role=WorkspaceRole.EDITOR))
+        await db.commit()
 
     portal_closed = asyncio.Event()
 
