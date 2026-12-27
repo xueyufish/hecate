@@ -216,7 +216,12 @@ async def platform(auth_context: AuthContext, secrets):
             await db.flush()
             db.add(
                 AgentPrincipalModel(
-                    id=agent.id, agent_id=agent.id, workspace_id=WS, organization_id=WS, owner_user_id=ADMIN
+                    id=agent.id,
+                    agent_id=agent.id,
+                    workspace_id=WS,
+                    organization_id=WS,
+                    owner_user_id=ADMIN,
+                    sponsor_bound_at=datetime.now(UTC),
                 )
             )
             deployment = AgentDeploymentModel(
@@ -235,7 +240,7 @@ async def platform(auth_context: AuthContext, secrets):
             db.add(deployment)
             await db.commit()
             chain = IdentityChain(
-                initiator=None,
+                initiator=str(ADMIN),
                 principal_id=str(agent.id),
                 workload=WorkloadIdentity(
                     deployment=deployment_ref("hecate", str(deployment.id)), workload_id="hecate:managed"

@@ -848,8 +848,10 @@ async def _run(
 ) -> None:
     registry = TaskRunRegistry(db)
     payload = await asyncio.to_thread(self._store.get_task_input, task_ref) or {}
-    harness_entry = payload.get("harness_entry_owned") is True
-    if "identity_chain" in payload and not harness_entry:
+    if payload.get("harness_entry_owned") is True:
+        await self._dispatch_harness_entry_owned(db, task_ref, record, payload, context, lease)
+        return
+    if "identity_chain" in payload:
         from hecate.execution.task_registration import ensure_submission_registration
 
         try:
@@ -875,9 +877,6 @@ async def _run(
     if not await self._authorize_continuation(
         db, task_ref, record, context, lease, run_id=latest.id if latest is not None else None, verify_linkage=True
     ):
-        return
-    if harness_entry:
-        await self._dispatch_harness_entry_owned(db, task_ref, record, payload, context, lease)
         return
 
     if context.workflow_controller_step and latest is not None:

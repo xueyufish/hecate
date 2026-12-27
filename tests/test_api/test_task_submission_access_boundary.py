@@ -16,6 +16,7 @@ from __future__ import annotations
 import uuid
 from copy import deepcopy
 from dataclasses import replace
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 
@@ -124,6 +125,11 @@ async def env(harness, auth_context, monkeypatch):
                 slug=f"ws-{DEFAULT_WORKSPACE_ID.hex}",
             )
         )
+        db.add(
+            WorkspaceMemberModel(
+                workspace_id=DEFAULT_WORKSPACE_ID, user_id=auth_context.user_id, role=WorkspaceRole.ADMIN
+            )
+        )
         agent = AgentModel(workspace_id=DEFAULT_WORKSPACE_ID, name="submission-boundary")
         db.add(agent)
         await db.flush()
@@ -142,6 +148,7 @@ async def env(harness, auth_context, monkeypatch):
                 workspace_id=DEFAULT_WORKSPACE_ID,
                 organization_id=auth_context.org_id,
                 owner_user_id=auth_context.user_id,
+                sponsor_bound_at=datetime.now(UTC),
             )
         )
         db.add(

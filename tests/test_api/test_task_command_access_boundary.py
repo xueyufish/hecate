@@ -16,6 +16,7 @@ from __future__ import annotations
 import uuid
 from copy import deepcopy
 from dataclasses import replace
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -42,6 +43,7 @@ from hecate.models.agent_version import AgentVersionModel
 from hecate.models.organization import OrganizationModel
 from hecate.models.run import RunModel
 from hecate.models.task import TaskModel
+from hecate.models.user import UserModel
 from hecate.models.workspace import WorkspaceModel
 from hecate.models.workspace_member import WorkspaceMemberModel, WorkspaceRole
 from tests.conftest import DEFAULT_WORKSPACE_ID
@@ -73,8 +75,9 @@ def _system_ctx() -> AuthContext:
 
 
 @pytest.fixture
-async def env(db_session, auth_context, tmp_path, monkeypatch):
+async def env(db_session, auth_context, tmp_path, monkeypatch, workspace_member_fixture):
     """W1 (default workspace) task under an SQL suite with swappable auth."""
+    db_session.add(UserModel(id=auth_context.user_id, email="execution-owner@example.com", hashed_password="unused"))
     agent = AgentModel(workspace_id=DEFAULT_WORKSPACE_ID, name="command-boundary")
     db_session.add(agent)
     await db_session.flush()
@@ -92,6 +95,7 @@ async def env(db_session, auth_context, tmp_path, monkeypatch):
         workspace_id=DEFAULT_WORKSPACE_ID,
         organization_id=auth_context.org_id,
         owner_user_id=auth_context.user_id,
+        sponsor_bound_at=datetime.now(UTC),
     )
     deployment = AgentDeploymentModel(
         agent_id=agent.id,

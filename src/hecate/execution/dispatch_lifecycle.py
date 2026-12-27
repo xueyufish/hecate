@@ -685,6 +685,10 @@ async def _resume_harness_entry(
     if latest is None:
         await self._finish_reconciliation(task_ref, record, lease, reconciliation)
         return
+    if not await self._authorize_continuation(
+        db, task_ref, record, context, lease, run_id=latest.id, verify_linkage=True
+    ):
+        return
     frozen = await load_harness_binding(db, str(latest.id), context.workspace_id)
     if not isinstance(frozen, dict) or frozen.get("harness_type") != "deepagents":
         await self._finish_reconciliation(task_ref, record, lease, reconciliation)

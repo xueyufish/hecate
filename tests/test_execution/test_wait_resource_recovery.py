@@ -92,6 +92,7 @@ async def stack(tmp_path: Path, monkeypatch):
     from hecate.models.organization import OrganizationModel
     from hecate.models.user import UserModel
     from hecate.models.workspace import WorkspaceModel
+    from hecate.models.workspace_member import WorkspaceMemberModel, WorkspaceRole
     from tests.test_execution.conftest import _harness_schema_name, _pg_url_with_schema
 
     postgres_url = os.environ.get("HECATE_STEP6_POSTGRES_URL")
@@ -124,6 +125,7 @@ async def stack(tmp_path: Path, monkeypatch):
         db.add(WorkspaceModel(id=ws_id, org_id=org_id, name="wr-ws", slug="wr-ws"))
         db.add(UserModel(id=user_id, email="wr@example.com", hashed_password=uuid.uuid4().hex))
         await db.flush()
+        db.add(WorkspaceMemberModel(workspace_id=ws_id, user_id=user_id, role=WorkspaceRole.EDITOR))
         agent = AgentModel(workspace_id=ws_id, name="wait-resource-agent")
         db.add(agent)
         await db.flush()
@@ -137,7 +139,12 @@ async def stack(tmp_path: Path, monkeypatch):
         await db.flush()
         db.add(
             AgentPrincipalModel(
-                id=agent.id, agent_id=agent.id, workspace_id=ws_id, organization_id=org_id, owner_user_id=user_id
+                id=agent.id,
+                agent_id=agent.id,
+                workspace_id=ws_id,
+                organization_id=org_id,
+                owner_user_id=user_id,
+                sponsor_bound_at=datetime.now(UTC),
             )
         )
         db.add(

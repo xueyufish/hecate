@@ -164,7 +164,12 @@ async def _agent_with_tools(harness, name: str) -> Any:
         await db.flush()
         db.add(
             AgentPrincipalModel(
-                id=agent.id, agent_id=agent.id, workspace_id=WS, organization_id=ORG, owner_user_id=OWNER
+                id=agent.id,
+                agent_id=agent.id,
+                workspace_id=WS,
+                organization_id=ORG,
+                owner_user_id=OWNER,
+                sponsor_bound_at=datetime.now(UTC),
             )
         )
         db.add(
@@ -186,7 +191,7 @@ async def _agent_with_tools(harness, name: str) -> Any:
         return agent.id
 
 
-async def _submit_workflow(harness, agent_id, steps: list[dict], *, user_id: Any = None, **workflow_extra: Any) -> Any:
+async def _submit_workflow(harness, agent_id, steps: list[dict], *, user_id: Any = OWNER, **workflow_extra: Any) -> Any:
     from hecate.execution.task_control import TaskControlService
 
     async with harness["session_factory"]() as db:
@@ -304,7 +309,14 @@ async def test_client_cannot_mint_a_workflow_budget_slice(harness) -> None:
 
 async def test_controller_step_runs_the_real_chain_and_advances_the_parent(harness, llm_stub, monkeypatch) -> None:
     agent_id = await _agent_with_tools(harness, "workflow-controller-agent")
+    from hecate.models.user import UserModel
+    from hecate.models.workspace_member import WorkspaceMemberModel, WorkspaceRole
+
     human = uuid.uuid5(ORG, "human-initiator")
+    async with harness["session_factory"]() as db:
+        db.add(UserModel(id=human, email="workflow-initiator@example.com", hashed_password="unused"))
+        db.add(WorkspaceMemberModel(workspace_id=WS, user_id=human, role=WorkspaceRole.EDITOR))
+        await db.commit()
     parent = await _submit_workflow(
         harness,
         agent_id,

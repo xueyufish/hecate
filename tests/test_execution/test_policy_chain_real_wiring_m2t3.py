@@ -250,7 +250,14 @@ async def _declare(session_factory, agent_id, workspace_id, *, version_no: int) 
 
 async def _activate_workspace(session_factory, workspace_id, owner_id) -> None:
     async with session_factory() as db:
-        db.add(WorkspaceMemberModel(workspace_id=workspace_id, user_id=owner_id, role=WorkspaceRole.ADMIN))
+        member = (
+            await db.scalars(
+                select(WorkspaceMemberModel).where(
+                    WorkspaceMemberModel.workspace_id == workspace_id, WorkspaceMemberModel.user_id == owner_id
+                )
+            )
+        ).one()
+        member.role = WorkspaceRole.ADMIN
         await db.commit()
         receipt = await KillSwitchService(db).activate(
             workspace_id=workspace_id,

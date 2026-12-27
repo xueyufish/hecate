@@ -24,6 +24,7 @@ import pytest
 
 from hecate.contracts.execution.durable import CommandState
 from hecate.execution.task_control import TaskControlService
+from tests.test_execution.conftest import HARNESS_OWNER
 from tests.test_execution.conftest import HARNESS_WS as WS
 
 
@@ -95,7 +96,7 @@ async def _submit_workflow(harness, steps: list[dict], *, on_failure: str = "fai
     async with harness["session_factory"]() as db:
         result = await _service_of(harness, db).submit(
             workspace_id=WS,
-            user_id=None,  # system-initiated
+            user_id=HARNESS_OWNER,
             goal="parent workflow",
             agent_id=harness["agent_id"],
             input={

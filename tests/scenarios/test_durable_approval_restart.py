@@ -90,6 +90,7 @@ async def restart_stack(tmp_path: Path, request):
     from hecate.models.organization import OrganizationModel
     from hecate.models.user import UserModel
     from hecate.models.workspace import WorkspaceModel
+    from hecate.models.workspace_member import WorkspaceMemberModel, WorkspaceRole
 
     org_id = uuid.UUID(int=1)
     ws_id = uuid.UUID(int=2)
@@ -98,6 +99,7 @@ async def restart_stack(tmp_path: Path, request):
         db.add(OrganizationModel(id=org_id, name="e2e-org", slug="e2e-org", owner_id=user_id))
         db.add(WorkspaceModel(id=ws_id, org_id=org_id, name="e2e-ws", slug="e2e-ws"))
         db.add(UserModel(id=user_id, email="e2e@example.com", hashed_password=uuid.uuid4().hex))
+        db.add(WorkspaceMemberModel(workspace_id=ws_id, user_id=user_id, role=WorkspaceRole.EDITOR))
         # Plain-FK mappers flush alphabetically (AgentModel before
         # WorkspaceModel); flush the tenant rows before the agent's
         # workspace foreign key needs them.
@@ -127,6 +129,7 @@ async def restart_stack(tmp_path: Path, request):
                 workspace_id=ws_id,
                 organization_id=org_id,
                 owner_user_id=user_id,
+                sponsor_bound_at=datetime.now(UTC),
             )
         )
         from hecate.models.tool_policy import ToolPolicyModel
