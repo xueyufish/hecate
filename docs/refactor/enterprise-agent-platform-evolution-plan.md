@@ -216,10 +216,10 @@ M1 删除独立图执行栈与全栈历史包袱、重建干净的数据基线�
 | ☑   | M2-T4 · 租户、Agent 与部署级紧急停止         | 已合入主线（#450） | M2-T3（#449 已合入） | [实施与联合验收](../research/m2-t4-kill-switch.md)记录三级冻结、真实派发阻断、受管 Runner 实时撤权和 PostgreSQL 并发验证 |
 | ☐   | M2-T5 · Skill 资产包与 Rule of Two 门禁 | 工程已合入，S02 联合验收待补 | M1-T3 的 SkillVersion 受控对象引用与不可变包摘要契约（已完成） | [Skill 资产包治理与联合验收](../research/m2-t5-skill-package-governance.md)（#455、#457）。已验证完整包冻结、动态能力检查、Child Run 授权收窄及 MinIO → Docker → T0 Gateway 路径。待补跨入口共享产物与分段隔离验证，具名业务外发与 M3-T1 联验。 |
 | ☐   | M3-T1 · 强制执行点与通用连接器契约             | 参考环境验收通过，生产待验 | M2-T3                               | [Gateway 与 Sandbox 实施记录](../research/m3-t1-gateway-sandbox-pep.md)覆盖资源授权、受管 Runner 隔离和回执重验（#452、#456、#458、#459）。[签名 Runner 联合场景](../../tests/scenarios/test_runner_managed_skill_gateway.py)覆盖冻结版本、失权结算与严格输出校验（#460、#461、#462）。具名下游、真实 OBO 和生产部署证据待补。 |
-| ☐   | M3-T2 · 唤醒重验与撤权对账                 | 可开工，优先验证 S05 | M2-T2                               | [持久化执行层](../research/m2-t2-durable-execution.md)已合入（#447），审批与租约的 PostgreSQL 基线已通过。先补齐任务终止后未决写入的对账可见性，再联合验证 S04、S05、S06。 |
-| ☐   | M3-T3 · 企业身份映射与 AI 身份披露           | 可并行开工 | M1-T2                               | M1-T2 已完成。与 M3-T2 约定主体状态、责任人撤权生效时间和授权无法核实时的处理。 |
+| ☐   | M3-T2 · 唤醒重验与撤权对账                 | 开发及联合验收完成，生产待验 | M2-T2                               | [唤醒重验与对账](../research/m3-t2-wake-reconciliation.md)已合入（#465、#467）。隔离 PostgreSQL 的 S04、S05、S06 跨进程演练通过。待在具名业务租户实测撤权传播时延并核对下游写入流水。 |
+| ☐   | M3-T3 · 企业身份映射与 AI 身份披露           | 开发及联合验收完成，生产待验 | M1-T2                               | [企业身份与撤权治理](../research/m3-t3-enterprise-identity.md)已合入（#464、#466、#468）。多次停用及本地与目录限制叠加已通过联合复验。待联调真实企业 IdP 和 IM，核验生产历史账号迁移与恢复。 |
 | ☐   | M3-T4 · 评测信封与 OTel 观测契约           | 可并行开工 | M1-T2                               | M1-T2 已完成。可独立推进评测信封、导出脱敏与 OTel 契约验证。 |
-| ☐   | M3-T5 · PostgreSQL 与 S3 生产符合性     | 等待前置 | M3-T1、M3-T2                         | 汇合 M3-T1 的生产部署证据与 M3-T2 的撤权对账结果，再验证 PostgreSQL、S3/MinIO 联合恢复及配额。 |
+| ☐   | M3-T5 · PostgreSQL 与 S3 生产符合性     | 等待前置 | M3-T1、M3-T2                         | M3-T2 的撤权对账代码已就绪。待补齐 M3-T1 的生产部署证据与 M3-T2 的生产撤权对账记录，再验证 PostgreSQL、S3/MinIO 联合恢复及配额。 |
 | ☐   | M4-T1 · MCP 治理网关                  | 等待前置        | M3-T1                               | M3-T1 后如有具名客户与可对账动作，可先就普通工具调用路径做单连接器受限试点                                                                                                                                                                            |
 | ☐   | M4-T2 · 跨环境任务与成果交接       | 等待前置        | M2-T1、M2-T2、M3-T2、M3-T3             | —                                                                                                                                                                                                                  |
 | ☐   | M4-T3 · 组织级 Skill 分发与 Agent 指令改进        | 等待前置        | M2-T1、M2-T5、M3-T4                   | 启动还需跨人复用达标，以及经脱敏与人工复核的真实失败样本和迭代痛点                                                                                                                                                                                  |
@@ -408,7 +408,7 @@ M1 删除独立图执行栈与全栈历史包袱、重建干净的数据基线�
 
 ### M3 规划：PG + S3 生产强制治理、通用受控连接器、可插拔评估/观测与生产符合性
 
-> **并行安排**：优先启动 `M3-T2`，同时补齐 `M3-T1` 生产验收。`M3-T3` 负责提供身份和撤权事实，`M3-T2` 负责在唤醒和派发时执行判定。若引入新的共享身份接口，先合入提供方，再由消费方复验。`M3-T4` 可独立推进。`M3-T5` 待 `M3-T1` 与 `M3-T2` 的前置条件满足后开展联合演练。
+> **并行安排**　`M3-T2` 与 `M3-T3` 已完成开发和受控环境联合验收。[联合复验记录](../research/m3-t3-enterprise-identity.md)覆盖 Channel、Durable 与 Managed Runner。生产验收共用同一具名租户，由 `M3-T3` 核对身份来源与撤权生效时间，`M3-T2` 核对唤醒、派发和对账结果。`M3-T4` 可独立推进，`M3-T5` 仍需汇合 `M3-T1` 与 `M3-T2` 的生产证据。
 
 #### Task M3-T1：进程与网络强制执行点（PEP）及通用连接器契约
 - **前置依赖**：`M2-T3`
@@ -430,8 +430,9 @@ M1 删除独立图执行栈与全栈历史包袱、重建干净的数据基线�
 
 #### Task M3-T2：唤醒实时重验与“撤权 vs 未知副作用对账”状态机闭环
 - **前置依赖**：`M2-T2`
-- **启动依据**：M2-T2 已提供持久化等待、恢复与动作账本，可复用 M2-T3 的审批绑定和 M2-T4 的冻结检查。M3-T1 的外部环境验收不阻塞本项开工。
-- **S05 回归起点**：[对账视图](../../src/hecate/execution/task_control.py)先筛选 `reconciliation_required` 任务，再汇总各次 Run 的动作。隔离样本中，同一笔已认领且未收到回执的非幂等写入在账本中仍为 `pending_reconciliation`，任务处于 `failed` 时对账列表却不再显示该动作。先将此差异固化为回归测试，再用 PostgreSQL 真进程验证崩溃、撤权、接管与迟到回执的交叉情形。
+- **已验证**　首次派发、等待唤醒和接管时均复核原始发起人、Principal 与 Sponsor。授权暂停或证据过期时，Durable 和 Managed Runner 保留未消费的等待令牌。合法恢复后，重复命令不会重复派发业务动作。
+- **跨进程验收**　[PostgreSQL 演练](../../tests/test_execution/test_m3_t2_postgres.py)覆盖等待期间撤权（S04）、崩溃接管与迟到回执（S05）及并发审批消费（S06）。S05 中，撤权阻止后续派发，任务终止后[对账视图](../../src/hecate/execution/task_control.py)仍显示原 Run 的 `pending_reconciliation` 动作。
+- **生产待验**　在具名租户记录 IdP 撤权生效、平台观察到变更、唤醒与派发拒绝的时间，实测端到端传播时延。结合 M3-T1 的具名下游，按原动作核对业务流水、回执和账本，确认撤权后无新增派发，结果未知的写入仍可对账且未盲目重发。
 - **模块所有权（Hotspot）**：`src/hecate/execution/task_control.py`、`src/hecate/execution/approval_decision.py`、PostgreSQL 跨进程恢复测试
 - **删除（Delete）**：
   - 清理任何在 `provide_input`、`resume`、端侧协同回调、计时器到期或 Worker 崩溃接管时沿用缓存权限而不重查当前有效授权的代码路径。
@@ -440,10 +441,14 @@ M1 删除独立图执行栈与全栈历史包袱、重建干净的数据基线�
   - **修正撤权与未知副作用的交叉状态机（S05）**：当 Worker 崩溃恢复重验发现用户/Agent 已被撤权时，立即阻断一切未派发新动作并将 `Run` 移向终止；**但同时检查 `Action Ledger`，若存在崩溃前已 `claimed` 且无最终回执的外部写动作，任务对账视图必须强制保留并暴露 `pending_reconciliation` 告警，严禁被 `unauthorized/failed` 静默覆盖**。
 - **新增（Add）**：
   - 新增 PostgreSQL 跨进程 S04、S05、S06 真进程终止、并发撤权与迟到回执竞态演练用例。
-- **独立验证命令**：`python -m pytest tests/test_execution/test_approval_decision_postgres.py tests/test_execution/test_managed_lease_postgres_review.py -q -rs`。分别配置隔离测试库的 `HECATE_STEP6_POSTGRES_URL`（psycopg）与 `HECATE_REVIEW_POSTGRES_URL`（asyncpg）。该命令只覆盖已有基线，另附 S04–S06 新增竞态演练结果。
+- **独立验证命令**　`python -m pytest tests/test_execution/test_m3_t2_postgres.py tests/test_execution/test_approval_decision_postgres.py tests/test_execution/test_managed_lease_postgres_review.py -q -rs`。分别配置隔离测试库的 `HECATE_STEP6_POSTGRES_URL`（psycopg）与 `HECATE_REVIEW_POSTGRES_URL`（asyncpg），确认 S04、S05、S06 均实际执行。
 
 #### Task M3-T3：企业 IdP Agent 身份映射、责任人撤权联动与终端 AI 披露
-- **前置依赖**：`M1-T2`（可与 `M3-T1`、`M3-T2`、`M3-T4` 并行）
+- **前置依赖**　`M1-T2`
+- **已验证**　企业非人类身份与人类责任人绑定、历史账号认领和终端 AI 身份披露已实现。Channel 与 M3-T2 共用[实时身份快照](../../src/hecate/execution/principal_status.py)。[目录确认](../../packages/hecate-enterprise/src/hecate_enterprise/scim/authority.py)拒绝生效时间早于或等于最新停用边界的正面证明。目录恢复不能解除本地停用，解除本地限制也不能覆盖目录停用。
+- **生产待验**
+  - 在具名租户联调真实企业 IdP、SCIM 和 IM，核验 Agent 身份与责任人映射、停用或离职后的执行限制、合法恢复及终端 AI 身份披露。将来源生效时间与 M3-T2 的执行记录关联，核对实际传播时延。
+  - 按[历史账号和人工恢复说明](../research/m3-t3-enterprise-identity.md#历史账号和人工恢复)暂停旧版身份写入，执行 [008_scim_restrictions](../../alembic/versions/008_scim_restrictions.py) 迁移。核对历史主体映射、限制来源及有效期。对来源不明的停用记录保留限制，经授权核验后再解除。受 SCIM 管理的此类账号还须取得晚于核验边界的新鲜目录证明。
 - **模块所有权（Hotspot）**：`src/hecate/enterprise/auth/`、`src/hecate/execution/principal_registry.py`、`src/hecate/channel/`
 - **删除（Delete）**：
   - 清理无责任人绑定的匿名或孤立生产 Agent 激活路径。
@@ -451,7 +456,7 @@ M1 删除独立图执行栈与全栈历史包袱、重建干净的数据基线�
   - 在 `src/hecate/enterprise/auth/` 与 `src/hecate/execution/principal_registry.py` 中，支持将 `agent_principal` 绑定至企业外部 IdP 的非人类身份（NHI / Agent ID），并强制关联人类责任人（Human Sponsor）；当责任人账号在 IdP 中停用或离职时，连带中止或收窄其名下 Agent 的自动执行权限。
 - **新增（Add）**：
   - 在面向终端用户的聊天、IM 渠道与对外协议响应中新增可配置的 **AI 身份披露（AI Disclosure）** 标识。
-- **独立验证命令**：`python -m pytest tests/test_enterprise/ tests/test_execution/ -k "principal or auth" -q`
+- **独立验证命令**　`python -m pytest tests/test_enterprise/ tests/test_execution/ -k "principal or auth or scim" -q -rs`。另用 `HECATE_M3_T3_POSTGRES_URL`（asyncpg）指定已迁移的本机隔离库，库名以 `hecate_m3_t3_` 开头，运行 `python -m pytest tests/test_execution/test_m3_t3_identity_postgres.py tests/test_migrations/test_upgrade_drift.py -q -rs`。迁移测试使用单独的 `DRIFT_ADMIN_URL`，跳过的场景须补跑。
 
 #### Task M3-T4：版本化评测结果信封与 OTel `gen_ai.*` 观测导出契约
 - **前置依赖**：`M1-T2`（可与 `M3-T1`～`M3-T3` 并行）
