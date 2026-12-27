@@ -26,7 +26,7 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -40,6 +40,9 @@ from hecate.execution.managed_credentials import (
 )
 from hecate.models.managed_delivery import ManagedDeliveryModel
 from hecate.models.standalone_enrollment import AdmissionResult, StandaloneEnrollmentModel
+
+if TYPE_CHECKING:
+    from hecate.execution.wake_authorization import WakeAuthority
 
 DELIVERY_PENDING = "pending"
 DELIVERY_DELIVERED = "delivered"
@@ -363,6 +366,7 @@ class ManagedDeliveryService:
         delivery_row_id: uuid.UUID,
         local_task_ref: dict[str, Any],
         local_run_ref: dict[str, Any],
+        host: HostContext | None = None,
     ) -> ManagedDeliveryModel:
         """Record the host's accept receipt; idempotent, conflict-rejecting.
 
@@ -371,8 +375,12 @@ class ManagedDeliveryService:
         rejected instead of overwritten.
         """
 
-        row = await self._session.get(ManagedDeliveryModel, delivery_row_id)
-        if row is None or row.deleted:
+        row = await self._session.get(ManagedDeliveryModel, delivery_row_id, with_for_update=True)
+        if (
+            row is None
+            or row.deleted
+            or (host is not None and (row.enrollment_id != host.enrollment_id or row.workspace_id != host.workspace_id))
+        ):
             raise ManagedChannelError(f"delivery {delivery_row_id} not found")
         if row.state == DELIVERY_DELIVERED:
             accepted = row.accepted_refs or {}
@@ -449,6 +457,58 @@ class ManagedDeliveryService:
             )
         )
 
+    async def _bound_authority(
+        self, delivery: ManagedDeliveryModel, platform_run_ref: dict[str, Any], *, require_current: bool = False
+    ) -> WakeAuthority:
+        from hecate.execution.governance_revocation import uuid_or_none
+        from hecate.execution.wake_authorization import UNVERIFIED, WakeAuthority, read_task_authority
+        from hecate.models.run import RunModel
+
+        task_id = uuid_or_none(delivery.task_ref.get("id"))
+        run_id = uuid_or_none(platform_run_ref.get("id"))
+        if task_id is None or run_id is None:
+            return WakeAuthority(UNVERIFIED)
+        runs = select(RunModel.id, RunModel.deployment_id).where(
+            RunModel.workspace_id == delivery.workspace_id, RunModel.task_id == task_id
+        )
+        if require_current:
+            runs = runs.order_by(RunModel.attempt_no.desc()).limit(1)
+        else:
+            runs = runs.where(RunModel.id == run_id)
+        bound = (await self._session.execute(runs)).one_or_none()
+        if bound is None or bound.id != run_id:
+            return WakeAuthority(UNVERIFIED)
+        authority = await read_task_authority(
+            self._session, workspace_id=delivery.workspace_id, task_id=task_id, run_id=run_id
+        )
+        if authority.reason is None and await self._delivery_frozen(delivery, deployment_id=bound.deployment_id):
+            return WakeAuthority(UNVERIFIED)
+        return authority
+
+    async def wake_command_authority(
+        self, host: HostContext, command: Any, local_task_ref: dict[str, Any], local_run_ref: dict[str, Any] | None
+    ) -> WakeAuthority:
+        """Read wake authority for this enrollment's current accepted attempt."""
+        from hecate.contracts.execution.durable import CommandState, ControlCommandKind
+        from hecate.execution.wake_authorization import UNVERIFIED, WakeAuthority
+
+        if (
+            command is None
+            or command.extra.get("workspace_id") != str(host.workspace_id)
+            or command.state is not CommandState.REQUESTED
+            or command.kind not in (ControlCommandKind.PROVIDE_INPUT, ControlCommandKind.RESUME)
+            or command.run_ref is None
+            or local_run_ref is None
+            or not await self.validate_command_receipt(
+                host, command=command, local_task_ref=local_task_ref, local_run_ref=local_run_ref
+            )
+        ):
+            return WakeAuthority(UNVERIFIED)
+        delivery = await self._find_host_delivery(host, local_task_ref)
+        if delivery is None or not _same_ref(delivery.task_ref, command.task_ref.to_dict()):
+            return WakeAuthority(UNVERIFIED)
+        return await self._bound_authority(delivery, command.run_ref.to_dict(), require_current=True)
+
     async def associate_attempt(
         self,
         host: HostContext,
@@ -466,16 +526,27 @@ class ManagedDeliveryService:
             await assert_host_not_frozen(host, self._session)
             if await self._delivery_frozen(delivery):
                 raise KillSwitchFrozenError("the accepted delivery is frozen; managed execution is held")
+            authority = await self._bound_authority(delivery, delivery.run_ref)
+            if authority.reason is not None:
+                raise ManagedChannelError(f"managed execution held: {authority.reason}")
+
+        async def authorized_ref(platform_ref: dict[str, Any]) -> dict[str, Any]:
+            if starting_execution:
+                verdict = await self._bound_authority(delivery, platform_ref, require_current=True)
+                if verdict.reason is not None:
+                    raise ManagedChannelError(f"managed execution held: {verdict.reason}")
+            return platform_ref
+
         accepted = dict(delivery.accepted_refs)
         if accepted.get("task_ref") != local_task_ref:
             raise ManagedChannelError("attempt task reference does not match the accepted delivery")
         if accepted.get("run_ref") == local_run_ref:
-            return dict(delivery.run_ref)
+            return await authorized_ref(dict(delivery.run_ref))
 
         successors = list(accepted.get("successor_runs") or [])
         for mapping in successors:
             if mapping.get("local_run_ref") == local_run_ref:
-                return dict(mapping["platform_run_ref"])
+                return await authorized_ref(dict(mapping["platform_run_ref"]))
 
         from hecate.contracts.execution.identity import IdentityChain
         from hecate.contracts.execution.references import BackendRef, RefKind
@@ -508,7 +579,7 @@ class ManagedDeliveryService:
         successors.append(mapping)
         delivery.accepted_refs = {**accepted, "successor_runs": successors}
         await self._session.flush()
-        return dict(mapping["platform_run_ref"])
+        return await authorized_ref(dict(mapping["platform_run_ref"]))
 
     async def command_for_host(self, host: HostContext, command: Any) -> dict[str, Any] | None:
         """Translate one platform command into the accepted host-local references."""
@@ -589,7 +660,7 @@ class ManagedDeliveryService:
         if verdict.frozen:
             raise KillSwitchFrozenError(f"{verdict.reason} is active; delivery refused until the freeze is released")
 
-    async def _delivery_frozen(self, row: ManagedDeliveryModel) -> bool:
+    async def _delivery_frozen(self, row: ManagedDeliveryModel, *, deployment_id: uuid.UUID | None = None) -> bool:
         """Whether the delivery's agent or deployment is frozen (M2-T4).
 
         The scope is the platform-written ``input_payload`` the delivery
@@ -609,8 +680,8 @@ class ManagedDeliveryService:
         from hecate.models.run import RunModel
 
         payload = row.input_payload or {}
-        agent_id = uuid_or_none(payload.get("agent_id"))
-        deployment_id = uuid_or_none(payload.get("deployment_id"))
+        agent_id = None if deployment_id is not None else uuid_or_none(payload.get("agent_id"))
+        deployment_id = deployment_id or uuid_or_none(payload.get("deployment_id"))
         if deployment_id is None:
             run_id = uuid_or_none((row.run_ref or {}).get("id"))
             resolved = (
@@ -661,11 +732,8 @@ class ManagedDeliveryService:
             .scalars()
             .all()
         )
-        for row in rows:
-            accepted = row.accepted_refs or {}
-            if accepted.get("task_ref") == local_task_ref:
-                return row
-        return None
+        matches = [row for row in rows if (row.accepted_refs or {}).get("task_ref") == local_task_ref]
+        return matches[0] if len(matches) == 1 else None
 
 
 class ManagedProjectionService:

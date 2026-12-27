@@ -253,12 +253,19 @@ class PrincipalLifecycleRevocation(RevocationView):
         authority_reason = None
         try:
             binding = await self._task_binding(context.task_ref)
+            task_id = uuid_or_none(context.task_ref)
+            if binding is None and task_id is not None:
+                from hecate.models.task import TaskModel
+
+                # Session identifiers can legitimately have no platform task.
+                # A persisted task with missing attempts lost its execution binding.
+                if await self._db.scalar(select(TaskModel.id).where(TaskModel.id == task_id)) is not None:
+                    return REVOCATION_UNVERIFIED
             if binding is not None:
                 bound_workspace, bound_deployment, bound_run = binding
                 if workspace_id not in (None, bound_workspace) or deployment_id not in (None, bound_deployment):
                     return REVOCATION_UNVERIFIED
                 workspace_id, deployment_id = bound_workspace, bound_deployment
-                task_id = uuid_or_none(context.task_ref)
                 if task_id is not None:
                     from hecate.execution.wake_authorization import read_task_authority
 

@@ -19,6 +19,7 @@ import os
 import subprocess
 import sys
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,7 @@ import pytest
 from hecate.contracts.execution.durable import CommandState, ControlCommandKind
 from hecate.execution.task_control import task_ref_of
 from tests.test_execution._agent_child_db import child_environment
+from tests.test_execution.conftest import HARNESS_OWNER as OWNER
 from tests.test_execution.conftest import HARNESS_WS as WS
 from tests.test_execution.test_workflow_child_adapter import _children_of
 
@@ -130,7 +132,6 @@ async def _agent_with_tools(harness, name: str) -> Any:
     from hecate.models.agent_principal import AgentPrincipalModel
     from hecate.models.agent_version import AgentVersionModel
     from tests.test_execution.conftest import HARNESS_ORG as ORG
-    from tests.test_execution.conftest import HARNESS_OWNER as OWNER
 
     async with harness["session_factory"]() as db:
         agent = AgentModel(workspace_id=WS, name=name)
@@ -146,7 +147,12 @@ async def _agent_with_tools(harness, name: str) -> Any:
         await db.flush()
         db.add(
             AgentPrincipalModel(
-                id=agent.id, agent_id=agent.id, workspace_id=WS, organization_id=ORG, owner_user_id=OWNER
+                id=agent.id,
+                agent_id=agent.id,
+                workspace_id=WS,
+                organization_id=ORG,
+                owner_user_id=OWNER,
+                sponsor_bound_at=datetime.now(UTC),
             )
         )
         db.add(
@@ -182,7 +188,7 @@ async def _submit_workflow(harness, agent_id, steps: list[dict], **workflow_extr
         )
         return await service.submit(
             workspace_id=WS,
-            user_id=None,
+            user_id=OWNER,
             goal="parent workflow",
             agent_id=agent_id,
             input={

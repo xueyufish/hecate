@@ -19,11 +19,12 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from sqlalchemy import event
+from sqlalchemy import event, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from hecate.contracts.execution.durable import CommandState, ControlCommandKind, TaskLifecycleState
@@ -89,6 +90,9 @@ async def harness(tmp_path, monkeypatch):
         db.add(OrganizationModel(id=ORG, name="org", slug=f"org-{ORG.hex[:12]}", owner_id=OWNER))
         db.add(WorkspaceModel(id=WS, org_id=ORG, name="ws", slug=f"ws-{WS.hex}"))
         db.add(UserModel(id=OWNER, email="owner@example.com", hashed_password=uuid.uuid4().hex))
+        from hecate.models.workspace_member import WorkspaceMemberModel, WorkspaceRole
+
+        db.add(WorkspaceMemberModel(workspace_id=WS, user_id=OWNER, role=WorkspaceRole.EDITOR))
         agent = AgentModel(workspace_id=WS, name="fixed-process-agent")
         db.add(agent)
         await db.flush()
@@ -104,6 +108,7 @@ async def harness(tmp_path, monkeypatch):
                 workspace_id=WS,
                 organization_id=ORG,
                 owner_user_id=OWNER,
+                sponsor_bound_at=datetime.now(UTC),
             )
         )
         db.add(
@@ -438,7 +443,11 @@ async def test_fixed_process_preflight_refuses_before_parking(harness, monkeypat
             )
         )
         if freeze:
-            db.add(WorkspaceMemberModel(workspace_id=WS, user_id=OWNER, role=WorkspaceRole.ADMIN))
+            await db.execute(
+                update(WorkspaceMemberModel)
+                .where(WorkspaceMemberModel.workspace_id == WS, WorkspaceMemberModel.user_id == OWNER)
+                .values(role=WorkspaceRole.ADMIN)
+            )
         await db.commit()
 
     async def handler(inputs: dict[str, Any], context: Any) -> dict[str, Any]:

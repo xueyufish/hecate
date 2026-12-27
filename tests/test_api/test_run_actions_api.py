@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import replace
+from datetime import UTC, datetime
 
 import pytest
 from fastapi import FastAPI
@@ -30,12 +31,14 @@ from hecate.models.agent import AgentModel
 from hecate.models.agent_deployment import AccessMode, AgentDeploymentModel, BackendType
 from hecate.models.agent_principal import AgentPrincipalModel
 from hecate.models.agent_version import AgentVersionModel
+from hecate.models.user import UserModel
 from tests.conftest import DEFAULT_WORKSPACE_ID
 
 
 @pytest.fixture
-async def api_records(db_session, auth_context, tmp_path, monkeypatch):
+async def api_records(db_session, auth_context, tmp_path, monkeypatch, workspace_member_fixture):
     """Keep the production service dependency and substitute only its resources."""
+    db_session.add(UserModel(id=auth_context.user_id, email="execution-owner@example.com", hashed_password="unused"))
     agent = AgentModel(workspace_id=DEFAULT_WORKSPACE_ID, name="run-actions-http")
     db_session.add(agent)
     await db_session.flush()
@@ -53,6 +56,7 @@ async def api_records(db_session, auth_context, tmp_path, monkeypatch):
         workspace_id=DEFAULT_WORKSPACE_ID,
         organization_id=auth_context.org_id,
         owner_user_id=auth_context.user_id,
+        sponsor_bound_at=datetime.now(UTC),
     )
     deployment = AgentDeploymentModel(
         agent_id=agent.id,

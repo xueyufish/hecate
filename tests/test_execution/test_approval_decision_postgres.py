@@ -75,6 +75,9 @@ async def _tenant(harness) -> None:
         # before WorkspaceModel), so flush the tenant rows before the agent
         # whose workspace foreign key points at them.
         await db.flush()
+        from hecate.models.workspace_member import WorkspaceMemberModel, WorkspaceRole
+
+        db.add(WorkspaceMemberModel(workspace_id=WS, user_id=INITIATOR, role=WorkspaceRole.EDITOR))
         agent = AgentModel(workspace_id=WS, name="approval-decision-pg-agent")
         db.add(agent)
         await db.flush()
@@ -88,7 +91,12 @@ async def _tenant(harness) -> None:
         await db.flush()
         db.add(
             AgentPrincipalModel(
-                id=agent.id, agent_id=agent.id, workspace_id=WS, organization_id=ORG, owner_user_id=INITIATOR
+                id=agent.id,
+                agent_id=agent.id,
+                workspace_id=WS,
+                organization_id=ORG,
+                owner_user_id=INITIATOR,
+                sponsor_bound_at=datetime.now(UTC),
             )
         )
         db.add(

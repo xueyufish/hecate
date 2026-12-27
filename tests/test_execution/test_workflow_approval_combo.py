@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -202,6 +203,9 @@ async def harness(tmp_path, monkeypatch):
         db.add(OrganizationModel(id=ORG, name="org", slug=f"org-{ORG.hex[:12]}", owner_id=OWNER))
         db.add(WorkspaceModel(id=WS, org_id=ORG, name="ws", slug=f"ws-{WS.hex}"))
         db.add(UserModel(id=OWNER, email="owner@example.com", hashed_password=uuid.uuid4().hex))
+        from hecate.models.workspace_member import WorkspaceMemberModel, WorkspaceRole
+
+        db.add(WorkspaceMemberModel(workspace_id=WS, user_id=OWNER, role=WorkspaceRole.EDITOR))
         agent = AgentModel(workspace_id=WS, name="wf-approval-agent")
         db.add(agent)
         await db.flush()
@@ -217,6 +221,7 @@ async def harness(tmp_path, monkeypatch):
                 workspace_id=WS,
                 organization_id=ORG,
                 owner_user_id=OWNER,
+                sponsor_bound_at=datetime.now(UTC),
             )
         )
         db.add(
@@ -398,6 +403,33 @@ async def _issue_resume(harness, task_uuid: uuid.UUID, token: str, worker: Any, 
     if worker is not None and issued.record.state is CommandState.APPLIED:
         await worker.dispatch_once(task_ref_of(task_uuid))
     return issued
+
+
+async def test_system_workflow_child_rechecks_its_parent_initiator(harness) -> None:
+    from sqlalchemy import update
+
+    from hecate.execution.wake_authorization import read_task_authority
+    from hecate.models.workspace_member import WorkspaceMemberModel, WorkspaceRole
+
+    sponsor_id = uuid.uuid4()
+    async with harness["session_factory"]() as db:
+        db.add(UserModel(id=sponsor_id, email="workflow-sponsor@example.com", hashed_password=uuid.uuid4().hex))
+        await db.flush()
+        db.add(WorkspaceMemberModel(workspace_id=WS, user_id=sponsor_id, role=WorkspaceRole.ADMIN))
+        await db.execute(
+            update(AgentPrincipalModel)
+            .where(AgentPrincipalModel.agent_id == harness["agent_id"])
+            .values(owner_user_id=sponsor_id)
+        )
+        await db.commit()
+
+    parent_uuid, _, _, worker, _ = await _submit_workflow(harness)
+    child_uuid, _ = await _find_child(harness, parent_uuid, 0, worker=worker)
+    async with harness["session_factory"]() as db:
+        assert (await read_task_authority(db, workspace_id=WS, task_id=child_uuid)).reason is None
+        await db.execute(update(UserModel).where(UserModel.id == OWNER).values(active=False))
+        await db.commit()
+        assert (await read_task_authority(db, workspace_id=WS, task_id=child_uuid)).reason == "initiator_suspended"
 
 
 async def test_child_park_holds_parent_and_resume_advances(harness) -> None:

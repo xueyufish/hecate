@@ -17,12 +17,14 @@ import asyncio
 import json
 import time
 import uuid
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
 from fastapi import FastAPI
-from hecate_durable.contracts.durable import TaskLifecycleState
+from hecate_durable.contracts.durable import CommandState, ControlCommandKind, ControlCommandRecord, TaskLifecycleState
 from hecate_durable.contracts.references import run_ref as mk_run_ref
 from hecate_durable.contracts.references import task_ref as mk_task_ref
 from hecate_runner.durable import DurableRuntime
@@ -32,6 +34,7 @@ from hecate_runner.managed import (
     ManagedChannel,
     ManagedExecutionScheduler,
     ManagedIdentity,
+    apply_managed_command,
     managed_principal_for,
     managed_run_ref,
     managed_task_ref,
@@ -100,6 +103,9 @@ async def platform(auth_context: AuthContext, secrets):
 
     app = FastAPI()
     app.include_router(managed_router)
+    from hecate_enterprise.scim.users import router as scim_router
+
+    app.include_router(scim_router)
 
     async def override_get_db():
         async with test_session_factory() as session:
@@ -198,11 +204,14 @@ async def platform(auth_context: AuthContext, secrets):
             version = AgentVersionModel(agent_id=agent.id, version=1, config_snapshot={}, content_hash="f" * 64)
             db.add(version)
             await db.flush()
-            db.add(
-                AgentPrincipalModel(
-                    id=agent.id, agent_id=agent.id, workspace_id=WS, organization_id=WS, owner_user_id=ADMIN
-                )
+            principal = AgentPrincipalModel(
+                agent_id=agent.id,
+                workspace_id=WS,
+                organization_id=WS,
+                owner_user_id=ADMIN,
+                sponsor_bound_at=datetime.now(UTC),
             )
+            db.add(principal)
             deployment = AgentDeploymentModel(
                 agent_id=agent.id,
                 agent_version_id=version.id,
@@ -219,8 +228,8 @@ async def platform(auth_context: AuthContext, secrets):
             db.add(deployment)
             await db.commit()
             chain = IdentityChain(
-                initiator=None,
-                principal_id=str(agent.id),
+                initiator=str(ADMIN),
+                principal_id=str(principal.id),
                 workload=WorkloadIdentity(
                     deployment=deployment_ref("hecate", str(deployment.id)), workload_id="hecate:managed"
                 ),
@@ -359,7 +368,12 @@ class _Host:
             transport=transport,
             execution_definition=self.profile.execution_definition_digest(),
         )
-        self.scheduler = ManagedExecutionScheduler(store=self.store, engine=self.engine, poll_interval_seconds=0.05)
+        self.scheduler = ManagedExecutionScheduler(
+            store=self.store,
+            engine=self.engine,
+            associate_attempt=self.channel.associate_attempt,
+            poll_interval_seconds=0.05,
+        )
 
     def close(self) -> None:
         self.store.dispose()
@@ -443,6 +457,195 @@ def _delivery_input(sequence: int) -> dict:
         "prompt": f"managed work {sequence}",
         "tool_arguments": {"query_inventory": {"domain": "domain_a", "sku": f"S-{sequence}"}},
     }
+
+
+@pytest.mark.parametrize(
+    ("kind", "permanent", "scim"),
+    [
+        (ControlCommandKind.PROVIDE_INPUT, False, False),
+        (ControlCommandKind.RESUME, False, False),
+        (ControlCommandKind.RESUME, True, False),
+        (ControlCommandKind.RESUME, False, True),
+    ],
+)
+async def test_managed_wake_checks_platform_before_pull_apply_and_resume(
+    platform, tmp_path, monkeypatch, kind, permanent, scim
+):
+    from dataclasses import replace
+
+    from hecate.execution.stub_durable import InMemoryControlCommandRecorder
+
+    recorder = InMemoryControlCommandRecorder()
+    monkeypatch.setattr(
+        "hecate.core.composition.durable_platform.get_durable_suite",
+        lambda: SimpleNamespace(recorder=recorder),
+    )
+    await platform["admit"]()
+    profile_dir = _write_managed_profile(tmp_path, f"sqlite:///{tmp_path / 'wake.db'}")
+    api = _BusinessApi()
+    host = _Host(profile_dir, platform["transport"], api=api)
+
+    from hecate.core.config import settings
+
+    directory_user = f"/scim/v2/Users/{ADMIN}"
+    directory_headers = {"Authorization": "Bearer joint-managed-directory"}
+    source_version = 0
+
+    async def directory_request(method, path, **kwargs):
+        async with httpx.AsyncClient(transport=platform["transport"], base_url="http://test") as client:
+            return await client.request(method, path, **kwargs)
+
+    async def set_account_active(active):
+        if scim and active:
+            from hecate_enterprise.scim.authority import DirectoryProof
+
+            nonlocal source_version
+            source_version += 1
+
+            async def lookup(org, subject):
+                assert (org, subject) == (WS, "joint-managed-sponsor")
+                now = datetime.now(UTC)
+                return DirectoryProof(
+                    organization_id=org,
+                    subject=subject,
+                    version=source_version,
+                    active=True,
+                    effective_at=now,
+                    valid_until=now + timedelta(minutes=5),
+                )
+
+            monkeypatch.setattr("hecate_enterprise.scim.authority._lookup_proof", lookup)
+            response = await directory_request(
+                "POST", f"{directory_user}/authority-confirmation", headers=directory_headers
+            )
+            assert response.status_code == 200 and response.json() == {"decision": "accepted"}, response.text
+            return
+        if scim:
+            response = await directory_request(
+                "PATCH",
+                directory_user,
+                headers=directory_headers,
+                json={"Operations": [{"op": "replace", "path": "active", "value": active}]},
+            )
+            assert response.status_code == 200 and response.json()["active"] is active, response.text
+            return
+        async with test_session_factory() as db:
+            account = await db.get(UserModel, ADMIN)
+            account.active = active
+            if permanent:
+                account.deleted = not active
+                account.deleted_at = None if active else datetime.now(UTC)
+            await db.commit()
+
+    async def pull():
+        response = await host.channel._request("GET", "/managed/host/pull?wake_authority_version=1")
+        return response["commands"][0]
+
+    try:
+        assert await host.channel.register()
+        await platform["opt_in"]()
+        delivery_id = await platform["queue_delivery"](_delivery_input(1))
+        assert await host.channel.pull_once() == 1
+        task_ref = managed_task_ref(delivery_id)
+        run_ref = managed_run_ref(delivery_id)
+        if scim:
+            from hecate.models.workspace_member import WorkspaceMemberModel, WorkspaceRole
+
+            operator_id = uuid.uuid4()
+            async with test_session_factory() as db:
+                account = await db.get(UserModel, ADMIN)
+                account.external_id = "joint-managed-sponsor"
+                db.add(UserModel(id=operator_id, email="joint-operator@example.com", hashed_password=uuid.uuid4().hex))
+                await db.flush()
+                db.add(WorkspaceMemberModel(user_id=operator_id, workspace_id=WS, role=WorkspaceRole.ADMIN))
+                await db.commit()
+            overrides = platform["transport"].app.dependency_overrides
+            auth = overrides[get_auth_context]()
+            monkeypatch.setitem(overrides, get_auth_context, lambda: replace(auth, user_id=operator_id))
+            monkeypatch.setattr(settings, "SCIM_ENABLED", True)
+            monkeypatch.setattr(settings, "SCIM_BEARER_TOKEN", "joint-managed-directory")
+            monkeypatch.setattr(settings, "SCIM_ORGANIZATION_ID", WS)
+            monkeypatch.setattr(settings, "SCIM_LEGACY_BINDINGS", {ADMIN: "joint-managed-sponsor"})
+            assert not await host.scheduler.drain_once()
+            assert api.calls == []
+            claim = await directory_request("POST", f"{directory_user}/legacy-enrollment", json={"confirm": True})
+            assert claim.status_code == 200 and claim.json() == {"state": "enrolled"}, claim.text
+            assert not await host.scheduler.drain_once()
+            await set_account_active(True)
+        host.store.apply_task_state(task_ref, TaskLifecycleState.RUNNING)
+        token = host.durable.park_wait(task_ref, run_ref, wake_kind=kind.value, contract_ref={})
+        async with test_session_factory() as db:
+            delivery = await db.get(ManagedDeliveryModel, uuid.UUID(delivery_id))
+            command = recorder.record(
+                ControlCommandRecord(
+                    command_id="managed-live-wake",
+                    kind=kind,
+                    issuer=str(ADMIN),
+                    task_ref=mk_task_ref("hecate", delivery.task_ref["id"]),
+                    run_ref=mk_run_ref("hecate", delivery.run_ref["id"]),
+                    issued_at=datetime.now(UTC).isoformat(),
+                    state=CommandState.REQUESTED,
+                    detail_ns={"wait_token": token},
+                    payload={"confirmed": True} if kind is ControlCommandKind.PROVIDE_INPUT else {},
+                    payload_schema_ref="test:managed-input/1" if kind is ControlCommandKind.PROVIDE_INPUT else None,
+                    extra={"workspace_id": str(WS)},
+                )
+            )
+
+        older_host = await host.channel._request("GET", "/managed/host/pull")
+        assert older_host["commands"] == []
+        offered = await pull()
+        assert offered["command"]["detail_ns"]["wait_token"] == token
+        await set_account_active(False)
+        blocked = await pull()
+        assert blocked["receipt_only"] is True
+        assert "detail_ns" not in blocked["command"]
+
+        async def apply(item):
+            return await apply_managed_command(
+                item, durable=host.durable, engine=host.engine, check_wake=host.channel.check_wake_authority
+            )
+
+        if permanent:
+            effect = await apply(blocked)
+            assert effect["state"] == "rejected"
+            assert await apply(offered) == effect
+            assert not host.durable.wait_of(task_ref)["consumed"]
+            assert await host.channel._request("POST", "/managed/host/commands/effect", payload=effect)
+            recorder.record(replace(command, command_id="cancel-revoked", kind=ControlCommandKind.CANCEL, detail_ns={}))
+            cancelled = await apply(await pull())
+            assert cancelled["state"] == "applied"
+            assert host.store.get_task_state(task_ref).lifecycle_state is TaskLifecycleState.CANCELLED
+            assert api.calls == []
+            return
+
+        assert await apply(offered) is None
+        assert not host.durable.wait_of(task_ref)["consumed"]
+        assert host.store.get(command.command_id) is None
+        assert api.calls == []
+
+        await set_account_active(True)
+        forged = {**offered, "local_run_ref": {**offered["local_run_ref"], "id": "wrong-run"}}
+        assert await host.channel.check_wake_authority(forged) == "hold"
+        effect = await apply(offered)
+        assert effect["state"] == "applied"
+        assert host.durable.wait_of(task_ref)["consumed"]
+        await set_account_active(False)
+        await host.engine.close()
+        host.close()
+        host = _Host(profile_dir, platform["transport"], api=api)
+        assert await host.channel.register()
+        assert not await host.scheduler.drain_once()
+        assert api.calls == []
+        assert await apply(await pull()) == effect
+        assert await host.channel._request("POST", "/managed/host/commands/effect", payload=effect)
+        await set_account_active(True)
+        assert await host.scheduler.drain_once()
+        assert (await _wait_terminal(host.store, task_ref)).lifecycle_state is TaskLifecycleState.SUCCEEDED
+        assert len(api.calls) == 1
+    finally:
+        await host.engine.close()
+        host.close()
 
 
 async def test_accept_is_queued_and_projection_starts_empty(platform, tmp_path: Path):

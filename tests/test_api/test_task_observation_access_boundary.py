@@ -50,14 +50,16 @@ from hecate.models.organization import OrganizationModel
 from hecate.models.platform_event import PlatformEventModel
 from hecate.models.run import RunModel
 from hecate.models.task import TaskModel
+from hecate.models.user import UserModel
 from hecate.models.workspace import WorkspaceModel
 from hecate.models.workspace_member import WorkspaceRole
 from tests.conftest import DEFAULT_WORKSPACE_ID
 
 
 @pytest.fixture
-async def env(db_session, auth_context, tmp_path, monkeypatch):
+async def env(db_session, auth_context, tmp_path, monkeypatch, workspace_member_fixture):
     """Bind real services to isolated resources and observe every sensitive read."""
+    db_session.add(UserModel(id=auth_context.user_id, email="execution-owner@example.com", hashed_password="unused"))
     agent = AgentModel(workspace_id=DEFAULT_WORKSPACE_ID, name="run-observe-boundary")
     db_session.add(agent)
     await db_session.flush()
@@ -75,6 +77,7 @@ async def env(db_session, auth_context, tmp_path, monkeypatch):
         workspace_id=DEFAULT_WORKSPACE_ID,
         organization_id=auth_context.org_id,
         owner_user_id=auth_context.user_id,
+        sponsor_bound_at=datetime.now(UTC),
     )
     deployment = AgentDeploymentModel(
         agent_id=agent.id,

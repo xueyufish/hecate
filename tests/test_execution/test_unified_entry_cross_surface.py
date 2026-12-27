@@ -35,7 +35,7 @@ from hecate.models.quota import QuotaModel
 from hecate.models.run import RunModel
 from hecate.models.tool import ToolModel
 from hecate.models.tool_policy import ToolPolicyModel
-from hecate.models.workspace_member import WorkspaceMemberModel, WorkspaceRole
+from hecate.models.workspace_member import WorkspaceRole
 from hecate.tools.tool.builtin import BUILTIN_TOOL_DEFINITIONS, BuiltInToolExecutor
 from tests.test_channel.test_chat_engine_g3_entry import _parse_sse, _StreamToolDelta
 from tests.test_execution.conftest import HARNESS_ORG as ORG
@@ -159,7 +159,6 @@ async def report_entry(harness, monkeypatch):
         agent.model_config_db = {"model": "stub"}
         version = await db.scalar(select(AgentVersionModel).where(AgentVersionModel.agent_id == agent.id))
         version.config_snapshot = {"model": "stub", "tools": [TOOL]}
-        db.add(WorkspaceMemberModel(user_id=OWNER, workspace_id=WS, role=WorkspaceRole.EDITOR))
         db.add(
             QuotaModel(
                 name="Report cost",

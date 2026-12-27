@@ -32,6 +32,7 @@ import time
 import uuid
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -145,6 +146,7 @@ async def env(tmp_path, monkeypatch):
         db.add(OrganizationModel(id=org_id, name="inbox-org", slug=f"inbox-{org_id.hex[:12]}", owner_id=user_id))
         db.add(WorkspaceModel(id=ws_id, org_id=org_id, name="inbox-ws", slug=f"inbox-ws-{ws_id.hex[:12]}"))
         db.add(_UserModel(id=user_id, email="inbox-submit@example.com", hashed_password="unused"))
+        db.add(WorkspaceMemberModel(workspace_id=ws_id, user_id=user_id, role=WorkspaceRole.EDITOR))
         db.add(
             OrganizationModel(
                 id=other_org_id, name="other-org", slug=f"other-{other_org_id.hex[:12]}", owner_id=user_id
@@ -165,7 +167,12 @@ async def env(tmp_path, monkeypatch):
         await db.flush()
         db.add(
             AgentPrincipalModel(
-                id=agent.id, agent_id=agent.id, workspace_id=ws_id, organization_id=org_id, owner_user_id=user_id
+                id=agent.id,
+                agent_id=agent.id,
+                workspace_id=ws_id,
+                organization_id=org_id,
+                owner_user_id=user_id,
+                sponsor_bound_at=datetime.now(UTC),
             )
         )
         db.add(
@@ -976,7 +983,12 @@ async def test_rest_inbox_async_delivery_over_real_tcp(tmp_path, monkeypatch):
         await db.flush()
         db.add(
             AgentPrincipalModel(
-                id=agent.id, agent_id=agent.id, workspace_id=WS, organization_id=ORG, owner_user_id=OWNER
+                id=agent.id,
+                agent_id=agent.id,
+                workspace_id=WS,
+                organization_id=ORG,
+                owner_user_id=OWNER,
+                sponsor_bound_at=datetime.now(UTC),
             )
         )
         db.add(

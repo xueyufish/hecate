@@ -40,7 +40,7 @@ import threading
 import time
 import uuid
 from dataclasses import replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
@@ -116,7 +116,12 @@ async def env(db_session: AsyncSession, tmp_path, monkeypatch: pytest.MonkeyPatc
     db_session.add(version)
     await db_session.flush()
     principal = AgentPrincipalModel(
-        id=agent.id, agent_id=agent.id, workspace_id=ws.id, organization_id=org.id, owner_user_id=user.id
+        id=agent.id,
+        agent_id=agent.id,
+        workspace_id=ws.id,
+        organization_id=org.id,
+        owner_user_id=user.id,
+        sponsor_bound_at=datetime.now(UTC),
     )
     deployment = AgentDeploymentModel(
         agent_id=agent.id,
@@ -131,10 +136,15 @@ async def env(db_session: AsyncSession, tmp_path, monkeypatch: pytest.MonkeyPatc
         axes_tool_execution="hecate_gateway",
         is_default=True,
     )
-    db_session.add_all([principal, deployment])
+    # The subscriber is a different workspace member from the task initiator.
+    # These tests exercise credential revalidation independently of result ownership.
+    initiator = UserModel(email="run-initiator@example.com", hashed_password="unused")
+    db_session.add_all([initiator, principal, deployment])
     await db_session.flush()
+    db_session.add(WorkspaceMemberModel(user_id=initiator.id, workspace_id=ws.id, role=WorkspaceRole.EDITOR))
+    principal.owner_user_id = initiator.id
     chain = IdentityChain(
-        initiator=str(user.id),
+        initiator=str(initiator.id),
         principal_id=str(principal.id),
         workload=WorkloadIdentity(
             deployment=BackendRef(RefKind.DEPLOYMENT, "hecate", str(deployment.id)),
@@ -1055,7 +1065,12 @@ async def tcp_stack(tmp_path, monkeypatch: pytest.MonkeyPatch, governance_sessio
         session.add(version)
         await session.flush()
         principal = AgentPrincipalModel(
-            id=agent.id, agent_id=agent.id, workspace_id=ws.id, organization_id=org.id, owner_user_id=user.id
+            id=agent.id,
+            agent_id=agent.id,
+            workspace_id=ws.id,
+            organization_id=org.id,
+            owner_user_id=user.id,
+            sponsor_bound_at=datetime.now(UTC),
         )
         deployment = AgentDeploymentModel(
             agent_id=agent.id,

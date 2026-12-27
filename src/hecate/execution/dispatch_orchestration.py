@@ -874,6 +874,10 @@ async def _run(
     task = await registry.get_task(context.task_id, context.workspace_id)
     runs = await registry.list_runs_for_task(context.task_id, context.workspace_id)
     latest = runs[-1] if runs else None
+    if not await self._authorize_continuation(
+        db, task_ref, record, context, lease, run_id=latest.id if latest is not None else None, verify_linkage=True
+    ):
+        return
 
     if context.workflow_controller_step and latest is not None:
         parent_stamp = context.workflow_parent or {}
@@ -1087,7 +1091,11 @@ async def _run(
             )
             return
 
-    if record.revision == 0 and latest is not None and not (latest.projection or {}):
+    if (
+        (record.revision == 0 or record.extra.get("authority_hold_reason") and not record.extra.get("dispatch_starts"))
+        and latest is not None
+        and not (latest.projection or {})
+    ):
         run = latest  # the attempt minted at submit; never executed
     elif (
         context.fixed_handler is not None
@@ -1177,7 +1185,13 @@ async def _run(
             # A gate-approved resume continues on ``latest``; minting a
             # fresh attempt here would re-home the interrupted session
             # onto a clean run and re-execute its protected actions.
+            if not await self._authorize_continuation(
+                db, task_ref, record, context, lease, run_id=latest.id if latest is not None else None
+            ):
+                return
             run = await self._new_attempt(db, task, latest, context)
+    if not await self._authorize_continuation(db, task_ref, record, context, lease, run_id=run.id):
+        return
     r_ref = run_row_ref(run)
     engine_session = self._engine_session_of(run)
     # The live lifecycle revision: starts at the post-claim value and is

@@ -143,7 +143,7 @@ async def test_orchestration_child_wait_and_wake(harness, monkeypatch):
         # Task/Run interface (same submit surface, internal actor).
         child = await parent_service.submit(
             workspace_id=WS,
-            user_id=None,  # system-initiated
+            user_id=OWNER,
             goal="child step",
             agent_id=harness["agent_id"],
             input={"messages": [{"role": "user", "content": "child"}]},
@@ -166,7 +166,7 @@ async def test_orchestration_child_wait_and_wake(harness, monkeypatch):
         try:
             parent = await parent_service.submit(
                 workspace_id=WS,
-                user_id=None,  # system-initiated
+                user_id=OWNER,
                 goal="parent workflow",
                 agent_id=harness["agent_id"],
                 input={"messages": [{"role": "user", "content": "run parent workflow"}]},
@@ -547,8 +547,12 @@ async def test_queued_execution_revalidates_admitted_identity_and_version(harnes
     )
     assert await worker.dispatch_once(result.task_ref)
     state = harness["store"].get_task_state(result.task_ref)
-    assert state.lifecycle_state is TaskLifecycleState.RECONCILIATION_REQUIRED
-    assert "execution admission no longer valid" in state.extra["reconciliation_reason"]
+    if drift == "principal":
+        assert state.lifecycle_state is TaskLifecycleState.FAILED
+        assert state.extra["result"]["error_category"] == "principal_revoked"
+    else:
+        assert state.lifecycle_state is TaskLifecycleState.RECONCILIATION_REQUIRED
+        assert "execution admission no longer valid" in state.extra["reconciliation_reason"]
 
 
 async def test_platform_entry_uses_frozen_version_instead_of_mutable_agent(harness, monkeypatch):

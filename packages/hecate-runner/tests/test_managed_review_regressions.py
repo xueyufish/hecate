@@ -237,3 +237,32 @@ async def test_upload_success_does_not_clear_drift_or_known_revocation(tmp_path)
         assert channel._credential is None
     finally:
         store.dispose()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        None,
+        {"reason": None},
+        {"version": 1, "decision": "allow"},
+        {"version": 1, "decision": "allow", "reason": "future_reason"},
+        {"version": 2, "decision": "allow", "reason": None},
+    ],
+)
+async def test_wake_authority_requires_explicit_current_wire_verdict(body):
+    async def request(*args, **kwargs):
+        return body
+
+    class StubChannel:
+        _request = request
+
+        def _reported_fingerprint(self):
+            return {}
+
+    assert (
+        await ManagedChannel.check_wake_authority(
+            StubChannel(),
+            {"command": {"command_id": "wake"}, "local_task_ref": {}, "local_run_ref": {}},
+        )
+        == "hold"
+    )

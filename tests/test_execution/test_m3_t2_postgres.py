@@ -49,7 +49,6 @@ async def enterprise_binding(harness):
         db.add_all(
             [
                 WorkspaceMemberModel(user_id=sponsor, workspace_id=WS, role=WorkspaceRole.ADMIN),
-                WorkspaceMemberModel(user_id=OWNER, workspace_id=WS, role=WorkspaceRole.EDITOR),
             ]
         )
         await db.execute(
@@ -131,7 +130,7 @@ async def _unrelated_control_submission(db, service):
     return workspace_id, UUID(control.task_ref.id)
 
 
-@pytest.mark.parametrize("revoked_subject", ["principal", "sponsor"])
+@pytest.mark.parametrize("revoked_subject", ["principal", "sponsor", "initiator"])
 async def test_s05_crash_recovery_keeps_revoked_tasks_write_visible(
     harness, monkeypatch, record_property, enterprise_binding, revoked_subject
 ):
@@ -176,10 +175,11 @@ async def test_s05_crash_recovery_keeps_revoked_tasks_write_visible(
         assert in_flight.pending_reconciliation and in_flight.last_outcome is None
 
         async with harness["session_factory"]() as db:
-            if revoked_subject == "sponsor":
+            if revoked_subject in ("sponsor", "initiator"):
+                user_id = enterprise_binding if revoked_subject == "sponsor" else OWNER
                 await db.execute(
                     update(WorkspaceMemberModel)
-                    .where(WorkspaceMemberModel.workspace_id == WS, WorkspaceMemberModel.user_id == enterprise_binding)
+                    .where(WorkspaceMemberModel.workspace_id == WS, WorkspaceMemberModel.user_id == user_id)
                     .values(deleted=True, deleted_at=datetime.now(UTC))
                 )
             else:

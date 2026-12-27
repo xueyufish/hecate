@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -155,6 +156,9 @@ async def harness(tmp_path):
         db.add(WorkspaceModel(id=WS, org_id=ORG, name="ws", slug=f"ws-{WS.hex}"))
         db.add(UserModel(id=ADMIN, email="admin@example.com", hashed_password=uuid.uuid4().hex))
         db.add(UserModel(id=INITIATOR, email="initiator@example.com", hashed_password=uuid.uuid4().hex))
+        from hecate.models.workspace_member import WorkspaceMemberModel, WorkspaceRole
+
+        db.add(WorkspaceMemberModel(workspace_id=WS, user_id=INITIATOR, role=WorkspaceRole.EDITOR))
         agent = AgentModel(workspace_id=WS, name="approval-decision-agent")
         db.add(agent)
         await db.flush()
@@ -170,6 +174,7 @@ async def harness(tmp_path):
                 workspace_id=WS,
                 organization_id=ORG,
                 owner_user_id=INITIATOR,
+                sponsor_bound_at=datetime.now(UTC),
             )
         )
         db.add(
@@ -266,7 +271,16 @@ async def _parked_task(harness, *, initiator: uuid.UUID = INITIATOR):
             user_id=initiator,
             goal="create the ticket",
             agent_id=harness["agent_id"],
-            input={"messages": [{"role": "user", "content": "create the ticket"}], "approval_wait": True},
+            input={
+                "messages": [{"role": "user", "content": "create the ticket"}],
+                "approval_wait": True,
+                **(
+                    {"schedule_trigger": {"schedule_id": str(uuid.uuid4()), "fired_at": datetime.now(UTC).isoformat()}}
+                    if initiator is None
+                    else {}
+                ),
+            },
+            _verified_schedule_trigger=initiator is None,
         )
     task_uuid = uuid.UUID(result.task_ref.id)
     t_ref = task_ref_of(task_uuid)

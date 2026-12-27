@@ -54,6 +54,16 @@ def _decide(facts: PrincipalAuthoritySnapshot, *, initiator_required: bool, now:
     for subject, state in states.items():
         if state is AuthorityState.SUSPENDED:
             return WakeAuthority(f"{subject}_suspended")
+    if (
+        initiator_required
+        and facts.initiator_state is AuthorityState.ACTIVE
+        and facts.initiator_role
+        not in (
+            WorkspaceRole.EDITOR,
+            WorkspaceRole.ADMIN,
+        )
+    ):
+        return WakeAuthority("initiator_role_insufficient")
     if any(code.endswith("_evidence_expired") for code in facts.reason_codes):
         return WakeAuthority("identity_evidence_expired")
     if "authority_unavailable" in facts.reason_codes:
@@ -69,8 +79,6 @@ def _decide(facts: PrincipalAuthoritySnapshot, *, initiator_required: bool, now:
         return WakeAuthority(UNVERIFIED)
     if observed > now or now - observed > _MAX_OBSERVATION_AGE or now >= expires:
         return WakeAuthority("identity_evidence_expired")
-    if initiator_required and facts.initiator_role not in (WorkspaceRole.EDITOR, WorkspaceRole.ADMIN):
-        return WakeAuthority("initiator_role_insufficient")
     return WakeAuthority()
 
 
@@ -102,7 +110,6 @@ async def read_task_authority(
             RunModel.issuer_domain,
             RunModel.deployment_id,
             RunModel.identity_chain,
-            RunModel.execution_snapshot,
             RunModel.deleted,
         ).where(RunModel.task_id == task_id, RunModel.workspace_id == workspace_id)
         original = (await db.execute(run_query.order_by(RunModel.attempt_no).limit(1))).one_or_none()
@@ -115,21 +122,18 @@ async def read_task_authority(
                 or current.deleted
                 or current.deployment_id != original.deployment_id
                 or current.issuer_domain != original.issuer_domain
-                or any(
-                    current.identity_chain.get(name) != original.identity_chain.get(name)
-                    for name in ("initiator", "principal_id")
-                )
+                or current.identity_chain != original.identity_chain
             ):
                 return WakeAuthority(UNVERIFIED)
         deployment = (
             await db.execute(
-                select(AgentDeploymentModel.agent_id).where(
+                select(AgentDeploymentModel.agent_id, AgentDeploymentModel.issuer_domain).where(
                     AgentDeploymentModel.id == original.deployment_id,
                     AgentDeploymentModel.workspace_id == workspace_id,
                     AgentDeploymentModel.deleted.is_(False),
                 )
             )
-        ).scalar_one_or_none()
+        ).one_or_none()
         if deployment is None:
             return WakeAuthority(UNVERIFIED)
         principal = (
@@ -138,54 +142,48 @@ async def read_task_authority(
                     AgentPrincipalModel.id,
                     AgentPrincipalModel.lifecycle,
                     AgentPrincipalModel.deleted,
-                    AgentPrincipalModel.sponsor_bound_at,
-                    AgentPrincipalModel.identity_provider,
-                    AgentPrincipalModel.idp_subject,
                 ).where(
-                    AgentPrincipalModel.agent_id == deployment,
+                    AgentPrincipalModel.agent_id == deployment.agent_id,
                     AgentPrincipalModel.workspace_id == workspace_id,
                 )
             )
         ).one_or_none()
         chain = original.identity_chain
-        protected = (original.execution_snapshot or {}).get("authorization_snapshot") is not None
-        legacy = principal is not None and not (
-            protected
-            or principal.sponsor_bound_at is not None
-            or principal.identity_provider is not None
-            or principal.idp_subject is not None
-        )
         if (
             principal is None
             or str(principal.id) != chain.get("principal_id")
-            or any(task.initiator_ref.get(name) != chain.get(name) for name in ("initiator", "principal_id"))
+            or task.initiator_ref != chain
+            or (chain.get("workload") or {}).get("deployment")
+            != {"kind": "deployment", "issuer_domain": deployment.issuer_domain, "id": str(original.deployment_id)}
         ):
             return WakeAuthority(UNVERIFIED)
         if principal.deleted or principal.lifecycle is PrincipalLifecycle.REVOKED:
             return WakeAuthority("principal_revoked", revoked=True)
-        if legacy:
-            # HECA-36 leaves preexisting, ungoverned principals unbound.
-            # Explicit grants and enterprise bindings always use live authority.
-            if principal.lifecycle is PrincipalLifecycle.SUSPENDED:
-                return WakeAuthority("principal_suspended")
-            return WakeAuthority()
         initiator = uuid_or_none(chain.get("initiator"))
-        if initiator is None and (
-            chain.get("initiator") is not None
-            or not await _has_system_trigger(db, task.issuer_domain, task_id, workspace_id, original.id, chain)
-        ):
-            return WakeAuthority("initiator_unverified")
+        source = WakeAuthority()
+        if initiator is None:
+            source = (
+                WakeAuthority("initiator_unverified")
+                if chain.get("initiator") is not None
+                else await _system_trigger_authority(db, task.issuer_domain, task_id, workspace_id, original.id, chain)
+            )
         facts = await read_principal_authority(
-            db, workspace_id=workspace_id, agent_id=deployment, principal_id=principal.id, initiator_user_id=initiator
+            db,
+            workspace_id=workspace_id,
+            agent_id=deployment.agent_id,
+            principal_id=principal.id,
+            initiator_user_id=initiator,
         )
         if (facts.workspace_id, facts.agent_id, facts.principal_id, facts.initiator_user_id) != (
             workspace_id,
-            deployment,
+            deployment.agent_id,
             principal.id,
             initiator,
         ):
             return WakeAuthority(UNVERIFIED)
         verdict = _decide(facts, initiator_required=initiator is not None, now=datetime.now(UTC))
+        if not verdict.revoked and (source.revoked or source.reason is not None):
+            verdict = source
         if verdict.reason is not None:
             logger.info("Task %s authority decision %s (facts %s)", task_id, verdict.reason, facts.reason_codes)
         return verdict
@@ -194,15 +192,53 @@ async def read_task_authority(
         return WakeAuthority(UNVERIFIED)
 
 
-async def _has_system_trigger(
+async def _system_trigger_authority(
     db: AsyncSession,
     issuer: str,
     task_id: UUID,
     workspace_id: UUID,
     original_run_id: UUID,
     identity: dict[str, object],
-) -> bool:
-    # Submission only persists these stamps for the trusted scheduler or event entry.
+) -> WakeAuthority:
+    payload = await _durable_input(db, issuer, task_id, workspace_id)
+    if (
+        payload is None
+        or payload.get("platform_run_id") != str(original_run_id)
+        or payload.get("identity_chain") != identity
+    ):
+        return WakeAuthority("initiator_unverified")
+    if payload.get("event_trigger") or payload.get("schedule_trigger"):
+        return WakeAuthority()
+
+    # Workflow and agent-child adapters stamp their own durable submissions.
+    # Keep the child's system identity and verify the parent that authorized it.
+    workflow = payload.get("workflow_parent")
+    stamp = workflow or payload.get("agent_child_parent")
+    parent_ref = stamp.get("task_ref") if isinstance(stamp, dict) else None
+    if (
+        not isinstance(parent_ref, dict)
+        or parent_ref.get("kind") != "task"
+        or parent_ref.get("issuer_domain") != issuer
+    ):
+        return WakeAuthority("initiator_unverified")
+    parent_id = uuid_or_none(parent_ref.get("id"))
+    if parent_id is None or parent_id == task_id:
+        return WakeAuthority("initiator_unverified")
+    parent = await _durable_input(db, issuer, parent_id, workspace_id)
+    if (
+        parent is None
+        or parent.get("workflow_parent") is not None
+        or parent.get("agent_child_parent") is not None
+        or not isinstance(parent.get("workflow") if workflow else parent.get("controller"), dict)
+    ):
+        return WakeAuthority("initiator_unverified")
+    parent_run_id = uuid_or_none(parent.get("platform_run_id"))
+    if parent_run_id is None:
+        return WakeAuthority("initiator_unverified")
+    return await read_task_authority(db, workspace_id=workspace_id, task_id=parent_id, run_id=parent_run_id)
+
+
+async def _durable_input(db: AsyncSession, issuer: str, task_id: UUID, workspace_id: UUID) -> dict[str, object] | None:
     payload = await db.scalar(
         select(TaskStateRow.input_payload).where(
             TaskStateRow.task_issuer == issuer,
@@ -210,12 +246,7 @@ async def _has_system_trigger(
             TaskStateRow.workspace_id == str(workspace_id),
         )
     )
-    return bool(
-        isinstance(payload, dict)
-        and payload.get("platform_run_id") == str(original_run_id)
-        and payload.get("identity_chain") == identity
-        and (payload.get("event_trigger") or payload.get("schedule_trigger"))
-    )
+    return payload if isinstance(payload, dict) else None
 
 
 async def fail_revoked_task(

@@ -139,6 +139,9 @@ async def harness(tmp_path):
         db.add(WorkspaceModel(id=WS, org_id=ORG, name="ws", slug=f"ws-{WS.hex}"))
         db.add(WorkspaceModel(id=OTHER_WS, org_id=ORG, name="other", slug=f"ws-{OTHER_WS.hex}"))
         db.add(UserModel(id=OWNER, email="owner@example.com", hashed_password=uuid.uuid4().hex))
+        from hecate.models.workspace_member import WorkspaceMemberModel, WorkspaceRole
+
+        db.add(WorkspaceMemberModel(workspace_id=WS, user_id=OWNER, role=WorkspaceRole.EDITOR))
         agent = AgentModel(workspace_id=WS, name="task-agent")
         db.add(agent)
         await db.flush()
@@ -149,11 +152,11 @@ async def harness(tmp_path):
         await db.flush()
         db.add(
             AgentPrincipalModel(
-                id=agent.id,
                 agent_id=agent.id,
                 workspace_id=WS,
                 organization_id=ORG,
                 owner_user_id=OWNER,
+                sponsor_bound_at=datetime.now(UTC),
             )
         )
         db.add(

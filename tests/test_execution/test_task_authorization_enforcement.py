@@ -207,8 +207,6 @@ async def authorized_agent(harness):
     authorization metadata and a version declaring both tools."""
     async with harness["session_factory"]() as db:
         principal = await db.get(AgentPrincipalModel, harness["agent_id"])
-        principal.sponsor_bound_at = datetime.now(UTC)
-        db.add(WorkspaceMemberModel(workspace_id=WS, user_id=OWNER, role=WorkspaceRole.EDITOR))
         principal.extra_metadata = {
             "task_authorization": {
                 "max_grantable_scope": ["docs:read"],
@@ -1032,6 +1030,53 @@ class TestRealExecutorRegression:
         assert (run.execution_snapshot or {}).get("authorization_surface") == SURFACE_DICT
 
 
+@pytest.mark.parametrize("authority_failure", ["expired", "unavailable"])
+async def test_initial_authority_hold_never_calls_model_tools_or_approval(
+    harness, authorized_agent, llm_stub, tool_executor, monkeypatch, authority_failure
+):
+    from hecate_durable.worker import DurableWorker
+
+    store = harness["store"]
+    worker = DurableWorker(store, _platform_dispatcher(harness), leases=store.leases)
+    async with harness["session_factory"]() as db:
+        if authority_failure == "expired":
+            await db.execute(
+                update(AgentPrincipalModel)
+                .where(AgentPrincipalModel.agent_id == harness["agent_id"])
+                .values(
+                    identity_provider="test-idp",
+                    idp_subject="test-principal",
+                    idp_valid_until=datetime.now(UTC) - timedelta(seconds=1),
+                )
+            )
+            await db.commit()
+        else:
+
+            async def unavailable(*args, **kwargs):
+                raise OSError("identity source unavailable")
+
+            monkeypatch.setattr("hecate.execution.wake_authorization.read_principal_authority", unavailable)
+
+        task = await TaskControlService(
+            db, store=store, recorder=store, backend="postgres", ledger_source="core", worker=worker
+        ).submit(
+            workspace_id=WS,
+            agent_id=harness["agent_id"],
+            user_id=OWNER,
+            goal="protected model task",
+            input={"messages": [{"role": "user", "content": "load the authorized reference"}], "approval_wait": True},
+            wait=True,
+        )
+        assert (await db.scalar(select(func.count()).select_from(ApprovalAuthorityModel))) == 0
+    state = await asyncio.to_thread(store.get_task_state, task.task_ref)
+    assert state.lifecycle_state.value == "queued"
+    assert state.extra["authority_hold_reason"] == (
+        "identity_evidence_expired" if authority_failure == "expired" else "revocation_unverified"
+    )
+    assert llm_stub.calls == tool_executor.calls == []
+    assert store.list_run_actions(task.run_ref) == []
+
+
 class TestCitedEvidenceInModelInjection:
     """S07 acceptance, actual model requests: the evidence prefetch context
     processor (production 入模 entry) queries the persisted cited evidence
@@ -1064,6 +1109,7 @@ class TestCitedEvidenceInModelInjection:
             }
             principal.extra_metadata = {"task_authorization": block}
             db.add(UserModel(id=second_user_id, email="inj-user@example.com", hashed_password="x" * 12))
+            db.add(WorkspaceMemberModel(workspace_id=WS, user_id=second_user_id, role=WorkspaceRole.EDITOR))
             await db.commit()
 
         # Dispatch A: the granted principal's task runs the legal tool; the

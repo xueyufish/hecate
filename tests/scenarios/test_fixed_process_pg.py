@@ -26,6 +26,7 @@ import os
 import subprocess
 import sys
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -109,6 +110,7 @@ async def _seed_fixed_process_rows(factory, *, org_id: uuid.UUID, ws_id: uuid.UU
                 workspace_id=ws_id,
                 organization_id=org_id,
                 owner_user_id=user_id,
+                sponsor_bound_at=datetime.now(UTC),
             )
         )
         db.add(

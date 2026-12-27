@@ -128,7 +128,12 @@ async def _admin_member(harness):
     from hecate.models.workspace_member import WorkspaceMemberModel, WorkspaceRole
 
     async with harness["session_factory"]() as db:
-        db.add(WorkspaceMemberModel(user_id=OWNER, workspace_id=WS, role=WorkspaceRole.ADMIN))
+        member = await db.scalar(
+            select(WorkspaceMemberModel).where(
+                WorkspaceMemberModel.user_id == OWNER, WorkspaceMemberModel.workspace_id == WS
+            )
+        )
+        member.role = WorkspaceRole.ADMIN
         await db.commit()
 
 

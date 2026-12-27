@@ -417,6 +417,7 @@ async def test_projection_deduplicates_and_maps_to_platform_run(client: AsyncCli
             workspace_id=WS,
             organization_id=WS,
             owner_user_id=ADMIN,
+            sponsor_bound_at=datetime.now(UTC),
         )
     )
     deployment = AgentDeploymentModel(
@@ -435,7 +436,7 @@ async def test_projection_deduplicates_and_maps_to_platform_run(client: AsyncCli
     db.add(deployment)
     await db.commit()
     chain = IdentityChain(
-        initiator=None,
+        initiator=str(ADMIN),
         principal_id=str(agent.id),
         workload=WorkloadIdentity(
             deployment=deployment_ref("hecate", str(deployment.id)), workload_id="hecate:managed"
@@ -455,6 +456,7 @@ async def test_projection_deduplicates_and_maps_to_platform_run(client: AsyncCli
     # receives in production).
     delivery_row = await db.get(ManagedDeliveryModel, row_id)
     delivery_row.run_ref = {"issuer_domain": "hecate", "id": str(run.id)}
+    delivery_row.task_ref = {"issuer_domain": "hecate", "id": str(task.id)}
     await db.commit()
 
     envelope = {

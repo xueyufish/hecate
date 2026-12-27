@@ -19,6 +19,7 @@ import os
 import uuid
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -222,6 +223,7 @@ async def build_managed_stack(
                         workspace_id=WS,
                         organization_id=WS,
                         owner_user_id=ADMIN,
+                        sponsor_bound_at=datetime.now(UTC),
                     )
                 )
                 deployment = AgentDeploymentModel(
@@ -241,7 +243,7 @@ async def build_managed_stack(
                 await session.flush()
                 execution_binding = (agent.id, deployment.id)
             chain = IdentityChain(
-                initiator=None,
+                initiator=str(ADMIN),
                 principal_id=str(agent.id),
                 workload=WorkloadIdentity(
                     deployment=deployment_ref("hecate", str(deployment.id)), workload_id="hecate:managed"

@@ -251,7 +251,14 @@ async def test_managed_wake_command_persists_effect_and_successor_once(tmp_path:
             "local_run_ref": run_ref.to_dict(),
         }
 
-        effect = await apply_managed_command(item, durable=harness.durable, engine=harness.engine)
+        assert await apply_managed_command(item, durable=harness.durable, engine=harness.engine) is None
+        held_wait = harness.durable.wait_of(task_ref)
+        assert held_wait is not None and held_wait["consumed"] is False
+
+        async def allow(_item):
+            return "allow"
+
+        effect = await apply_managed_command(item, durable=harness.durable, engine=harness.engine, check_wake=allow)
         assert effect is not None and effect["state"] == "applied"
         successor = BackendRef.from_dict(effect["successor_run_ref"])
         assert successor != run_ref

@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -38,6 +39,7 @@ from hecate.models.run import RunModel
 from hecate.models.standalone_enrollment import StandaloneEnrollmentModel  # noqa: F401
 from hecate.models.user import UserModel
 from hecate.models.workspace import WorkspaceModel
+from hecate.models.workspace_member import WorkspaceMemberModel, WorkspaceRole
 
 WS = uuid.UUID("00000000-0000-0000-0000-000000000030")
 ORG = uuid.UUID("00000000-0000-0000-0000-000000000032")
@@ -214,6 +216,7 @@ async def harness_env(tmp_path):
         db.add(OrganizationModel(id=ORG, name="org", slug=f"org-{ORG.hex[:12]}", owner_id=OWNER))
         db.add(WorkspaceModel(id=WS, org_id=ORG, name="ws", slug=f"ws-{WS.hex}"))
         db.add(UserModel(id=OWNER, email="owner@example.com", hashed_password=uuid.uuid4().hex))
+        db.add(WorkspaceMemberModel(workspace_id=WS, user_id=OWNER, role=WorkspaceRole.EDITOR))
         db.add(_flag(enabled=True))
         agent = AgentModel(workspace_id=WS, name="harness-agent")
         db.add(agent)
@@ -233,7 +236,12 @@ async def harness_env(tmp_path):
         await db.flush()
         db.add(
             AgentPrincipalModel(
-                id=agent.id, agent_id=agent.id, workspace_id=WS, organization_id=ORG, owner_user_id=OWNER
+                id=agent.id,
+                agent_id=agent.id,
+                workspace_id=WS,
+                organization_id=ORG,
+                owner_user_id=OWNER,
+                sponsor_bound_at=datetime.now(UTC),
             )
         )
         db.add(

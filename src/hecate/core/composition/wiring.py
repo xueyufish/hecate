@@ -471,6 +471,7 @@ async def start_durable_worker(app: FastAPI) -> None:
         return
     from hecate_durable.worker import DurableWorker, OutboxRelay
 
+    from hecate.contracts.execution.durable import TaskStateRecord
     from hecate.core.database import async_session_factory
     from hecate.execution.agent_child_wake import AgentChildRunReconciler
     from hecate.execution.approval_decision import ApprovalResumeRecovery
@@ -511,14 +512,17 @@ async def start_durable_worker(app: FastAPI) -> None:
                 logger.exception("platform %s reconciliation failed", name)
         return processed
 
+    freeze_gate = KillSwitchDispatchGate(store, async_session_factory)
+
+    async def claim_allowed(record: TaskStateRecord) -> bool:
+        return await freeze_gate(record) and await dispatcher.can_claim_authority_hold(record)
+
     worker = DurableWorker(
         store,
         dispatcher,
         leases=store.leases,
         wait_reconciler=_platform_wait_reconcilers,
-        # M2-T4: tasks bound to a frozen scope stay queued until the kill
-        # switch is released; the gate is consulted before every claim.
-        claim_gate=KillSwitchDispatchGate(store, async_session_factory),
+        claim_gate=claim_allowed,
     )
     decision_recovery = ApprovalResumeRecovery(store, async_session_factory, worker=worker)
     relay = OutboxRelay(
