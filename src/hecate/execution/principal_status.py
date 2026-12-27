@@ -12,6 +12,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
+from hecate.core.config import settings
 from hecate.models.agent import AgentModel
 from hecate.models.agent_principal import AgentPrincipalModel, PrincipalLifecycle
 from hecate.models.organization import OrganizationModel
@@ -74,7 +75,7 @@ class _HumanAuthority:
 def _human_authority(
     *,
     kind: str,
-    user_exists: bool,
+    user_id: UUID | None,
     deleted: bool | None,
     deleted_at: datetime | None,
     active: bool | None,
@@ -87,7 +88,7 @@ def _human_authority(
     organization_id: UUID,
     observed_at: datetime,
 ) -> _HumanAuthority:
-    if not user_exists:
+    if user_id is None:
         return _HumanAuthority(AuthorityState.UNVERIFIED, f"{kind}_missing")
     if deleted:
         return _HumanAuthority(AuthorityState.REVOKED, f"{kind}_deleted", denied_at=_utc(deleted_at))
@@ -99,6 +100,8 @@ def _human_authority(
         return _HumanAuthority(AuthorityState.REVOKED, "sponsor_role_ineligible", role=role)
     if not active or scim_disabled_at is not None:
         return _HumanAuthority(AuthorityState.SUSPENDED, f"{kind}_inactive", role, _utc(scim_disabled_at))
+    if scim_org_id is None and user_id in settings.SCIM_LEGACY_BINDINGS:
+        return _HumanAuthority(AuthorityState.UNVERIFIED, f"{kind}_enrollment_pending", role)
     if scim_org_id is not None:
         expires_at = _utc(scim_expires_at)
         if scim_org_id != organization_id:
@@ -234,7 +237,7 @@ async def read_principal_authority(
 
     sponsor_fact = _human_authority(
         kind="sponsor",
-        user_exists=row.sponsor_id is not None,
+        user_id=row.sponsor_id,
         deleted=row.sponsor_deleted,
         deleted_at=row.sponsor_deleted_at,
         active=row.sponsor_active,
@@ -251,7 +254,7 @@ async def read_principal_authority(
     if initiator_user_id is not None:
         initiator_fact = _human_authority(
             kind="initiator",
-            user_exists=row.initiator_id is not None,
+            user_id=row.initiator_id,
             deleted=row.initiator_deleted,
             deleted_at=row.initiator_deleted_at,
             active=row.initiator_active,
@@ -306,3 +309,21 @@ async def read_principal_authority(
             code for code in (principal_reason, initiator_fact.reason, sponsor_fact.reason) if code is not None
         ),
     )
+
+
+async def read_execution_binding(
+    db: AsyncSession, *, workspace_id: UUID, agent_id: UUID
+) -> tuple[int | None, UUID | None] | None:
+    """Resolve the principal primary key and publication state of a live agent."""
+    statement = (
+        select(AgentModel.published_version, AgentPrincipalModel.id)
+        .outerjoin(AgentPrincipalModel, AgentPrincipalModel.agent_id == AgentModel.id)
+        .where(
+            AgentModel.id == agent_id,
+            AgentModel.workspace_id == workspace_id,
+            AgentModel.deleted.is_(False),
+        )
+    )
+    with db.no_autoflush:
+        row = (await db.execute(statement)).one_or_none()
+    return (row[0], row[1]) if row is not None else None

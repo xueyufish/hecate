@@ -185,7 +185,7 @@ def test_single_head_and_upgrade_twice_is_idempotent(monkeypatch: pytest.MonkeyP
     cfg = _make_config(monkeypatch)
     try:
         heads = ScriptDirectory.from_config(cfg).get_heads()
-        expected_head = "006_principal_authority"
+        expected_head = "007_scim_evidence"
         assert heads == [expected_head], f"expected only {expected_head}, got {heads}"
 
         command.upgrade(cfg, "head")
@@ -384,3 +384,142 @@ def test_baseline_restores_reference_semantics_and_seed_data(monkeypatch: pytest
             drift.append(f"seed data drift: {table} has {actual} rows, expected {expected_count}")
 
     assert not drift, "Reference semantics drift detected:\n" + "\n".join(drift)
+
+
+@pytest.mark.skipif(not _pg_available(), reason="PostgreSQL not reachable; set DRIFT_ADMIN_URL or start docker compose")
+def test_scim_evidence_upgrades_legacy_rows_and_preserves_existing_restrictions(monkeypatch):
+    """Upgrade historical data across both revisions, then claim through the real API."""
+    from datetime import UTC, datetime, timedelta
+
+    import httpx
+    from fastapi import FastAPI
+    from hecate_enterprise.scim.users import router
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from hecate.core.auth_context import AuthContext
+    from hecate.core.config import settings
+    from hecate.core.database import get_db
+    from hecate.core.deps_workspace import get_auth_context
+    from hecate.models.organization import OrganizationModel
+    from hecate.models.user import UserModel
+    from hecate.models.workspace import WorkspaceModel
+    from hecate.models.workspace_member import WorkspaceMemberModel, WorkspaceRole
+
+    candidate, restricted, verified, administrator, org, workspace = [uuid.uuid4() for _ in range(6)]
+    disabled_at = datetime.now(UTC) - timedelta(days=1)
+    expires_at = datetime.now(UTC) + timedelta(minutes=5)
+
+    async def execute_sql(statement, **parameters):
+        engine = create_async_engine(DRIFT_ASYNC_URL)
+        try:
+            async with engine.begin() as connection:
+                return await connection.execute(text(statement), parameters)
+        finally:
+            await engine.dispose()
+
+    async def claim_and_disable():
+        engine = create_async_engine(DRIFT_ASYNC_URL)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        try:
+            async with factory.begin() as db:
+                old = await db.get(UserModel, candidate)
+                assert (old.sso_id, old.external_id, old.scim_organization_id) == ("legacy-dir", "subject", None)
+                blocked = await db.get(UserModel, restricted)
+                assert (blocked.active, blocked.scim_disabled_at, blocked.scim_valid_until) == (
+                    False,
+                    disabled_at,
+                    None,
+                )
+                prior = await db.get(UserModel, verified)
+                assert (prior.active, prior.scim_valid_until, prior.scim_subject) == (True, expires_at, None)
+                db.add(UserModel(id=administrator, email="operator@example.com", hashed_password="test-only"))
+                await db.flush()
+                db.add(OrganizationModel(id=org, name="Directory", slug="directory", owner_id=administrator))
+                await db.flush()
+                db.add(WorkspaceModel(id=workspace, org_id=org, name="Directory", slug="directory"))
+                await db.flush()
+                db.add_all(
+                    [
+                        WorkspaceMemberModel(user_id=uid, workspace_id=workspace, role=WorkspaceRole.ADMIN)
+                        for uid in (administrator, candidate)
+                    ]
+                )
+
+            async def test_db():
+                async with factory.begin() as db:
+                    yield db
+
+            app = FastAPI()
+            app.include_router(router)
+            app.dependency_overrides[get_db] = test_db
+            app.dependency_overrides[get_auth_context] = lambda: AuthContext(
+                administrator,
+                org,
+                workspace,
+                WorkspaceRole.ADMIN,
+                "jwt",
+                None,
+            )
+            monkeypatch.setattr(settings, "SCIM_ENABLED", True)
+            monkeypatch.setattr(settings, "SCIM_ORGANIZATION_ID", org)
+            monkeypatch.setattr(settings, "SCIM_BEARER_TOKEN", "upgrade-test")
+            monkeypatch.setattr(settings, "SCIM_LEGACY_BINDINGS", {candidate: "subject"})
+            endpoint = f"/scim/v2/Users/{candidate}"
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                claim = await client.post(f"{endpoint}/legacy-enrollment", json={"confirm": True})
+                assert claim.json() == {"state": "enrolled"}
+                response = await client.patch(
+                    endpoint,
+                    json={"Operations": [{"op": "replace", "path": "active", "value": False}]},
+                    headers={"Authorization": "Bearer upgrade-test"},
+                )
+                assert response.status_code == 200 and not response.json()["active"]
+            async with factory() as db:
+                old = await db.get(UserModel, candidate)
+                assert (old.scim_organization_id, old.scim_subject, old.active) == (org, "subject", False)
+                assert old.scim_disabled_at is not None
+        finally:
+            await engine.dispose()
+
+    asyncio.run(_create_drift_db())
+    cfg = _make_config(monkeypatch)
+    try:
+        command.upgrade(cfg, "005_kill_switch")
+        asyncio.run(
+            execute_sql(
+                "INSERT INTO users (id, email, hashed_password, sso_id, external_id, active) "
+                "VALUES (:id, 'legacy@example.com', 'test-only', 'legacy-dir', 'subject', true)",
+                id=candidate,
+            )
+        )
+        command.upgrade(cfg, "006_principal_authority")
+        asyncio.run(
+            execute_sql(
+                "INSERT INTO users (id, email, hashed_password, external_id, active, "
+                "scim_organization_id, scim_disabled_at) "
+                "VALUES (:id, 'restricted@example.com', 'test-only', 'subject', false, :org, :disabled_at)",
+                id=restricted,
+                org=org,
+                disabled_at=disabled_at,
+            )
+        )
+        asyncio.run(
+            execute_sql(
+                "INSERT INTO users (id, email, hashed_password, external_id, active, "
+                "scim_organization_id, scim_valid_until) "
+                "VALUES (:id, 'verified@example.com', 'test-only', 'subject', true, :org, :expires_at)",
+                id=verified,
+                org=org,
+                expires_at=expires_at,
+            )
+        )
+        command.upgrade(cfg, "head")
+        snapshot = asyncio.run(_inspect_migrated_schema())
+        assert snapshot.uniques["users", "uq_users_scim_subject"] == ("scim_organization_id", "scim_subject")
+        # Conflicting historic external IDs remain unmapped. Use a disambiguated
+        # mapping before claiming the historical candidate.
+        asyncio.run(execute_sql("UPDATE users SET external_id = 'other-subject' WHERE id <> :id", id=candidate))
+        asyncio.run(claim_and_disable())
+    finally:
+        asyncio.run(_drop_drift_db())

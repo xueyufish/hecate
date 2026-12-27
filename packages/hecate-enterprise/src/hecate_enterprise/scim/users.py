@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from fastapi import APIRouter, Depends, Query, Request, status
 from fastapi.responses import JSONResponse
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from hecate.core.config import settings
@@ -18,12 +19,15 @@ from hecate.models.audit import AuditLogModel
 from hecate.models.organization import OrganizationModel
 from hecate.models.user import UserModel
 from hecate_enterprise.scim.auth import verify_scim_organization
+from hecate_enterprise.scim.authority import directory_subject_taken
+from hecate_enterprise.scim.authority import router as authority_router
 from hecate_enterprise.scim.filter_parser import apply_scim_filter
 from hecate_enterprise.scim.models import from_scim_user, make_error, make_list_response, to_scim_user
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/scim/v2/Users", tags=["scim-users"])
+router.include_router(authority_router)
 
 SCIM_CONTENT_TYPE = "application/scim+json"
 
@@ -58,6 +62,11 @@ async def create_user(
         return _scim_response(make_error(409, f"User with userName '{email}' already exists", "uniqueness"), 409)
 
     user_data = from_scim_user(body)
+    subject = user_data.get("external_id")
+    if subject is not None and (not isinstance(subject, str) or not 0 < len(subject) <= 255):
+        return _scim_response(make_error(400, "Invalid directory subject", "invalidValue"), 400)
+    if subject is not None and await directory_subject_taken(db, organization_id, subject):
+        return _scim_response(make_error(409, "Directory subject already exists", "uniqueness"), 409)
     user = UserModel(
         email=user_data["email"],
         hashed_password=secrets.token_urlsafe(32),
@@ -67,11 +76,16 @@ async def create_user(
         family_name=user_data.get("family_name"),
         active=active,
         scim_organization_id=organization_id,
+        scim_subject=subject,
         sso_id=email,
     )
-    _record_active(user, active)
-    db.add(user)
-    await db.flush()
+    _record_active(user, active, initial=True)
+    try:
+        async with db.begin_nested():
+            db.add(user)
+            await db.flush()
+    except IntegrityError:
+        return _scim_response(make_error(409, "User or directory subject already exists", "uniqueness"), 409)
 
     _audit_user_state(db, user, organization_id, "SCIM_USER_CREATED")
     location = str(request.url) + f"/{user.id}"
@@ -150,7 +164,13 @@ async def replace_user(
     _replace_attributes(user, user_data)
     if isinstance(active, bool):
         _record_active(user, active)
-        _audit_user_state(db, user, organization_id, "SCIM_USER_AUTHORITY_OBSERVED")
+        _audit_user_state(
+            db,
+            user,
+            organization_id,
+            "SCIM_USER_AUTHORITY_OBSERVED",
+            decision="unversioned_active_ignored" if active else "restriction_applied",
+        )
 
     await db.flush()
     await db.refresh(user, ["updated_at"])
@@ -197,7 +217,13 @@ async def patch_user(
         if op_type == "replace":
             if path == "active":
                 _record_active(user, value)
-                _audit_user_state(db, user, organization_id, "SCIM_USER_AUTHORITY_OBSERVED")
+                _audit_user_state(
+                    db,
+                    user,
+                    organization_id,
+                    "SCIM_USER_AUTHORITY_OBSERVED",
+                    decision="unversioned_active_ignored" if value else "restriction_applied",
+                )
             elif path == "displayName":
                 user.display_name = str(value)
             elif path == "name.givenName":
@@ -209,7 +235,13 @@ async def patch_user(
                 active = value.get("active")
                 if isinstance(active, bool):
                     _record_active(user, active)
-                    _audit_user_state(db, user, organization_id, "SCIM_USER_AUTHORITY_OBSERVED")
+                    _audit_user_state(
+                        db,
+                        user,
+                        organization_id,
+                        "SCIM_USER_AUTHORITY_OBSERVED",
+                        decision="unversioned_active_ignored" if active else "restriction_applied",
+                    )
 
     await db.flush()
     await db.refresh(user, ["updated_at"])
@@ -252,13 +284,22 @@ async def _find_user(
 
 
 def _replace_attributes(user: UserModel, data: dict) -> None:
-    for key in ("email", "external_id", "display_name", "given_name", "family_name"):
+    if user.scim_subject is not None and data.get("external_id") is not None:
+        user.external_id = data["external_id"]
+    for key in ("email", "display_name", "given_name", "family_name"):
         value = data.get(key)
         if value is not None:
             setattr(user, key, value)
 
 
-def _audit_user_state(db: AsyncSession, user: UserModel, organization_id: uuid.UUID, action: str) -> None:
+def _audit_user_state(
+    db: AsyncSession,
+    user: UserModel,
+    organization_id: uuid.UUID,
+    action: str,
+    *,
+    decision: str | None = None,
+) -> None:
     db.add(
         AuditLogModel(
             org_id=organization_id,
@@ -266,19 +307,24 @@ def _audit_user_state(db: AsyncSession, user: UserModel, organization_id: uuid.U
             action=action,
             resource_type="user",
             resource_id=user.id,
-            metadata_={"active": user.active, "observed_at": datetime.now(UTC).isoformat()},
+            metadata_={
+                "active": user.active,
+                "observed_at": datetime.now(UTC).isoformat(),
+                "source": "scim",
+                "decision": decision,
+                "valid_until": user.scim_valid_until.isoformat() if user.scim_valid_until else None,
+            },
         )
     )
 
 
-def _record_active(user: UserModel, active: bool) -> None:
+def _record_active(user: UserModel, active: bool, *, initial: bool = False) -> None:
     observed_at = datetime.now(UTC)
     if not active:
         user.active = False
         if user.scim_disabled_at is None:
             user.scim_disabled_at = observed_at
         user.scim_valid_until = None
-    elif user.active and user.scim_disabled_at is None:
-        # An active assertion can renew current evidence. A replay cannot
-        # clear a disable, and a local account pause remains authoritative.
+    elif initial:
+        # Only first provisioning establishes positive evidence on this route.
         user.scim_valid_until = observed_at + timedelta(seconds=settings.SCIM_EVIDENCE_MAX_AGE_SECONDS)

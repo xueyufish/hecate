@@ -11,7 +11,7 @@ from datetime import datetime
 
 from pydantic import BaseModel as PydanticBase
 from pydantic import ConfigDict, EmailStr, Field
-from sqlalchemy import Boolean, DateTime, Index, String
+from sqlalchemy import BigInteger, Boolean, DateTime, Index, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from hecate.models.base import BaseModel
@@ -37,10 +37,16 @@ class UserModel(BaseModel):
     active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     scim_organization_id: Mapped[uuid.UUID | None] = mapped_column()
     scim_valid_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    scim_subject: Mapped[str | None] = mapped_column(String(255))
+    scim_source_version: Mapped[int | None] = mapped_column(BigInteger)
+    scim_source_effective_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     scim_disabled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     preferred_locale: Mapped[str | None] = mapped_column(String(10), nullable=True, default=None)
 
-    __table_args__ = (Index("idx_users_email_unique", "email", unique=True),)
+    __table_args__ = (
+        Index("idx_users_email_unique", "email", unique=True),
+        Index("uq_users_scim_subject", "scim_organization_id", "scim_subject", unique=True),
+    )
 
 
 class RegisterSchema(PydanticBase):

@@ -631,6 +631,9 @@ class Settings(BaseSettings):
     SCIM_ENABLED: bool = False
     SCIM_BEARER_TOKEN: str = ""
     SCIM_ORGANIZATION_ID: UUID | None = None
+    SCIM_LEGACY_BINDINGS: dict[UUID, Annotated[str, Field(min_length=1, max_length=255)]] = Field(default_factory=dict)
+    SCIM_DIRECTORY_CONFIRMATION_URL: str | None = None
+    SCIM_DIRECTORY_CONFIRMATION_TOKEN: SecretStr | None = None
     SCIM_EVIDENCE_MAX_AGE_SECONDS: Annotated[int, Field(gt=0)] = 900
 
     # Organization-scoped enterprise workload identity sources.

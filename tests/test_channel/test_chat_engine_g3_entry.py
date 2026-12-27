@@ -21,15 +21,17 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from hecate.core.config import settings
+from hecate.execution.principal_registry import PrincipalRegistry
 from hecate.execution.task_run_registry import TaskRunRegistry
 from hecate.main import app
 from hecate.models.agent import AgentModel
 from hecate.models.agent_deployment import AccessMode, AgentDeploymentModel, BackendType
-from hecate.models.agent_principal import AgentPrincipalModel
 from hecate.models.agent_version import AgentVersionModel
 from hecate.models.feature_flag import FeatureFlagModel
 from hecate.models.tool import ToolModel
 from hecate.models.user import UserModel
+from hecate.models.workspace import WorkspaceModel
+from hecate.models.workspace_member import WorkspaceMemberModel, WorkspaceRole
 
 TOOL_NAME = "stub_calculator"
 TOOL_ARGS = '{"a": 2, "b": 3}'
@@ -219,19 +221,22 @@ async def _agent_with_tool(
         )
         db_session.add(version)
         await db_session.flush()
-        user = UserModel(email=f"owner-{agent.id}@example.com", hashed_password=uuid.uuid4().hex)
-        db_session.add(user)
-        await db_session.flush()
-        db_session.add(
-            AgentPrincipalModel(
-                id=agent.id,
-                agent_id=agent.id,
-                workspace_id=workspace_id,
-                organization_id=workspace_id,
-                owner_user_id=user.id,
+        workspace = await db_session.get(WorkspaceModel, workspace_id)
+        caller = await db_session.get(UserModel, uuid.UUID(int=1))
+        if caller is None:
+            caller = UserModel(id=uuid.UUID(int=1), email="g3-caller@example.com", hashed_password=uuid.uuid4().hex)
+            db_session.add(caller)
+            await db_session.flush()
+        member = await db_session.scalar(
+            select(WorkspaceMemberModel).where(
+                WorkspaceMemberModel.workspace_id == workspace_id,
+                WorkspaceMemberModel.user_id == caller.id,
             )
         )
-        await db_session.flush()
+        if member is None:
+            db_session.add(WorkspaceMemberModel(workspace_id=workspace_id, user_id=caller.id, role=WorkspaceRole.ADMIN))
+            await db_session.flush()
+        await PrincipalRegistry(db_session).register(agent.id, workspace.org_id, caller.id, registered_by=caller.id)
         db_session.add(
             AgentDeploymentModel(
                 agent_id=agent.id,

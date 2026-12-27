@@ -239,3 +239,46 @@ async def test_bus_process_threads_agent_version_into_execute() -> None:
     await bus._process(envelope, worker_id=0)
     assert service.execute.await_args.kwargs["agent_version"] == 3
     assert str(service.execute.await_args.kwargs["agent_id"]) == str(uuid_mod.UUID(int=7))
+
+
+async def test_revocation_in_queue_prevents_im_workflow_dispatch(client, channel_sponsor, monkeypatch):
+    import asyncio
+
+    from hecate.models.user import UserModel
+    from tests.conftest import test_session_factory
+
+    agent = await _seed_published_agent(client, channel_sponsor)
+    opened = await client.post(
+        "/api/channels",
+        json={"name": "queued", "type": "im", "agent_id": agent["id"], "config": {"provider": "feishu"}},
+    )
+    assert opened.status_code == 201
+    workflow = AsyncMock()
+    bus = IMMessageBus(workflow_service=workflow)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    real_process = bus._process
+
+    async def queued(envelope, worker_id):
+        entered.set()
+        await release.wait()
+        await real_process(envelope, worker_id)
+
+    monkeypatch.setattr(bus, "_process", queued)
+    monkeypatch.setattr("hecate.channel.im.message_bus.async_session_factory", test_session_factory)
+    app = _webhook_app_with_db(bus)
+    await bus.start(worker_count=1)
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+            response = await c.post("/v1/channels/feishu/webhook", json={"text": "queued"})
+        assert response.status_code == 200 and response.json()["ok"]
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        async with test_session_factory.begin() as db:
+            sponsor = await db.get(UserModel, channel_sponsor)
+            sponsor.active = False
+        release.set()
+        await asyncio.wait_for(bus._queue.join(), timeout=5)
+        assert workflow.execute.await_count == 0
+    finally:
+        release.set()
+        await bus.stop()

@@ -19,6 +19,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from hecate.core.config import settings
 from hecate.execution.principal_status import SPONSOR_ROLES, AuthorityState, read_principal_authority
 from hecate.execution.registry_support import registry_audit, require_workspace
 from hecate.models.agent import AgentModel
@@ -409,6 +410,8 @@ class PrincipalRegistry:
             or member is None
             or member.deleted
             or member.role not in roles
+            or user.scim_organization_id is None
+            and user.id in settings.SCIM_LEGACY_BINDINGS
             or user.scim_organization_id is not None
             and (
                 user.scim_organization_id != organization_id

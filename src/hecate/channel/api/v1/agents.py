@@ -29,6 +29,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from hecate.channel._execution_authority import authorize_http_agent
 from hecate.channel.ai_disclosure import disclose_chat
 from hecate.channel.api.v1.chat import (
     ChatCompletionRequest,
@@ -158,6 +159,7 @@ async def chat_completion_for_agent(
             lock cannot be acquired in time.
     """
     agent = await _load_agent_or_404(agent_id, db, ctx)
+    authority = await authorize_http_agent(db, ctx, agent)
     chat_request = _request_to_chat_request(request)
 
     # 9.10 wiring: resolve the boot-built DLP scanner (main.py lifespan
@@ -177,11 +179,12 @@ async def chat_completion_for_agent(
                     chat_request,
                     db,
                     ctx.user_id,
-                    ctx.workspace_id,
+                    agent.workspace_id,
                     event_store,
                     session_state_store,
                     dlp_scanner,
                     preloaded_agent=agent,
+                    authority=authority,
                     cancel_check=_disconnect_check(http_request),
                 )
             except BaseException:
@@ -208,11 +211,12 @@ async def chat_completion_for_agent(
         chat_request,
         db,
         ctx.user_id,
-        ctx.workspace_id,
+        agent.workspace_id,
         event_store,
         session_state_store,
         dlp_scanner,
         preloaded_agent=agent,
+        authority=authority,
         cancel_check=_disconnect_check(http_request),
     )
     return disclose_chat(result, http_response)

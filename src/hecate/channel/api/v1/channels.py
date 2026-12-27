@@ -34,17 +34,19 @@ import uuid
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Request, status
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from hecate_runtime.eventstore import EventStore
 from hecate_runtime.session_state import SessionStateStore
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from hecate.channel._execution_authority import authorize_http_agent
 from hecate.channel.ai_disclosure import disclose_chat
 from hecate.channel.api.v1.agents import AgentChatCompletionRequest, _request_to_chat_request
-from hecate.channel.api.v1.chat import _process_chat
+from hecate.channel.api.v1.chat import _disconnect_check, _process_chat
 from hecate.channel.im.message_bus import IMMessageBus
 from hecate.channel.publishing import ChannelPublishingService
 from hecate.core.auth_context import AuthContext
+from hecate.core.composition.principal_identity import ChannelExecutionAuthority, ChannelExecutionDeniedError
 from hecate.core.deps import get_db
 from hecate.core.deps_event_store import get_event_store
 from hecate.core.deps_state_store import get_session_state_store
@@ -100,6 +102,8 @@ async def channel_chat_completion(
     (model, persona, tools, guardrail config) are authoritative; the
     body's ``model`` field is ignored.
     """
+    if not ctx.is_system_scope and not ctx.is_workspace_member:
+        raise HTTPException(status_code=404, detail="Channel not found")
     override = version
     if override is None and x_agent_version:
         try:
@@ -117,7 +121,9 @@ async def channel_chat_completion(
             ) from None
 
     try:
-        target = await ChannelPublishingService(db).resolve_target(channel_id, override)
+        target = await ChannelPublishingService(db).resolve_target(
+            channel_id, override, workspace_id=None if ctx.is_system_scope else ctx.workspace_id
+        )
     except ValueError as e:
         message = str(e)
         if "not found" in message:
@@ -143,25 +149,36 @@ async def channel_chat_completion(
         ) from e
 
     agent = _transient_agent_from_resolved(resolved)
+    authority = await authorize_http_agent(db, ctx, agent, channel_id=target.channel.id)
     chat_request = _request_to_chat_request(request)
     dlp_scanner = getattr(http_request.app.state, "dlp_scanner", None)
 
     if request.session_id:
         try:
-            from hecate.studio.session_lock import session_lock_manager
+            from hecate.studio.session_lock import hold_lock_over_stream, session_lock_manager
 
-            async with session_lock_manager.acquire(request.session_id):
+            lock_ctx = session_lock_manager.acquire(request.session_id)
+            await lock_ctx.__aenter__()
+            try:
                 result = await _process_chat(
                     chat_request,
                     db,
                     ctx.user_id,
-                    ctx.workspace_id,
+                    agent.workspace_id,
                     event_store,
                     session_state_store,
                     dlp_scanner,
                     preloaded_agent=agent,
+                    authority=authority,
+                    cancel_check=_disconnect_check(http_request),
                 )
-                return disclose_chat(result, http_response)
+            except BaseException:
+                await lock_ctx.__aexit__(None, None, None)
+                raise
+            if isinstance(result, StreamingResponse):
+                return disclose_chat(hold_lock_over_stream(lock_ctx, result), http_response)
+            await lock_ctx.__aexit__(None, None, None)
+            return disclose_chat(result, http_response)
         except TimeoutError:
             raise HTTPException(
                 status_code=status.HTTP_408_REQUEST_TIMEOUT,
@@ -177,11 +194,13 @@ async def channel_chat_completion(
         chat_request,
         db,
         ctx.user_id,
-        ctx.workspace_id,
+        agent.workspace_id,
         event_store,
         session_state_store,
         dlp_scanner,
         preloaded_agent=agent,
+        authority=authority,
+        cancel_check=_disconnect_check(http_request),
     )
     return disclose_chat(result, http_response)
 
@@ -323,17 +342,29 @@ async def webhook(
         )
         return JSONResponse(status_code=200, content={"ok": False, "error": "no channel configured"})
 
+    authority = ChannelExecutionAuthority(
+        db,
+        workspace_id=target.channel.workspace_id,
+        agent_id=target.agent_id,
+        channel_id=target.channel.id,
+    )
+    try:
+        await authority.check()
+    except ChannelExecutionDeniedError:
+        return JSONResponse(status_code=200, content={"ok": False, "error": "Agent execution authority unavailable"})
+
     chat_id = str(canonical.metadata.get("chat_id") or canonical.metadata.get("channel_id") or "")
     capabilities = adapter.capabilities
     try:
         await bus.enqueue(
             canonical_message=canonical,
             adapter=adapter,
-            workspace_id=canonical.metadata.get("workspace_id"),
+            workspace_id=target.channel.workspace_id,
             chat_id=chat_id,
             channel_capabilities=capabilities,
             agent_id=target.agent_id,
             agent_version=target.resolved_version,
+            publishing_channel_id=target.channel.id,
         )
     except Exception as exc:  # noqa: BLE001
         logger.exception("Failed to enqueue IM message: %s", exc)
