@@ -143,11 +143,16 @@ async def test_postgres_revalidation_observes_committed_revocation_and_blocks_ac
         )
 
 
-async def test_postgres_scim_confirmation_racing_disable_cannot_restore_authority(pg_identity, monkeypatch):
-    """A delayed trusted positive response cannot outlive a committed restrictive event."""
+@pytest.mark.parametrize("case", ["latest_boundary", "local_overlap", "monotonic_version"])
+@pytest.mark.parametrize("trial", range(5))
+async def test_postgres_scim_confirmation_racing_disable_cannot_restore_authority(
+    pg_identity, monkeypatch, case, trial
+):
+    """Check both restriction sources and source versions across committed transactions."""
     import httpx
     from fastapi import FastAPI
     from hecate_enterprise.scim.authority import DirectoryProof
+    from hecate_enterprise.scim.restrictions import record_directory_restriction, set_local_restriction
     from hecate_enterprise.scim.users import router
 
     from hecate.core.config import settings
@@ -155,13 +160,17 @@ async def test_postgres_scim_confirmation_racing_disable_cannot_restore_authorit
     from hecate.models.audit import AuditLogModel
 
     factory, org, workspace, sponsor, (agent, _) = pg_identity
+    first = datetime.now(UTC) - timedelta(seconds=5)
+    effective = first + timedelta(seconds=1)
+    latest = first + timedelta(seconds=2)
     async with factory.begin() as db:
         principal = await PrincipalRegistry(db).register(agent, org, sponsor, registered_by=sponsor)
         principal_id = principal.id
         user = await db.get(UserModel, sponsor)
         user.scim_organization_id = org
-        user.scim_subject = "concurrency-subject"
-        user.scim_valid_until = datetime.now(UTC) + timedelta(minutes=2)
+        user.scim_subject = f"concurrency-subject-{trial}"
+        user.scim_valid_until = effective + timedelta(minutes=2)
+        record_directory_restriction(user, first)
 
     monkeypatch.setattr(settings, "SCIM_ENABLED", True)
     monkeypatch.setattr(settings, "SCIM_ORGANIZATION_ID", org)
@@ -169,19 +178,26 @@ async def test_postgres_scim_confirmation_racing_disable_cannot_restore_authorit
     read_proof = asyncio.Event()
     return_proof = asyncio.Event()
 
+    class RestrictionClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return latest
+
     async def delayed_lookup(organization_id, subject):
-        proof = DirectoryProof(
+        version = 8 if read_proof.is_set() else 7
+        if version == 7:
+            read_proof.set()
+            await return_proof.wait()
+        return DirectoryProof(
             organization_id=organization_id,
             subject=subject,
-            version=7,
+            version=version,
             active=True,
-            effective_at=datetime.now(UTC),
-            valid_until=datetime.now(UTC) + timedelta(minutes=5),
+            effective_at=effective,
+            valid_until=effective + timedelta(minutes=5),
         )
-        read_proof.set()
-        await return_proof.wait()
-        return proof
 
+    monkeypatch.setattr("hecate_enterprise.scim.users.datetime", RestrictionClock)
     monkeypatch.setattr("hecate_enterprise.scim.authority._lookup_proof", delayed_lookup)
 
     async def test_db():
@@ -192,6 +208,7 @@ async def test_postgres_scim_confirmation_racing_disable_cannot_restore_authorit
     app.include_router(router)
     app.dependency_overrides[get_db] = test_db
     endpoint = f"/scim/v2/Users/{sponsor}"
+    confirmation_endpoint = f"{endpoint}/authority-confirmation"
     async with (
         httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),
@@ -200,29 +217,58 @@ async def test_postgres_scim_confirmation_racing_disable_cannot_restore_authorit
         ) as client,
         asyncio.TaskGroup() as group,
     ):
-        confirmation = group.create_task(client.post(f"{endpoint}/authority-confirmation"))
+        confirmation = group.create_task(client.post(confirmation_endpoint))
         await asyncio.wait_for(read_proof.wait(), timeout=5)
         try:
-            disabled = await client.patch(
-                endpoint, json={"Operations": [{"op": "replace", "path": "active", "value": False}]}
-            )
-            assert disabled.status_code == 200
-            async with factory() as db:
-                facts = await read_principal_authority(
-                    db, workspace_id=workspace, agent_id=agent, principal_id=principal_id, initiator_user_id=None
+            if case == "latest_boundary":
+                disabled = await client.patch(
+                    endpoint, json={"Operations": [{"op": "replace", "path": "active", "value": False}]}
                 )
-                assert facts.sponsor_state is AuthorityState.SUSPENDED
+                assert disabled.status_code == 200 and not disabled.json()["active"]
+            elif case == "local_overlap":
+                async with factory.begin() as db:
+                    assert await set_local_restriction(
+                        db, sponsor, restricted=True, operator_id=sponsor, audit_org_id=org
+                    )
+            else:
+                assert (await client.post(confirmation_endpoint)).json() == {"decision": "accepted"}
         finally:
             return_proof.set()
-        assert (await confirmation).json() == {"decision": "precedes_restriction"}
+        expected = {
+            "latest_boundary": "precedes_restriction",
+            "local_overlap": "accepted",
+            "monotonic_version": "replayed_or_older",
+        }[case]
+        assert (await confirmation).json() == {"decision": expected}
 
     async with factory() as db:
         row = await db.get(UserModel, sponsor)
-        assert not row.active and row.scim_valid_until is None and row.scim_source_version is None
-        audit = await db.scalar(
+        facts = await read_principal_authority(
+            db, workspace_id=workspace, agent_id=agent, principal_id=principal_id, initiator_user_id=sponsor
+        )
+        if case == "latest_boundary":
+            assert not row.active and row.scim_valid_until is None and row.scim_source_version is None
+            assert (row.scim_disabled_at, row.scim_last_restriction_at, facts.revoked_at) == (first, latest, first)
+        elif case == "local_overlap":
+            assert not row.active and row.local_restricted and row.scim_disabled_at is None
+            assert facts.revoked_at == row.local_disabled_at
+        else:
+            assert row.active and row.scim_source_version == 8 and row.scim_source_effective_at == effective
+        state = AuthorityState.ACTIVE if case == "monotonic_version" else AuthorityState.SUSPENDED
+        assert facts.sponsor_state is facts.initiator_state is state
+        audits = await db.scalars(
             select(AuditLogModel).where(
                 AuditLogModel.resource_id == sponsor,
                 AuditLogModel.action == "SCIM_DIRECTORY_CONFIRMATION",
             )
         )
-        assert audit.metadata_["version"] == 7 and audit.metadata_["decision"] == "precedes_restriction"
+        decisions = {event.metadata_["version"]: event.metadata_["decision"] for event in audits}
+        assert decisions[7] == expected
+
+    if case == "local_overlap":
+        async with factory() as db, db.begin():
+            assert await set_local_restriction(db, sponsor, restricted=False, operator_id=sponsor, audit_org_id=org)
+            await db.rollback()
+        async with factory() as db:
+            row = await db.get(UserModel, sponsor)
+            assert not row.active and row.local_restricted

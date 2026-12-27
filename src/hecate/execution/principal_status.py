@@ -85,6 +85,8 @@ def _human_authority(
     scim_org_id: UUID | None,
     scim_expires_at: datetime | None,
     scim_disabled_at: datetime | None,
+    local_disabled_at: datetime | None,
+    local_restricted: bool | None,
     organization_id: UUID,
     observed_at: datetime,
 ) -> _HumanAuthority:
@@ -98,8 +100,12 @@ def _human_authority(
         )
     if kind == "sponsor" and role not in SPONSOR_ROLES:
         return _HumanAuthority(AuthorityState.REVOKED, "sponsor_role_ineligible", role=role)
-    if not active or scim_disabled_at is not None:
-        return _HumanAuthority(AuthorityState.SUSPENDED, f"{kind}_inactive", role, _utc(scim_disabled_at))
+    if not active or local_restricted or scim_disabled_at is not None:
+        denied_at = min(
+            (time for time in (_utc(local_disabled_at), _utc(scim_disabled_at)) if time is not None),
+            default=None,
+        )
+        return _HumanAuthority(AuthorityState.SUSPENDED, f"{kind}_inactive", role, denied_at)
     if scim_org_id is None and user_id in settings.SCIM_LEGACY_BINDINGS:
         return _HumanAuthority(AuthorityState.UNVERIFIED, f"{kind}_enrollment_pending", role)
     if scim_org_id is not None:
@@ -150,6 +156,8 @@ async def read_principal_authority(
             sponsor.scim_organization_id.label("sponsor_scim_org"),
             sponsor.scim_valid_until.label("sponsor_scim_expires"),
             sponsor.scim_disabled_at.label("sponsor_scim_disabled"),
+            sponsor.local_disabled_at.label("sponsor_local_disabled"),
+            sponsor.local_restricted.label("sponsor_local_restricted"),
             sponsor_member.role.label("sponsor_role"),
             sponsor_member.deleted.label("sponsor_member_deleted"),
             sponsor_member.deleted_at.label("sponsor_member_deleted_at"),
@@ -160,6 +168,8 @@ async def read_principal_authority(
             initiator.scim_organization_id.label("initiator_scim_org"),
             initiator.scim_valid_until.label("initiator_scim_expires"),
             initiator.scim_disabled_at.label("initiator_scim_disabled"),
+            initiator.local_disabled_at.label("initiator_local_disabled"),
+            initiator.local_restricted.label("initiator_local_restricted"),
             initiator_member.role.label("initiator_role"),
             initiator_member.deleted.label("initiator_member_deleted"),
             initiator_member.deleted_at.label("initiator_member_deleted_at"),
@@ -247,6 +257,8 @@ async def read_principal_authority(
         scim_org_id=row.sponsor_scim_org,
         scim_expires_at=row.sponsor_scim_expires,
         scim_disabled_at=row.sponsor_scim_disabled,
+        local_disabled_at=row.sponsor_local_disabled,
+        local_restricted=row.sponsor_local_restricted,
         organization_id=row.organization_id,
         observed_at=observed_at,
     )
@@ -264,6 +276,8 @@ async def read_principal_authority(
             scim_org_id=row.initiator_scim_org,
             scim_expires_at=row.initiator_scim_expires,
             scim_disabled_at=row.initiator_scim_disabled,
+            local_disabled_at=row.initiator_local_disabled,
+            local_restricted=row.initiator_local_restricted,
             organization_id=row.organization_id,
             observed_at=observed_at,
         )

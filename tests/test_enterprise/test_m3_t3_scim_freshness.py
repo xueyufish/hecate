@@ -86,13 +86,49 @@ async def test_live_directory_confirmation_is_scoped_ordered_and_audited(
         path, headers=headers, json={"Operations": [{"op": "replace", "path": "active", "value": False}]}
     )
     assert disabled.status_code == 200 and not disabled.json()["active"]
+    await db_session.refresh(user)
+    first = user.scim_disabled_at.replace(tzinfo=UTC)
+    # Wait for no wall-clock interval: use explicit microsecond-spaced UTC values.
+    latest = first + timedelta(microseconds=2)
+
+    class RestrictionClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return latest
+
+    with monkeypatch.context() as clock:
+        clock.setattr("hecate_enterprise.scim.users.datetime", RestrictionClock)
+        response = await client.put(path, headers=headers, json={"userName": user.email, "active": False})
+        assert response.status_code == 200 and not response.json()["active"]
+    await db_session.refresh(user)
+    assert user.scim_disabled_at.replace(tzinfo=UTC) == first
+    assert user.scim_last_restriction_at.replace(tzinfo=UTC) == latest
+    assert user.scim_valid_until is None
     source_status = 200
-    proof["effective_at"] = active_from.isoformat()
-    assert (await client.post(endpoint, headers=headers)).json() == {"decision": "precedes_restriction"}
-    proof["effective_at"] = datetime.now(UTC).isoformat()
+    for timestamp in (active_from, first + timedelta(microseconds=1), latest):
+        proof["effective_at"] = timestamp.isoformat()
+        assert (await client.post(endpoint, headers=headers)).json() == {"decision": "precedes_restriction"}
+    ignored = await client.put(path, headers=headers, json={"userName": user.email, "active": True})
+    assert ignored.status_code == 200 and not ignored.json()["active"]
+    proof.update(active=False, effective_at=(first + timedelta(microseconds=1)).isoformat())
     assert (await client.post(endpoint, headers=headers)).json() == {"decision": "accepted"}
     await db_session.refresh(user)
-    assert user.active and user.scim_disabled_at is None and user.scim_source_version == 3
+    assert user.scim_disabled_at.replace(tzinfo=UTC) == first
+    assert user.scim_last_restriction_at.replace(tzinfo=UTC) == latest
+    assert user.scim_valid_until is None
+    proof.update(active=True, version=4, effective_at=active_from.isoformat())
+    assert (await client.post(endpoint, headers=headers)).json() == {"decision": "older_source_time"}
+    proof.update(effective_at=latest.isoformat(), valid_until=latest.isoformat())
+    assert (await client.post(endpoint, headers=headers)).json() == {"decision": "invalid_source_time"}
+    next_observation = datetime.now(UTC)
+    # The configured source maximum age can expire an otherwise well-formed proof.
+    with monkeypatch.context() as freshness:
+        freshness.setattr(settings, "SCIM_EVIDENCE_MAX_AGE_SECONDS", 0)
+        proof.update(effective_at=next_observation.isoformat(), valid_until=source_limit.isoformat())
+        assert (await client.post(endpoint, headers=headers)).json() == {"decision": "expired_proof"}
+    assert (await client.post(endpoint, headers=headers)).json() == {"decision": "accepted"}
+    await db_session.refresh(user)
+    assert user.active and user.scim_disabled_at is None and user.scim_source_version == 4
     assert (await client.delete(path, headers=headers)).status_code == 204
     assert (await client.post(endpoint, headers=headers)).status_code == 404
 
@@ -103,6 +139,6 @@ async def test_live_directory_confirmation_is_scoped_ordered_and_audited(
             )
         )
     ).all()
-    assert [row.metadata_["version"] for row in audit if row.metadata_["decision"] == "accepted"] == [2, 3]
+    assert [row.metadata_["version"] for row in audit if row.metadata_["decision"] == "accepted"] == [2, 3, 4]
     payloads = repr([row.metadata_ for row in audit])
     assert "outbound-test-token" not in payloads and "directory-subject" not in payloads
