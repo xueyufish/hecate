@@ -46,10 +46,15 @@ class WebhookSIEMExporter(SIEMExporter):
         if not raw:
             return {}
         try:
-            return json.loads(raw)
+            headers = json.loads(raw)
+            if isinstance(headers, dict) and all(
+                isinstance(key, str) and isinstance(value, str) for key, value in headers.items()
+            ):
+                return headers
         except (json.JSONDecodeError, TypeError):
-            logger.warning("Invalid SIEM_WEBHOOK_HEADERS JSON, ignoring: %s", raw)
-            return {}
+            pass
+        logger.warning("Invalid SIEM webhook headers configuration")
+        return {}
 
     @property
     def name(self) -> str:
@@ -122,8 +127,8 @@ class WebhookSIEMExporter(SIEMExporter):
                     last_error,
                     attempt + 1,
                 )
-            except (httpx.ConnectError, httpx.TimeoutException) as e:
-                last_error = str(e)
+            except (httpx.ConnectError, httpx.TimeoutException):
+                last_error = "connection failure"
                 logger.warning(
                     "WebhookSIEMExporter: %s, retrying (attempt %d/3)",
                     last_error,

@@ -27,11 +27,13 @@ import asyncio
 import json
 import logging
 import uuid
+from collections.abc import Awaitable, Callable
 from contextlib import aclosing
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from functools import wraps
+from typing import TYPE_CHECKING, Any, Concatenate
 
 from hecate_durable.storage.harness_checkpoints import HARNESS_EVENT_TAIL_SIZE
 
@@ -60,6 +62,7 @@ from hecate.execution.backend import (
     SubmitReceipt,
     backend_error,
 )
+from hecate.ops.telemetry.genai import Operation
 
 if TYPE_CHECKING:
     from hecate_deepagents import RunHandle
@@ -188,6 +191,36 @@ def _canonical_digest(data: dict[str, Any]) -> str:
             BackendRef(kind=RefKind.RUN, issuer_domain="hecate-deepagents", id=""),
             f"request content is not canonically digestible: {exc}",
         ) from exc
+
+
+def _observe_agent[**P](
+    run: Callable[Concatenate[DeepAgentsExecutionBackend, _RunRecord, P], Awaitable[None]],
+) -> Callable[Concatenate[DeepAgentsExecutionBackend, _RunRecord, P], Awaitable[None]]:
+    """Parent the model and tool work spawned by an Agent turn."""
+
+    @wraps(run)
+    async def observed(
+        backend: DeepAgentsExecutionBackend, record: _RunRecord, /, *args: P.args, **kwargs: P.kwargs
+    ) -> None:
+        if record.cancel_state == CancelRequestState.REQUESTED:
+            await run(backend, record, *args, **kwargs)
+            return
+        operation = Operation("invoke_agent")
+        with operation.activate():
+            await run(backend, record, *args, **kwargs)
+            error = None
+            if record.state == RunState.CANCELLED:
+                error = "cancelled"
+            elif (
+                record.detail.get("output_error_category") == "execution_timeout"
+                or record.detail.get("reason") == "execution timed out"
+            ):
+                error = "timeout"
+            elif record.state in (RunState.FAILED, RunState.UNKNOWN):
+                error = "_OTHER"
+            operation.finish(error=error)
+
+    return observed
 
 
 class DeepAgentsExecutionBackend(AgentExecutionBackend):
@@ -685,6 +718,7 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
         if isinstance(gateway, PlatformHarnessActionGateway):
             gateway.bind_provenance_checkpoint(adapter, thread_id)
 
+    @_observe_agent
     async def _execute_run(self, record: _RunRecord, cfg: dict[str, Any]) -> None:
         run_ref = record.run_ref
         request = record.request
@@ -768,7 +802,7 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
                 self._map_turn_result(record, _DeliveryOutcome(status="stopped", error=exc.detail))
                 self._commit_terminal_record(record)
                 return
-            logger.warning("deepagents run %s failed: %s", run_ref.id, exc, exc_info=True)
+            logger.warning("Deep Agents execution failed")
             if record.request.input.get("output_schema") is not None:
                 self._map_turn_result(record, _DeliveryOutcome(status="stopped", error=str(exc)))
                 self._commit_terminal_record(record)
@@ -777,6 +811,7 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
                 record.detail = {"reason": str(exc)}
                 self._persist_run_record(record, record.state.value)
 
+    @_observe_agent
     async def _resume_run(self, record: _RunRecord) -> None:
         """Continue a paused or taken-over run from durable facts (§6.4).
 
@@ -870,8 +905,8 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
                         ):
                             pending_unsettled = True
                             break
-                except Exception as exc:  # noqa: BLE001 — unreadable arbitration facts stop the shortcut
-                    logger.warning("harness pending-action arbitration failed for run %s: %s", run_ref.id, exc)
+                except Exception:  # noqa: BLE001 — unreadable arbitration facts stop the shortcut
+                    logger.warning("Harness pending-action arbitration failed")
                     pending_unsettled = True
             has_checkpoint = await adapter.checkpoint_exists(run_ref.id)
             check_checkpoint_receipts = getattr(gateway, "check_checkpoint_receipts", None)
@@ -1000,7 +1035,7 @@ class DeepAgentsExecutionBackend(AgentExecutionBackend):
                 self._map_turn_result(record, _DeliveryOutcome(status="stopped", error=str(exc)))
                 self._persist_run_record(record, record.state.value)
                 return
-            logger.warning("deepagents resume %s failed: %s", run_ref.id, exc, exc_info=True)
+            logger.warning("Deep Agents recovery failed")
             if record.request.input.get("output_schema") is not None:
                 self._map_turn_result(record, _DeliveryOutcome(status="stopped", error=str(exc)))
                 self._commit_terminal_record(record)

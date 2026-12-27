@@ -172,6 +172,19 @@ class TestOCSFFinding:
         assert result["finding_info"]["title"] == "SQL injection attempt detected"
         assert result["finding_info"]["uid"] == "injection_rule"
 
+    def test_finding_metadata_cannot_override_an_exported_fact(self) -> None:
+        formatter = OCSFFormatter(CountingExporter())
+        event = SecurityEvent(
+            event_type=EventType.ANOMALY,
+            severity=EventSeverity.HIGH,
+            source=EventSource.SECURITY_FINDING,
+            metadata={"class_uid": 0, "workspace_id": "workspace", "source_event": {"body": "synthetic"}},
+        )
+        result = formatter._transform(event)
+        assert result["class_uid"] == 2001
+        assert result["workspace_id"] == "workspace"
+        assert "source_event" not in result
+
     def test_finding_severity_critical(self) -> None:
         wrapped = CountingExporter()
         formatter = OCSFFormatter(wrapped)

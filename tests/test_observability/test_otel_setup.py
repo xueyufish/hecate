@@ -48,11 +48,13 @@ class TestConfigureTracing:
 
     def test_missing_otel_packages_returns_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A sys.modules None entry makes the OTel import raise ImportError."""
+        from fastapi import FastAPI
+
         monkeypatch.setattr(settings, "TRACING_ENABLED", True)
         monkeypatch.setitem(sys.modules, "opentelemetry.sdk.trace", None)
-        assert otel_setup.configure_tracing(MagicMock()) is None
+        assert otel_setup.configure_tracing(FastAPI()) is None
 
-    def test_happy_path_returns_provider(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test_happy_path_returns_provider(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from fastapi import FastAPI
         from opentelemetry.sdk.trace import TracerProvider
 
@@ -63,11 +65,15 @@ class TestConfigureTracing:
 
         monkeypatch.setattr(otel_trace, "set_tracer_provider", lambda p: None)
 
-        provider = otel_setup.configure_tracing(FastAPI())
+        app = FastAPI()
+        provider = otel_setup.configure_tracing(app)
         assert isinstance(provider, TracerProvider)
-        provider.shutdown()  # stop the BatchSpanProcessor worker thread
+        assert otel_setup.configure_tracing(app) is provider
+        await otel_setup.shutdown_tracing(app)
+        assert otel_setup.configure_tracing(app) is not provider
+        await otel_setup.shutdown_tracing(app)
 
-    def test_sets_global_tracer_provider(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test_routes_package_global_tracer(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """get_tracer() callers must be routed to the assembled provider.
 
         Regression guard: without set_tracer_provider, engine spans go to the
@@ -80,14 +86,20 @@ class TestConfigureTracing:
         monkeypatch.setattr(settings, "TRACE_DB_EXPORT_ENABLED", False)
         import opentelemetry.trace as otel_trace
 
-        captured: dict[str, object] = {}
+        captured: dict[str, otel_trace.TracerProvider] = {}
+        monkeypatch.setattr(otel_setup, "_routing_provider", None)
+        monkeypatch.setattr(otel_trace, "get_tracer_provider", otel_trace.ProxyTracerProvider)
         monkeypatch.setattr(
             otel_trace,
             "set_tracer_provider",
             lambda p: captured.setdefault("provider", p),
         )
 
-        provider = otel_setup.configure_tracing(FastAPI())
+        app = FastAPI()
+        provider = otel_setup.configure_tracing(app)
         assert provider is not None
-        assert captured["provider"] is provider
-        provider.shutdown()  # stop the BatchSpanProcessor worker thread
+        assert captured["provider"].get_tracer("test") is provider.get_tracer("test")
+        assert otel_setup.configure_tracing(app) is provider
+        await otel_setup.shutdown_tracing(app)
+        assert otel_setup.configure_tracing(app) is not provider
+        await otel_setup.shutdown_tracing(app)

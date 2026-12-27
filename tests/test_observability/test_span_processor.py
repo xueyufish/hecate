@@ -9,7 +9,6 @@ from unittest.mock import AsyncMock, MagicMock
 from hecate.ops.span_processor import (
     HecateTraceSpanProcessor,
     _build_metadata,
-    _build_output_data,
     _build_usage,
     _infer_span_type,
     _otel_hex_to_uuid,
@@ -62,12 +61,12 @@ class TestBuildMetadata:
             trace_id=0x0AF7651916CD43DD8448EB211C80319C,
             span_id=0x0C8A3B1234567890,
         )
-        span.attributes = {"tool_name": "get_weather", "model": "gpt-4o"}
+        span.attributes = {"raw.tool": "get_weather", "gen_ai.request.model": "gpt-4o"}
         result = _build_metadata(span)
         assert "otel.trace_id" in result
         assert "otel.span_id" in result
-        assert result["tool_name"] == "get_weather"
-        assert result["model"] == "gpt-4o"
+        assert "raw.tool" not in result
+        assert result["gen_ai.request.model"] == "gpt-4o"
 
     def test_metadata_without_attributes(self) -> None:
         span = MagicMock()
@@ -79,26 +78,6 @@ class TestBuildMetadata:
         result = _build_metadata(span)
         assert "otel.trace_id" in result
         assert "otel.span_id" in result
-
-
-class TestBuildOutputData:
-    """Tests for output attribute extraction."""
-
-    def test_output_attributes(self) -> None:
-        span = MagicMock()
-        span.attributes = {"output.result_length": 42, "output.error": "timeout", "model": "gpt-4o"}
-        result = _build_output_data(span)
-        assert result == {"result_length": 42, "error": "timeout"}
-
-    def test_no_output_attributes(self) -> None:
-        span = MagicMock()
-        span.attributes = {"model": "gpt-4o"}
-        assert _build_output_data(span) is None
-
-    def test_none_attributes(self) -> None:
-        span = MagicMock()
-        span.attributes = None
-        assert _build_output_data(span) is None
 
 
 class TestBuildUsage:
@@ -140,7 +119,8 @@ class TestSpanProcessorOnStart:
         item = processor._queue.get_nowait()
         assert item["op"] == "insert"
         assert item["data"]["type"] == "tool"
-        assert item["data"]["name"] == "tool:get_weather"
+        assert item["data"]["name"] == "span"
+        assert isinstance(item["data"]["session_id"], uuid.UUID)
 
     async def test_on_start_type_inference(self, db_session: AsyncMock) -> None:
         """on_start infers type from span name prefix."""
@@ -177,7 +157,7 @@ class TestSpanProcessorOnEnd:
         span.name = "tool:get_weather"
         span.status.status_code.name = "OK"
         span.attributes = {"output.result_length": 42}
-        span._hecate_record_id = uuid.uuid4()
+        span.get_span_context.return_value = MagicMock(span_id=2, trace_id=1)
 
         processor.on_end(span)
 
@@ -196,15 +176,15 @@ class TestSpanProcessorOnEnd:
         span.name = "tool:fail"
         span.status.status_code.name = "ERROR"
         span.attributes = {"output.error": "Connection refused"}
-        span._hecate_record_id = uuid.uuid4()
+        span.get_span_context.return_value = MagicMock(span_id=2, trace_id=1)
 
         processor.on_end(span)
 
         item = processor._queue.get_nowait()
         assert item["data"]["status"] == "error"
 
-    async def test_on_end_no_record_id(self, db_session: AsyncMock) -> None:
-        """on_end does nothing if span has no _hecate_record_id."""
+    async def test_on_end_no_span_context(self, db_session: AsyncMock) -> None:
+        """on_end does nothing if span has no correlation ID."""
         processor = HecateTraceSpanProcessor(db_session_factory=lambda: db_session)
         processor._ensure_consumer = MagicMock()
 
@@ -212,8 +192,7 @@ class TestSpanProcessorOnEnd:
         span.name = "tool:weather"
         span.status.status_code.name = "OK"
         span.attributes = {}
-        # Explicitly remove _hecate_record_id to simulate no attribute
-        del span._hecate_record_id
+        span.get_span_context.return_value = None
 
         processor.on_end(span)
         assert processor._queue.qsize() == 0
@@ -242,16 +221,18 @@ class TestQueueBehavior:
         # Queue still has only 1 item (the original)
         assert processor._queue.qsize() == 1
 
-    async def test_force_flush_drains_queue(self, db_session: AsyncMock) -> None:
-        """force_flush sends sentinel to stop consumer."""
-        processor = HecateTraceSpanProcessor(db_session_factory=lambda: db_session)
-        processor._consumer_task = MagicMock(done=MagicMock(return_value=False))
+    async def test_close_drains_a_full_queue(self) -> None:
+        processor = HecateTraceSpanProcessor()
+        processor._queue = asyncio.Queue(maxsize=1)
+        processor._flush_batch = AsyncMock()
+        item = {"op": "insert", "record_id": uuid.uuid4(), "data": {}}
+        processor._queue.put_nowait(item)
+        processor._ensure_consumer()
 
-        processor.force_flush()
+        await processor.aclose()
 
-        # Sentinel should be in queue (the only item)
-        sentinel = await processor._queue.get()
-        assert sentinel is None
+        processor._flush_batch.assert_awaited_once_with([item])
+        assert processor.force_flush()
 
 
 class TestOtelMetadataStorage:
@@ -289,7 +270,7 @@ class TestMetricsFeed:
         span.attributes = {"usage.input_tokens": 100, "usage.output_tokens": 50}
         span.start_time = 1_000_000_000
         span.end_time = 1_000_050_000_000
-        span._hecate_record_id = uuid.uuid4()
+        span.get_span_context.return_value = MagicMock(span_id=2, trace_id=1)
         return span
 
     async def test_on_end_records_counters_and_histogram(self) -> None:
@@ -345,7 +326,7 @@ class TestMetricsFeed:
         processor._ensure_consumer = MagicMock()
 
         span = self._make_span()
-        del span._hecate_record_id
+        span.get_span_context.return_value = None
         processor.on_end(span)
 
         items = []

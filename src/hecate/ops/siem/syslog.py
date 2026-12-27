@@ -105,8 +105,8 @@ class SyslogSIEMExporter(SIEMExporter):
                 reader, writer = await asyncio.open_connection(self._host, self._port)
             self._tcp_writer = writer
             return writer
-        except (TimeoutError, OSError) as e:
-            logger.error("SyslogSIEMExporter: failed to connect to %s:%d: %s", self._host, self._port, e)
+        except (TimeoutError, OSError):
+            logger.error("SyslogSIEMExporter: connection failed")
             self._tcp_writer = None
             return None
 
@@ -120,8 +120,8 @@ class SyslogSIEMExporter(SIEMExporter):
         try:
             writer.write(data)
             await writer.drain()
-        except (TimeoutError, OSError) as e:
-            logger.warning("SyslogSIEMExporter: TCP send failed (%s), will reconnect", e)
+        except (TimeoutError, OSError):
+            logger.warning("SyslogSIEMExporter: TCP send failed, will reconnect")
             self._tcp_writer = None
             # Try one reconnect
             writer = await self._ensure_tcp_connection()
@@ -144,8 +144,8 @@ class SyslogSIEMExporter(SIEMExporter):
             sock = transport[0]
             sock.sendto(data)
             sock.close()
-        except OSError as e:
-            logger.error("SyslogSIEMExporter: UDP send failed: %s", e)
+        except OSError:
+            logger.error("SyslogSIEMExporter: UDP send failed")
 
     async def export(self, events: list[SecurityEvent]) -> None:
         """Send a batch of events via syslog."""
