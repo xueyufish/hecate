@@ -416,7 +416,12 @@ async def _add_agent(harness, name: str, *, tools: list[str] | None = None) -> A
         await db.flush()
         db.add(
             AgentPrincipalModel(
-                id=agent.id, agent_id=agent.id, workspace_id=WS, organization_id=ORG, owner_user_id=OWNER
+                id=agent.id,
+                agent_id=agent.id,
+                workspace_id=WS,
+                organization_id=ORG,
+                owner_user_id=OWNER,
+                sponsor_bound_at=datetime.now(UTC),
             )
         )
         db.add(

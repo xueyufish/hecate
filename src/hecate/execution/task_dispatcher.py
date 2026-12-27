@@ -87,7 +87,7 @@ from hecate.execution.timer_wait import (
     timer_wait_declaration,
     timer_wait_policy,
 )
-from hecate.execution.wake_authorization import fail_revoked_task, read_task_authority
+from hecate.execution.wake_authorization import UNVERIFIED, WakeAuthority, fail_revoked_task, read_task_authority
 from hecate.execution.workflow_child import WorkflowChildTaskAdapter, WorkflowPlan
 from hecate.models.agent import AgentModel
 from hecate.models.run import RunModel
@@ -471,12 +471,53 @@ class PlatformTaskDispatcher:
         if db is not None:
             # Inline (in-request) dispatch: run on the caller's session so
             # the execution lands on the same database the request used.
-            if await self._authorize_continuation(db, task_ref, record, context, lease):
-                await self._run(task_ref, db, record, context, lease=lease)
+            await self._run(task_ref, db, record, context, lease=lease)
             return
         async with self._db() as session:
-            if await self._authorize_continuation(session, task_ref, record, context, lease):
-                await self._run(task_ref, session, record, context, lease=lease)
+            await self._run(task_ref, session, record, context, lease=lease)
+
+    async def can_claim_authority_hold(self, record: TaskStateRecord, *, db: AsyncSession | None = None) -> bool:
+        """Recheck a held queue row without taking a lease or changing its revision."""
+        if not record.extra.get("authority_hold_reason"):
+            return True
+        if db is None:
+            async with self._db() as session:
+                return await self.can_claim_authority_hold(record, db=session)
+        payload = await asyncio.to_thread(self._store.get_task_input, record.task_ref) or {}
+        context = self._context_of(record.task_ref, payload)
+        runs = await TaskRunRegistry(db).list_runs_for_task(context.task_id, context.workspace_id)
+        verdict = await self._dispatch_authority(db, record.task_ref, context, runs[-1].id if runs else None, True)
+        # Let the normal fenced dispatch path terminate a confirmed revocation.
+        return verdict.reason is None or verdict.revoked
+
+    async def _dispatch_authority(
+        self,
+        db: AsyncSession,
+        task_ref: BackendRef,
+        context: _DispatchContext,
+        run_id: uuid.UUID | None,
+        verify_linkage: bool,
+    ) -> WakeAuthority:
+        if run_id is None:
+            return WakeAuthority(UNVERIFIED)
+        authority = await read_task_authority(
+            db, workspace_id=context.workspace_id, task_id=context.task_id, run_id=run_id
+        )
+        if authority.reason is not None or not verify_linkage:
+            return authority
+        linked = await asyncio.to_thread(self._store.run_for_task, task_ref)
+        if linked is None:
+            return authority
+        linked_id = uuid_or_none(linked.id)
+        if linked.issuer_domain != PLATFORM_ISSUER or linked_id is None:
+            return WakeAuthority(UNVERIFIED)
+        if linked_id == run_id:
+            return authority
+        # A crash can leave the durable link pointing to an earlier attempt.
+        # Both attempts must still resolve to the original authority.
+        return await read_task_authority(
+            db, workspace_id=context.workspace_id, task_id=context.task_id, run_id=linked_id
+        )
 
     async def _authorize_continuation(
         self,
@@ -485,19 +526,13 @@ class PlatformTaskDispatcher:
         record: TaskStateRecord,
         context: _DispatchContext,
         lease: Any,
+        *,
+        run_id: uuid.UUID | None,
+        verify_linkage: bool = False,
     ) -> bool:
-        if not isinstance(self._store, SqlDurableStore) or lease is None or record.revision == 0:
+        if not isinstance(self._store, SqlDurableStore):
             return True
-        run_ref = await asyncio.to_thread(self._store.run_for_task, task_ref)
-        if run_ref is None:
-            # The execution path owns registration repair before running work.
-            return True
-        authority = await read_task_authority(
-            db,
-            workspace_id=context.workspace_id,
-            task_id=context.task_id,
-            run_id=uuid_or_none(run_ref.id),
-        )
+        authority = await self._dispatch_authority(db, task_ref, context, run_id, verify_linkage)
         if authority.reason is None:
             return True
         current = await asyncio.to_thread(self._store.get_task_state, task_ref)
@@ -510,8 +545,8 @@ class PlatformTaskDispatcher:
         if authority.revoked:
             await fail_revoked_task(self._store, current, authority, lease=lease)
             return False
-        # A transient authority hold does not spend the retry budget or
-        # reopen a previously consumed wait.
+        # The claim gate will recheck this hold without changing the task.
+        # A short delay gives the authority source time to recover.
         await asyncio.to_thread(
             self._store.apply_task_state,
             task_ref,

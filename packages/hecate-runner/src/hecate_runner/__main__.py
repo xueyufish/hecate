@@ -330,7 +330,9 @@ def _run_profile(profile: Profile, args: argparse.Namespace, *, trust_guard: Any
             raise RuntimeError("managed command processing requires the durable runner")
 
         async def handle_managed_command(item: dict) -> dict | None:
-            return await apply_managed_command(item, durable=durable, engine=engine)
+            return await apply_managed_command(
+                item, durable=durable, engine=engine, check_wake=channel.check_wake_authority
+            )
 
         channel.set_command_handler(handle_managed_command)
         managed = (

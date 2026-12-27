@@ -11,11 +11,12 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import replace
+from datetime import UTC, datetime
 
 import pytest
 from hecate_governance.action import ActionDecision
 from hecate_governance.policy import GovernanceService, PolicyContext, PolicyOutcome, PolicyProfile
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from hecate.execution.governance_revocation import (
     KILL_SWITCH_AGENT,
@@ -457,10 +458,15 @@ async def test_check_action_resolves_scope_from_the_original_task_binding(db_ses
     from hecate.models.run import RunModel
     from hecate.models.task import TaskModel
 
+    await db_session.execute(
+        update(AgentPrincipalModel)
+        .where(AgentPrincipalModel.agent_id == agent_id)
+        .values(sponsor_bound_at=datetime.now(UTC))
+    )
     task = TaskModel(
         goal="g",
         initiator_ref={
-            "initiator": None,
+            "initiator": str(ADMIN),
             "principal_id": str(agent_id),
             "workload": {
                 "deployment": {"kind": "deployment", "issuer_domain": "hecate", "id": str(deployment_id)},

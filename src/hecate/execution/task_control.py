@@ -845,12 +845,14 @@ class TaskControlService:
             gate_factory = self._session_factory or async_sessionmaker(
                 active_db.bind, class_=AsyncSession, expire_on_commit=False
             )
-            worker = DurableWorker(
-                self._store,
-                inline_dispatch,
-                leases=self._store.leases,
-                claim_gate=KillSwitchDispatchGate(self._store, gate_factory),
-            )
+            freeze_gate = KillSwitchDispatchGate(self._store, gate_factory)
+
+            async def claim_allowed(record: TaskStateRecord) -> bool:
+                return await freeze_gate(record) and await self._dispatcher.can_claim_authority_hold(
+                    record, db=active_db
+                )
+
+            worker = DurableWorker(self._store, inline_dispatch, leases=self._store.leases, claim_gate=claim_allowed)
             await worker.dispatch_once(t_ref)
             await self._pump_events()
             return

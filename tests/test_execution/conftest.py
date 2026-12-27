@@ -477,6 +477,9 @@ async def harness(tmp_path):
         )
         db.add(WorkspaceModel(id=HARNESS_WS, org_id=HARNESS_ORG, name="ws", slug=f"ws-{HARNESS_WS.hex}"))
         db.add(UserModel(id=HARNESS_OWNER, email="owner@example.com", hashed_password=_uuid_mod.uuid4().hex))
+        from hecate.models.workspace_member import WorkspaceMemberModel, WorkspaceRole
+
+        db.add(WorkspaceMemberModel(workspace_id=HARNESS_WS, user_id=HARNESS_OWNER, role=WorkspaceRole.EDITOR))
         # Plain-FK mappers flush alphabetically (AgentModel before
         # WorkspaceModel); flush the tenant rows before the agent's
         # workspace foreign key needs them.
@@ -496,6 +499,7 @@ async def harness(tmp_path):
                 workspace_id=HARNESS_WS,
                 organization_id=HARNESS_ORG,
                 owner_user_id=HARNESS_OWNER,
+                sponsor_bound_at=datetime.now(UTC),
             )
         )
         db.add(

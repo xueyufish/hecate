@@ -620,10 +620,12 @@ class ManagedChannel:
     async def pull_once(self) -> int:
         """One pull cycle; returns the number of deliveries accepted."""
 
-        params = f"?cursor={self._delivery_cursor}" if self._delivery_cursor else ""
+        params = "?wake_authority_version=1"
+        if self._delivery_cursor:
+            params += f"&cursor={self._delivery_cursor}"
         fingerprint_query = "&".join(f"{k}={v}" for k, v in self._reported_fingerprint().items())
         if fingerprint_query:
-            params = f"{params}&{fingerprint_query}" if params else f"?{fingerprint_query}"
+            params += f"&{fingerprint_query}"
         payload = await self._request("GET", f"/managed/host/pull{params}", auth=True)
         if payload is None:
             return 0
@@ -785,7 +787,7 @@ class ManagedChannel:
                     await self._report_gap(record.task_ref, run_ref, gap)
                 if not batch:
                     continue
-                association = await self.associate_attempt(record.task_ref, run_ref)
+                association = await self.associate_attempt(record.task_ref, run_ref, starting_execution=False)
                 if association is None:
                     continue
                 if self._gate.active is False and not self._credential:
@@ -930,15 +932,61 @@ class ManagedChannel:
         except (TypeError, ValueError):
             return RevocationReason.UNVERIFIED
 
-    async def associate_attempt(self, task_ref: BackendRef, run_ref: BackendRef) -> dict[str, Any] | None:
-        """Register a host-local attempt before execution facts are projected."""
+    async def check_wake_authority(self, item: dict[str, Any]) -> str:
+        """Fetch a versioned authority decision for an exact host wake binding."""
+        try:
+            async with asyncio.timeout(30):
+                response = await self._request(
+                    "POST",
+                    "/managed/host/wake-authority",
+                    payload={
+                        "command_id": item["command"]["command_id"],
+                        "local_task_ref": item["local_task_ref"],
+                        "local_run_ref": item["local_run_ref"],
+                        **self._reported_fingerprint(),
+                    },
+                )
+        except TimeoutError:
+            return "hold"
+        if not isinstance(response, dict) or type(response.get("version")) is not int or response["version"] != 1:
+            return "hold"
+        if response.get("decision") == "allow" and "reason" in response and response["reason"] is None:
+            return "allow"
+        if response.get("decision") == "revoked" and response.get("reason") in (
+            "principal_revoked",
+            "initiator_revoked",
+            "sponsor_revoked",
+        ):
+            return "revoked"
+        return "hold"
 
-        return await self._request(
+    async def associate_attempt(
+        self, task_ref: BackendRef, run_ref: BackendRef, *, starting_execution: bool = True
+    ) -> dict[str, Any] | None:
+        """Register an attempt and require live authority before executing it."""
+        response = await self._request(
             "POST",
             "/managed/host/attempts",
-            payload={"local_task_ref": task_ref.to_dict(), "local_run_ref": run_ref.to_dict()},
+            payload={
+                "local_task_ref": task_ref.to_dict(),
+                "local_run_ref": run_ref.to_dict(),
+                "starting_execution": starting_execution,
+            },
             auth=True,
         )
+        if not starting_execution or response is None:
+            return response
+        if (
+            type(response.get("authority_version")) is not int
+            or response["authority_version"] != 1
+            or response.get("local_run_ref") != run_ref.to_dict()
+        ):
+            return None
+        try:
+            platform_run = BackendRef.from_dict(response["platform_run_ref"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        return response if platform_run.kind is RefKind.RUN else None
 
     async def dispatch_skill_script(
         self,
@@ -1109,6 +1157,7 @@ async def apply_managed_command(
     *,
     durable: DurableRuntime,
     engine: ExecutionEngine,
+    check_wake: Callable[[dict[str, Any]], Awaitable[str]] | None = None,
 ) -> dict[str, Any] | None:
     """Apply a managed command through the host's durable ledger."""
 
@@ -1133,7 +1182,14 @@ async def apply_managed_command(
             "successor_run_ref": successor_run_ref.to_dict() if successor_run_ref is not None else None,
         }
 
+    kind = ControlCommandKind(command["kind"])
     previous = await asyncio.to_thread(durable.store.get, command["command_id"])
+    if previous is not None and (previous.kind, previous.task_ref, previous.run_ref) != (
+        kind,
+        local_task_ref,
+        local_run_ref,
+    ):
+        return None
     if previous is not None and previous.state in (
         CommandState.APPLIED,
         CommandState.REJECTED,
@@ -1145,6 +1201,7 @@ async def apply_managed_command(
             successor = None
         return settled_effect(previous.state, successor)
 
+    receipt_only = item.get("receipt_only") is True
     expires_at = command.get("expires_at")
     if expires_at is not None:
         deadline = datetime.fromisoformat(expires_at)
@@ -1172,8 +1229,28 @@ async def apply_managed_command(
                 )
             return settled_effect(expired.state)
 
-    kind = ControlCommandKind(command["kind"])
     if kind in (ControlCommandKind.PROVIDE_INPUT, ControlCommandKind.RESUME):
+        decision = await check_wake(item) if check_wake is not None else "hold"
+        if decision == "revoked":
+            if previous is not None:
+                await asyncio.to_thread(durable.store.transition, command["command_id"], CommandState.REJECTED)
+            else:
+                await asyncio.to_thread(
+                    durable.store.record,
+                    ControlCommandRecord(
+                        command_id=command["command_id"],
+                        kind=kind,
+                        issuer=command["issuer"],
+                        task_ref=local_task_ref,
+                        run_ref=local_run_ref,
+                        issued_at=command["issued_at"],
+                        expires_at=expires_at,
+                        state=CommandState.REJECTED,
+                    ),
+                )
+            return settled_effect(CommandState.REJECTED)
+        if decision != "allow" or receipt_only:
+            return None
         input_payload = command.get("payload") or {}
         if kind is ControlCommandKind.RESUME:
             input_payload = None

@@ -128,3 +128,46 @@ S06 第一次跨进程竞赛使用带有效期审批，两个执行者均被既�
 S05 在同一台隔离 PostgreSQL 上分别验证了 Principal 撤销和 Sponsor 成员撤销，均真实提交一次 HTTP 写入。原进程均以退出码 73 退出，原 claim token 为 1，接管后 fencing 为 3。Principal 场景的崩溃、接管、迟到回执进程为 56688、32376、22936；Sponsor 场景为 41796、14068、4436。两个场景旧 claim 和迟到回执均被拒绝，权威 outcome 仍为空，原 Run 的未决动作继续出现在原 Workspace 对账视图，独立租户仍可完成任务。
 
 正式身份联验使用本机 PostgreSQL 与确定性的隔离执行器。业务副作用由真实 loopback HTTP 服务计数。生产 IdP 通信、同步节奏和具名业务下游尚无部署数据。最终提交和 Git Tree 以实现交接记录为准，独立评审和 GitHub CI 属于下一阶段。
+
+## HECA-37 执行侧身份重验
+
+开发基线为 `df4bbc90a1b0dfacc961fb546d8b5a4f242b5709`，基线 Tree 为 `b6233486e736ad59ce0579ff553de036a428988e`。本节追加 RA 记录，原 A01–A48 保留为历史证据。
+
+- **P1-01** 从 Task、首个 Run 与部署核对原始身份链，使用正式身份查询重读发起人、Principal 与 Sponsor。可信服务端触发仍需核对 Principal 与 Sponsor。确认撤销优先，临时不可核实或暂停保留原等待及重验机会。
+- **P1-02** Dispatcher 在登记修复后、创建后继 Run 前以及进入执行器前检查身份。身份暂缓时以 CAS 保留队列任务和原重试次数。正常 Worker 与内联 Worker 在下一次领取前重新读身份，持续暂缓期间保持同一队列 revision。动作执行仍经过现有审批 CAS、claim、fencing 和资源 PEP。
+- **P2-01** 受管交付能力协商使用 `wake_authority_version=1`。平台拉取接口核对已接受的 Task/Run 绑定，受管宿主在消费令牌前通过 `/managed/host/wake-authority` 重验，恢复执行还需要 `/managed/host/attempts` 返回对当前 Run 的授权凭据。暂停时仅发送可用于补交既有回执的命令元数据。旧宿主继续接收取消等非唤醒命令，唤醒须升级到支持重验的宿主。证据上传可显式使用 `starting_execution=false`，该响应不具备启动执行的授权凭据。
+
+数据库读取与外部网络写入之间仍有竞态窗口。作用域、批准和租约的最终检查继续由既有派发及资源侧边界执行，已派发但未知的动作结果继续由对账处理。
+
+| 范围 | 本轮证据 |
+| --- | --- |
+| RA01–RA10 | 修前两项定向测试退出 1。历史发起人已停用的补件返回 `applied`，Sponsor 已停用的首次提交进入 `waiting_input`。修后历史发起人停用时保持 `requested`，令牌未消费。实时角色、过期证据、Sponsor 未绑定、确认撤销优先和可信系统触发由 `test_m3_t2_wake_authorization.py` 验证。 |
+| RA11–RA22 | 同步、异步、内联和无租约四条首次派发路径在 Sponsor 停用时执行器调用均为零，任务没有生成业务等待，重试计数为零。持续暂停时再次领取没有新 revision，恢复后仍使用初始 Run。登记修复与授权上限回归见 Task Control 和 Task Authorization 测试组。 |
+| RA23–RA34 | 修前宿主未接入查询仍能应用 `resume`。修后真实 ASGI 传输覆盖 `provide_input`、`resume`、拉取后停用、恢复前停用、错误 Run、永久撤销、取消和迟到回执。停用阶段宿主工具调用为零，令牌未消费。恢复后实际受控工具调用一次，重复命令复用原回执。缺失、未知或不兼容的查询响应暂缓执行。 |
+| RA35–RA42 | 隔离 PostgreSQL 与 loopback HTTP 执行 S04、S05、S06。S05 分别撤销 Principal、Sponsor 成员关系及发起人成员关系，每组实际 HTTP 写入一次，原 claim token 为 1，接管 fencing 为 3。旧 claim 和迟到回执拒绝，原 Run 保留未决对账，独立租户任务成功。S06 并发争用合计一次审批消费与一次业务调用。 |
+| RA43–RA50 | HECA-38 合入后，在本分支 rebase 并执行跨任务联合验收和最终 Tree 独立复评。 |
+
+### 本轮验证记录
+
+按任务书 §11 的命令组执行。Windows 上通过 `.venv/Scripts/python.exe` 固定使用 Python 3.12。回归组中的新增测试与原测试同批运行，计数存在重叠。
+
+| 命令组 | 退出码 | 结果 |
+| --- | ---: | --- |
+| `uv run --no-project --python 3.12 scripts/dev.py sync`、`scripts/dev.py doctor` | 0 | 锁定依赖已同步，仓库 hooks 已安装并通过环境检查。 |
+| §11.2 执行、任务控制、注册、Timer | 0 | 128 通过。 |
+| §11.2 受管、Kill Switch、Task Control API，另含受管 ASGI 回路和 Runner 协议专项 | 0 | 80 通过。受管接受绑定及重启场景追加后，24 项受管用例再次通过。 |
+| §11.4 隔离 PostgreSQL | 0 | 20 项执行、租约、Kill Switch 与政策链测试，以及 9 项独立审批竞态，共 29 项通过。 |
+| `pytest packages/hecate-runner/tests -q -rs --tb=short` | 0 | 591 通过，3 项 Windows 符号链接用例跳过。首轮 Windows 临时路径过长导致归档长文件名用例失败。缩短 `tempfile.tempdir`，使用当前 checkout 构建隔离镜像并设置 `HECATE_TEST_ISOLATED_RUNNER_IMAGE`，全量复验通过。 |
+| `scripts/dev.py test packages/hecate-durable/tests -q -rs --tb=short` | 0 | 配置隔离 PostgreSQL 后 488 通过，2 项 SQLite 参数因需要 PostgreSQL 锁语义而跳过。 |
+| `scripts/dev.py test tests/test_execution/test_m3_t2_wake_authorization.py tests/test_execution/test_managed_execution_loop.py tests/test_layering_domain.py tests/test_execution/test_contract_purity.py -q -rs --tb=short` | 0 | 57 通过。 |
+| `scripts/dev.py check all`、`git diff --check origin/main` | 0 | Ruff、格式、mypy 及 Git 空白检查通过。 |
+
+工作流中以系统身份运行的子任务通过受信的持久化父任务绑定重验发起人。已有工作流继续使用原租户键。新增回归使用有效且独立的 Sponsor，在父发起人停用后读取到 `initiator_suspended`。
+
+S05 报告的崩溃、接管与迟到回执进程按撤权主体分别记录。Principal 组为 `29232 / 56736 / 6968`，Sponsor 组为 `26476 / 33684 / 48476`，发起人组为 `52036 / 59676 / 56800`。每组崩溃进程退出码为 `73`，接管与回执进程均为 `0`。
+
+### 补充复验
+
+- `scripts/dev.py test tests/test_execution/test_task_authorization_enforcement.py -k initial_authority_hold -q -rs --tb=short` 退出 `0`，2 项通过。过期 IdP 证据和权威查询不可用时，生产执行装配的测试模型、工具、审批登记及 Action Ledger 调用或记录均为零。
+- 规划交接的 Workflow Callback、Attended Edge、Agent Child、Workflow Approval、Approval Decision、Kill Switch 和 Policy Chain 合并回归退出 `1`，244 项通过。唯一失败用例的合成 Run 缺少可验证的发起人和 Sponsor 绑定。补齐夹具后 `scripts/dev.py test tests/test_execution/test_kill_switch_state.py -q -rs --tb=short` 退出 `0`，21 项全部通过。
+- `scripts/dev.py test tests/test_execution/test_m3_t2_postgres.py -o junit_family=xunit1 -q -rs --tb=short` 在父任务授权分支修正后退出 `0`，S04–S06 的 6 项全部通过。

@@ -188,13 +188,15 @@ async def test_deployment_and_agent_freezes_hold_deliveries(  # noqa: F811 — i
     accepted = await client.post("/managed/host/accept", json=_accept_body(held), headers=headers)
     assert accepted.status_code == 200 and accepted.json()["state"] == "delivered"
     attempt = {key: value for key, value in _accept_body(held).items() if key != "delivery_row_id"}
-    assert (await client.post("/managed/host/attempts", json=attempt, headers=headers)).status_code == 200
+    # This delivery has synthetic refs and may upload evidence, but cannot start a Run.
+    assert (await client.post("/managed/host/attempts", json=attempt, headers=headers)).status_code == 422
     await _freeze(db_session, "deployment", "op-dep-again", deployment_id=deployment.id)
     blocked_attempt = await client.post("/managed/host/attempts", json=attempt, headers=headers)
     assert blocked_attempt.status_code == 403
     assert blocked_attempt.json()["detail"]["error"]["code"] == "kill-switch-frozen"
     await _release(db_session, "deployment", "rel-dep-again", deployment_id=deployment.id)
-    assert (await client.post("/managed/host/attempts", json=attempt, headers=headers)).status_code == 200
+    evidence = {**attempt, "starting_execution": False}
+    assert (await client.post("/managed/host/attempts", json=evidence, headers=headers)).status_code == 200
 
 
 async def test_held_delivery_does_not_starve_another_agent(client, db_session, secrets):  # noqa: F811

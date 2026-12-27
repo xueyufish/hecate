@@ -144,11 +144,19 @@ class EventsUploadRequest(BaseModel):
 class AttemptAssociationRequest(BaseModel):
     local_task_ref: dict[str, Any]
     local_run_ref: dict[str, Any]
+    starting_execution: bool = True
 
 
 class ActionRevocationRequest(BaseModel):
     local_task_ref: dict[str, Any]
     config_fingerprint: str | None = None
+
+
+class WakeAuthorityRequest(ActionRevocationRequest):
+    """An enrolled host's pre-consumption check for a platform wake command."""
+
+    command_id: Annotated[str, Field(min_length=1, max_length=256)]
+    local_run_ref: dict[str, Any]
 
 
 class _ManagedSkillRef(BaseModel):
@@ -398,6 +406,7 @@ async def host_pull(
     cursor: Annotated[str | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 50,
     config_fingerprint: Annotated[str | None, Query()] = None,
+    wake_authority_version: Annotated[int | None, Query()] = None,
 ):
     """Pull deliveries after the cursor; the response carries a fresh lease.
 
@@ -421,14 +430,29 @@ async def host_pull(
 
     service = ManagedDeliveryService(db)
     rows = await service.pull_batch(enrollment_id=host.enrollment_id, cursor=cursor or None, limit=limit)
+    from hecate.contracts.execution.durable import ControlCommandKind
     from hecate.core.composition.durable_platform import get_durable_suite
 
     suite = get_durable_suite()
     commands = []
     for command in suite.recorder.list_pending_commands(str(host.workspace_id)):
         command_payload = await service.command_for_host(host, command)
-        if command_payload is not None:
-            commands.append(command_payload)
+        if command_payload is None:
+            continue
+        if command.kind in (ControlCommandKind.PROVIDE_INPUT, ControlCommandKind.RESUME):
+            if wake_authority_version != 1:
+                continue
+            authority = await service.wake_command_authority(
+                host, command, command_payload["local_task_ref"], command_payload["local_run_ref"]
+            )
+            if authority.reason is not None:
+                # Let the host replay a settled effect without delivering wake material.
+                command_payload["receipt_only"] = True
+                command_payload["command"] = {
+                    field: command_payload["command"].get(field)
+                    for field in ("command_id", "kind", "issuer", "issued_at", "expires_at")
+                }
+        commands.append(command_payload)
     lease = issue_lease_for(host, _secrets()[host.claims.iss], ttl_seconds=DEFAULT_LEASE_TTL_SECONDS)
     next_cursor = rows[-1].created_at.isoformat() if rows else cursor
     return {
@@ -481,6 +505,7 @@ async def host_accept(
             delivery_row_id=body.delivery_row_id,
             local_task_ref=body.local_task_ref,
             local_run_ref=body.local_run_ref,
+            host=host,
         )
         await db.commit()
     except (DeliveryConflictError, KillSwitchFrozenError) as exc:
@@ -506,6 +531,30 @@ async def host_action_revocation(
     except ManagedChannelError as exc:
         raise _host_error(exc) from exc
     return {"reason": reason}
+
+
+@router.post("/host/wake-authority")
+async def host_wake_authority(
+    body: WakeAuthorityRequest,
+    db: Annotated[AsyncSession, Depends(get_db)],
+    host: HostDep,
+) -> dict[str, str | int | None]:
+    """Recheck an enrolled host's wake immediately before it consumes the token."""
+    from hecate.core.composition.durable_platform import get_durable_suite
+    from hecate.execution.managed_channel import ManagedChannelError, ManagedDeliveryService, verify_expected_config
+
+    command = get_durable_suite().recorder.get(body.command_id)
+    try:
+        authority = await ManagedDeliveryService(db).wake_command_authority(
+            host, command, body.local_task_ref, body.local_run_ref
+        )
+        if authority.reason is None:
+            await verify_expected_config(host, db, reported_fingerprint=body.config_fingerprint)
+    except ManagedChannelError as exc:
+        raise _host_error(exc) from exc
+
+    decision = "allow" if authority.reason is None else ("revoked" if authority.revoked else "hold")
+    return {"version": 1, "decision": decision, "reason": authority.reason}
 
 
 @router.post("/host/skill-script")
@@ -559,13 +608,17 @@ async def host_associate_attempt(
             host,
             local_task_ref=body.local_task_ref,
             local_run_ref=body.local_run_ref,
-            starting_execution=True,
+            starting_execution=body.starting_execution,
         )
         await db.commit()
     except ManagedChannelError as exc:
         await db.rollback()
         raise _host_error(exc) from exc
-    return {"local_run_ref": body.local_run_ref, "platform_run_ref": platform_run_ref}
+    return {
+        "local_run_ref": body.local_run_ref,
+        "platform_run_ref": platform_run_ref,
+        "authority_version": 1 if body.starting_execution else None,
+    }
 
 
 @router.post("/host/commands/effect")

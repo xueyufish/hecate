@@ -48,14 +48,20 @@ async def enterprise_wait(harness, monkeypatch):
 
     monkeypatch.setattr(PlatformTaskDispatcher, "_execute", execute)
     store = harness["store"]
-    worker = DurableWorker(store, PlatformTaskDispatcher(store, harness["session_factory"]), leases=store.leases)
+    dispatcher = PlatformTaskDispatcher(store, harness["session_factory"])
+    worker = DurableWorker(
+        store,
+        dispatcher,
+        leases=store.leases,
+        claim_gate=dispatcher.can_claim_authority_hold,
+        clock=lambda: datetime.now(UTC) + timedelta(seconds=10),
+    )
     async with harness["session_factory"]() as db:
         db.add(UserModel(id=sponsor_id, email="sponsor@example.com", hashed_password=uuid4().hex))
         await db.flush()
         db.add_all(
             [
                 WorkspaceMemberModel(workspace_id=WS, user_id=sponsor_id, role=WorkspaceRole.ADMIN),
-                WorkspaceMemberModel(workspace_id=WS, user_id=OWNER, role=WorkspaceRole.EDITOR),
             ]
         )
         await db.execute(
@@ -76,10 +82,16 @@ async def enterprise_wait(harness, monkeypatch):
         )
         await db.commit()
         service = TaskControlService(
-            db, store=store, recorder=store, backend="postgres", ledger_source="core", worker=worker
+            db,
+            store=store,
+            recorder=store,
+            backend="postgres",
+            ledger_source="core",
+            worker=worker,
+            dispatcher=dispatcher,
         )
 
-        async def submit(*, system: bool = False, verified: bool = False):
+        async def submit(*, system: bool = False, verified: bool = False, wait: bool | None = None):
             task = await service.submit(
                 workspace_id=WS,
                 user_id=None if system else OWNER,
@@ -94,7 +106,7 @@ async def enterprise_wait(harness, monkeypatch):
                     ),
                 },
                 _verified_schedule_trigger=verified,
-                wait=not system,
+                wait=not system if wait is None else wait,
             )
             return task
 
@@ -126,6 +138,76 @@ async def _membership(db, user_id, **values):
 async def _user(db, user_id, **values):
     await db.execute(update(UserModel).where(UserModel.id == user_id).values(**values))
     await db.commit()
+
+
+async def test_legacy_wait_checks_disabled_original_initiator(enterprise_wait):
+    db, store, _, _, _, principal_id, submit, wake = enterprise_wait
+    task = await submit()
+    await db.execute(
+        update(AgentPrincipalModel).where(AgentPrincipalModel.id == principal_id).values(sponsor_bound_at=None)
+    )
+    await db.execute(update(RunModel).where(RunModel.task_id == UUID(task.task_ref.id)).values(execution_snapshot={}))
+    await _user(db, OWNER, active=False)
+
+    refused = await wake(task)
+
+    assert refused.detail == "initiator_suspended"
+    assert refused.record.state is CommandState.REQUESTED
+    state = await asyncio.to_thread(store.get_task_state, task.task_ref)
+    assert not state.extra["wait"]["consumed"]
+
+
+@pytest.mark.parametrize("mode", ["sync", "async", "inline", "no-lease"])
+async def test_initial_dispatch_holds_disabled_sponsor(enterprise_wait, monkeypatch, mode):
+    db, store, _, service, sponsor_id, _, submit, _ = enterprise_wait
+    await _user(db, sponsor_id, active=False)
+    calls = []
+    background = []
+
+    async def execute(*args, **kwargs):
+        calls.append(kwargs)
+        return {"status": "succeeded", "content": "done"}
+
+    monkeypatch.setattr(PlatformTaskDispatcher, "_execute", execute)
+    if mode in ("async", "no-lease"):
+        monkeypatch.setattr("hecate.execution.task_control._spawn_background", background.append)
+    if mode == "inline":
+        service._worker = None
+
+    task = await submit(wait=mode in ("inline", "sync"))
+    if mode == "async":
+        assert len(background) == 1
+        await background.pop()
+    if mode == "no-lease":
+        background.pop().close()
+        record = await asyncio.to_thread(store.get_task_state, task.task_ref)
+        assert record.revision == 0
+        await asyncio.to_thread(store.apply_task_state, task.task_ref, TaskLifecycleState.RUNNING)
+        await service._dispatcher(task.task_ref, record, None, db=db)
+
+    state = await asyncio.to_thread(store.get_task_state, task.task_ref)
+    assert state.lifecycle_state is TaskLifecycleState.QUEUED
+    assert state.extra["authority_hold_reason"] == "sponsor_suspended"
+    assert state.extra["dispatch_starts"] == 0
+    assert "wait" not in state.extra
+    assert calls == []
+
+
+async def test_authority_hold_rechecks_without_another_dispatch_revision(enterprise_wait):
+    db, store, worker, _, sponsor_id, _, submit, _ = enterprise_wait
+    await _user(db, sponsor_id, active=False)
+    task = await submit()
+    held = await asyncio.to_thread(store.get_task_state, task.task_ref)
+
+    assert not await worker.dispatch_once(task.task_ref)
+    assert (await asyncio.to_thread(store.get_task_state, task.task_ref)).revision == held.revision
+
+    await _user(db, sponsor_id, active=True)
+    assert await worker.dispatch_once(task.task_ref)
+    state = await asyncio.to_thread(store.get_task_state, task.task_ref)
+    assert state.lifecycle_state is TaskLifecycleState.WAITING_INPUT
+    assert state.extra["wait"]["consumed"] is False
+    assert store.run_for_task(task.task_ref) == task.run_ref
 
 
 async def test_role_downgrade_and_expired_idp_evidence_leave_wait_retryable(enterprise_wait):
@@ -209,6 +291,23 @@ async def test_revocation_after_wake_blocks_action_and_queued_continuation(enter
     assert state.extra["last_error"] == "initiator_revoked"
     with pytest.raises(TaskResultWithheldError):
         await service.assert_task_result_access(WS, UUID(task.task_ref.id), OWNER)
+
+
+async def test_action_gate_holds_registered_task_without_a_live_run(enterprise_wait):
+    db, _, _, _, _, _, submit, _ = enterprise_wait
+    task = await submit()
+    await db.execute(update(RunModel).where(RunModel.task_id == UUID(task.task_ref.id)).values(deleted=True))
+    await db.commit()
+
+    context = PolicyContext(
+        principal=None,
+        tool_name="protected_write",
+        arguments={},
+        arguments_digest="a" * 64,
+        workspace_id=str(WS),
+        task_ref=task.task_ref.id,
+    )
+    assert await PrincipalLifecycleRevocation(db).check_action(context) == "revocation_unverified"
 
 
 async def test_protected_wait_fails_closed_without_sponsor_binding(enterprise_wait):
