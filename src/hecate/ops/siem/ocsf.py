@@ -29,6 +29,16 @@ _SEVERITY_TO_OCSF = {
 }
 
 
+def _audit_context(event: SecurityEvent, *, include_request: bool = False) -> dict[str, str | int]:
+    """Keep normalized audit scope without forwarding arbitrary finding payloads."""
+    keys = ("org_id", "workspace_id", "request_method", "ip_address") if include_request else ("org_id", "workspace_id")
+    result: dict[str, str | int] = {key: value for key in keys if isinstance(value := event.metadata.get(key), str)}
+    status = event.metadata.get("response_status")
+    if include_request and type(status) is int and 100 <= status <= 599:
+        result["response_status"] = status
+    return result
+
+
 class OCSFFormatter(SIEMExporter):
     """Decorator that wraps another exporter with OCSF v1.5 schema mapping.
 
@@ -80,7 +90,7 @@ class OCSFFormatter(SIEMExporter):
                 "version": "1.0",
                 "original_time": event.timestamp.isoformat(),
             },
-            **{k: v for k, v in event.metadata.items() if v is not None},
+            **_audit_context(event, include_request=True),
         }
 
     def _map_authorization(self, event: SecurityEvent, severity_id: int, timestamp_ms: int) -> dict[str, Any]:
@@ -152,7 +162,7 @@ class OCSFFormatter(SIEMExporter):
                 "version": "1.0",
                 "original_time": event.timestamp.isoformat(),
             },
-            **{k: v for k, v in event.metadata.items() if v is not None},
+            **_audit_context(event),
         }
 
     async def export(self, events: list[SecurityEvent]) -> None:

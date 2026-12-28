@@ -538,9 +538,8 @@ class Settings(BaseSettings):
     TRACE_DB_QUEUE_MAX_SIZE: int = 10000
     TRACE_DB_FLUSH_INTERVAL: int = 5  # seconds between TraceModel flush cycles
 
-    # OTLP export (PR3a). Endpoint uses OTel HTTP/protobuf convention
-    # (e.g. "http://collector:4318/v1/traces"). Empty = no OTLP export;
-    # spans still go to the console exporter in dev and the DB bridge.
+    # OTLP HTTP trace URL. Metrics and events use sibling /v1/metrics and /v1/logs paths.
+    # An empty endpoint uses the console. Telemetry captures only approved metadata.
     # Headers use the OTel comma-separated "k1=v1,k2=v2" format.
     OTEL_EXPORTER_OTLP_ENDPOINT: str = ""
     OTEL_EXPORTER_OTLP_HEADERS: str = ""

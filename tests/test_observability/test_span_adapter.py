@@ -31,7 +31,7 @@ def _clean_registry() -> None:
 
 class TestCreateOtelSpan:
     def test_returns_span_context_with_hex_ids(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr("opentelemetry.trace.get_tracer", lambda *a, **k: _sdk_tracer())
+        monkeypatch.setattr("hecate.ops.telemetry.genai.tracer", lambda: _sdk_tracer())
 
         ctx = create_otel_span("tool:get_weather", parent_id="abc")
 
@@ -43,7 +43,7 @@ class TestCreateOtelSpan:
         assert ctx.parent_id == "abc"
 
     def test_registers_span_for_end_lookup(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr("opentelemetry.trace.get_tracer", lambda *a, **k: _sdk_tracer())
+        monkeypatch.setattr("hecate.ops.telemetry.genai.tracer", lambda: _sdk_tracer())
 
         ctx = create_otel_span("llm:node_1")
 
@@ -51,17 +51,17 @@ class TestCreateOtelSpan:
         assert ctx.span_id in span_adapter._active_spans
 
     def test_returns_none_when_otel_unavailable(self) -> None:
-        with patch("opentelemetry.trace.get_tracer", side_effect=ImportError("no otel")):
+        with patch("hecate.ops.telemetry.genai.tracer", return_value=None):
             assert create_otel_span("tool:x") is None
 
 
 class TestEndOtelSpan:
     def test_ends_registered_span_with_attributes(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr("opentelemetry.trace.get_tracer", lambda *a, **k: _sdk_tracer())
+        monkeypatch.setattr("hecate.ops.telemetry.genai.tracer", lambda: _sdk_tracer())
 
-        ctx = create_otel_span("tool:get_weather")
+        ctx = create_otel_span("llm:chat")
         assert ctx is not None
-        span = span_adapter._active_spans[ctx.span_id]
+        span = span_adapter._active_spans[ctx.span_id].span
 
         end_otel_span(
             ctx.span_id,
@@ -71,11 +71,11 @@ class TestEndOtelSpan:
 
         assert ctx.span_id not in span_adapter._active_spans
         assert span.end_time is not None  # SDK span recorded an end
-        assert span.attributes["output.result_length"] == "42"
-        assert span.attributes["usage.input_tokens"] == 100
+        assert "output.result_length" not in span.attributes
+        assert span.attributes["gen_ai.usage.input_tokens"] == 100
 
     def test_double_end_is_noop(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr("opentelemetry.trace.get_tracer", lambda *a, **k: _sdk_tracer())
+        monkeypatch.setattr("hecate.ops.telemetry.genai.tracer", lambda: _sdk_tracer())
 
         ctx = create_otel_span("tool:x")
         assert ctx is not None
@@ -86,17 +86,15 @@ class TestEndOtelSpan:
         end_otel_span("deadbeefdeadbeef")  # must not raise
 
     def test_registry_cap_evicts_no_end(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr("opentelemetry.trace.get_tracer", lambda *a, **k: _sdk_tracer())
+        monkeypatch.setattr("hecate.ops.telemetry.genai.tracer", lambda: _sdk_tracer())
         monkeypatch.setattr(span_adapter, "_SPAN_REGISTRY_MAX", 1)
 
         first = create_otel_span("tool:first")
         second = create_otel_span("tool:second")
 
         assert first is not None
-        assert second is not None
+        assert second is None
         assert first.span_id in span_adapter._active_spans
-        assert second.span_id not in span_adapter._active_spans
-        end_otel_span(second.span_id)  # no-op, must not raise
 
 
 class TestPortDelegation:
@@ -105,7 +103,7 @@ class TestPortDelegation:
         from hecate.core.composition.agent_execution_port import AgentExecutionPort
         from hecate.core.composition.runtime_port_adapter import _ProductionRuntimePort
 
-        monkeypatch.setattr("opentelemetry.trace.get_tracer", lambda *a, **k: _sdk_tracer())
+        monkeypatch.setattr("hecate.ops.telemetry.genai.tracer", lambda: _sdk_tracer())
 
         for port in (
             _ProductionRuntimePort(db=None, llm_service=None),  # type: ignore[arg-type]

@@ -27,7 +27,7 @@ from hecate_durable.storage import SqlCheckpointStore, SqlDurableStore
 from hecate_runtime.eventstore import Event, EventType, InMemoryEventStore
 from hecate_runtime.session_state import InMemoryCheckpointStore
 
-from hecate.ops.span_processor import _build_metadata, _build_output_data
+from hecate.ops.span_processor import _build_metadata
 
 API_KEY = "sk-s07-boundary-plaintext"
 TOKEN = "tok-s07-boundary-plaintext"
@@ -151,19 +151,14 @@ class TestTraceBoundary:
         ctx = SimpleNamespace(trace_id=0x1234567890ABCDEF1234567890ABCDEF, span_id=0x1234567890ABCDEF)
         return SimpleNamespace(get_span_context=lambda: ctx, attributes=attributes)
 
-    def test_span_metadata_stores_references(self):
+    def test_span_metadata_discards_credentials_and_business_ids(self):
         span = self._span({"http.api_key": API_KEY, "agent.id": "agent-1", "session.token": TOKEN})
         metadata = _build_metadata(span)
-        _assert_referenced(metadata)
-        assert metadata["agent.id"] == "agent-1"
-        assert "otel.trace_id" in metadata
+        assert set(metadata) == {"otel.trace_id", "otel.span_id"}
 
-    def test_span_output_data_stores_references(self):
+    def test_span_output_data_is_omitted(self):
         span = self._span({"output.api_key": API_KEY, "output.answer": "done"})
-        output = _build_output_data(span)
-        assert output is not None
-        _assert_referenced(output)
-        assert output["answer"] == "done"
+        assert all(not key.startswith("output.") for key in _build_metadata(span))
 
 
 def test_durable_outbox_event_log_stores_references(tmp_path):
@@ -328,12 +323,12 @@ class TestServerKnownCredentialBoundaries:
         processor.on_end(span)
         await processor._flush_batch([processor._queue.get_nowait(), processor._queue.get_nowait()])
 
-        row = await db_session.get(TraceModel, span._hecate_record_id)
+        row = await db_session.get(TraceModel, uuid.UUID(int=ctx.span_id))
         assert row is not None
         assert row.status == "completed"
         for field in (row.name, row.metadata_, row.output_data):
             assert value not in str(field)
-            assert "[secret_ref:redacted:" in str(field)
+        assert row.output_data is None
 
     def test_known_credential_inside_mapping_keys(self):
         from hecate_runtime.credential_guard import (

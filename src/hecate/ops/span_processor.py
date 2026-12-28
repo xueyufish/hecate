@@ -5,35 +5,30 @@ events (``on_start``, ``on_end``) and persists them to the ``traces`` table via
 an async queue + background consumer pattern. This bridges the synchronous OTel
 SDK with Hecate's async SQLAlchemy session.
 
-Span type is inferred from the span name prefix:
-- ``tool:`` → ``"tool"``
-- ``llm:`` / ``llm_stream:`` → ``"generation"``
-- ``session:`` → ``"trace"``
-- Everything else → ``"span"``
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
 import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from hecate_governance.secrets import redact_plaintext_secrets
 from opentelemetry import context
 from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor
 
 from hecate.core.config import settings
 from hecate.models.trace import TraceModel
 from hecate.ops.metrics_storage import MetricsStore
+from hecate.ops.telemetry import genai
+from hecate.ops.telemetry.redaction import safe_attributes, safe_span_name
 
 logger = logging.getLogger(__name__)
 
 
-def _infer_span_type(span_name: str) -> str:
+def _infer_span_type(span_name: str, operation: Any = None) -> str:
     """Infer TraceModel.type from the OTel span name prefix.
 
     Args:
@@ -42,11 +37,11 @@ def _infer_span_type(span_name: str) -> str:
     Returns:
         One of "tool", "generation", "trace", or "span".
     """
-    if span_name.startswith("tool:"):
+    if operation == "execute_tool" or span_name.startswith("tool:"):
         return "tool"
-    if span_name.startswith(("llm:", "llm_stream:")):
+    if operation == "chat" or span_name.startswith(("llm:", "llm_stream:")):
         return "generation"
-    if span_name.startswith("session:"):
+    if operation == "invoke_agent" or span_name.startswith("session:"):
         return "trace"
     return "span"
 
@@ -68,71 +63,28 @@ def _otel_hex_to_uuid(hex_str: str) -> uuid.UUID:
 
 
 def _build_metadata(span: ReadableSpan) -> dict[str, Any]:
-    """Extract OTel attributes into a metadata dict.
-
-    Includes OTel trace/span IDs for cross-referencing. Attributes pass the
-    zero-plaintext-credential guard (M1-T5a): secret-shaped plaintext
-    values are persisted as ``secret_ref`` references, never cleartext.
-
-    Args:
-        span: The OTel ReadableSpan.
-
-    Returns:
-        Dict with OTel attributes + otel.trace_id + otel.span_id.
-    """
+    """Keep only safe attributes and internal trace correlation IDs."""
     ctx = span.get_span_context()
-    metadata: dict[str, Any] = {
-        "otel.trace_id": format(ctx.trace_id, "032x"),
-        "otel.span_id": format(ctx.span_id, "016x"),
-    }
-    if span.attributes:
-        for key, value in span.attributes.items():
-            metadata[key] = value
-    metadata, _findings = redact_plaintext_secrets(metadata)
+    metadata: dict[str, Any] = dict(safe_attributes(span.attributes))
+    if ctx is not None:
+        metadata["otel.trace_id"] = format(ctx.trace_id, "032x")
+        metadata["otel.span_id"] = format(ctx.span_id, "016x")
     return metadata
 
 
-def _build_output_data(span: ReadableSpan) -> dict[str, Any] | None:
-    """Extract output-related attributes from a completed span.
-
-    Attributes prefixed with ``output.`` are collected into output_data,
-    which passes the zero-plaintext-credential guard (M1-T5a).
-
-    Args:
-        span: The completed OTel ReadableSpan.
-
-    Returns:
-        Dict of output attributes, or None if none present.
-    """
-    if not span.attributes:
-        return None
-    output: dict[str, Any] = {}
-    for key, value in span.attributes.items():
-        if key.startswith("output."):
-            output[key.removeprefix("output.")] = value
-    if not output:
-        return None
-    output, _findings = redact_plaintext_secrets(output)
-    return output or None
-
-
 def _build_usage(span: ReadableSpan) -> dict[str, int] | None:
-    """Extract token usage attributes from a completed span.
-
-    Attributes prefixed with ``usage.`` are collected into usage.
-
-    Args:
-        span: The completed OTel ReadableSpan.
-
-    Returns:
-        Dict of usage attributes, or None if none present.
-    """
-    if not span.attributes:
-        return None
-    usage: dict[str, int] = {}
-    for key, value in span.attributes.items():
-        if key.startswith("usage.") and isinstance(value, int):
-            usage[key.removeprefix("usage.")] = value
+    """Read standardized usage, with numeric compatibility for older producers."""
+    attributes = span.attributes or {}
+    usage = {}
+    for key, standard in (
+        ("input_tokens", genai.INPUT_TOKENS),
+        ("output_tokens", genai.OUTPUT_TOKENS),
+        ("cache_read_input_tokens", genai.CACHE_READ),
+        ("cache_write_input_tokens", genai.CACHE_WRITE),
+    ):
+        amount = attributes.get(standard, attributes.get(f"usage.{key}"))
+        if genai.token_count(amount):
+            usage[key] = amount
     return usage or None
 
 
@@ -178,7 +130,7 @@ class HecateTraceSpanProcessor(SpanProcessor):
 
     On span start, enqueues a TraceModel record with start_time, name, type,
     and metadata. On span end, enqueues an update with end_time, status,
-    output_data, and usage. A background consumer task batches writes to the
+    and reviewed usage. A background consumer task batches writes to the
     database.
 
     The queue is bounded (``TRACE_DB_QUEUE_MAX_SIZE``). When full, new spans
@@ -205,7 +157,8 @@ class HecateTraceSpanProcessor(SpanProcessor):
             maxsize=settings.TRACE_DB_QUEUE_MAX_SIZE,
         )
         self._consumer_task: asyncio.Task[None] | None = None
-        self._started = False
+        self._closed = False
+        self._inflight = False
 
     def _ensure_consumer(self) -> None:
         """Start the background consumer if not already running."""
@@ -219,29 +172,29 @@ class HecateTraceSpanProcessor(SpanProcessor):
     async def _consumer_loop(self) -> None:
         """Background task that drains the queue and writes to DB."""
         while True:
-            batch: list[dict[str, Any]] = []
-            try:
-                item = await self._queue.get()
-                if item is None:  # Shutdown sentinel
+            item = await self._queue.get()
+            if item is None:
+                return
+            batch = [item]
+            stop = False
+            for _ in range(50):
+                try:
+                    item = self._queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                if item is None:
+                    stop = True
                     break
                 batch.append(item)
-                # Drain up to 50 more items without blocking
-                for _ in range(50):
-                    try:
-                        item = self._queue.get_nowait()
-                        if item is None:
-                            break
-                        batch.append(item)
-                    except asyncio.QueueEmpty:
-                        break
+            self._inflight = True
+            try:
                 await self._flush_batch(batch)
-            except asyncio.CancelledError:
-                # Flush remaining on cancellation
-                if batch:
-                    await self._flush_batch(batch)
-                raise
             except Exception:
-                logger.exception("Error in trace consumer loop")
+                logger.debug("Trace batch persistence failed")
+            finally:
+                self._inflight = False
+            if stop:
+                return
 
     async def _flush_batch(self, batch: list[dict[str, Any]]) -> None:
         """Write a batch of span records to TraceModel and MetricsStore.
@@ -265,7 +218,7 @@ class HecateTraceSpanProcessor(SpanProcessor):
                         elif entry["kind"] == "histogram":
                             self._metrics_store.record_histogram(entry["name"], entry["value"], tags=tags)
                     except Exception:
-                        logger.exception("Failed to record metric %s", entry.get("name"))
+                        logger.debug("Failed to record metric %s", entry.get("name"))
 
         if not db_items:
             return
@@ -297,7 +250,7 @@ class HecateTraceSpanProcessor(SpanProcessor):
                             for key, value in item["data"].items():
                                 setattr(record, key, value)
                 except Exception:
-                    logger.exception("Failed to process trace record")
+                    logger.debug("Failed to process trace record")
             await db.commit()
 
     def on_start(
@@ -311,13 +264,21 @@ class HecateTraceSpanProcessor(SpanProcessor):
             span: The span that started.
             parent_context: The parent OTel context (unused).
         """
-        self._ensure_consumer()
+        try:
+            self._enqueue_start(span)
+        except Exception:
+            logger.debug("Trace persistence start enqueue failed")
 
+    def _enqueue_start(self, span: ReadableSpan) -> None:
+        if self._closed:
+            return
+        self._ensure_consumer()
         ctx = span.get_span_context()
-        span_type = _infer_span_type(span.name)
-        span_name = redact_plaintext_secrets(span.name)[0]
-        if not isinstance(span_name, str):
-            span_name = json.dumps(span_name)
+        if ctx is None:
+            return
+        attributes = safe_attributes(span.attributes)
+        span_type = _infer_span_type(span.name, attributes.get(genai.OPERATION))
+        span_name = safe_span_name(span.name, attributes)
         trace_id = format(ctx.trace_id, "032x")
 
         # Extract parent span_id from OTel context
@@ -347,18 +308,13 @@ class HecateTraceSpanProcessor(SpanProcessor):
                 with contextlib.suppress(ValueError, AttributeError):
                     data["agent_id"] = uuid.UUID(str(aid)) if not isinstance(aid, uuid.UUID) else aid
 
-        record_id = uuid.uuid4()
+        record_id = uuid.UUID(int=ctx.span_id)
         data["id"] = record_id
 
         try:
             self._queue.put_nowait({"op": "insert", "record_id": record_id, "data": data})
-        except asyncio.QueueEmpty:
-            pass
         except asyncio.QueueFull:
             logger.warning("Trace queue full, dropping span '%s'", span_name)
-
-        # Store record_id on span for on_end lookup
-        span._hecate_record_id = record_id
 
     def on_end(self, span: ReadableSpan) -> None:
         """Called when a span ends. Enqueues a TraceModel update and metrics.
@@ -366,7 +322,14 @@ class HecateTraceSpanProcessor(SpanProcessor):
         Args:
             span: The span that ended.
         """
-        output_data = _build_output_data(span)
+        try:
+            self._enqueue_end(span)
+        except Exception:
+            logger.debug("Trace persistence end enqueue failed")
+
+    def _enqueue_end(self, span: ReadableSpan) -> None:
+        if self._closed:
+            return
         usage = _build_usage(span)
 
         # Determine status from OTel status code
@@ -377,47 +340,43 @@ class HecateTraceSpanProcessor(SpanProcessor):
         # full at on_start) — they are cheap and the dashboards depend on
         # completeness more than on exact DB parity.
         if self._metrics_store is not None:
-            span_type = _infer_span_type(span.name)
+            span_type = _infer_span_type(span.name, (span.attributes or {}).get(genai.OPERATION))
             metric_entries = _build_metric_entries(span, span_type, status, usage)
             try:
                 self._queue.put_nowait({"op": "metrics", "data": metric_entries})
             except asyncio.QueueFull:
                 logger.warning("Trace queue full, dropping metrics")
 
-        record_id = getattr(span, "_hecate_record_id", None)
-        if record_id is None:
+        ctx = span.get_span_context()
+        if ctx is None:
             return
 
         update_data: dict[str, Any] = {
             "status": status,
             "end_time": datetime.now(UTC),
+            "metadata_": _build_metadata(span),
         }
-        if output_data:
-            update_data["output_data"] = output_data
         if usage:
             update_data["usage"] = usage
 
         try:
-            self._queue.put_nowait({"op": "update", "record_id": record_id, "data": update_data})
+            self._queue.put_nowait({"op": "update", "record_id": uuid.UUID(int=ctx.span_id), "data": update_data})
         except asyncio.QueueFull:
             logger.warning("Trace queue full, dropping span update")
 
-    def shutdown(self) -> None:
-        """Shutdown the processor. Flushes remaining spans."""
-        self.force_flush()
+    async def aclose(self) -> None:
+        """Drain queued records on their own loop with a bounded shutdown."""
+        self._closed = True
+        task = self._consumer_task
+        if task is None or task.done():
+            return
+        try:
+            async with asyncio.timeout(2):
+                await self._queue.put(None)
+                await task
+        except TimeoutError:
+            logger.debug("Trace persistence shutdown timed out")
 
-    def force_flush(self, timeout_millis: float = 30000) -> bool:
-        """Flush all pending spans from the queue.
-
-        Args:
-            timeout_millis: Timeout in milliseconds (unused, flush is immediate).
-
-        Returns:
-            True always.
-        """
-        if self._consumer_task and not self._consumer_task.done():
-            try:
-                self._queue.put_nowait(None)  # sentinel
-            except asyncio.QueueFull:
-                self._consumer_task.cancel()
-        return True
+    def force_flush(self, timeout_millis: int = 30_000) -> bool:
+        """Report whether the asynchronous persistence queue has drained."""
+        return self._queue.empty() and not self._inflight

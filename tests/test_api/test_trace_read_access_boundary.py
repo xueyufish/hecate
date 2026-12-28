@@ -996,7 +996,7 @@ async def test_real_otel_bridge_tree_is_readable(env, monkeypatch: pytest.Monkey
         spans = response.json()["spans"]
         assert len(spans) == 1
         assert spans[0]["session_id"] is None and spans[0]["agent_id"] is None
-        assert spans[0]["metadata_"]["review.marker"] == "bridge-result"
+        assert "review.marker" not in spans[0]["metadata_"]
         assert spans[0]["metadata_"]["otel.span_id"] == f"{child.get_span_context().span_id:016x}"
     finally:
         provider.shutdown()

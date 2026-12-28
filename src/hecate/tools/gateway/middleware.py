@@ -38,25 +38,6 @@ from hecate.tools.gateway.token_exchange import exchange_token
 logger = logging.getLogger(__name__)
 
 
-def _get_tracer() -> Any:
-    try:
-        from opentelemetry import trace
-    except ImportError:
-        return None
-    return trace.get_tracer(__name__)
-
-
-class _NullSpan:
-    def __enter__(self) -> None:
-        return None
-
-    def __exit__(self, *exc: Any) -> None:
-        return None
-
-    def set_attributes(self, attrs: dict[str, Any]) -> None:
-        return None
-
-
 def _tool_to_dict(tool: Tool) -> dict[str, Any]:
     """First-party Tool → pipeline input dict."""
     return {
@@ -206,6 +187,8 @@ class GatewayMiddleware(Middleware):
                 return evidence
 
             async def dispatch(tool_name, tool_arguments, tool_context):
+                from hecate.ops.telemetry import genai
+
                 if federated:
                     dispatch_grant = connector_grant(name, tool_arguments, identity, environment)
                     if dispatch_grant != grant:
@@ -245,19 +228,9 @@ class GatewayMiddleware(Middleware):
                         recheck = await governance.preflight(name, tool_arguments, tool_context, receipt_only=True)
                         if not recheck.allowed or connector_grant(name, tool_arguments, identity, environment) != grant:
                             raise GatewayError("Connector authority changed before write dispatch")
-                    tracer = _get_tracer()
-                    cm = tracer.start_as_current_span("gateway.tool_call") if tracer is not None else _NullSpan()
+                    operation = genai.Operation("execute_tool", tool=tool_name)
                     try:
-                        with cm as span:
-                            if span is not None:
-                                span.set_attributes(
-                                    {
-                                        "gateway.target": name.split("__", 1)[0],
-                                        "workspace_id": identity.workspace_id or "platform",
-                                        "tool.name": name,
-                                        "caller.scope": identity.scope,
-                                    }
-                                )
+                        with operation.activate():
                             result = await self._catalog.call_federated_tool(
                                 tool_name,
                                 tool_arguments,
@@ -272,6 +245,8 @@ class GatewayMiddleware(Middleware):
                             )
                     except GatewayError as exc:
                         raise ToolError(str(exc)) from exc
+                    finally:
+                        operation.finish()
                     if grant is not None:
                         return result
                     if output_schema:
@@ -283,7 +258,12 @@ class GatewayMiddleware(Middleware):
                     return ToolResult(content=json.dumps(result) if not isinstance(result, str) else result).model_dump(
                         mode="json"
                     )
-                result = await call_next(context)
+                operation = genai.Operation("execute_tool", tool=tool_name)
+                try:
+                    with operation.activate():
+                        result = await call_next(context)
+                finally:
+                    operation.finish()
                 return result.model_dump(mode="json")
 
             registry = ConnectorDispatch(dispatch)

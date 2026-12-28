@@ -1,4 +1,4 @@
-"""Attribution tests: gateway calls carry workspace/target into spans."""
+"""Gateway dispatch emits a standard tool span without caller attribution."""
 
 from __future__ import annotations
 
@@ -24,12 +24,12 @@ class StubMCPManager:
         return {"upstream": server_name}
 
 
-async def test_federated_call_emits_attributed_span(monkeypatch) -> None:
+async def test_federated_call_emits_safe_span(monkeypatch) -> None:
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
     tracer = provider.get_tracer("gateway-test")
-    monkeypatch.setattr("hecate.tools.gateway.middleware._get_tracer", lambda: tracer)
+    monkeypatch.setattr("hecate.ops.telemetry.genai._tracer", tracer)
 
     ws = uuid.uuid4()
     monkeypatch.setattr(settings, "GATEWAY_NARROW_TOOLS", {str(ws): ["github__create_issue"]})
@@ -67,10 +67,7 @@ async def test_federated_call_emits_attributed_span(monkeypatch) -> None:
         result = await client.call_tool("github__create_issue", {"title": "x"})
     assert json.loads(result.content[0].text) == {"upstream": "github"}
 
-    spans = [s for s in exporter.get_finished_spans() if s.name == "gateway.tool_call"]
+    spans = [s for s in exporter.get_finished_spans() if s.name == "execute_tool"]
     assert len(spans) == 1
-    attrs = dict(spans[0].attributes or {})
-    assert attrs["gateway.target"] == "github"
-    assert attrs["workspace_id"] == str(ws)
-    assert attrs["tool.name"] == "github__create_issue"
-    assert attrs["caller.scope"] == "workspace"
+    assert dict(spans[0].attributes or {}) == {"gen_ai.operation.name": "execute_tool"}
+    provider.shutdown()

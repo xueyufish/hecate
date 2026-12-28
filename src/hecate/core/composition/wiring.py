@@ -292,7 +292,6 @@ def configure_tracing(app: FastAPI) -> None:
     recording into HecateTraceSpanProcessor's queue, which drains
     toward the production database — hangs test processes).
     """
-    app.state.tracing_provider = None
     try:
         from hecate.ops.otel_setup import configure_tracing as _configure
 
@@ -687,12 +686,9 @@ async def compose_application(app: FastAPI) -> AsyncIterator[None]:
                 await siem_collector.stop()
             except Exception:
                 logger.exception("SIEM collector shutdown failed")
-        tracing_provider = getattr(app.state, "tracing_provider", None)
-        if tracing_provider is not None:
-            try:
-                tracing_provider.shutdown()
-            except Exception:
-                logger.exception("Tracing provider shutdown failed")
+        from hecate.ops.otel_setup import shutdown_tracing
+
+        await shutdown_tracing(app)
         meta_scheduler = getattr(app.state, "meta_scheduler", None)
         if meta_scheduler is not None:
             try:

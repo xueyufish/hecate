@@ -21,12 +21,13 @@ own label). No new extension point: concrete class, injected deps only.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import logging
-import time
 import uuid
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from inspect import isawaitable
 from typing import Any, Literal
@@ -1166,11 +1167,6 @@ class ToolCallExecutor:
 
         if accepted is not None and canonical_json(arguments) != accepted_arguments:
             raise DecisionValidationError("middleware changed the accepted action arguments")
-        # Execute tool
-        span_ctx = await self._port.create_span(
-            name=f"tool:{name}",
-            attributes={"tool_name": name, "gen_ai.tool.name": name, "arguments": str(arguments)[:500]},
-        )
         # Authoritative ledger claim (step6 durable-execution-core): persist
         # intent and claim atomically in the durable store FIRST — it is the
         # authority that survives restarts. A lost claim or a conflict
@@ -1193,8 +1189,6 @@ class ToolCallExecutor:
                 hook_decision = await self._maybe_govern_recovery(
                     hook_decision, name=name, tc_id=tc_id, execution_id=execution_id, base_context=context
                 )
-                if span_ctx:
-                    await self._port.end_span(span_ctx.span_id, output_data={"withheld": "ledger"})
                 return hook_decision
 
         # Authoritative recovery + claim, inside the session event lock:
@@ -1236,8 +1230,6 @@ class ToolCallExecutor:
                 recovery = await self._maybe_govern_recovery(
                     recovery, name=name, tc_id=tc_id, execution_id=execution_id, base_context=context
                 )
-                if span_ctx:
-                    await self._port.end_span(span_ctx.span_id, output_data={"withheld": "recovery"})
                 return recovery
         if accepted is not None:
             await self._action_hook.validate_accepted_dispatch(
@@ -1245,8 +1237,9 @@ class ToolCallExecutor:
             )
         if accepted is not None and canonical_json(arguments) != accepted_arguments:
             raise DecisionValidationError("accepted action arguments changed before dispatch")
+        span_ctx = None
+        error_type = None
         try:
-            tool_start = time.monotonic()
             # Thread agent/workspace attribution into tool context so
             # agent-scoped builtin tools (load_skill) can enforce catalog
             # membership; harmless keys for everything else.
@@ -1264,6 +1257,8 @@ class ToolCallExecutor:
                     tool_context.setdefault("session_id", str(execution_context.get("session_id")))
             if accepted is not None:
                 accepted.status = "failed"
+            with suppress(Exception):
+                span_ctx = await self._port.create_span("execute_tool", attributes={"gen_ai.tool.name": name})
             if use_sandbox:
                 from hecate_runtime.environment_volumes import resolve_environment_volumes
 
@@ -1283,12 +1278,15 @@ class ToolCallExecutor:
                     args=arguments,
                     context=tool_context,
                 )
+        except asyncio.CancelledError:
+            error_type = "cancelled"
+            raise
         except ExecutionStoppedError:
+            error_type = "_OTHER"
             raise
         except Exception as e:
-            logger.warning("Tool '%s' execution failed: %s", name, e)
-            if span_ctx:
-                await self._port.end_span(span_ctx.span_id, output_data={"error": str(e)})
+            error_type = "timeout" if isinstance(e, TimeoutError) else "_OTHER"
+            logger.warning("Tool execution failed")
             # Receipt: the TOOL_CALL above must not stay orphaned. Timeout /
             # connection failures leave the outcome unknowable (the tool may
             # have completed remotely) — recorded as unknown so recovery
@@ -1343,6 +1341,12 @@ class ToolCallExecutor:
                 "content": str(e),
                 "is_error": True,
             }
+        finally:
+            if span_ctx is not None:
+                with suppress(Exception):
+                    await self._port.end_span(
+                        span_ctx.span_id, output_data={"error.type": error_type} if error_type else None
+                    )
         if accepted is not None:
             accepted.status = "succeeded"
             raw = _input_request_value(result)
@@ -1393,12 +1397,6 @@ class ToolCallExecutor:
                         "log_schema_version": CURRENT_LOG_SCHEMA_VERSION,
                     },
                 )
-            )
-        if span_ctx:
-            await self._port.end_span(
-                span_ctx.span_id,
-                output_data={"result_length": len(str(result))},
-                usage={"duration_ms": int((time.monotonic() - tool_start) * 1000)},
             )
 
         # Preserve the envelope type that durable replay gives the guards.

@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable
+from contextlib import aclosing
 from dataclasses import dataclass
 from inspect import iscoroutinefunction
 from typing import TYPE_CHECKING, Any
@@ -227,19 +228,22 @@ class _ProductionRuntimePort(RuntimePort):
         content_parts: list[str] = []
         usage: dict[str, Any] | None = None
         try:
-            async for chunk in self._llm_service.chat_stream(
-                messages=messages,
-                model=model,
-                tools=tools,
-                **_invoke_params(config),
-            ):
-                if chunk.get("usage"):
-                    usage = chunk["usage"]
-                    continue
-                content = chunk.get("content", "") or ""
-                if content:
-                    content_parts.append(content)
-                    yield content
+            async with aclosing(
+                self._llm_service.chat_stream(
+                    messages=messages,
+                    model=model,
+                    tools=tools,
+                    **_invoke_params(config),
+                )
+            ) as stream:
+                async for chunk in stream:
+                    if chunk.get("usage"):
+                        usage = chunk["usage"]
+                        continue
+                    content = chunk.get("content", "") or ""
+                    if content:
+                        content_parts.append(content)
+                        yield content
         except BaseException:
             await self._hold_model_budget_unknown(model_invocation)
             raise
@@ -293,45 +297,50 @@ class _ProductionRuntimePort(RuntimePort):
                 raise
 
         try:
-            async for chunk in self._llm_service.chat_stream(
-                messages=messages,
-                model=model,
-                tools=tools,
-                **_invoke_params(config),
-            ):
-                chunk_finish = chunk.get("finish_reason")
-                if chunk_finish:
-                    finish_reason = chunk_finish
-                if chunk.get("usage"):
-                    usage = chunk["usage"]
-                    continue
-                content = chunk.get("content") or ""
-                if content:
-                    content_parts.append(content)
-                    yield {"content": content, "tool_calls": None}
+            async with aclosing(
+                self._llm_service.chat_stream(
+                    messages=messages,
+                    model=model,
+                    tools=tools,
+                    **_invoke_params(config),
+                )
+            ) as stream:
+                async for chunk in stream:
+                    chunk_finish = chunk.get("finish_reason")
+                    if chunk_finish:
+                        finish_reason = chunk_finish
+                    if chunk.get("usage"):
+                        usage = chunk["usage"]
+                        continue
+                    content = chunk.get("content") or ""
+                    if content:
+                        content_parts.append(content)
+                        yield {"content": content, "tool_calls": None}
 
-                delta_tool_calls = chunk.get("tool_calls")
-                if delta_tool_calls:
-                    for tc in delta_tool_calls:
-                        idx = getattr(tc, "index", 0) or 0
-                        entry = tool_call_acc.setdefault(
-                            idx,
-                            {"id": None, "type": "function", "function": {"name": "", "arguments": ""}},
-                        )
-                        tc_id = getattr(tc, "id", None)
-                        if tc_id:
-                            entry["id"] = tc_id
-                        tc_type = getattr(tc, "type", None)
-                        if tc_type:
-                            entry["type"] = tc_type
-                        fn = getattr(tc, "function", None)
-                        if fn is not None:
-                            fn_name = getattr(fn, "name", None)
-                            if fn_name:
-                                entry["function"]["name"] = (entry["function"].get("name") or "") + fn_name
-                            fn_args = getattr(fn, "arguments", None)
-                            if fn_args:
-                                entry["function"]["arguments"] = (entry["function"].get("arguments") or "") + fn_args
+                    delta_tool_calls = chunk.get("tool_calls")
+                    if delta_tool_calls:
+                        for tc in delta_tool_calls:
+                            idx = getattr(tc, "index", 0) or 0
+                            entry = tool_call_acc.setdefault(
+                                idx,
+                                {"id": None, "type": "function", "function": {"name": "", "arguments": ""}},
+                            )
+                            tc_id = getattr(tc, "id", None)
+                            if tc_id:
+                                entry["id"] = tc_id
+                            tc_type = getattr(tc, "type", None)
+                            if tc_type:
+                                entry["type"] = tc_type
+                            fn = getattr(tc, "function", None)
+                            if fn is not None:
+                                fn_name = getattr(fn, "name", None)
+                                if fn_name:
+                                    entry["function"]["name"] = (entry["function"].get("name") or "") + fn_name
+                                fn_args = getattr(fn, "arguments", None)
+                                if fn_args:
+                                    entry["function"]["arguments"] = (
+                                        entry["function"].get("arguments") or ""
+                                    ) + fn_args
         except BaseException:
             await self._hold_model_budget_unknown(model_invocation)
             raise
@@ -476,7 +485,7 @@ class _ProductionRuntimePort(RuntimePort):
                     amount=cost_estimate,
                 )
         except Exception:
-            logger.debug("Cost recording skipped", exc_info=True)
+            logger.debug("Cost recording skipped")
 
     async def tool_execute(self, name: str, args: dict, context: dict | None = None) -> Any:
         """Execute a tool by name via ToolRegistry.

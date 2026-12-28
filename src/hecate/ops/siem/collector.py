@@ -132,7 +132,7 @@ class SecurityEventCollector:
             except asyncio.CancelledError:
                 break
             except Exception:
-                logger.exception("SIEM collector drain loop error")
+                logger.warning("SIEM collector drain loop error")
                 await asyncio.sleep(1.0)
 
     async def _flush_batch(self) -> None:
@@ -154,7 +154,7 @@ class SecurityEventCollector:
             try:
                 await exporter.export(batch)
             except Exception:
-                logger.exception(
+                logger.warning(
                     "SIEM exporter '%s' failed to export %d events",
                     exporter.name,
                     len(batch),
