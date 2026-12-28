@@ -11,7 +11,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from pydantic import ValidationError
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from hecate.models.agent import AgentModel
@@ -20,6 +20,7 @@ from hecate.models.evaluation import (
     EvaluationDatasetModel,
     EvaluationItemModel,
     EvaluationRunModel,
+    EvaluationScoreModel,
     EvaluationTaskModel,
 )
 from hecate.models.tool import ToolModel
@@ -32,6 +33,7 @@ from hecate.ops.evaluation.observation import (
     install_evaluation_observer,
 )
 from hecate.ops.evaluation.result_envelope import EvaluationResultEnvelopeV1
+from hecate.ops.evaluation.result_reader import seal_builtin_result
 from hecate.ops.evaluation.tasks.runner import OfflineTaskRunner
 from hecate.ops.evaluation.tasks.service import EvaluationTaskService
 from hecate.studio.agents.versioning import AgentVersionService
@@ -49,7 +51,7 @@ def observed():
         install_evaluation_observer(None)
 
 
-async def _execute(db, workspace, monkeypatch, *, fail: bool = False, with_tool: bool = False):
+async def _execute(db, workspace, monkeypatch, *, fail: bool = False, with_tool: bool = False, versioned: bool = True):
     actor = await enroll_evidence_actor(db, workspace.id)
     agent = AgentModel(name="Evidence target", workspace_id=workspace.id, model_config_db={"model": "configured"})
     dataset = EvaluationDatasetModel(name="Evaluation", workspace_id=workspace.id)
@@ -65,7 +67,7 @@ async def _execute(db, workspace, monkeypatch, *, fail: bool = False, with_tool:
     db.add(
         EvaluationItemModel(dataset_id=dataset.id, workspace_id=workspace.id, query="private", expected_answer="yes")
     )
-    version = (await AgentVersionService(db).commit_version(agent.id))["version"]
+    version = (await AgentVersionService(db).commit_version(agent.id))["version"] if versioned else None
     task = EvaluationTaskModel(
         name="Smoke",
         workspace_id=workspace.id,
@@ -163,6 +165,65 @@ async def test_committed_result_emits_once_and_gate_reuses_it(
         assert response.status_code == 200
         assert response.json()["evaluation_report"]["deterministic_pass_rate"] == 1.0
     assert len(observed) == 1
+
+
+async def test_unsealed_evaluation_does_not_emit(client, db_session, default_workspace, monkeypatch, observed):
+    engine_run = EvaluationEngine.run
+
+    async def revoke_before_sealing(self, *args, **kwargs):
+        result = await engine_run(self, *args, **kwargs)
+        actor = await self.db.get(UserModel, kwargs["run"].evidence_actor_id)
+        assert actor is not None
+        actor.active = False
+        await self.db.flush()
+        return result
+
+    monkeypatch.setattr(EvaluationEngine, "run", revoke_before_sealing)
+    agent, run = await _execute(db_session, default_workspace, monkeypatch)
+
+    assert run.status == "completed"
+    assert run.result_envelope is None
+    scores = await db_session.scalars(select(EvaluationScoreModel.value).where(EvaluationScoreModel.run_id == run.id))
+    assert scores.all() == [1.0]
+    agent.evaluation_gate = {"mode": "require", "require_run": True}
+    await db_session.commit()
+    response = await client.post(f"/api/agents/{agent.id}/publish/1")
+    assert response.status_code == 409
+    assert observed == []
+
+
+async def test_final_commit_failure_discards_sealed_observation(db_session, default_workspace, monkeypatch, observed):
+    failed_commits = []
+
+    def fail_commit(session):
+        failed_commits.append(session)
+        raise SQLAlchemyError("forced failure of the completed run commit")
+
+    async def seal_then_fail_commit(db, run, evidence, tool_digest):
+        await seal_builtin_result(db, run, evidence, tool_digest)
+        assert run.result_envelope is not None
+        await db.flush()
+        event.listen(db.sync_session, "before_commit", fail_commit, once=True)
+
+    monkeypatch.setattr("hecate.ops.evaluation.tasks.runner.seal_builtin_result", seal_then_fail_commit)
+    _, run = await _execute(db_session, default_workspace, monkeypatch)
+
+    assert failed_commits == [db_session.sync_session]
+    assert run.status == "failed"
+    assert run.result_envelope is None
+    scores = await db_session.scalars(select(EvaluationScoreModel.value).where(EvaluationScoreModel.run_id == run.id))
+    assert scores.all() == []
+    assert observed == []
+
+
+async def test_unversioned_evaluation_still_emits(db_session, default_workspace, monkeypatch, observed):
+    _, run = await _execute(db_session, default_workspace, monkeypatch, versioned=False)
+
+    assert run.status == "completed"
+    assert run.agent_version is None
+    assert run.result_envelope is None
+    assert len(observed) == 1
+    assert observed[0].score_value == 1.0
 
 
 async def test_rollback_and_observation_alone_cannot_certify_publication(
