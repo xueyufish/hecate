@@ -201,9 +201,12 @@ class OfflineTaskRunner:
 
                 result = await engine.run(**run_kwargs)
                 await reader._append_dataset_drift(run, session)
+                observation = result.observation
                 if run.agent_version is not None:
                     evidence = await load_scoped_evidence(session, run)
                     await seal_builtin_result(session, run, evidence, result.tool_config_digest)
+                    if run.result_envelope is None:
+                        observation = None
                 await session.commit()
             except BaseException as exc:
                 if not isinstance(exc, (Exception, asyncio.CancelledError)):
@@ -226,8 +229,8 @@ class OfflineTaskRunner:
                 logger.warning("Offline evaluation %s failed", run_id, exc_info=exc)
                 return
 
-            if result.observation is not None:
-                emit_evaluation_observation(result.observation)
+            if observation is not None:
+                emit_evaluation_observation(observation)
 
     async def _count_items(self, dataset_id: uuid.UUID) -> int:
         stmt = (
