@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Iterator
 from contextlib import aclosing
-from dataclasses import dataclass, replace
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
@@ -32,6 +32,7 @@ from opentelemetry.sdk.trace.sampling import ALWAYS_OFF
 
 from hecate.core.config import settings
 from hecate.ops import otel_setup
+from hecate.ops.evaluation.observation import EvaluationObservationV1, emit_evaluation_observation
 from hecate.ops.span_adapter import create_otel_span, end_otel_span
 from hecate.ops.telemetry import genai
 from hecate.ops.telemetry.evaluation import EvaluationEventEmitter
@@ -40,17 +41,17 @@ from hecate.ops.telemetry.redaction import SafeSpanProcessor
 MARKER = "synthetic-private-content-H41"
 
 
-@dataclass(frozen=True)
-class StubEvaluationObservation:
-    """Fixed B1 fixture for the shared evaluation contract."""
-
-    schema_version: int = 1
-    event_id: UUID = UUID("6eb150d0-d3fd-4da1-a4e0-41b356543c9f")
-    occurred_at: datetime = datetime(2026, 1, 1, tzinfo=UTC)
-    evaluation_name: str = "deterministic_pass_rate"
-    score_value: float = 0.95
-    score_label: str | None = "pass"
-    evaluation_source: str = "builtin"
+def evaluation_observation() -> EvaluationObservationV1:
+    """Build the fixed cross-team contract example."""
+    return EvaluationObservationV1(
+        schema_version=1,
+        event_id=UUID("6eb150d0-d3fd-4da1-a4e0-41b356543c9f"),
+        occurred_at=datetime(2026, 1, 1, tzinfo=UTC),
+        evaluation_name="deterministic_pass_rate",
+        score_value=0.95,
+        score_label="pass",
+        evaluation_source="builtin",
+    )
 
 
 @pytest.fixture
@@ -196,10 +197,11 @@ async def test_retry_preserves_actual_provider_attempts(sdk, monkeypatch) -> Non
 def test_evaluation_contract_and_emission_gating(sdk) -> None:
     _, _, logs, events = sdk
     emit = EvaluationEventEmitter(events)
-    fixture = StubEvaluationObservation()
+    fixture = evaluation_observation()
     for fields in (
         {"schema_version": True},
         {"schema_version": 2},
+        {"event_id": UUID(int=0)},
         {"score_value": float("nan")},
         {"score_value": float("inf")},
         {"score_value": -0.01},
@@ -209,7 +211,7 @@ def test_evaluation_contract_and_emission_gating(sdk) -> None:
         {"evaluation_source": MARKER},
         {"occurred_at": fixture.occurred_at.replace(tzinfo=None)},
     ):
-        emit(replace(fixture, **fields))
+        emit(SimpleNamespace(**(asdict(fixture) | fields)))
     emit(fixture)
     emit(fixture)
     emit(replace(fixture, event_id=UUID(int=1), score_label=None))
@@ -289,8 +291,7 @@ async def test_actual_otlp_signals_and_fastapi_redaction(receiver, monkeypatch) 
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
             response = await client.get(f"/files/{MARKER}?query={MARKER}", headers={"Authorization": MARKER})
         assert response.json() == {"success": True}
-        assert app.state.evaluation_event_emitter is not None
-        app.state.evaluation_event_emitter(StubEvaluationObservation())
+        emit_evaluation_observation(evaluation_observation())
         for provider in app.state.telemetry_providers:
             assert await asyncio.to_thread(provider.force_flush)
     finally:

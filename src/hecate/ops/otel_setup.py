@@ -95,6 +95,7 @@ def configure_tracing(app: FastAPI) -> TracerProvider | None:
         from opentelemetry.sdk.trace import TracerProvider
         from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
+        from hecate.ops.evaluation.observation import install_evaluation_observer
         from hecate.ops.telemetry.evaluation import EvaluationEventEmitter
         from hecate.ops.telemetry.redaction import RESOURCE, SafeExporterDiagnostics, SafeSpanProcessor
 
@@ -164,7 +165,7 @@ def configure_tracing(app: FastAPI) -> TracerProvider | None:
         app.state.tracing_provider = provider
         app.state.telemetry_providers = providers
         app.state.trace_db_processor = processor
-        app.state.evaluation_event_emitter = evaluation_emitter
+        install_evaluation_observer(evaluation_emitter)
     except Exception:
         for initialized in reversed(providers):
             with suppress(Exception):
@@ -183,7 +184,10 @@ async def shutdown_tracing(app: FastAPI) -> None:
     if _current_provider is app.state.tracing_provider:
         from hecate_llm.service import install_inference_observer
 
+        from hecate.ops.evaluation.observation import install_evaluation_observer
         from hecate.ops.span_adapter import reset_span_registry
+
+        install_evaluation_observer(None)
 
         _current_provider = None
         install_inference_observer(None)
@@ -191,7 +195,6 @@ async def shutdown_tracing(app: FastAPI) -> None:
         reset_span_registry()
     app.state.telemetry_providers = ()
     app.state.tracing_provider = None
-    app.state.evaluation_event_emitter = None
     try:
         from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 

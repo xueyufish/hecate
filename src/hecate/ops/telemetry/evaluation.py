@@ -6,10 +6,13 @@ import logging
 from collections import OrderedDict
 from datetime import datetime, timedelta
 from threading import Lock
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from hecate.ops.telemetry.genai import SCOPE, VERSION
+
+if TYPE_CHECKING:
+    from hecate.ops.evaluation.observation import EvaluationObservationV1
 
 logger = logging.getLogger(__name__)
 EVENT_NAME = "gen_ai.evaluation.result"
@@ -25,7 +28,7 @@ class EvaluationEventEmitter:
         self._capacity = max(1, capacity)
         self._lock = Lock()
 
-    def __call__(self, event: Any) -> None:
+    def __call__(self, event: EvaluationObservationV1) -> None:
         """Validate and export a committed score without forwarding its business ID."""
         try:
             version = event.schema_version
@@ -35,6 +38,7 @@ class EvaluationEventEmitter:
                 or event.evaluation_name != "deterministic_pass_rate"
                 or event.evaluation_source != "builtin"
                 or not isinstance(event.event_id, UUID)
+                or not event.event_id.int
                 or not isinstance(event.occurred_at, datetime)
                 or event.occurred_at.utcoffset() != timedelta(0)
                 or type(event.score_value) not in (int, float)
