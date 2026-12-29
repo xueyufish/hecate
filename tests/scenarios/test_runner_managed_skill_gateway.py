@@ -37,6 +37,7 @@ from hecate.core.config import settings
 from hecate.core.storage import InMemoryObjectStorage
 from hecate.execution import runner_skill
 from hecate.execution.managed_channel import ManagedDeliveryService, issue_channel_credential_for
+from hecate.execution.principal_registry import PrincipalRegistry
 from hecate.execution.task_run_registry import TaskRunRegistry
 from hecate.models.agent import AgentModel
 from hecate.models.agent_deployment import AccessMode, AgentDeploymentModel, BackendType
@@ -468,6 +469,8 @@ raise SystemExit({3 if fail_script else 0})
             ),
         ]
     )
+    await db.flush()
+    await PrincipalRegistry(db).replace_sponsor(agent.id, workspace_id=WS, sponsor_id=ADMIN, actor_id=ADMIN)
     await db.commit()
     monkeypatch.setattr(settings, "GATEWAY_NARROW_TOOLS", {str(WS): [CONNECTOR]})
     monkeypatch.setattr(
