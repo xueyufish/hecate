@@ -2,9 +2,9 @@
 
 ## 当前结论
 
-本轮复现并修复了 Controller 来源预取越过冻结任务上限、产物重复声明导致来源信息缺失、畸形证据来源按普通证据读取，以及证据预取和不受控写入并存的缺口。实现保存在 `fix/HECA-47-m2-t5-r1-s02-isolation`。对应实现提交为 `977adb1baa227b65d49db4b18743f7aebfb1eb79`。初始基线为 `1e8a2e7395910d4231a9dc7185746c2eed2a7a8b`，基线 Git Tree 为 `510ca11e42648947b46aa73b0eab50f92cc2cc43`。HECA-46（M3-T5a）仍在实现，集成基线待其合入 `main` 后记录。
+本轮复现并修复了 Controller 来源预取越过冻结任务上限、产物重复声明导致来源信息缺失、畸形证据来源按普通证据读取，以及证据预取和不受控写入并存的缺口。实现保存在 `fix/HECA-47-m2-t5-r1-s02-isolation`。对应实现提交为 `977adb1baa227b65d49db4b18743f7aebfb1eb79`。初始基线为 `1e8a2e7395910d4231a9dc7185746c2eed2a7a8b`，基线 Git Tree 为 `510ca11e42648947b46aa73b0eab50f92cc2cc43`。HECA-46（M3-T5a）尚未合入，集成基线待记录。
 
-原 M2-T5 A10 和 A11 要求同一 Artifact 的跨入口交接和端到端分段隔离。本轮验证了交接所需的持久来源、实时权限及 Controller 门禁，现有生产入口仍缺少基于显式引用的消费和字段释放路径。A13 的既有 Gateway 重判和 A14 的权限链、冻结、发布回执与 Child Run 独立回归已执行，统一业务样本联验待做。A16 的真实 Skill 包、Docker 与 T0 Gateway 独立专项已通过。
+原 M2-T5 A10 和 A11 要求同一 Artifact 的跨入口交接和端到端分段隔离。本轮验证了交接所需的持久来源、实时权限及 Controller 门禁，初次验证发现入口缺少显式引用消费路径。后续实现已接通 Chat、REST 和 Child Run，按宿主授权投影字段。A13 的既有 Gateway 重判和 A14 的权限链、冻结、发布回执与 Child Run 独立回归已执行，统一业务样本联验待做。A16 的真实 Skill 包、Docker 与 T0 Gateway 独立专项已通过。
 
 ## 生产调用链与修复
 
@@ -14,11 +14,11 @@
 4. Controller 普通入口在启用受保护证据预取且存在有效工具时，将预取计入不可信输入和机密读取。拥有第三类能力的组合在首个模型调用前按既有 Rule of Two 拒绝。无受保护来源的写入正例仍进入正常的模型和动作治理路径。
 5. 共享 Artifact 使用平台 Evidence 引用。Offload 继续通过原 workspace、task、run 绑定、可信存储元数据和当前作用域校验进行读取。Gateway 业务出口继续使用对应目标、对象、参数、审批和动作账本的现有校验。
 
-## 跨入口消费待定事项
+## 初次验证发现的跨入口缺口
 
-`BackendExecutionRequest.input_artifact_refs` 在基线内有序列化契约和 Stub 的消费实现。生产 Chat、REST 和 Child Run 尚无统一的按引用消费接线。普通 Controller 的工作区证据预取按作用域读取，Child Run 的正例专项通过已装配的真实 RuntimePort 读取证据。两者提供可复核的权限边界证据，显式引用交接、同一产物身份进模型和完整字段隔离仍待验。
+`BackendExecutionRequest.input_artifact_refs` 在基线内有序列化契约和 Stub 的消费实现。初始基线的生产 Chat、REST 和 Child Run 缺少按引用消费接线。普通 Controller 的工作区证据预取按作用域读取，Child Run 的正例专项通过已装配的真实 RuntimePort 读取证据。两者提供可复核的权限边界证据，显式引用交接、同一产物身份进模型和完整字段隔离仍待验。
 
-建议由规划负责人复核现有引用契约的兼容消费方案。由宿主在入口接收 Artifact 引用，以权威 Evidence 行和消费主体的实时授权验证绑定。在读段向模型应用现有机密能力门禁，在写段仅装配服务端批准的字段投影。父子交接及恢复从持久事实重验同一引用、来源依赖和有效授权。涉及的生产入口、持久恢复绑定和字段释放语义须先确定。
+建议由规划负责人复核现有引用契约的兼容消费方案。由宿主在入口接收 Artifact 引用，以权威 Evidence 行和消费主体的实时授权验证绑定。在读段向模型应用现有机密能力门禁，在写段仅装配服务端批准的字段投影。父子交接及恢复从持久事实重验同一引用、来源依赖和有效授权。设计复核确认的接线和后续实测见文末。
 
 ## 独立验收矩阵
 
@@ -33,41 +33,41 @@
 | B05 | 通过 | `TestDerivedArtifacts::test_declared_artifacts_inherit_the_frozen_source_scopes` 以新会话读取持久化来源。 |
 | B06 | 通过 | 同一节点核对原来源与本次运行来源的并集，重新声明节点核对重复引用仅产生一个可信元数据记录。 |
 | B07 | 通过 | PostgreSQL 产物节点和 `TestDerivedArtifacts` 核对无效、跨租户和已删除证据。 |
-| B08 | 部分 | `TestDerivedArtifacts` 覆盖权威存储不可读和来源记录畸形时的扣留。按引用交付时缺少来源的闭环待验。 |
+| B08 | 通过专项 | 受保护引用缺可信来源或字段授权时扣留。REST 拒绝后该幂等键仍可用于无引用请求。 |
 | B09 | 通过 | Skill 旧文本、资产发布回归及 `test_source_evidence_read_withholds_malformed_classification` 的旧版普通证据正例。 |
 | B10 | 通过 | `test_referencing_an_existing_artifact_preserves_trusted_sources_without_a_new_grant` 核对客户端来源字段无法覆盖持久化事实。 |
-| B11 | 待验 | Chat 的终态 Artifact 引用进入 REST 消费权限边界。 |
-| B12 | 待验 | REST 的终态 Artifact 引用进入 Chat 消费权限边界。 |
-| B13 | 待验 | 从父任务显式交接同一个受控 Artifact 引用，并从实际 Child Run 输入消费。 |
-| B14 | 通过 | `test_parent_delegates_and_consumes_the_verified_child_result` 观察真实 Child Run 的提交、验证回调及父任务消费。 |
-| B15 | 部分 | `test_child_evidence_respects_the_parent_sources` 覆盖委派端口的来源交集。显式 Artifact 交接待验。 |
+| B11 | 通过专项 | Chat 发布同一 Evidence ID，REST 从持久任务检索并消费获准字段。同键异引用返回 409。 |
+| B12 | 通过专项 | REST Worker 成功终态携带可信引用。后续 Chat 按同一 ID 消费。 |
+| B13 | 通过专项 | 生产父任务委派同一 Evidence ID。子任务持久层将引用与消息分存，子模型只收到获准字段。 |
+| B14 | 通过专项 | 父任务根据验证过的 Child Run 回调重新读取获准字段。原始结果不进入可回放补件。 |
+| B15 | 通过专项 | 父任务创建子任务后撤销父来源，子 Worker 零模型调用和零业务派发。 |
 | B16 | 通过 | `test_model_requests_carry_only_approved_evidence` 在实际 Controller 模型输入核对当前主体无权内容。 |
 | B17 | 通过 | `test_dispatched_evidence_retrieval_keeps_the_admitted_source_ceiling` 在实际模型调用核对历史任务的来源上限。 |
 | B18 | 通过 | `test_pg_entry_maps_owned_artifacts_and_rejects_foreign_refs` 验证跨租户引用拒绝。 |
 | B19 | 通过 | `test_model_requests_carry_only_approved_evidence` 覆盖同租户同 Agent 中的不同主体。 |
-| B20 | 待验 | 通过 checkpoint 恢复相同受控 Artifact 并重验原始身份。 |
+| B20 | 部分 | 独立 Worker 从持久提交重新取得原引用。专有模型 checkpoint 的受控引用恢复待验。 |
 | B21 | 部分 | 合法来源可进入 Controller 模型输入，T0 场景也实际完成获准读取。统一业务样本的第一个阶段待验。 |
 | B22 | 部分 | `test_controller_entry_blocks_prefetched_evidence_with_uncontrolled_write` 验证混合能力在首轮调用前阻断。第一个业务阶段实装待验。 |
-| B23 | 待验 | 第一阶段持久化明确获准字段的交接结果。 |
-| B24 | 待验 | 第二阶段读取同一受控结果的获准字段。 |
-| B25 | 部分 | 同一门禁节点的写入正例核对实际模型输入中无预取受保护内容。两阶段端到端待验。 |
-| B26 | 部分 | 写入正例核对模型仅获准看到写入工具。两阶段实际注册表和原始机密能力待验。 |
-| B27 | 待验 | 第二阶段共享上下文、历史工具结果和恢复上下文联合检查。 |
+| B23 | 通过专项 | Chat/REST 的成功终态以权威 Evidence ID 标识合成交接样本。 |
+| B24 | 通过专项 | Controller 和 Deep Agents 的受控写段只获得宿主授权的 quantity。 |
+| B25 | 通过专项 | 模型请求缺席干扰证据、原文标记和直接交付的 Evidence ID。 |
+| B26 | 通过专项 | 受控写段模型可用工具仅为账户绑定 REST 操作。 |
+| B27 | 部分 | 新任务禁用工作区预取。子回调的持久补件只含回调标识和交付标志。跨 Run 存储恢复见 J 项。 |
 | B28 | 部分 | `test_offloaded_reference_checks_current_access_and_integrity` 和 Offload 回归验证现有边界。统一业务样本待验。 |
-| B29 | 待验 | 同一受控产物的 Child Run 回流字段限制。 |
-| B30 | 部分 | `test_same_report_write_across_entries` 核对实际写入参数，`test_write_receipt_is_bound_to_the_claim` 核对真实参考 HTTP 写入。统一分段负载待验。 |
-| B31 | 待验 | 同一业务样本贯通读取、交接、写入。 |
-| B32 | 待验 | 该分段流程恢复和重试后仍保持隔离。 |
+| B29 | 通过专项 | Child Run 回调移除子模型原输出，父模型按当前父子授权重新取得 quantity。 |
+| B30 | 通过专项 | 真实本地 HTTP 接收端每个合法参数收到一条请求，正文只有 note，值来自 quantity。 |
+| B31 | 通过专项 | 同一合成 Evidence 经 Chat 终态、独立 REST Worker、Gateway 到账户绑定的本地 HTTP 接收端。 |
+| B32 | 部分 | 相同任务重派尝试保持既有成功或待对账事实，零新增 HTTP 请求。恢复 checkpoint 后继续写段待联合验收。 |
 | B33 | 通过 | `test_commit_and_force_publish_hard_block` 和 `test_parent_egress_and_child_confidential_tools_refuse_delegation`。 |
 | B34 | 通过 | `test_progressive_loading_and_dynamic_rule_of_two` 以及真实 MinIO、Docker、T0 Gateway 专项。 |
 | B35 | 通过 | 真实 Skill Gateway 专项和 `test_controlled_rest_does_not_exempt_other_egress` 覆盖新增外发工具。 |
-| B36 | 部分 | 新 Controller 门禁实测预取来源增加能力后的拒绝和写入正例。显式受控引用消费的能力分类待验。 |
+| B36 | 通过专项 | 显式引用与注册表中的不受控写入能力一起进入 Rule of Two，入口在模型调用前拒绝。两个引擎的限定写入保持正常派发。 |
 | B37 | 通过 | `test_child_catalog_and_offload_use_the_delegated_surface` 及 Offload 组验证装配与读取边界。 |
 | B38 | 通过 | `test_parent_egress_and_child_confidential_tools_refuse_delegation`。 |
 | B39 | 通过专项 | `test_recovery_refuses_corrupt_or_rebound_catalog`、`test_restored_batch_rechecks_current_policy`。统一恢复交接待验。 |
 | B40 | 通过 | 新 `write-only` 正例与已获准的 Skill、来源、Gateway 回归。 |
 | B41 | 通过 | `test_commit_and_force_publish_hard_block`。 |
-| B42 | 部分 | `test_real_child_presents_only_delegated_tools` 在两引擎验证工具收窄。共享 Artifact 消费采用统一语义的复验待做。 |
+| B42 | 通过专项 | 同一显式引用交接在 Controller 和 Deep Agents 的账户绑定 HTTP 写段中执行。 |
 | B43 | 通过 | `test_controlled_connector_grant_and_replay`、`test_write_receipt_is_bound_to_the_claim`。 |
 | B44 | 部分 | Gateway 回执专项核对 target 和 operation 变更。统一样本的业务对象变更待验。 |
 | B45 | 通过专项 | `test_harness_reauthorizes_settled_reference_receipt[fields]` 核对释放字段变化。 |
@@ -77,12 +77,12 @@
 | B49 | 通过 | `test_s06_approval_cas_across_independent_execution_processes` 校验参数绑定。 |
 | B50 | 通过 | 同一 S06 节点有且只有一个成功消费归属、一条业务调用。 |
 | B51 | 通过 | 同一 S06 节点的竞争失败分支，以及 `test_approval_consumed_by_another_invocation_blocks_dispatch`。 |
-| B52 | 通过专项 | Gateway 回执和 Deep Agents 恢复专项核对完成事实及恢复后的调用计数。 |
-| B53 | 通过 | `test_lost_report_receipt_requires_reconciliation` 和 PostgreSQL `test_s05_crash_recovery_keeps_revoked_tasks_write_visible`。 |
+| B52 | 通过专项 | 新 Worker 尝试派发已完成的投影业务写入，账本及 HTTP 请求计数保持原值。 |
+| B53 | 通过专项 | 本地接收端写入后丢弃回执。原动作保持 pending_reconciliation，后续零新增派发。 |
 | B54 | 通过 | 跨入口写入组按 Run、Action Key、终态回执关联实际执行次数。 |
-| B55 | 通过专项 | `test_model_requests_carry_only_approved_evidence` 的同一次派发撤权前后模型输入与持久来源。 |
-| B56 | 待验 | 同一业务样本的阶段边界撤权。 |
-| B57 | 通过专项 | `test_child_evidence_respects_the_parent_sources[revoked]` 在生成真实 Child Run 后撤销父来源，随后探测装配端口。 |
+| B55 | 通过专项 | 产物发布后撤销当前来源，独立 Worker 执行时扣留，有稳定错误分类。 |
+| B56 | 通过专项 | 提交投影写段后撤权，独立 Worker 零模型调用、零动作、零 HTTP 请求。 |
+| B57 | 通过专项 | 子任务执行前撤父来源，父任务回放前撤子来源。两条路径都扣留且零新增模型或业务派发。 |
 | B58 | 部分 | PostgreSQL S04 以实际进程重验撤权，Gateway 恢复节点再次读取权限。原 Artifact 的 checkpoint 恢复专项待验。 |
 | B59 | 通过 | Gateway 的 settled receipt 回放与 checkpoint 拒绝释放专项。 |
 | B60 | 通过 | 隔离 PostgreSQL Kill Switch 跨进程和认领后激活专项。 |
@@ -207,3 +207,19 @@ Managed Runner 使用当前锁文件构建的隔离镜像，设置镜像 ID 而�
 | Ruff、格式、mypy、hooks 和差异 | 0 | 通过 |
 
 显式引用专项执行 `scripts/dev.py test tests/test_execution/test_m2_t5_r1_artifact_transport.py -q -rxX --tb=short`，PostgreSQL 执行额外设置 `HECATE_STEP6_POSTGRES_URL`。Managed Runner 另设置 `HECATE_TEST_MANAGED_SKILL_LEDGER_DATABASE` 和已构建隔离镜像的 ID。受影响回归执行 `test_entry_service.py`、`test_entry_contract_closure.py`、`test_unified_entry_cross_surface.py`、`test_task_authorization_enforcement.py` 和 `tests/test_layering_domain.py`，共用 `scripts/dev.py test ... -q -rs --tb=short`。
+
+
+## 复核后二次实现与验证
+
+Chat 同步及 SSE、Agent Chat、REST Worker 和父子委派复用三个字段的 Artifact 引用。宿主以平台成功 Run 和同工作区有效 Evidence 为依据，冻结引用及生产 Run、来源集合、允许字段的绑定摘要。持久任务按原输入重放。父子回流的补件只持久化现有回调标识和交付标记，模型重入时重新读取父子双方的冻结上限及实时授权。
+
+主动写段使用同一合成 Evidence 的字段投影、独立任务上下文和实际注册表工具。来源权限和字段权限分别解析。quantity 的授权依据由测试宿主在可信 Evidence 元数据登记，业务版本独立约束 HTTP 操作、对象与请求字段。证据正文、客户端声明及连接器响应释放字段均不能扩大写段权限。未配置字段授权的业务证据保持扣留。用于生产业务的字段配置仍需与具名数据所有者联验。
+
+账户绑定的本地 HTTP 接收端记录合法写入和丢回执场景各一条 POST。请求正文只包含获准字段的投影。成功动作再次派发尝试保持零新增 HTTP 请求。接收端已写入但丢弃回执时，原动作保留 pending_reconciliation，零新增 HTTP 请求。两段之间撤权时模型、动作账本和 HTTP 接收端均观察到零新增派发。
+
+Runner 拉取查询的编码修复为独立提交 095f77a84e30c222d62e15ee3e9ebe66f4460669。原样失败和早期 PostgreSQL 阶段结果保留在上节。修复后调用真实 ManagedChannel.pull_once()，捕获空游标和带 UTC 偏移的后续拉取参数，逐字核对指纹及游标。使用修复后的 Runner 镜像和独立 PostgreSQL 平台及 Runner 账本，执行 scripts/dev.py test tests/scenarios/test_m2_t5_r1_managed_recovery.py -q -rs --tb=short。退出 0，19 通过，零失败或跳过。测试使用真实 Docker Sandbox、参考 HTTP 服务和合成 Sponsor，保留矩阵各参数原有的业务调用、审批和账本断言。
+
+跨入口专项使用确定性模型替身。scripts/dev.py test tests/test_execution/test_m2_t5_r1_artifact_transport.py -q -rs --tb=short 在默认 SQLite 和设置 HECATE_STEP6_POSTGRES_URL 的隔离 PostgreSQL 各退出 0，各 18 通过，零失败、跳过或 XFAIL。终态投影测试覆盖 Worker 先到、outbox 先到和重复投递。受影响的入口、委派、授权和分层回归一次执行 195 项通过。HECA-46 的 [PR #477](https://github.com/xueyufish/hecate/pull/477) 待合入 main。J01–J16 待在合入后的同一代码树通过公开备份恢复接口执行，随后由独立评审复验。
+
+
+补跑 test_explicit_reference_counts_towards_rule_of_two 单节点。SQLite 和隔离 PostgreSQL 各退出 0，各通过 1 项。模型调用与已有生产调用数均无新增。最终代码再执行统一入口跨面、Agent Child Run、事件中继投影、Harness M2-T3 及 Gateway Connector 五个测试文件，共 120 通过，退出 0。该组与早前 195 项回归部分重叠。共享 Ruff、格式、mypy、Git hooks、doctor 和 Git 差异检查全部退出 0。

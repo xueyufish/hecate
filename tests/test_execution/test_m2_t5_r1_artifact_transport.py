@@ -215,6 +215,27 @@ async def test_chat_input_keeps_reference_separate_from_model_messages(
     _assert_projection(model_requests, reference)
 
 
+async def test_explicit_reference_counts_towards_rule_of_two(harness, report_entry, artifact_sample, model_requests):
+    """A real registry writer with unrestricted egress cannot consume the protected fields."""
+    reference, _ = artifact_sample
+    await _chat_produce(harness, report_entry, reference)
+    reader = await _reader(harness, "artifact authority donor")
+    writer = harness["agent_id"]
+    async with harness["session_factory"]() as db:
+        donor = await db.get(AgentPrincipalModel, reader)
+        principal = await db.get(AgentPrincipalModel, writer)
+        principal.extra_metadata = donor.extra_metadata
+        await db.commit()
+    response = await report_entry.client.post(
+        f"/v1/agents/{writer}/chat/completions",
+        json={"messages": _messages(READ), "input_artifact_refs": [reference]},
+    )
+    assert response.status_code == 409, response.text
+    assert "skill_governance_blocked" in response.text
+    assert model_requests == []
+    assert len(report_entry.calls) == 1
+
+
 @pytest.mark.parametrize("authority_change", [None, "revoke", "release-drift"])
 async def test_rest_reads_the_chat_artifact_after_durable_retrieval(
     harness, report_entry, artifact_sample, model_requests, authority_change
