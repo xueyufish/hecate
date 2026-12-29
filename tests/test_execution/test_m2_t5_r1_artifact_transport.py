@@ -420,15 +420,24 @@ async def test_agent_child_retains_the_accepted_reference_outside_prompt_text(
     assert all(marker not in json.dumps(requests[-1]) for marker in (DISTRACTOR, RAW))
 
 
-@pytest.mark.parametrize("mode", ["accept", "lose_receipt", "revoked"])
-@pytest.mark.parametrize("harness_enabled", [False, True], ids=["controller", "deepagents"])
+@pytest.mark.parametrize(
+    ("harness_enabled", "mode"),
+    [
+        *((enabled, mode) for enabled in (False, True) for mode in ("accept", "lose_receipt", "revoked")),
+        (True, "checkpoint"),
+        (True, "checkpoint_revoked"),
+        (True, "account_refused"),
+    ],
+)
 async def test_projected_write_never_replays_the_original_effect(
     harness, report_entry, artifact_sample, monkeypatch, mode, harness_enabled
 ):
     """Send the selected field through the actual account-bound Gateway to a local receiver."""
     from hecate.models.agent_version import AgentVersionModel
+    from hecate.models.tool_policy import ToolPolicyModel
     from tests.scenarios.test_controller_rest_write_account import (
         ACCOUNT_A,
+        ACCOUNT_B,
         TOOL,
         _declaration,
         _receivers,
@@ -453,10 +462,12 @@ async def test_projected_write_never_replays_the_original_effect(
             if str(message.get("content")).startswith('{"artifact_fields"')
         )
         assert projection == [{"quantity": SELECTED}]
-        return None, TOOL, {"account_id": ACCOUNT_A, "note": projection[0]["quantity"]}
+        account = ACCOUNT_B if mode == "account_refused" else ACCOUNT_A
+        return None, TOOL, {"account_id": account, "note": projection[0]["quantity"]}
 
     monkeypatch.setattr(StubReportProvider, "_response", staticmethod(respond))
-    async with _receivers("accept" if mode == "revoked" else mode) as (receiver,):
+    checkpoint = mode.startswith("checkpoint")
+    async with _receivers("lose_receipt" if mode == "lose_receipt" else "accept") as (receiver,):
         async with harness["session_factory"]() as db:
             target = await _register_crm(db, receiver, workspace_id=WS)
             version = await db.scalar(select(AgentVersionModel).where(AgentVersionModel.agent_id == writer_id))
@@ -465,13 +476,20 @@ async def test_projected_write_never_replays_the_original_effect(
                 "tools": [TOOL],
                 "rest_write": _declaration(receiver, target),
             }
+            if checkpoint:
+                db.add(ToolPolicyModel(workspace_id=WS, tool_pattern=TOOL, rule_action="ask"))
             await db.commit()
         result = await report_entry.client.post(
             "/api/tasks",
             json={
                 "agent_id": str(writer_id),
                 "goal": "Deliver the authorized quantity",
-                "input": {"messages": _messages(READ), "controller_loop": True, "input_artifact_refs": [reference]},
+                "input": {
+                    "messages": _messages(READ),
+                    "controller_loop": True,
+                    "input_artifact_refs": [reference],
+                    "approval_wait": checkpoint,
+                },
             },
         )
         assert result.status_code == 201, result.text
@@ -480,6 +498,46 @@ async def test_projected_write_never_replays_the_original_effect(
             await _revoke_read_scope(harness, writer_id)
         assert await _worker_of(harness).dispatch_once(task)
         run_ref = harness["store"].run_for_task(task)
+        if checkpoint:
+            from hecate.contracts.execution.durable import CommandState, ControlCommandKind
+            from tests.test_execution.test_agent_child_run import _service_of
+            from tests.test_execution.test_approval_wait_park import _binding_of, _decide
+            from tests.test_execution.test_unified_entry_cross_surface import OWNER
+
+            waiting = harness["store"].get_task_state(task)
+            assert waiting.lifecycle_state is TaskLifecycleState.WAITING_APPROVAL
+            assert not receiver.requests
+            wait = waiting.extra["wait"]
+            approval_ref = wait["contract_ref"]["approval_ref"]
+            models_before_resume = len(seen)
+            if mode == "checkpoint_revoked":
+                await _revoke_read_scope(harness, writer_id)
+            await _decide(harness, approval_ref, approved=True, reason="Authorize the exact checkpoint write")
+            async with harness["session_factory"]() as db:
+                issued = await _service_of(harness, db).issue_command(
+                    workspace_id=WS,
+                    task_id=uuid.UUID(task.id),
+                    kind=ControlCommandKind.RESUME,
+                    issuer=str(OWNER),
+                    detail_ns={"wait_token": wait["wait_token"]},
+                    payload={"approval_ref": approval_ref},
+                    payload_schema_ref="test:approval-resume/0",
+                )
+                assert issued.record.state is CommandState.APPLIED
+                await db.commit()
+            assert await _worker_of(harness).dispatch_once(task)
+            assert harness["store"].run_for_task(task) == run_ref
+            if mode == "checkpoint_revoked":
+                record = harness["store"].get_task_state(task)
+                assert record.lifecycle_state is TaskLifecycleState.FAILED
+                assert record.extra["result"]["error_category"] == "artifact_binding_unverified"
+                binding = await _binding_of(harness, approval_ref)
+                assert binding.consumed_by_invocation_id is None
+                assert receiver.requests == [] and len(seen) == models_before_resume
+                return
+        if mode == "account_refused":
+            assert seen and receiver.requests == receiver.writes == []
+            return
         if mode == "revoked":
             record = harness["store"].get_task_state(task)
             assert record.lifecycle_state is TaskLifecycleState.FAILED
@@ -488,7 +546,9 @@ async def test_projected_write_never_replays_the_original_effect(
             assert harness["store"].list_run_actions(run_ref) == []
             return
         [action] = harness["store"].list_run_actions(run_ref)
-        expected = TaskLifecycleState.SUCCEEDED if mode == "accept" else TaskLifecycleState.RECONCILIATION_REQUIRED
+        expected = (
+            TaskLifecycleState.RECONCILIATION_REQUIRED if mode == "lose_receipt" else TaskLifecycleState.SUCCEEDED
+        )
         assert harness["store"].get_task_state(task).lifecycle_state is expected
         assert action["pending_reconciliation"] is (mode == "lose_receipt")
         assert seen and len(receiver.writes) == len(receiver.requests) == 1

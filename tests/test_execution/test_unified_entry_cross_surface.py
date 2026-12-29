@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -119,6 +120,13 @@ class StubReportProvider:
 
 @pytest.fixture
 async def report_entry(harness, monkeypatch):
+    """Serve a seeded producer on the isolated harness."""
+    async with report_entry_context(harness, monkeypatch) as entry:
+        yield entry
+
+
+@asynccontextmanager
+async def report_entry_context(harness, monkeypatch, *, seed_producer=True):
     """Compose the real entry, durable worker and policy around an isolated store."""
     import hecate_llm.service as llm_module
 
@@ -150,39 +158,40 @@ async def report_entry(harness, monkeypatch):
     )
     monkeypatch.setattr(durable_platform, "get_durable_suite", lambda: suite)
     monkeypatch.setattr(tasks_api, "get_durable_suite", lambda: suite)
-    async with factory() as db:
-        agent = await db.get(AgentModel, harness["agent_id"])
-        principal = await db.scalar(select(AgentPrincipalModel).where(AgentPrincipalModel.agent_id == agent.id))
-        assert principal is not None
-        principal.sponsor_bound_at = datetime.now(UTC)
-        agent.tools = [TOOL]
-        agent.model_config_db = {"model": "stub"}
-        version = await db.scalar(select(AgentVersionModel).where(AgentVersionModel.agent_id == agent.id))
-        version.config_snapshot = {"model": "stub", "tools": [TOOL]}
-        db.add(
-            QuotaModel(
-                name="Report cost",
-                resource_type="cost",
-                scope="workspace",
-                scope_id=WS,
-                workspace_id=WS,
-                limit_value=1000,
-                window_type="monthly",
+    if seed_producer:
+        async with factory() as db:
+            agent = await db.get(AgentModel, harness["agent_id"])
+            principal = await db.scalar(select(AgentPrincipalModel).where(AgentPrincipalModel.agent_id == agent.id))
+            assert principal is not None
+            principal.sponsor_bound_at = datetime.now(UTC)
+            agent.tools = [TOOL]
+            agent.model_config_db = {"model": "stub"}
+            version = await db.scalar(select(AgentVersionModel).where(AgentVersionModel.agent_id == agent.id))
+            version.config_snapshot = {"model": "stub", "tools": [TOOL]}
+            db.add(
+                QuotaModel(
+                    name="Report cost",
+                    resource_type="cost",
+                    scope="workspace",
+                    scope_id=WS,
+                    workspace_id=WS,
+                    limit_value=1000,
+                    window_type="monthly",
+                )
             )
-        )
-        definition = BUILTIN_TOOL_DEFINITIONS[TOOL]
-        db.add(
-            ToolModel(
-                workspace_id=WS,
-                name=TOOL,
-                description=definition["description"],
-                parameters=definition["parameters"],
-                source="builtin",
-                risk_level=definition["risk_level"],
+            definition = BUILTIN_TOOL_DEFINITIONS[TOOL]
+            db.add(
+                ToolModel(
+                    workspace_id=WS,
+                    name=TOOL,
+                    description=definition["description"],
+                    parameters=definition["parameters"],
+                    source="builtin",
+                    risk_level=definition["risk_level"],
+                )
             )
-        )
-        db.add(ToolPolicyModel(workspace_id=WS, rule_action="allow", tool_pattern=TOOL))
-        await db.commit()
+            db.add(ToolPolicyModel(workspace_id=WS, rule_action="allow", tool_pattern=TOOL))
+            await db.commit()
 
     app = FastAPI()
     app.include_router(agents_api.router, prefix="/v1")
