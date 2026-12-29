@@ -609,83 +609,85 @@ async def compose_application(app: FastAPI) -> AsyncIterator[None]:
     await start_meta_agents(app)
     await register_im_channels(app)
     start_budget_scheduler()
-    configure_tracing(app)
-    start_monitoring()
-    await start_audit_batch_writer()
-    await prewarm_sandbox_pool()
-    start_tool_decision_pipeline()
-    start_security_findings()
-    await start_siem_export(app)
-    await start_online_evaluation_worker(app)
-    await start_durable_worker(app)
-    await start_schedule_runtime(app)
-    start_recall_indexer()
-    from hecate.core.composition.consolidation import start_consolidation
-
-    start_consolidation()
-
-    # Memory lifecycle sweeper (memory-lifecycle-governance) — TTL expiry,
-    # capacity eviction, promotion gate. Off by default
-    # (MEMORY_LIFECYCLE_ENABLED); an empty policy table resolves every
-    # scope to platform defaults, where the L4 layer never expires.
     try:
-        from hecate_memory.memory.lifecycle import start_lifecycle_sweeper
+        configure_tracing(app)
+        start_monitoring()
+        await start_audit_batch_writer()
+        await prewarm_sandbox_pool()
+        start_tool_decision_pipeline()
+        start_security_findings()
+        await start_siem_export(app)
+        await start_online_evaluation_worker(app)
+        await start_durable_worker(app)
+        await start_schedule_runtime(app)
+        start_recall_indexer()
+        from hecate.core.composition.consolidation import start_consolidation
 
-        start_lifecycle_sweeper()
-    except ImportError:
-        pass
+        start_consolidation()
 
-    # 4.21 reflection lifecycle — wires the ReflectionEngine + the
-    # background confidence evaluator when REFLECTION_ENABLED is on.
-    # Off by default (matches the MEMORY_TOOLS_ENABLED / CONSOLIDATION_ENABLED
-    # pattern): no scheduler is started, no LLM calls are made, and
-    # nothing leaks into the runtime.
-    from hecate.core.composition.reflection import start_reflection
+        # Memory lifecycle sweeper (memory-lifecycle-governance) — TTL expiry,
+        # capacity eviction, promotion gate. Off by default
+        # (MEMORY_LIFECYCLE_ENABLED); an empty policy table resolves every
+        # scope to platform defaults, where the L4 layer never expires.
+        try:
+            from hecate_memory.memory.lifecycle import start_lifecycle_sweeper
 
-    start_reflection()
+            start_lifecycle_sweeper()
+        except ImportError:
+            pass
 
-    try:
-        yield
+        # 4.21 reflection lifecycle — wires the ReflectionEngine + the
+        # background confidence evaluator when REFLECTION_ENABLED is on.
+        # Off by default (matches the MEMORY_TOOLS_ENABLED / CONSOLIDATION_ENABLED
+        # pattern): no scheduler is started, no LLM calls are made, and
+        # nothing leaks into the runtime.
+        from hecate.core.composition.reflection import start_reflection
+
+        start_reflection()
+
+        try:
+            yield
+        finally:
+            # Shutdown — reverse order.
+            try:
+                from hecate_memory.memory.lifecycle import stop_lifecycle_sweeper
+
+                await stop_lifecycle_sweeper()
+            except ImportError:
+                pass
+            try:
+                from hecate.core.composition.reflection import stop_reflection
+
+                await stop_reflection()
+            except ImportError:
+                pass
+            try:
+                from hecate.core.composition.consolidation import stop_consolidation
+
+                await stop_consolidation()
+            except ImportError:
+                pass
+            try:
+                from hecate_memory.memory.recall_indexer import stop_recall_indexer
+
+                await stop_recall_indexer()
+            except ImportError:
+                pass
+            await stop_schedule_runtime(app)
+            await stop_durable_worker(app)
+            online_evaluation_worker = getattr(app.state, "online_evaluation_worker", None)
+            if online_evaluation_worker is not None:
+                try:
+                    await online_evaluation_worker.stop()
+                except Exception:
+                    logger.exception("Online evaluation worker shutdown failed")
+            siem_collector = getattr(app.state, "siem_collector", None)
+            if siem_collector is not None:
+                try:
+                    await siem_collector.stop()
+                except Exception:
+                    logger.exception("SIEM collector shutdown failed")
     finally:
-        # Shutdown — reverse order.
-        try:
-            from hecate_memory.memory.lifecycle import stop_lifecycle_sweeper
-
-            await stop_lifecycle_sweeper()
-        except ImportError:
-            pass
-        try:
-            from hecate.core.composition.reflection import stop_reflection
-
-            await stop_reflection()
-        except ImportError:
-            pass
-        try:
-            from hecate.core.composition.consolidation import stop_consolidation
-
-            await stop_consolidation()
-        except ImportError:
-            pass
-        try:
-            from hecate_memory.memory.recall_indexer import stop_recall_indexer
-
-            await stop_recall_indexer()
-        except ImportError:
-            pass
-        await stop_schedule_runtime(app)
-        await stop_durable_worker(app)
-        online_evaluation_worker = getattr(app.state, "online_evaluation_worker", None)
-        if online_evaluation_worker is not None:
-            try:
-                await online_evaluation_worker.stop()
-            except Exception:
-                logger.exception("Online evaluation worker shutdown failed")
-        siem_collector = getattr(app.state, "siem_collector", None)
-        if siem_collector is not None:
-            try:
-                await siem_collector.stop()
-            except Exception:
-                logger.exception("SIEM collector shutdown failed")
         from hecate.ops.otel_setup import shutdown_tracing
 
         await shutdown_tracing(app)
