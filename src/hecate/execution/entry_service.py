@@ -435,6 +435,7 @@ class EntryExecutionService:
                 if output_schema is not None:
                     process_result = None  # The harness has already accepted its final output.
             else:
+                await self._guard_evidence_prefetch(execute_kwargs, workspace_id)
                 result = await self._service.execute(**execute_kwargs)
             if not hasattr(result, "__aiter__"):
                 await self._record_engine_events(correlation_result, result, mapper=mapper)
@@ -463,6 +464,31 @@ class EntryExecutionService:
             correlation_result, workspace_id, result, artifacts=accepted or None, mapper=mapper
         )
         return ExecutionOutcome(result=result, correlation=correlation_result)
+
+    async def _guard_evidence_prefetch(self, execution: dict[str, Any], workspace_id: uuid.UUID | None) -> None:
+        """Count the Controller's automatic cited evidence as a reachable input."""
+        context = execution.get("execution_context") or {}
+        tracker = context.get("evidence_tracker")
+        tools = execution.get("tools")
+        if not tools or not getattr(tracker, "source_scopes", ()) or not callable(context.get("resolve_source_scopes")):
+            return
+
+        from hecate.tools.skill.governance import (
+            CONFIDENTIAL,
+            UNTRUSTED,
+            SkillGovernanceError,
+            check_rule_of_two,
+            tool_capabilities,
+            tool_names,
+        )
+
+        if self._db is None or workspace_id is None:
+            raise ExecutionStoppedError("skill_governance_blocked", "Evidence prefetch tool authority is unavailable")
+        capabilities = await tool_capabilities(self._db, workspace_id, tool_names(tools))
+        try:
+            check_rule_of_two(capabilities | UNTRUSTED | CONFIDENTIAL)
+        except SkillGovernanceError as exc:
+            raise ExecutionStoppedError("skill_governance_blocked", str(exc)) from exc
 
     async def _extract_artifacts(
         self, result: Any, correlation_result: CorrelationResult, workspace_id: uuid.UUID | None
@@ -514,8 +540,7 @@ class EntryExecutionService:
             return accepted, rejected
         try:
             artifact_scopes = await self._artifact_source_scopes(correlation_result, workspace_id)
-            if artifact_scopes:
-                await self._persist_artifact_provenance(accepted, workspace_id, artifact_scopes)
+            await self._persist_artifact_provenance(accepted, workspace_id, artifact_scopes)
         except Exception:
             logger.warning("Entry %s artifact provenance could not be verified", self._entry_name, exc_info=True)
             rejected.extend({"ref": ref, "reason": "artifact provenance could not be verified"} for ref in accepted)
@@ -533,14 +558,20 @@ class EntryExecutionService:
             raise ValueError("artifact workspace is required")
 
         def _stamp(row: EvidenceModel) -> None:
-            provenance = dict(row.provenance) if isinstance(row.provenance, dict) else {}
-            existing = provenance.get("source_scopes")
-            merged = sorted(
-                {str(scope) for scope in (existing if isinstance(existing, list) else [])} | set(artifact_scopes)
-            )
-            provenance["source_scopes"] = merged
-            row.provenance = provenance
-            artifact_refs[row.id]["source_scopes"] = merged
+            if row.provenance is not None and not isinstance(row.provenance, dict):
+                raise ValueError("artifact provenance is malformed")
+            provenance = dict(row.provenance or {})
+            existing = provenance.get("source_scopes", [])
+            if not isinstance(existing, list) or any(
+                not isinstance(scope, str) or not scope.strip() for scope in existing
+            ):
+                raise ValueError("artifact source scopes are malformed")
+            merged = sorted(set(existing).union(artifact_scopes))
+            if set(merged) != set(existing):
+                provenance["source_scopes"] = merged
+                row.provenance = provenance
+            if merged:
+                artifact_refs[row.id]["source_scopes"] = merged
 
         statement = (
             select(EvidenceModel)
@@ -549,6 +580,7 @@ class EntryExecutionService:
             )
             .order_by(EvidenceModel.id)
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
 
         async def stamp_all(session: AsyncSession) -> None:

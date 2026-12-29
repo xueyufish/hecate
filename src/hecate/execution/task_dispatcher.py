@@ -664,42 +664,65 @@ class PlatformTaskDispatcher:
         )
 
     def _source_scope_resolver(self, context: _DispatchContext) -> Any:
-        """A live resolver of the verified calling principal's retrieval scopes (M1-T5a S07).
-
-        The returned zero-argument callable re-derives the grant from the
-        server-side policy on EVERY invocation, on its own session: two
-        calling principals on the same agent resolve their own scopes, and
-        a mid-run revocation reaches the next retrieval without a
-        re-dispatch. Returns ``None`` when the resolver itself fails —
-        retrieval then shows only unclassified material (fail-closed).
-        """
+        """Resolve current evidence access within the admitted task and parent ceilings."""
         from hecate.execution.task_authorization import PrincipalTaskAuthorizationPolicy
 
         policy = self._task_authorization_policy or PrincipalTaskAuthorizationPolicy()
-        workspace_id = context.workspace_id
-        agent_id = context.agent_id
-        user_id = context.user_id
+
+        async def admitted_scopes(session: AsyncSession, run_id: str | None, task_id: uuid.UUID) -> set[str]:
+            if run_id is None:
+                return set()
+            run = await session.get(RunModel, uuid.UUID(run_id))
+            if run is None or run.deleted or run.task_id != task_id or run.workspace_id != context.workspace_id:
+                return set()
+            snapshot = (run.execution_snapshot or {}).get("authorization_snapshot")
+            return set() if snapshot is None else set(TaskAuthorizationSnapshot.from_dict(snapshot).source_scopes)
+
+        async def live_scopes(session: AsyncSession, agent_id: uuid.UUID) -> set[str]:
+            grant = await policy.derive(
+                session, workspace_id=context.workspace_id, agent_id=agent_id, user_id=context.user_id
+            )
+            return set() if grant is None else set(grant.snapshot.source_scopes)
 
         async def resolve() -> list[str] | None:
             try:
                 factory = self._session_factory
-                if factory is not None:
-                    session_cm = factory()
-                else:
+                if factory is None:
                     from hecate.core.database import async_session_factory
 
-                    session_cm = async_session_factory()
-                async with session_cm as session:
-                    grant = await policy.derive(session, workspace_id=workspace_id, agent_id=agent_id, user_id=user_id)
-            except Exception:  # noqa: BLE001 — a visibility stamp must never fail the read
+                    factory = async_session_factory
+                async with factory() as session:
+                    scopes = await admitted_scopes(session, context.platform_run_id, context.task_id)
+                    scopes &= await live_scopes(session, context.agent_id)
+                    parent_stamp = context.agent_child_parent or context.workflow_parent
+                    if scopes and parent_stamp is not None:
+                        parent_ref = BackendRef.from_dict(parent_stamp["task_ref"])
+                        parent_input = await asyncio.to_thread(self._store.get_task_input, parent_ref) or {}
+                        parent_agent = uuid_or_none(parent_input.get("agent_id"))
+                        if (
+                            parent_ref.kind is not RefKind.TASK
+                            or parent_agent is None
+                            or uuid_or_none(parent_input.get("workspace_id")) != context.workspace_id
+                            or uuid_or_none(parent_input.get("user_id")) != context.user_id
+                            or (
+                                "parent_agent_id" in parent_stamp
+                                and uuid_or_none(parent_stamp["parent_agent_id"]) != parent_agent
+                            )
+                        ):
+                            return None
+                        scopes &= await admitted_scopes(
+                            session, parent_input.get("platform_run_id"), uuid.UUID(parent_ref.id)
+                        )
+                        scopes &= await live_scopes(session, parent_agent)
+                    return sorted(scopes)
+            except Exception:  # noqa: BLE001 — unreadable authority cannot release protected evidence
                 logger.warning("Source-scope resolution failed for task dispatch", exc_info=True)
                 return None
-            return None if grant is None else list(grant.snapshot.source_scopes)
 
         return resolve
 
     def _allowed_source_scopes(self, context: _DispatchContext) -> Any:
-        """Alias kept for readability: the live per-principal scope resolver (M1-T5a S07)."""
+        """Return the live, task-bounded evidence resolver for dispatch."""
         return self._source_scope_resolver(context)
 
     def _evidence_tracker(self, context: _DispatchContext, snapshot: dict[str, Any], engine_session: str) -> Any:

@@ -228,6 +228,7 @@ def extract_declared_artifacts(
         return [], [{"ref": declared, "reason": "declared artifacts must be a list"}]
     accepted: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
+    accepted_ids: set[str] = set()
     for item in declared:
         if not isinstance(item, dict):
             rejected.append({"ref": item, "reason": "artifact reference must be an object"})
@@ -247,7 +248,9 @@ def extract_declared_artifacts(
         if item_id not in verified_artifact_ids:
             rejected.append({"ref": item, "reason": "artifact ownership is not verified in workspace"})
             continue
-        accepted.append({"kind": kind, "issuer_domain": item_issuer, "id": item_id})
+        if item_id not in accepted_ids:
+            accepted.append({"kind": kind, "issuer_domain": item_issuer, "id": item_id})
+            accepted_ids.add(item_id)
     return accepted, rejected
 
 

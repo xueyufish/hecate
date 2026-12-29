@@ -586,7 +586,12 @@ class TestDerivedArtifacts:
         result = await _submit(harness)
         run = await _run_row(harness, uuid.UUID(result.task_ref.id))
 
-        own_evidence = EvidenceModel(session_id=uuid.uuid4(), workspace_id=WS, tool_name=LEGAL_TOOL)
+        own_evidence = EvidenceModel(
+            session_id=uuid.uuid4(),
+            workspace_id=WS,
+            tool_name=LEGAL_TOOL,
+            provenance={"source_scopes": ["origin:read"]},
+        )
         foreign_evidence = EvidenceModel(session_id=uuid.uuid4(), workspace_id=WS, tool_name=LEGAL_TOOL)
         async with harness["session_factory"]() as db:
             db.add(own_evidence)
@@ -623,11 +628,11 @@ class TestDerivedArtifacts:
             WS,
         )
         assert len(accepted) == 1 and accepted[0]["id"] == str(own_evidence.id)
-        assert accepted[0]["source_scopes"] == ["docs:read"], "derived artifacts inherit the frozen source scopes"
+        assert accepted[0]["source_scopes"] == ["docs:read", "origin:read"]
         assert all("source_scopes" not in ref for ref in rejected), "rejected refs carry no provenance stamp"
         async with harness["session_factory"]() as db:
             stored = await db.get(EvidenceModel, own_evidence.id)
-            assert stored.provenance["source_scopes"] == ["docs:read"]
+            assert stored.provenance["source_scopes"] == ["docs:read", "origin:read"]
 
         async def unavailable(*args):
             raise RuntimeError("provenance storage unavailable")
@@ -636,6 +641,80 @@ class TestDerivedArtifacts:
         accepted, rejected = await service._extract_artifacts({"declared_artifacts": declared[:1]}, correlation, WS)
         assert accepted == []
         assert rejected[0]["reason"] == "artifact provenance could not be verified"
+
+    async def test_referencing_an_existing_artifact_preserves_trusted_sources_without_a_new_grant(self, harness):
+        """Declaration metadata cannot erase or replace the persisted source dependency."""
+        from hecate.execution.entry_service import EntryExecutionService
+        from hecate.models.evidence import EvidenceModel
+
+        result = await _submit(harness)
+        run = await _run_row(harness, uuid.UUID(result.task_ref.id))
+        evidence = EvidenceModel(
+            session_id=uuid.uuid4(),
+            workspace_id=WS,
+            tool_name=LEGAL_TOOL,
+            provenance={"source_scopes": ["docs:read", "crm:read"]},
+        )
+        async with harness["session_factory"]() as db:
+            db.add(evidence)
+            await db.commit()
+        service = EntryExecutionService.__new__(EntryExecutionService)
+        service._db = None
+        service._entry_name = "task-control"
+        service._registry_session_factory = harness["session_factory"]
+        correlation = SimpleNamespace(
+            task_ref=SimpleNamespace(issuer_domain="hecate"),
+            run_ref=SimpleNamespace(id=str(run.id)),
+        )
+        reference = {
+            "kind": "artifact",
+            "issuer_domain": "hecate",
+            "id": str(evidence.id),
+            "source_scopes": ["client-supplied"],
+        }
+        accepted, rejected = await service._extract_artifacts(
+            {"declared_artifacts": [reference, reference.copy()]}, correlation, WS
+        )
+
+        assert rejected == []
+        assert accepted == [{**reference, "source_scopes": ["crm:read", "docs:read"]}]
+
+    async def test_source_evidence_read_withholds_malformed_classification(self, db_session, default_workspace):
+        """Malformed authority cannot turn protected evidence into legacy unclassified data."""
+        from hecate.core.composition.runtime_port_adapter import create_runtime_port
+        from hecate.models.evidence import EvidenceModel
+
+        session_id = uuid.uuid4()
+        for tool_name, provenance in (
+            ("legacy", None),
+            ("explicitly_unclassified", {"source_scopes": []}),
+            ("authorized", {"source_scopes": ["docs:read"]}),
+            ("missing_scope", {"source_scopes": ["docs:read", "finance:read"]}),
+            ("malformed_empty", {"source_scopes": ""}),
+            ("malformed_type", {"source_scopes": 0}),
+            ("malformed_provenance", []),
+        ):
+            db_session.add(
+                EvidenceModel(
+                    session_id=session_id,
+                    workspace_id=default_workspace.id,
+                    tool_name=tool_name,
+                    provenance=provenance,
+                )
+            )
+        await db_session.flush()
+        port = create_runtime_port(
+            db_session,
+            llm_service=None,
+            workspace_id=default_workspace.id,
+            identity={"allowed_source_scopes": ["docs:read"]},
+        )
+
+        assert {row["tool_name"] for row in await port.evidence_query(session_id)} == {
+            "legacy",
+            "explicitly_unclassified",
+            "authorized",
+        }
 
 
 class TestPerPrincipalAndLiveResolution:
@@ -671,12 +750,10 @@ class TestPerPrincipalAndLiveResolution:
         principal's scopes on every invocation, on its own session: a
         mid-run revocation reaches the next retrieval without re-dispatch,
         and resolution failure hides classified material."""
-        from types import SimpleNamespace
-
         dispatcher = _platform_dispatcher(harness)
-        context = SimpleNamespace(
-            workspace_id=WS, agent_id=harness["agent_id"], user_id=str(OWNER), task_id=uuid.uuid4()
-        )
+        result = await _submit(harness)
+        payload = harness["store"].get_task_input(result.task_ref)
+        context = dispatcher._context_of(result.task_ref, payload)
         resolver = dispatcher._allowed_source_scopes(context)
 
         assert await resolver() == ["docs:read"]
@@ -687,7 +764,7 @@ class TestPerPrincipalAndLiveResolution:
             principal = await db.get(AgentPrincipalModel, harness["agent_id"])
             principal.extra_metadata = {}
             await db.commit()
-        assert await resolver() is None
+        assert await resolver() == []
 
     async def test_historical_derivation_uses_the_frozen_window_runs(self, harness, authorized_agent):
         """Derive scopes from message sessions, including runs admitted before the window."""
@@ -925,11 +1002,14 @@ class TestCitedEvidenceProductionChain:
         run = await _run_row(harness, uuid.UUID(task_ref.id))
         engine_session = str(run.backend_ref["id"])
 
+        from dataclasses import replace
+
+        payload = harness["store"].get_task_input(task_ref)
+        context = dispatcher._context_of(task_ref, payload)
+
         async def read_as(user_id: str) -> list[EvidenceModel]:
             async with harness["session_factory"]() as db:
-                resolver = dispatcher._allowed_source_scopes(
-                    SimpleNamespace(workspace_id=WS, agent_id=harness["agent_id"], user_id=user_id)
-                )
+                resolver = dispatcher._allowed_source_scopes(replace(context, user_id=uuid.UUID(user_id)))
                 port = create_runtime_port(
                     db,
                     llm_service=None,
@@ -1270,3 +1350,117 @@ class TestCitedEvidenceInModelInjection:
         assert "unclassified data from another session" not in str(requests[0])
         assert "[evidence_context]" not in str(requests[1:])
         assert "docs_search-ok" not in str(requests[1:])
+
+
+async def test_dispatched_evidence_retrieval_keeps_the_admitted_source_ceiling(
+    harness, authorized_agent, llm_stub, tool_executor, monkeypatch
+):
+    """A live grant expansion cannot add evidence sources to an admitted task."""
+    from hecate_durable.worker import DurableWorker
+
+    from hecate.core.composition.evidence_source import workspace_evidence_source
+    from hecate.models.evidence import EvidenceModel
+
+    monkeypatch.setattr(
+        "hecate_runtime.evidence_source._source",
+        workspace_evidence_source(harness["session_factory"]),
+    )
+    monkeypatch.setattr("hecate.execution.task_control._spawn_background", lambda coro: coro.close())
+    admitted = await _submit(harness)
+    async with harness["session_factory"]() as db:
+        principal = await db.get(AgentPrincipalModel, harness["agent_id"])
+        block = dict(principal.extra_metadata["task_authorization"])
+        block["source_scopes"] = ["docs:read", "finance:read"]
+        principal.extra_metadata = {"task_authorization": block}
+        db.add_all(
+            [
+                EvidenceModel(
+                    session_id=uuid.uuid4(),
+                    workspace_id=WS,
+                    tool_name="docs_source",
+                    raw_content="fixture-approved-citation",
+                    provenance={"source_scopes": ["docs:read"]},
+                ),
+                EvidenceModel(
+                    session_id=uuid.uuid4(),
+                    workspace_id=WS,
+                    tool_name="finance_source",
+                    raw_content="fixture-outside-admitted-ceiling",
+                    provenance={"source_scopes": ["finance:read"]},
+                ),
+            ]
+        )
+        await db.commit()
+
+    worker = DurableWorker(harness["store"], _platform_dispatcher(harness), leases=harness["store"].leases)
+    await worker.dispatch_once(admitted.task_ref)
+
+    assert llm_stub.calls
+    assert "fixture-approved-citation" in str(llm_stub.calls[0])
+    assert "fixture-outside-admitted-ceiling" not in str(llm_stub.calls)
+
+
+@pytest.mark.parametrize("prefetch", [False, True], ids=["write-only", "mixed-surface"])
+async def test_controller_entry_blocks_prefetched_evidence_with_uncontrolled_write(
+    harness, authorized_agent, llm_stub, monkeypatch, caplog, prefetch
+):
+    """The actual Controller entry must count protected prefetch in its effective surface."""
+    from hecate_durable.worker import DurableWorker
+
+    from hecate.core.composition.evidence_source import workspace_evidence_source
+    from hecate.models.evidence import EvidenceModel
+
+    monkeypatch.setattr(
+        "hecate_runtime.evidence_source._source",
+        workspace_evidence_source(harness["session_factory"]),
+    )
+    monkeypatch.setattr("hecate.execution.task_control._spawn_background", lambda coro: coro.close())
+    async with harness["session_factory"]() as db:
+        if not prefetch:
+            principal = await db.get(AgentPrincipalModel, harness["agent_id"])
+            block = {**principal.extra_metadata["task_authorization"], "source_scopes": []}
+            principal.extra_metadata = {"task_authorization": block}
+        version = await db.scalar(
+            select(AgentVersionModel).where(
+                AgentVersionModel.agent_id == harness["agent_id"], AgentVersionModel.version == 2
+            )
+        )
+        version.config_snapshot = {"model": "stub-model", "tools": ["write_file"]}
+        db.add_all(
+            [
+                ToolModel(
+                    name="write_file",
+                    description="Write a file",
+                    parameters={"type": "object"},
+                    source="builtin",
+                    workspace_id=WS,
+                ),
+                EvidenceModel(
+                    session_id=uuid.uuid4(),
+                    workspace_id=WS,
+                    tool_name="docs_source",
+                    raw_content="fixture-protected-prefetch",
+                    provenance={"source_scopes": ["docs:read"]},
+                ),
+            ]
+        )
+        await db.commit()
+
+    async def finish(*, messages, tools=None, **_kwargs):
+        llm_stub.calls.append((messages, tools))
+        yield {"content": "fixture answer", "tool_calls": None, "finish_reason": "stop"}
+
+    monkeypatch.setattr(llm_stub, "chat_stream", finish)
+    admitted = await _submit(harness)
+    worker = DurableWorker(harness["store"], _platform_dispatcher(harness), leases=harness["store"].leases)
+    await worker.dispatch_once(admitted.task_ref)
+
+    assert harness["store"].list_run_actions(admitted.run_ref) == []
+    if prefetch:
+        assert llm_stub.calls == []
+        assert "skill_governance_blocked: Rule of Two" in caplog.text
+    else:
+        assert harness["store"].get_task_state(admitted.task_ref).lifecycle_state.value == "succeeded"
+        [(messages, tools)] = llm_stub.calls
+        assert "fixture-protected-prefetch" not in str(messages)
+        assert [tool["function"]["name"] for tool in tools] == ["write_file"]
