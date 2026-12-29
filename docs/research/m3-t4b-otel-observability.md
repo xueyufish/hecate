@@ -1,5 +1,27 @@
 # M3-T4b OpenTelemetry GenAI observability
 
+## Milestone closure
+
+**M3-T4 is closed.** The [publication gate](m3-t4a-evaluation-envelope.md) and the observability contract passed joint acceptance in a controlled environment. The [platform plan](../refactor/enterprise-agent-platform-evolution-plan.md) tracks the remaining M3 production work separately.
+
+| Merged work | Verified outcome |
+| --- | --- |
+| #470, #471, #473 · M3-T4a | Publication checks the sealed evidence and executor deadlines through the final flush. Named dataset drift checks serialize with sample writes. An unsealed versioned run emits no completion event. |
+| #472, #474 · M3-T4b | HTTP instrumentation registers before ASGI startup. Agent, inference and tool spans retain their parentage. Telemetry loss does not remove approval, decision or reconciliation records. |
+| #475 · HECA-45 | P2-02 is closed. The surviving app kept its own traces, token metrics and evaluation events when a peer shut down or failed during startup. Independent receivers also confirmed isolation during concurrent work and a stalled database drain. |
+
+The final review matched [PR #475](https://github.com/xueyufish/hecate/pull/475) head `dc6c6f3ff0667a4b5dd3b5f17a49b72a164fab13` to merge commit `04c35a4afafce5810d8a1da5a30af78f90a7df9d`. Both have Git tree `81ef1fbb72533dc264cfeac799897d01bd1d8500`, the tree identified in the PR approval record. GitHub Actions passed [CI](https://github.com/xueyufish/hecate/actions/runs/52475842491), [title lint](https://github.com/xueyufish/hecate/actions/runs/52475842684) and [documentation checks](https://github.com/xueyufish/hecate/actions/runs/52475842553).
+
+The independent review verified 888 distinct repository cases. The initial run passed 845 cases. All 39 skipped cases passed on isolated PostgreSQL, and four additional protected-receipt cases passed separately. Separate probes confirmed recovery in both P2-02 scenarios, verified the offline runner's first delivery without a manual duplicate, and kept a peer serving while a full trace queue drained. The [repair](#current-repair-evidence), [original acceptance](#current-original-acceptance-cross-reference) and [joint regression](#current-joint-regression-cross-reference) tables record the coverage.
+
+### Production follow-up
+
+- For each deployed model, OTLP collector and enterprise SIEM, verify field filtering, usage reconciliation, delivery failure alerts and the corresponding durable audit records. The controlled runs used synthetic inputs, local receivers and substitute upstream services.
+- M3-T5 awaits the M3-T1 deployment and downstream evidence and the M3-T2 tenant revocation timeline and action reconciliation. During its PostgreSQL and S3/MinIO exercises, measure how the shared lock on `evaluation_items` affects other tenants' writes and compare with frozen-only publication. Record wait times, throughput and recovery after rollback.
+- When a named integration needs an external `EvaluationBackend`, verify replacement and unavailability against the same evidence contract. This remains conditional on that integration.
+
+## Signal mapping
+
 Hecate uses [GenAI semantic conventions v0.1.0](https://github.com/open-telemetry/semantic-conventions-genai/releases/tag/v0.1.0). The locked environment has OTel API, SDK and OTLP HTTP 1.44.0, plus Python semantic conventions and FastAPI instrumentation 0.65b0. The Python package provides common GenAI attributes and evaluation score fields. Its generated metrics still include the older client operation duration and token usage names. Hecate keeps the v0.1.0 mappings in one module and uses the existing SDK histogram and named log-event APIs.
 
 | Operation | Span and kind | Metrics and unit |
@@ -14,7 +36,7 @@ Model measurements use the provider's reported input and output counts. Cache co
 
 ## Collection and export
 
-`TRACING_ENABLED` controls the telemetry providers. An empty `OTEL_EXPORTER_OTLP_ENDPOINT` uses local Console exporters. When configured, the trace URL is used as given, with metric and event exporters using sibling `/v1/metrics` and `/v1/logs` paths. `TRACE_DB_EXPORT_ENABLED` independently controls TraceModel writes and the existing dashboard feed. Export and persistence queues have fixed bounds. Shutdown detaches the process tracer, stops the app's providers, and drains the database bridge with a timeout.
+`TRACING_ENABLED` controls the telemetry providers. An empty `OTEL_EXPORTER_OTLP_ENDPOINT` uses local Console exporters. When configured, the trace URL is used as given, with metric and event exporters using sibling `/v1/metrics` and `/v1/logs` paths. `TRACE_DB_EXPORT_ENABLED` independently controls TraceModel writes and the existing dashboard feed. Export and persistence queues have fixed bounds. Shutdown detaches the departing app's scope, drains its database bridge with a timeout and stops its providers. Other active apps keep their own resources.
 
 Content collection is disabled. The trace allowlist admits fixed operations, reviewed model and tool names, finish reasons, token counts, HTTP methods and status codes. FastAPI URLs, dynamic routes, exception events, status descriptions, links, and arbitrary attributes are removed before batching. Runtime IDs used for trace access remain in the dedicated internal TraceModel association columns when present. Trace consumers can continue to read older persisted rows. The evaluation mapper accepts only the frozen built-in pass-rate contract and keeps a bounded in-memory set of recent event IDs for deduplication. The event ID stays local.
 
@@ -22,9 +44,16 @@ Approval, action claims and outcomes, required tool decision evidence, and recon
 
 ## Verification
 
+Use disposable PostgreSQL databases. Point `DATABASE_URL` and `EVALUATION_EVIDENCE_TEST_DATABASE_URL` at the same publication test database with asyncpg, and set `HECATE_STEP6_POSTGRES_URL` for the isolated governance fixture with psycopg. Confirm the targets before migrating. Run the following from the activated worktree environment and check the skip report for missing PostgreSQL coverage.
+
+```shell
+python -m alembic upgrade head
+python scripts/dev.py test tests/test_services/test_evaluation/test_publish_evidence_postgres.py tests/test_observability/ tests/test_core/test_composition_wiring.py tests/test_api/test_health.py -q -rs --tb=short
+```
+
 The observability tests exercise actual OpenTelemetry SDK spans, histograms and log records in memory and via an OTLP HTTP receiver on loopback. They cover stream completion and early close, retry counts, asynchronous parenting, queue shutdown, evaluation validation and deduplication, and request redaction. The PostgreSQL isolation test uses the existing durable harness and reads back approvals, completed claims, unresolved action facts and tool decision evidence with telemetry disabled, with all spans sampled out, and with an unreachable exporter.
 
-The app installs the merged HECA-40 `EvaluationObservationV1` callback after the telemetry providers start and detaches it before shutting them down. The observer hands the sanitized log to the SDK's bounded batch processor.
+The first active telemetry provider installs the process callbacks. They route each `EvaluationObservationV1` and inference attempt to the owning application lifespan. The last active provider releases the callbacks. Each app deduplicates evaluation events locally and queues sanitized logs through the SDK's bounded batch processor.
 
 The joint tests run offline evaluation through the committed result, production callback and SDK exporter. They verify one content-free event per completion, silence after rollback, rejection of publication based on telemetry alone, and identical scoring, publication and waiver audit behavior when the observer is disabled or raises.
 
@@ -33,7 +62,7 @@ For version-bound evaluations, the producer emits the score only after sealing t
 
 ## ASGI lifecycle repair
 
-The production entry registers FastAPI instrumentation before the first ASGI scope can build the middleware stack. Its cached tracer resolves the app's current provider at span creation. Startup binds the SDK providers and the process-level observers. Shutdown detaches those bindings for their owner, drains the app's database bridge and stops the exporters. The same middleware records through a fresh provider on a later lifespan.
+The production entry registers FastAPI instrumentation before the first ASGI scope can build the middleware stack. Its cached tracer resolves the app's current provider at span creation. Startup binds the SDK providers to the current app generation. Shutdown releases that generation's resources. The same middleware records through a fresh provider on a later lifespan.
 
 The regression drove ASGI startup and shutdown to completion through the production entry. It exercised FastAPI middleware, request counting, the exception response, production tracing composition and the SDK exporters. It substituted unrelated service startup and used synthetic request and model data.
 
@@ -59,9 +88,9 @@ The final case includes concurrent requests and an uncaught exception with the n
 | RB09 | `test_governance_facts_survive_telemetry_loss` passed with PostgreSQL 16 for disabled, sampled-out and unavailable OTLP. Each mode preserved approval consumption, completed claims, pending reconciliation and decision evidence. |
 | RB10 | The joint suite passed after HECA-43 merged. The observer tests verified one event from sealed and committed evidence, zero after rollback or failure to seal, no duplicate on publication or repeated receipt reads, and the same waiver audit when the observer raised. |
 | RB11 | The joint suite verified SCIM expiry at the API boundary, while waiting for the dataset lock and at final flush. It also covered named dataset writes and lock release, frozen-only snapshots and publication receipt rollback. |
-| RB12 | Composition order, request counting, startup health, combined MCP lifespan and shutdown passed on the HECA-43 baseline. Independent tree approval and PR CI remain pending. |
+| RB12 | Composition order, request counting, startup health, combined MCP lifespan and shutdown passed on the HECA-43 baseline. PR #474 merged and the final regression passed on the HECA-45 tree. |
 
-### Final joint verification
+### First repair verification
 
 The tracing branch was rebased onto main at `52db3d00cdd8928b644b1b0c2a5e97606bd87791` after [HECA-43 merged](https://github.com/xueyufish/hecate/pull/473). The four required regression groups, health checks and the joint suite ran against that baseline. PostgreSQL 16 used separate disposable audit and publication databases bound through a dynamic loopback port. Alembic migrated the empty publication database to `009_evaluation_envelope`.
 
@@ -82,39 +111,7 @@ The joint run included `test_scim_expiry_while_publication_waits_on_dataset`, `t
 
 ### Original acceptance index
 
-| Original cases | Verification evidence |
-| --- | --- |
-| B01 | Locked SDK and GenAI semantic convention versions are recorded above. |
-| B02–B03 | `test_parallel_trace_parents_and_runtime_completion` and `test_local_deepagents_run_parents_its_model_call` exercise Runtime span completion and the local Deep Agents path. |
-| B04–B09 | Production OTLP and stream regressions verify inference fields, tool fields and token counts. `test_parallel_trace_parents_and_runtime_completion` checks unreviewed tool-name fallback. |
-| B10–B12 | The parallel Runtime, stream and retry cases check duration units, cancellation, attempt counts and repeat completion. `test_double_end_is_noop` covers the registry. A full operation-by-operation duration and timeout matrix remains pending. |
-| B13–B14 | The production OTLP probe and parallel Runtime test verify ancestry and trace isolation. |
-| B15–B16 | `test_direct_primary_key_links_without_otel_markers_remain_readable`, `test_real_otel_bridge_tree_is_readable` and `test_on_end_records_counters_and_histogram`. |
-| B17–B18, B23, B25–B29 | Production OTLP and restart probes check synthetic model and tool fields, exception details, dynamic paths and headers across the OTel Console, OTLP and TraceModel sinks. |
-| B19–B22, B24 | Evaluation event, header and nested-output cases provide partial coverage. The full sample, identity, credentials and structured-payload matrix remains pending. |
-| B30–B31 | The production probe enables HTTP header collection and checks the allowlist. Original explicit-content and withheld-receipt scenarios remain pending. |
-| B32–B34 | `test_console_when_unconfigured`, `test_releases_partial_sdk_setup`, `test_asgi_works_without_tracing` and `test_missing_otel_packages_returns_none`. |
-| B35–B39, B41, B43 | PostgreSQL governance isolation covers connection failure, always-off sampling, approval consumption, outcome facts and decision evidence. B36's remote HTTP error and timeout variants remain pending. |
-| B40 | The joint HECA-43 suite verified candidate and baseline executor expiry, and expiry at final flush before a receipt can commit. |
-| B42 | The stream and retry tests verify dispatch counts with synthetic provider outcomes. Exporter failure combined with those dispatch counts remains pending. |
-| B44–B46 | `test_queue_full_drops_span`, `test_close_drains_a_full_queue`, `test_stops_db_consumer_when_full_queue_cannot_drain` and the ASGI restart and repeated-setup assertions. |
-| B47–B48 | SIEM and audit regressions passed. Direct SIEM and authoritative audit failure evidence in each telemetry fault mode remains pending. |
-| B49–B53 | `test_evaluation_contract_and_emission_gating` covers the V1 example, invalid fields, optional label and local deduplication. The production probe checks the protobuf event. |
-| B54–B56 | `test_committed_evaluation_exports_once_and_publication_reuses_evidence`, `test_rollback_emits_nothing_and_observation_alone_does_not_authorize_publish`, `test_unsealed_evaluation_emits_no_success` and `test_observer_modes_preserve_evaluation_gate_and_waiver_audit` passed on the baseline. |
-| B57 | The post-HECA-43 joint suite passed locally. The J case evidence is listed below. |
-| B58–B59 | Runtime, LLM, layering and observability regressions passed on the HECA-43 baseline. Ruff, mypy and the branch diff check passed. |
-| B60 | Pending final tree approval, push and PR CI. |
-
-| Joint case | Regression evidence after HECA-43 |
-| --- | --- |
-| J01–J02 | `test_committed_evaluation_exports_once_and_publication_reuses_evidence` checks one standard score event after commit. |
-| J03 | `test_rollback_emits_nothing_and_observation_alone_does_not_authorize_publish` and `test_unsealed_evaluation_emits_no_success` check zero events. |
-| J04 | The production probe checks every captured protobuf payload and exact allowed evaluation attributes. |
-| J05–J06 | `test_observer_modes_preserve_evaluation_gate_and_waiver_audit` covers disabled and raising observers. |
-| J07 | `test_committed_evaluation_exports_once_and_publication_reuses_evidence` checks the event count after publication and evidence reuse. |
-| J08–J09 | `test_rollback_emits_nothing_and_observation_alone_does_not_authorize_publish` verifies that an observed event cannot grant publication and no receipt is recorded. |
-| J10 | `test_observer_modes_preserve_evaluation_gate_and_waiver_audit` checks persisted waiver audit in each observer mode. |
-
+The [current B01–B60 index](#current-original-acceptance-cross-reference) supersedes the partial first-round checklist. HECA-45 completed the duration, redaction, protected-result, exporter fault, dispatch, SIEM and required-write tests. See the [joint regression index](#current-joint-regression-cross-reference) for the publication and observer cases.
 
 ## Overlapping ASGI lifespans
 
@@ -148,7 +145,7 @@ Protected result contract checks include `test_ordinary_registry_receipt_replays
 | RC16 | Exporter faults | B36. |
 | RC17 | Business dispatch, approval and accounting | B42. |
 | RC18 | Governance and SIEM fault combinations | B47–B48. |
-| RC19 | Tree and PR | B60. |
+| RC19 | Tree and PR | Passed. See [milestone closure](#milestone-closure) for the approved tree, merge commit and GitHub checks. |
 
 ### Current original acceptance cross-reference
 
@@ -213,7 +210,7 @@ Protected result contract checks include `test_ordinary_registry_receipt_replays
 | B57 | Joint acceptance | The RA, RB and J evidence below covers the publication and observability boundaries together. |
 | B58 | Engineering checks | The delivery evidence records `scripts/dev.py check all` and the branch diff check. |
 | B59 | Layering and Runtime | The Runtime self-sufficiency, kernel purity, architecture layering and execution contract-purity suites exercise the repository boundaries. |
-| B60 | Tree approval and PR checks | Pending independent approval of this branch's HEAD and tree, ordinary push, remote tree verification, PR CI and merge queue. |
+| B60 | Tree approval and PR checks | Passed. PR #475 merged with the reviewed tree. [Delivery evidence](#milestone-closure) records the commit comparison and CI runs. |
 
 ### Current joint regression cross-reference
 
@@ -235,14 +232,14 @@ Protected result contract checks include `test_ordinary_registry_receipt_replays
 | RB02 | One SERVER | The concurrent and production entry tests check unique SERVER spans per request. |
 | RB03 | Parentage | The two-receiver test checks direct parent links and matching trace IDs. |
 | RB04 | Concurrency and LLM | The two-round, crossed dispatch and in-flight streams cover overlap, cancellation and retries. |
-| RB05 | Signal export | The production entry test decodes all three OTLP signals and validates token and score increments. |
-| RB06 | Redaction | The classified-content parameters cover OTLP, Console and TraceModel. |
+| RB05 | Redaction | The classified-content parameters cover OTLP, Console and TraceModel. The production probe also checks exception responses. |
+| RB06 | Signal export | The production entry test decodes all three OTLP signals and validates token and score increments. |
 | RB07 | Lifecycle isolation | The shutdown/startup-failure regressions, three-app teardown, stale-scope and DB consumer tests cover lifecycle ownership. |
 | RB08 | Optional telemetry | The disabled, missing-dependency and partial-SDK peer matrix checks both startup orders. |
 | RB09 | PostgreSQL governance | The cross-product and crossed dispatch tests validate authority separately from export. |
-| RB10 | Joint publication | The observer integration and PostgreSQL evidence tests check publication independently of delivery. |
-| RB11 | Startup probe | Concurrent production, health and PostgreSQL expiry cases exercise startup and transaction checks. |
-| RB12 | MCP and clean shutdown | `test_mcp_combined_lifespan_preserves_http_tracing` and the restart, stale-scope and stalled-consumer cases exercise cleanup. |
+| RB10 | Evaluation and waiver | The observer integration suite checks committed delivery, rollback, unsealed runs and waiver audit with a failing observer. |
+| RB11 | Joint publication | After #473, the PostgreSQL tests reran candidate and baseline expiry, named dataset drift and receipt rollback alongside the observer tests. |
+| RB12 | Composition and shutdown | Composition order, request counting, startup health, `test_mcp_combined_lifespan_preserves_http_tracing`, restart and stalled-consumer tests passed. |
 | J01 | Real offline run | `test_committed_background_evaluation_uses_its_app` executes the offline runner from a startup-created task. |
 | J02 | Sealed commit | The background and committed-observer tests check a sealed envelope plus one event. |
 | J03 | Rollback and unsealed run | The rollback and unsealed observer tests check zero completion events. |

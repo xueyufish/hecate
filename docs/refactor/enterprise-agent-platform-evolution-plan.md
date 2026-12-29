@@ -218,8 +218,8 @@ M1 删除独立图执行栈与全栈历史包袱、重建干净的数据基线�
 | ☐   | M3-T1 · 强制执行点与通用连接器契约             | 参考环境验收通过，生产待验 | M2-T3                               | [Gateway 与 Sandbox 实施记录](../research/m3-t1-gateway-sandbox-pep.md)覆盖资源授权、受管 Runner 隔离和回执重验（#452、#456、#458、#459）。[签名 Runner 联合场景](../../tests/scenarios/test_runner_managed_skill_gateway.py)覆盖冻结版本、失权结算与严格输出校验（#460、#461、#462）。具名下游、真实 OBO 和生产部署证据待补。 |
 | ☐   | M3-T2 · 唤醒重验与撤权对账                 | 开发及联合验收完成，生产待验 | M2-T2                               | [唤醒重验与对账](../research/m3-t2-wake-reconciliation.md)已合入（#465、#467）。隔离 PostgreSQL 的 S04、S05、S06 跨进程演练通过。待在具名业务租户实测撤权传播时延并核对下游写入流水。 |
 | ☐   | M3-T3 · 企业身份映射与 AI 身份披露           | 开发及联合验收完成，生产待验 | M1-T2                               | [企业身份与撤权治理](../research/m3-t3-enterprise-identity.md)已合入（#464、#466、#468）。多次停用及本地与目录限制叠加已通过联合复验。待联调真实企业 IdP 和 IM，核验生产历史账号迁移与恢复。 |
-| ☐   | M3-T4 · 评测信封与 OTel 观测契约           | 可并行开工 | M1-T2                               | M1-T2 已完成。可独立推进评测信封、导出脱敏与 OTel 契约验证。 |
-| ☐   | M3-T5 · PostgreSQL 与 S3 生产符合性     | 等待前置 | M3-T1、M3-T2                         | M3-T2 的撤权对账代码已就绪。待补齐 M3-T1 的生产部署证据与 M3-T2 的生产撤权对账记录，再验证 PostgreSQL、S3/MinIO 联合恢复及配额。 |
+| ☑   | M3-T4 · 评测信封与 OTel 观测契约 | 已关闭（开发及受控验收通过） | M1-T2 | [评测与发布门禁](../research/m3-t4a-evaluation-envelope.md)和[观测与审计隔离](../research/m3-t4b-otel-observability.md#milestone-closure)已合入（#470–#475）。发布事务、应用生命周期及联合回归通过。 |
+| ☐   | M3-T5 · PostgreSQL 与 S3 生产符合性 | 等待生产证据 | M3-T1、M3-T2 | 可先准备部署清单和演练脚本。取得目标部署隔离证据及具名租户的撤权与下游对账记录后，启动联合恢复和配额实测。 |
 | ☐   | M4-T1 · MCP 治理网关                  | 等待前置        | M3-T1                               | M3-T1 后如有具名客户与可对账动作，可先就普通工具调用路径做单连接器受限试点                                                                                                                                                                            |
 | ☐   | M4-T2 · 跨环境任务与成果交接       | 等待前置        | M2-T1、M2-T2、M3-T2、M3-T3             | —                                                                                                                                                                                                                  |
 | ☐   | M4-T3 · 组织级 Skill 分发与 Agent 指令改进        | 等待前置        | M2-T1、M2-T5、M3-T4                   | 启动还需跨人复用达标，以及经脱敏与人工复核的真实失败样本和迭代痛点                                                                                                                                                                                  |
@@ -408,7 +408,7 @@ M1 删除独立图执行栈与全栈历史包袱、重建干净的数据基线�
 
 ### M3 规划：PG + S3 生产强制治理、通用受控连接器、可插拔评估/观测与生产符合性
 
-> **并行安排**　`M3-T2` 与 `M3-T3` 已完成开发和受控环境联合验收。[联合复验记录](../research/m3-t3-enterprise-identity.md)覆盖 Channel、Durable 与 Managed Runner。生产验收共用同一具名租户，由 `M3-T3` 核对身份来源与撤权生效时间，`M3-T2` 核对唤醒、派发和对账结果。`M3-T4` 可独立推进，`M3-T5` 仍需汇合 `M3-T1` 与 `M3-T2` 的生产证据。
+> **M3 验收进度**　`M3-T4` 已关闭，M3 整体生产符合性仍待验证。`M3-T1` 负责目标部署和具名下游。`M3-T2` 与 `M3-T3` 已通过覆盖 Channel、Durable 和 Managed Runner 的[受控联合验收](../research/m3-t3-enterprise-identity.md)。生产联验共用同一具名租户，由 `M3-T3` 提供身份来源和撤权生效时间并核验终端披露，由 `M3-T2` 核对唤醒、派发及对账结果。`M3-T5` 的启动条件见下文。
 
 #### Task M3-T1：进程与网络强制执行点（PEP）及通用连接器契约
 - **前置依赖**：`M2-T3`
@@ -459,19 +459,18 @@ M1 删除独立图执行栈与全栈历史包袱、重建干净的数据基线�
 - **独立验证命令**　`python -m pytest tests/test_enterprise/ tests/test_execution/ -k "principal or auth or scim" -q -rs`。另用 `HECATE_M3_T3_POSTGRES_URL`（asyncpg）指定已迁移的本机隔离库，库名以 `hecate_m3_t3_` 开头，运行 `python -m pytest tests/test_execution/test_m3_t3_identity_postgres.py tests/test_migrations/test_upgrade_drift.py -q -rs`。迁移测试使用单独的 `DRIFT_ADMIN_URL`，跳过的场景须补跑。
 
 #### Task M3-T4：版本化评测结果信封与 OTel `gen_ai.*` 观测导出契约
-- **前置依赖**：`M1-T2`（可与 `M3-T1`～`M3-T3` 并行）
-- **模块所有权（Hotspot）**：`src/hecate/ops/evaluation/`、`src/hecate/ops/siem/`、OTel 导出模块
-- **删除（Delete）**：
-  - 移除发布门禁对内置评估引擎内部私有表结构的紧耦合查询；清理 OTel 导出器中非标准的私有 Span 命名及默认外发敏感 prompt/response 正文的配置。
-- **修改（Modify）**：
-  - 发布门禁先对接内置评测，固定版本化评测结果信封（绑定资产版本、样本集版本、模型与工具配置、执行方身份与证据引用）；过期、错版、缺失或来源未授权的结果阻断新发布。待出现具名外部评测消费者时，再提取 `EvaluationBackend` 接口并用同一契约验证。
-  - 在 OTel 导出层全面对齐 OpenTelemetry `gen_ai.*` 语义约定（`invoke_agent`、`execute_tool`、token 用量指标及评估事件），敏感正文采集默认 `opt-in (off)`；物理分离可采样观测后端与平台不可采样治理审计证据。
-- **新增（Add）**：
-  - 新增回归测试验证：停用 OTel 后仍可查询审批与动作审计证据；依赖新评测证据的发布在评测服务不可用时暂停（启用外部评测时补做后端替换回归）。
-- **独立验证命令**：`python -m pytest tests/test_services/test_evaluation/ tests/test_ops/ -q`
+- **状态**　已关闭。前置任务 `M1-T2` 已完成。#470–#475 已合入，最终复评基线为 `04c35a4a`。本项覆盖内置评测与受控环境的观测、审计联合验收。
+- **模块所有权**　[评测服务](../../src/hecate/ops/evaluation/)、[OTel 配置](../../src/hecate/ops/otel_setup.py)和 [SIEM 导出](../../src/hecate/ops/siem/)。
+- **M3-T4a 发布门禁**　[版本化评测信封与验收记录](../research/m3-t4a-evaluation-envelope.md)（#470、#471、#473）。发布服务通过证据读取接口核验资产和数据集版本、模型与工具配置、执行方身份、评分覆盖及证据引用。`require` 模式下，缺证、错版、过期、来源未授权或无法核实均阻断新发布。`force` 仅允许有发布权限的操作人在证据完整时豁免质量失败。候选和基线在等待后、最终写入后再次核验有效期，失效时一并回滚发布指针、回执及豁免审计。命名版本启用漂移检查后也覆盖并发新增样本。
+- **M3-T4b 观测与审计**　[观测契约与最终复评](../research/m3-t4b-otel-observability.md#milestone-closure)（#472、#474、#475）。HTTP、Agent、模型和工具追踪按应用生命周期隔离，导出字段采用白名单，正文采集关闭。版本绑定评测在封存并提交后发送脱敏事件，事件不参与发布授权。关闭观测、采样丢弃或导出失败时，仍可查询审批、动作与待对账事实。必需决策证据写入失败时拒绝派发。
+- **生产跟踪**　按目标部署实际启用的模型、OTLP 收集器和企业 SIEM，核对端到端字段、计量、故障告警及权威审计读回。发布锁对跨租户写入的影响随 M3-T5 实测。出现具名外部评测消费者时再提取 `EvaluationBackend`，补做后端替换与服务不可用回归。这些后续工作不改变本项关闭结论。
+- **独立验证命令**　`python -m pytest tests/test_services/test_evaluation/ tests/test_observability/ tests/test_ops/ -q -rs`。真实并发与审计故障专项按[复验说明](../research/m3-t4b-otel-observability.md#verification)配置隔离 PostgreSQL 环境，跳过项单列。
 
 #### Task M3-T5：`PostgreSQL + S3/MinIO` 参考生产形态运维、备份恢复对账与多租户配额实测
-- **前置依赖**：`M3-T1`、`M3-T2`
+- **前置依赖**　`M3-T1`、`M3-T2`。当前可准备参考部署清单、隔离演练环境、恢复脚本及压测数据。以下生产证据均可核验后，启动正式联合验收。
+  - **M3-T1 目标部署**　按[Gateway 与 Sandbox 验收记录](../research/m3-t1-gateway-sandbox-pep.md)核验签名制品与镜像、进程和网络隔离、凭据边界、账本只读权限及 PostgreSQL TLS、RLS 和字段投影。提供具名下游的授权、幂等及可关联原动作的流水。支持 OBO 时核验真实发行方。S08 仍按具名共享高权限账号需求触发。
+  - **M3-T2 撤权与对账**　按[唤醒重验与对账记录](../research/m3-t2-wake-reconciliation.md)提供具名租户的 IdP 生效、平台观察及拒绝唤醒或派发的时间和实测时延。与 M3-T1 共用下游，按原动作核对业务流水、回执与账本，证明撤权后无新增派发，未知写入仍保留 `pending_reconciliation` 且未自动重派。
+- **启动后的验收重点**　在目标 PostgreSQL 与 S3/MinIO 上演练一致性恢复及重新开放派发。多租户压测加入发布与样本写入并发场景。实时快照及开启漂移检查的命名版本会对 `evaluation_items` 加表级共享锁，可能阻塞其他租户的写入。对照仅使用冻结版本的场景，记录锁等待、发布与写入延迟、吞吐量和回滚后的恢复情况，纳入支持矩阵。
 - **模块所有权（Hotspot）**：`deploy/`、`docker/`、`src/hecate/ops/api/quotas.py`、`src/hecate/ops/backup/`
 - **删除（Delete）**：
   - 从默认核心生产编排中移除未启用时的可选外围组件强依赖（如向量库、Temporal 集群）。
