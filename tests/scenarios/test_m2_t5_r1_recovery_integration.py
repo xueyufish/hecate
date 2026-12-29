@@ -168,9 +168,9 @@ def test_joint_artifact_recovery(tmp_path):
     finally:
         try:
             if target_env.is_file():
-                compose(target, "down", "--volumes", "--remove-orphans")
+                compose(target, "--profile", "*", "down", "--volumes", "--remove-orphans")
         finally:
-            compose(source, "down", "--volumes", "--remove-orphans")
+            compose(source, "--profile", "*", "down", "--volumes", "--remove-orphans")
 
 
 async def _source(harness, storage, patch):
