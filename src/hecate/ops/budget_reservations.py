@@ -14,10 +14,11 @@ ledger per (workspace, entry) scope they choose to meter.
 from __future__ import annotations
 
 import hashlib
+import math
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any
 
 from hecate_governance.usage import (
@@ -30,10 +31,11 @@ from hecate_governance.usage import (
     UsageRecord,
     UsageStatus,
 )
-from sqlalchemy import select, text, update
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from hecate.models.quota import QuotaModel, QuotaReservationModel, QuotaUsageModel
+from hecate.models.quota import QuotaModel, QuotaReservationModel
+from hecate.ops.quota import _period_bounds, current_quota_usage, get_or_create_quota_usage, lock_quota_workspace
 
 # The platform's model-metered token -> cost-unit conversion for quota
 # storage: every model-call settlement and every pre-allocated hold that
@@ -92,23 +94,26 @@ class QuotaBudgetLedger(BudgetLedger):
                 raise
 
     async def _lock_scope(self) -> None:
-        # Unlimited scopes may have no quota row to lock on PostgreSQL.
+        await lock_quota_workspace(self._db, self._workspace_id)
+        # Retain the ledger's scope lock for transactions from older workers.
         if self._db.get_bind().dialect.name == "postgresql":
             identity = f"quota:{self._resource_type}:{self._scope}:{self._workspace_id}:{self._window_type}"
             lock_id = int.from_bytes(hashlib.sha256(identity.encode()).digest()[:8], signed=True)
             await self._db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": lock_id})
-        # A write serializes SQLite as well as PostgreSQL; SELECT FOR UPDATE
-        # alone is ignored by SQLite. Lock before reading usage or reservations.
-        await self._db.execute(
-            update(QuotaModel)
-            .where(
-                QuotaModel.resource_type == self._resource_type,
-                QuotaModel.scope == self._scope,
-                QuotaModel.scope_id == self._workspace_id,
-                QuotaModel.window_type == self._window_type,
+            # Existing callers can pin a quota row before dispatch. Observe that
+            # lock after the advisory keys without rewriting the definition.
+            await self._db.execute(
+                select(QuotaModel.id)
+                .where(
+                    QuotaModel.workspace_id == self._workspace_id,
+                    QuotaModel.resource_type == self._resource_type,
+                    QuotaModel.scope == self._scope,
+                    QuotaModel.scope_id == self._workspace_id,
+                    QuotaModel.window_type == self._window_type,
+                )
+                .order_by(QuotaModel.id)
+                .with_for_update()
             )
-            .values(limit_value=QuotaModel.limit_value)
-        )
 
     async def _quota(self) -> QuotaModel | None:
         result = await self._db.execute(
@@ -117,38 +122,16 @@ class QuotaBudgetLedger(BudgetLedger):
                 QuotaModel.resource_type == self._resource_type,
                 QuotaModel.scope == self._scope,
                 QuotaModel.scope_id == self._workspace_id,
+                QuotaModel.workspace_id == self._workspace_id,
                 QuotaModel.window_type == self._window_type,
                 QuotaModel.enabled.is_(True),
                 QuotaModel.deleted.is_(False),
             )
+            .order_by(QuotaModel.created_at, QuotaModel.id)
             .limit(1)
+            .execution_options(populate_existing=True)
         )
         return result.scalar_one_or_none()
-
-    async def _usage(self, quota: QuotaModel) -> QuotaUsageModel:
-        now = datetime.now(UTC)
-        result = await self._db.execute(
-            select(QuotaUsageModel).where(
-                QuotaUsageModel.quota_id == quota.id,
-                QuotaUsageModel.period_start <= now,
-                QuotaUsageModel.period_end > now,
-                QuotaUsageModel.deleted.is_(False),
-            )
-        )
-        usage = result.scalar_one_or_none()
-        if usage is not None:
-            return usage
-        period_end = _period_end(now, self._window_type)
-        usage = QuotaUsageModel(
-            quota_id=quota.id,
-            period_start=now,
-            period_end=period_end,
-            used_value=0.0,
-            workspace_id=self._workspace_id,
-        )
-        self._db.add(usage)
-        await self._db.flush()
-        return usage
 
     async def _open_reservations_total(self) -> float:
         result = await self._db.execute(
@@ -199,8 +182,10 @@ class QuotaBudgetLedger(BudgetLedger):
         if existing is not None and not existing.released and not existing.settled:
             if existing.units == units:
                 quota = await self._quota()
-                used = (await self._usage(quota)).used_value if quota else 0.0
-                remaining = self._remaining_window(quota, used, await self._open_reservations_total()) if quota else 0.0
+                if quota is None:
+                    return ReservationOutcome(ReservationStatus.RESERVED, float("inf"))
+                usage = await get_or_create_quota_usage(self._db, quota)
+                remaining = self._remaining_window(quota, usage.used_value, await self._open_reservations_total())
                 return ReservationOutcome(ReservationStatus.RESERVED, remaining)
             return ReservationOutcome(ReservationStatus.CONFLICT, 0.0)
         if existing is not None and existing.settled:
@@ -220,9 +205,9 @@ class QuotaBudgetLedger(BudgetLedger):
             )
             await self._db.flush()
             return ReservationOutcome(ReservationStatus.RESERVED, float("inf"))
-        usage = await self._usage(quota)
+        usage = await get_or_create_quota_usage(self._db, quota)
         remaining = self._remaining_window(quota, usage.used_value, await self._open_reservations_total())
-        if units > remaining:
+        if not _fits_in_window(units, remaining):
             return ReservationOutcome(ReservationStatus.INSUFFICIENT, remaining)
         self._db.add(
             QuotaReservationModel(
@@ -235,7 +220,7 @@ class QuotaBudgetLedger(BudgetLedger):
             )
         )
         await self._db.flush()
-        return ReservationOutcome(ReservationStatus.RESERVED, remaining - units)
+        return ReservationOutcome(ReservationStatus.RESERVED, max(0.0, remaining - units))
 
     async def release(self, invocation_id: str) -> ReleaseStatus:
         if self._factory is not None:
@@ -294,7 +279,7 @@ class QuotaBudgetLedger(BudgetLedger):
             return SettleOutcome(SettleStatus.REVISED, record)
         quota = await self._quota()
         if quota is not None:
-            usage = await self._usage(quota)
+            usage = await get_or_create_quota_usage(self._db, quota)
             usage.used_value += units
         if reservation is not None:
             reservation.settled = True
@@ -307,24 +292,26 @@ class QuotaBudgetLedger(BudgetLedger):
         quota = await self._quota()
         if quota is None:
             return
-        usage = await self._usage(quota)
+        usage = await get_or_create_quota_usage(self._db, quota)
         usage.used_value = max(0.0, usage.used_value + delta)
 
     async def can_reserve_units(self, units: int) -> bool:
         """Read whether the quota has headroom for the reservation's input meter units."""
         if units < 0:
             raise ValueError("reservation units must be non-negative")
-        return units * self._unit_scale <= await self.remaining()
+        return _fits_in_window(units * self._unit_scale, await self.remaining())
 
     async def remaining(self) -> float:
         if self._factory is not None:
             async with self._factory.begin() as db:
                 return await self._transaction_ledger(db).remaining()
+        await self._lock_scope()
         quota = await self._quota()
         if quota is None:
             return float("inf")
-        usage = await self._usage(quota)
-        return self._remaining_window(quota, usage.used_value, await self._open_reservations_total())
+        usage = await current_quota_usage(self._db, quota, datetime.now(UTC))
+        used = usage.used_value if usage is not None else 0.0
+        return self._remaining_window(quota, used, await self._open_reservations_total())
 
     async def usage_for(self, invocation_id: str) -> UsageRecord | None:
         if self._factory is not None:
@@ -364,17 +351,15 @@ class QuotaBudgetLedger(BudgetLedger):
         }
 
 
+def _fits_in_window(units: float, remaining: float) -> bool:
+    # A Float window can lose a few representable steps during subtraction.
+    # A zero balance still rejects any positive reservation.
+    return math.isfinite(units) and (units <= remaining or (remaining > 0 and units - remaining <= 2 * math.ulp(units)))
+
+
 def _status_from_record(reservation: QuotaReservationModel) -> UsageStatus:
     return UsageStatus(reservation.usage_status or "actual")
 
 
 def _period_end(now: datetime, window_type: str) -> datetime:
-    if window_type == "daily":
-        return now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
-    if window_type == "rolling_minute":
-        return now.replace(second=0, microsecond=0) + timedelta(minutes=1)
-    return (
-        now.replace(month=now.month % 12 + 1, day=1, hour=0, minute=0, second=0, microsecond=0)
-        if now.month < 12
-        else now.replace(year=now.year + 1, month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
-    )
+    return _period_bounds(window_type, now)[1]
