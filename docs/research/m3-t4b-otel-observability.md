@@ -48,7 +48,7 @@ The final case includes concurrent requests and an uncaught exception with the n
 
 ### Repair acceptance
 
-| Case | Evidence on the implementation baseline |
+| Case | Verification evidence |
 | --- | --- |
 | RB01 | The table records the failing baseline, early-registration control and repaired production path. |
 | RB02–RB03 | `test_production_asgi_start_exports_http_parent` verifies one SERVER per request, direct Agent parenting and matching model and tool ancestry. |
@@ -57,13 +57,32 @@ The final case includes concurrent requests and an uncaught exception with the n
 | RB07 | The restart test, `test_failed_asgi_lifespan_releases_tracing`, `test_releases_partial_sdk_setup`, `test_older_app_shutdown_keeps_current_observers` and `test_stops_db_consumer_when_full_queue_cannot_drain` cover repeat setup, new apps, partial failures, ownership and a stalled DB drain. |
 | RB08 | `test_asgi_works_without_tracing` covers disabled and missing-dependency cases. The production OTLP test disables the DB bridge. |
 | RB09 | `test_governance_facts_survive_telemetry_loss` passed with PostgreSQL 16 for disabled, sampled-out and unavailable OTLP. Each mode preserved approval consumption, completed claims, pending reconciliation and decision evidence. |
-| RB10 | The baseline evaluation and publication suite passed with a separate PostgreSQL 16 publication database migrated to head. Observer tests covered committed, rollback, unsealed and waiver cases. Repeat after HECA-43 merges. |
-| RB11 | Pending HECA-43 on main. Repeat the SCIM identity expiry, named dataset drift and publication receipt cases with the joint suite. |
-| RB12 | Composition order, request counting, startup health, combined MCP lifespan and shutdown were exercised. Final joint regression, independent tree approval and PR CI are pending. |
+| RB10 | The joint suite passed after HECA-43 merged. The observer tests verified one event from sealed and committed evidence, zero after rollback or failure to seal, no duplicate on publication or repeated receipt reads, and the same waiver audit when the observer raised. |
+| RB11 | The joint suite verified SCIM expiry at the API boundary, while waiting for the dataset lock and at final flush. It also covered named dataset writes and lock release, frozen-only snapshots and publication receipt rollback. |
+| RB12 | Composition order, request counting, startup health, combined MCP lifespan and shutdown passed on the HECA-43 baseline. Independent tree approval and PR CI remain pending. |
+
+### Final joint verification
+
+The tracing branch was rebased onto main at `52db3d00cdd8928b644b1b0c2a5e97606bd87791` after [HECA-43 merged](https://github.com/xueyufish/hecate/pull/473). The four required regression groups, health checks and the joint suite ran against that baseline. PostgreSQL 16 used separate disposable audit and publication databases bound through a dynamic loopback port. Alembic migrated the empty publication database to `009_evaluation_envelope`.
+
+| Suite | Local result |
+| --- | --- |
+| Composition and observability, including the PostgreSQL audit parameter cases | 74 passed |
+| Trace read boundary, plaintext persistence and Gateway attribution | 60 passed |
+| LLM, LLM routing, runtime port and harness migration | 122 passed |
+| Ops, audit, SIEM and SIEM integration | 107 passed |
+| Health probes | 10 passed |
+| Evaluation, version binding, publication receipts, observer and audit isolation | 378 passed, 1 FastAPI deprecation warning |
+| Ruff lint and formatting, mypy and `git diff --check origin/main...HEAD` | Passed |
+
+The final ASGI run reproduced the repaired counts in the table above. All four Agent spans shared the request trace and matched their SERVER parent, and the first probe had exactly one SERVER span. The collector received all three OTLP signals and one evaluation event with an empty body. Under disabled tracing, sampling out all spans and unavailable export, each PostgreSQL audit test read back the approval, completed claim, pending reconciliation and decision evidence.
+
+The joint run included `test_scim_expiry_while_publication_waits_on_dataset`, `test_publication_expiring_at_final_flush_rolls_back_the_receipt`, `test_publication_checks_scim_deadline_at_api_boundary`, `test_named_drift_serializes_with_sample_writes`, `test_named_drift_lock_scope_and_release` and `test_frozen_named_dataset_ignores_unrelated_append`. It also covered concurrent publication evidence and receipt persistence. The observer assertions used the in-memory exporter, and the ASGI assertions used the loopback OTLP receiver.
+
 
 ### Original acceptance index
 
-| Original cases | Evidence on this baseline |
+| Original cases | Verification evidence |
 | --- | --- |
 | B01 | Locked SDK and GenAI semantic convention versions are recorded above. |
 | B02–B03 | `test_parallel_trace_parents_and_runtime_completion` and `test_local_deepagents_run_parents_its_model_call` exercise Runtime span completion and the local Deep Agents path. |
@@ -76,17 +95,17 @@ The final case includes concurrent requests and an uncaught exception with the n
 | B30–B31 | The production probe enables HTTP header collection and checks the allowlist. Original explicit-content and withheld-receipt scenarios remain pending. |
 | B32–B34 | `test_console_when_unconfigured`, `test_releases_partial_sdk_setup`, `test_asgi_works_without_tracing` and `test_missing_otel_packages_returns_none`. |
 | B35–B39, B41, B43 | PostgreSQL governance isolation covers connection failure, always-off sampling, approval consumption, outcome facts and decision evidence. B36's remote HTTP error and timeout variants remain pending. |
-| B40 | Pending the joint SCIM identity and publication checks after HECA-43. |
+| B40 | The joint HECA-43 suite verified candidate and baseline executor expiry, and expiry at final flush before a receipt can commit. |
 | B42 | The stream and retry tests verify dispatch counts with synthetic provider outcomes. Exporter failure combined with those dispatch counts remains pending. |
 | B44–B46 | `test_queue_full_drops_span`, `test_close_drains_a_full_queue`, `test_stops_db_consumer_when_full_queue_cannot_drain` and the ASGI restart and repeated-setup assertions. |
 | B47–B48 | SIEM and audit regressions passed. Direct SIEM and authoritative audit failure evidence in each telemetry fault mode remains pending. |
 | B49–B53 | `test_evaluation_contract_and_emission_gating` covers the V1 example, invalid fields, optional label and local deduplication. The production probe checks the protobuf event. |
 | B54–B56 | `test_committed_evaluation_exports_once_and_publication_reuses_evidence`, `test_rollback_emits_nothing_and_observation_alone_does_not_authorize_publish`, `test_unsealed_evaluation_emits_no_success` and `test_observer_modes_preserve_evaluation_gate_and_waiver_audit` passed on the baseline. |
-| B57 | Baseline J case evidence is listed below. Formal joint acceptance is pending. |
-| B58–B59 | Runtime, LLM, layering and observability checks ran locally. Repeat static and regression checks on the final joint tree. |
+| B57 | The post-HECA-43 joint suite passed locally. The J case evidence is listed below. |
+| B58–B59 | Runtime, LLM, layering and observability regressions passed on the HECA-43 baseline. Ruff, mypy and the branch diff check passed. |
 | B60 | Pending final tree approval, push and PR CI. |
 
-| Joint case | Baseline regression evidence |
+| Joint case | Regression evidence after HECA-43 |
 | --- | --- |
 | J01–J02 | `test_committed_evaluation_exports_once_and_publication_reuses_evidence` checks one standard score event after commit. |
 | J03 | `test_rollback_emits_nothing_and_observation_alone_does_not_authorize_publish` and `test_unsealed_evaluation_emits_no_success` check zero events. |
