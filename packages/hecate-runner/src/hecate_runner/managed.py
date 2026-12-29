@@ -43,6 +43,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlencode
 
 from hecate_durable.contracts.credentials import (
     Claims,
@@ -620,13 +621,10 @@ class ManagedChannel:
     async def pull_once(self) -> int:
         """One pull cycle; returns the number of deliveries accepted."""
 
-        params = "?wake_authority_version=1"
+        params = {"wake_authority_version": "1", **self._reported_fingerprint()}
         if self._delivery_cursor:
-            params += f"&cursor={self._delivery_cursor}"
-        fingerprint_query = "&".join(f"{k}={v}" for k, v in self._reported_fingerprint().items())
-        if fingerprint_query:
-            params += f"&{fingerprint_query}"
-        payload = await self._request("GET", f"/managed/host/pull{params}", auth=True)
+            params["cursor"] = self._delivery_cursor
+        payload = await self._request("GET", f"/managed/host/pull?{urlencode(params)}", auth=True)
         if payload is None:
             return 0
         self.stats.pulls += 1
