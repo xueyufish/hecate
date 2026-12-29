@@ -557,8 +557,6 @@ async def test_queued_execution_revalidates_admitted_identity_and_version(harnes
 
 async def test_platform_entry_uses_frozen_version_instead_of_mutable_agent(harness, monkeypatch):
     """Editing an agent cannot silently replace an admitted attempt's tools."""
-    from types import SimpleNamespace
-
     from sqlalchemy import select
 
     import hecate.execution.task_control as control_module
@@ -576,7 +574,7 @@ async def test_platform_entry_uses_frozen_version_instead_of_mutable_agent(harne
 
         async def execute(self, **kwargs):
             captured.update(kwargs)
-            return SimpleNamespace(result={"content": "done"})
+            return entry_service.ExecutionOutcome(result={"content": "done"})
 
     monkeypatch.setattr(entry_service, "EntryExecutionService", StubEntry)
     monkeypatch.setattr(runtime_port_adapter, "create_runtime_port", lambda *args, **kwargs: object())
