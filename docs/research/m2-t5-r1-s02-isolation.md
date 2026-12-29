@@ -166,3 +166,44 @@ Managed Runner 使用当前锁文件构建的隔离镜像，设置镜像 ID 而�
 ## 剩余验收
 
 确认引用消费及字段投影方案后，使用两租户和一个具名合成业务样本，贯通 Chat、REST、Child Run、受控参考 HTTP 及恢复。HECA-46 合入后记录其合入提交和本任务新基线，完成 J01–J16 后以该集成树送审。真实企业模型、企业 IdP、OBO 和具名企业下游是后续生产联验项。
+
+## 设计复核后的继续实现
+
+在 `71045169e39f0b4b23aa9649bbd8285ff580a66d` 上复用原任务分支。本轮按 [设计复核] 的边界验证平台显式引用，保留独立的 PostgreSQL Managed Runner 夹具。HECA-46 尚未合入，J01–J16 仍待在集成树执行。
+
+### 同一 Evidence ID 的入口观测
+
+`tests/test_execution/test_m2_t5_r1_artifact_transport.py` 使用生产 Chat、REST、持久 Worker 及委派回调。生产端从同一条合成 Evidence 发布引用，另有同租户同作用域的干扰证据。Chat 消费探针使用具备来源授权的只读 Agent 和真实证据预取装配。只读探针检查原文和干扰证据是否进入模型，委派探针观察实际子执行和父回调。
+
+初始正例探针退出 1，共 6 个失败。
+
+| 路径 | 实际结果 | 需协调的生产接线 |
+| --- | --- | --- |
+| Controller Chat 同步或 SSE 生产 → REST | 同一 Evidence ID 已在 Chat 终态被接受。REST 返回 201，持久任务输入仅保留原消息，显式 Artifact 列表未保留。 | `execution/task_control.py` 持久化和恢复结构化引用，并保证规范引用参与幂等摘要。 |
+| Agent Chat 同步或 SSE 消费 | Agent Chat 接收请求并执行模型，消耗端未出现指定 Evidence 字段。同一作用域的干扰证据和原文标记也未出现。 | `channel/api/v1/agents.py` 与 `channel/api/v1/chat.py` 贯通可选引用，交给宿主验证。 |
+| REST 生产 → Chat | 真实 REST Worker 完成 Tool 调用，原运行成功。Run 终态投影缺少已接受的 Evidence ID，因此阻塞 Chat 的权威消费。 | `execution/dispatch_orchestration.py` 传递经验证的输出引用，`execution/task_run_registry.py` 在持久终态收敛时保留它。 |
+| Chat 产物 → 父子委派和回调 | 父子均成功，结构化委派字段在子任务持久层只出现为模型消息正文。按 ID 重新授权和字段投影待接通。 | `execution/agent_child.py` 由宿主绑定显式引用，`execution/task_control.py` 在持久父子回调边界只接收获准的字段。 |
+
+统一入口现在对暂时无法持久绑定的非空或畸形 `input_artifact_refs` 返回 HTTP 422，在创建任务和占用幂等键之前停止。同步与 SSE 生产的两条保护测试验证了 422、无额外工具派发，以及相同幂等键随后可正常创建无引用任务并重放。未接通的四个探针用严格 XFAIL 保留，仅对已经复现的传输缺失分类生效。通过的门禁证明独立防护生效，同一产物完整交接及写段字段的实达仍待验。
+
+### PostgreSQL 平台与恢复
+
+`tests/scenarios/test_m2_t5_r1_managed_recovery.py` 复用现有 19 个安装式 Runner 参数。平台应用与命令账本使用独立的 PostgreSQL 宿主 schema，Runner 主机账本使用另一个一次性 schema，并配置只能读取该 schema 的角色。合成主体通过正式 Sponsor 登记服务绑定。Managed Router、审批、Gateway 与 Sandbox 维持实际运行路径。
+
+`scripts/dev.py test tests/scenarios/test_m2_t5_r1_managed_recovery.py -q -rs --tb=short --maxfail=1` 退出 1。初版夹具的操作员认证及命令账本已补齐。最终全 PostgreSQL 配置 `[none]` 通过，完成原用例对一次沙箱派发、一次参考 HTTP 请求及唯一审批归属的断言。首个 `[restart]` 在拉取恢复所需的命令时超时，此次失败记录含零 Sandbox 派发、零参考 HTTP 请求、零模型工具消息。未观察到最终审批消费或恢复终态，剩余 17 参数在首个失败后尚未执行。
+
+实际拉取记录显示 PostgreSQL 生成的 UTC 游标带 `+00:00`。Runner 的 `ManagedChannel.pull_once()` 直接把游标拼接进查询串，HTTP 参数解码将加号转为空格，平台拒绝解析。对现有函数捕获其发出的 URL，使用 HTTPX 读取参数也独立复现同一缺陷并退出 1。恢复全矩阵前需协调 `packages/hecate-runner/src/hecate_runner/managed.py` 的最小查询编码变更，并以真实 PostgreSQL 重跑。夹具保留了当前生产编码路径。
+
+### 本轮检查
+
+| 命令组 | 退出码 | 结果 |
+| --- | ---: | --- |
+| 初始显式引用探针 | 1 | 6 个入口缺口复现 |
+| 最终显式引用专项目标，SQLite | 0 | 2 通过，4 严格 XFAIL |
+| 最终显式引用专项目标，隔离 PostgreSQL | 0 | 2 通过，4 严格 XFAIL |
+| 入口服务、终态契约、跨入口、授权和分层 | 0 | 108 通过 |
+| Managed Runner 参数收集 | 0 | 19 个参数 |
+| Managed Runner 独立 PostgreSQL | 1 | 1 通过，1 失败，17 尚未运行 |
+| Ruff、格式、mypy、hooks 和差异 | 0 | 通过 |
+
+显式引用专项执行 `scripts/dev.py test tests/test_execution/test_m2_t5_r1_artifact_transport.py -q -rxX --tb=short`，PostgreSQL 执行额外设置 `HECATE_STEP6_POSTGRES_URL`。Managed Runner 另设置 `HECATE_TEST_MANAGED_SKILL_LEDGER_DATABASE` 和已构建隔离镜像的 ID。受影响回归执行 `test_entry_service.py`、`test_entry_contract_closure.py`、`test_unified_entry_cross_surface.py`、`test_task_authorization_enforcement.py` 和 `tests/test_layering_domain.py`，共用 `scripts/dev.py test ... -q -rs --tb=short`。

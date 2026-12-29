@@ -188,6 +188,10 @@ class EntryExecutionService:
         verified_schedule_trigger: bool = False,
     ) -> SubmitResult:
         """Submit one durable execution through the shared task control service."""
+        if input.get("input_artifact_refs", []) != []:
+            from hecate.execution.task_control import TaskControlValidationError
+
+            raise TaskControlValidationError("input_artifact_refs cannot be bound by durable submission")
         return await task_control.submit(
             workspace_id=workspace_id,
             user_id=user_id,
