@@ -806,10 +806,8 @@ class AgentVersionService:
                     baseline = await read_publication_evidence(self.db, baseline_target, candidate=False)
 
             now = datetime.now(UTC)
-            if candidate.envelope is not None and not candidate.envelope.is_current(now):
-                candidate = ResultEvidence(reason="evaluation_evidence_expired")
-            if baseline.envelope is not None and not baseline.envelope.is_current(now):
-                baseline = ResultEvidence(reason="evaluation_evidence_expired")
+            candidate = candidate.recheck_expiry(now)
+            baseline = baseline.recheck_expiry(now)
 
             gate_result = evaluate_publication_gate(gate_config, candidate, baseline)
             bypassed = force is True and gate_result.quality_waivable and actor_user_id is not None
@@ -864,13 +862,10 @@ class AgentVersionService:
         await self.db.flush()
         if gate_config.mode == "require":
             now = datetime.now(UTC)
-            expired_candidate = candidate_envelope is not None and not candidate_envelope.is_current(now)
-            expired_baseline = baseline_envelope is not None and not baseline_envelope.is_current(now)
-            if expired_candidate or expired_baseline:
-                stale = ResultEvidence(reason="evaluation_evidence_expired")
-                failure = evaluate_publication_gate(
-                    gate_config, stale if expired_candidate else candidate, stale if expired_baseline else baseline
-                )
+            current_candidate = candidate.recheck_expiry(now)
+            current_baseline = baseline.recheck_expiry(now)
+            if current_candidate is not candidate or current_baseline is not baseline:
+                failure = evaluate_publication_gate(gate_config, current_candidate, current_baseline)
                 await self.db.rollback()
                 raise AgentPublishEvaluationGateBlockedError(
                     "publish rejected by evaluation_gate", self._gate_report(failure, bypassed=False), failure

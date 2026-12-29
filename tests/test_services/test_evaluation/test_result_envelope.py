@@ -25,6 +25,7 @@ from hecate.models.evaluation import (
 )
 from hecate.models.tool import ToolModel
 from hecate.models.user import UserModel
+from hecate.models.workspace_member import WorkspaceMemberModel, WorkspaceRole
 from hecate.ops.evaluation.engine import EvaluationEngine
 from hecate.ops.evaluation.format_evaluators import ExactMatchEvaluator
 from hecate.ops.evaluation.observation import (
@@ -348,3 +349,66 @@ async def test_unavailable_reader_requires_evidence_and_warn_records_reason(
             assert "evaluation_evidence_unavailable" in str(report)
         else:
             assert "evaluation_report" not in response.json()
+
+
+@pytest.mark.parametrize(
+    ("case", "status"),
+    [
+        ("before", 200),
+        ("at", 409),
+        ("after", 409),
+        ("missing", 409),
+        ("disabled", 409),
+        ("restricted", 409),
+        ("revoked", 409),
+        ("foreign_directory", 409),
+        ("local", 200),
+    ],
+)
+async def test_publication_checks_scim_deadline_at_api_boundary(
+    client, db_session, default_workspace, monkeypatch, observed, case, status
+):
+    agent, run = await _execute(db_session, default_workspace, monkeypatch)
+    agent_id = agent.id
+    actor = await db_session.get(UserModel, run.evidence_actor_id)
+    deadline = datetime.now(UTC) + timedelta(minutes=1)
+    now = deadline + timedelta(microseconds={"before": -1, "at": 0, "after": 1}.get(case, -1))
+
+    class PublicationClock:
+        @staticmethod
+        def now(tz):
+            return now
+
+    monkeypatch.setattr("hecate.ops.evaluation.result_reader.datetime", PublicationClock)
+    monkeypatch.setattr("hecate.studio.agents.versioning.datetime", PublicationClock)
+    if case != "local":
+        actor.scim_organization_id = uuid4() if case == "foreign_directory" else default_workspace.org_id
+        actor.scim_valid_until = None if case == "missing" else deadline
+    if case == "disabled":
+        actor.scim_disabled_at = now
+    elif case == "restricted":
+        actor.scim_last_restriction_at = now
+    elif case == "revoked":
+        member = await db_session.scalar(
+            select(WorkspaceMemberModel).where(
+                WorkspaceMemberModel.user_id == actor.id, WorkspaceMemberModel.workspace_id == default_workspace.id
+            )
+        )
+        member.role = WorkspaceRole.VIEWER
+    agent.evaluation_gate = {"mode": "require", "require_run": True}
+    await db_session.commit()
+
+    for expected_receipts in range(1, 3):
+        response = await client.post(f"/api/agents/{agent_id}/publish/1", json={"force": True})
+        assert response.status_code == status
+        if status == 409:
+            error = response.json()["detail"]["error"]
+            assert error["code"] == "EVALUATION_GATE_BLOCKED"
+            report = error["details"]["evaluation_report"]
+            binding = next(signal for signal in report["signals"] if signal["name"] == "version_binding")
+            assert binding["detail"]["reason"] == "evaluation_executor_unavailable"
+            assert report["bypassed_by_force"] is False
+            assert (await client.get(f"/api/agents/{agent_id}/publications")).json()["total"] == 0
+        else:
+            assert (await client.get(f"/api/agents/{agent_id}/publications")).json()["total"] == expected_receipts
+        assert len(observed) == 1

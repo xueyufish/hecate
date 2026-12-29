@@ -52,6 +52,17 @@ class ResultEvidence:
     reason: str | None = None
     drift: dict[str, Any] | None = None
     coverage_detail: dict[str, Any] | None = None
+    executor_valid_until: datetime | None = None
+
+    def recheck_expiry(self, now: datetime) -> ResultEvidence:
+        """Revalidate time-sensitive evidence after a potentially blocking operation."""
+        if self.envelope is None:
+            return self
+        if not self.envelope.is_current(now):
+            return ResultEvidence(reason="evaluation_evidence_expired")
+        if self.executor_valid_until is not None and self.executor_valid_until <= now:
+            return ResultEvidence(reason="evaluation_executor_unavailable")
+        return self
 
 
 class _UnverifiedError(ValueError):
@@ -96,7 +107,7 @@ def _snapshot_entries(run: EvaluationRunModel) -> tuple[list[dict], str]:
     return entries, content_hash
 
 
-async def _tenant_and_actor(db: AsyncSession, run: EvaluationRunModel, *, lock: bool) -> UUID:
+async def _tenant_and_actor(db: AsyncSession, run: EvaluationRunModel, *, lock: bool) -> tuple[UUID, datetime | None]:
     tenancy = (
         select(WorkspaceModel.org_id)
         .join(OrganizationModel, OrganizationModel.id == WorkspaceModel.org_id)
@@ -123,19 +134,21 @@ async def _tenant_and_actor(db: AsyncSession, run: EvaluationRunModel, *, lock: 
     actor = await db.scalar(subject.with_for_update(read=True) if lock else subject)
     if actor is None:
         raise _UnverifiedError("evaluation_executor_unavailable")
-    if actor.scim_organization_id is not None:
-        _require(
-            actor.scim_organization_id == organization
-            and actor.scim_valid_until is not None
-            and stored_utc(actor.scim_valid_until) > datetime.now(UTC)
-            and (
-                actor.scim_last_restriction_at is None
-                or run.started_at is not None
-                and stored_utc(actor.scim_last_restriction_at) < stored_utc(run.started_at)
-            ),
-            "evaluation_executor_unavailable",
-        )
-    return organization
+    if actor.scim_organization_id is None:
+        return organization, None
+    valid_until = stored_utc(actor.scim_valid_until) if actor.scim_valid_until is not None else None
+    _require(
+        actor.scim_organization_id == organization
+        and valid_until is not None
+        and valid_until > datetime.now(UTC)
+        and (
+            actor.scim_last_restriction_at is None
+            or run.started_at is not None
+            and stored_utc(actor.scim_last_restriction_at) < stored_utc(run.started_at)
+        ),
+        "evaluation_executor_unavailable",
+    )
+    return organization, valid_until
 
 
 async def tool_configuration_digest(db: AsyncSession, run: EvaluationRunModel, *, lock: bool = False) -> str | None:
@@ -253,7 +266,7 @@ async def seal_builtin_result(
     if run.agent_version is None or run.evidence_actor_id is None or not evidence.signal.passed or tool_digest is None:
         return
     try:
-        organization = await _tenant_and_actor(db, run, lock=False)
+        organization, _ = await _tenant_and_actor(db, run, lock=False)
         entries, _ = _snapshot_entries(run)
         envelope = _envelope(run, evidence, organization, entries, tool_digest)
     except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
@@ -294,9 +307,10 @@ async def _dataset_drift(
             and str(version.id) == (run.dataset_snapshot or {}).get("dataset_version_id"),
             "evaluation_dataset_version_mismatch",
         )
-    # Existing rows are locked below. Live snapshots also depend on the absence
-    # of new rows, and evaluation_items has no foreign key to lock its parent.
-    if candidate and run.dataset_version_id is None and db.get_bind().dialect.name == "postgresql":
+    # Live candidates and named candidates checked for drift depend on the
+    # absence of new rows. The item rows and dataset lock cannot exclude inserts.
+    needs_live_set = candidate and (run.dataset_version_id is None or check_drift)
+    if needs_live_set and db.get_bind().dialect.name == "postgresql":
         await db.execute(text("LOCK TABLE evaluation_items IN SHARE MODE"))
     items = list(
         (
@@ -363,7 +377,7 @@ async def read_publication_evidence(
                     "evaluation_evidence_expired" if envelope.valid_until <= now else "evaluation_completed_in_future"
                 )
                 return ResultEvidence(reason=reason)
-            organization = await _tenant_and_actor(db, run, lock=True)
+            organization, executor_valid_until = await _tenant_and_actor(db, run, lock=True)
             task = await db.scalar(
                 select(EvaluationTaskModel.id)
                 .where(
@@ -391,7 +405,7 @@ async def read_publication_evidence(
             _require(
                 envelope == _envelope(run, evidence, organization, entries, tool_digest), "evaluation_envelope_mismatch"
             )
-            return ResultEvidence(envelope=envelope, drift=drift)
+            return ResultEvidence(envelope=envelope, drift=drift, executor_valid_until=executor_valid_until)
     except _UnverifiedError as exc:
         return ResultEvidence(reason=str(exc), drift=exc.drift)
     except (ValueError, TypeError, AttributeError, KeyError, OverflowError):
