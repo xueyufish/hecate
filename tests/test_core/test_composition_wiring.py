@@ -140,10 +140,9 @@ class TestComposeApplicationCompositionOrder:
 
     def test_compose_application_calls_helpers_in_documented_order(self) -> None:
         text = WIRING_FILE.read_text(encoding="utf-8")
-        # Find the body of compose_application and extract call names
-        # in source order. We only care about top-level call lines
-        # (not nested) — the wiring helpers are awaited/called
-        # directly at function body indent level.
+        # Find direct startup calls, including the startup guarded by
+        # the tracing cleanup. Exclude calls inside optional startup
+        # and shutdown blocks.
         tree = ast.parse(text)
         compose = next(
             (
@@ -155,7 +154,8 @@ class TestComposeApplicationCompositionOrder:
         )
         assert compose is not None, "compose_application not found in wiring.py"
         calls: list[str] = []
-        for stmt in compose.body:
+        startup = [inner for stmt in compose.body for inner in (stmt.body if isinstance(stmt, ast.Try) else [stmt])]
+        for stmt in startup:
             if not isinstance(stmt, ast.Expr):
                 continue
             value = stmt.value

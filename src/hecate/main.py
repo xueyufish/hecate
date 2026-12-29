@@ -82,6 +82,7 @@ from hecate.ops.api.security_findings import router as security_findings_router
 from hecate.ops.api.tool_analytics import router as tool_analytics_router
 from hecate.ops.api.tool_decisions import router as tool_decisions_router
 from hecate.ops.api.traces import router as traces_router
+from hecate.ops.otel_setup import register_http_tracing
 from hecate.studio.api.agent_templates import router as agent_templates_router
 from hecate.studio.api.agent_versions import router as agent_versions_router
 from hecate.studio.api.agents import router as agents_router
@@ -139,13 +140,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     from hecate.core.composition.wiring import compose_application
 
     logger.info("AI disclosure policy loaded", extra={"ai_disclosure_mode": _settings.AI_DISCLOSURE_MODE})
-    async with compose_application(app):
-        yield
-
-    # Clean up database connections (the composition root leaves the
-    # engine disposal here because the engine is created in main.py's
-    # module scope, not in composition).
-    await engine.dispose()
+    try:
+        async with compose_application(app):
+            yield
+    finally:
+        # The engine is owned by the entry point and must also be released
+        # when composition fails before yielding.
+        await engine.dispose()
 
 
 app = FastAPI(
@@ -605,3 +606,6 @@ app.include_router(slack_events_router)
 
 # MCP Server — conditional mount when MCP_SERVER_ENABLED=true
 # (mount block is above, near the start of router registration)
+
+# Install the HTTP hook before the server sends the first ASGI lifespan scope.
+register_http_tracing(app)

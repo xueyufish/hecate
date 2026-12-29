@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from contextlib import suppress
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -54,7 +54,7 @@ def build_span_exporter() -> Any:
     )
 
 
-def _install_routing_tracer() -> None:
+def _make_routing_provider(resolve: Callable[[], TracerProvider | None]) -> Any:
     from opentelemetry import trace
 
     class RoutingProvider(trace.TracerProvider):
@@ -65,29 +65,80 @@ def _install_routing_tracer() -> None:
             schema_url: str | None = None,
             attributes: Any = None,
         ) -> trace.Tracer:
-            target = _current_provider
-            if target is None:
-                return trace.NoOpTracer()
-            return target.get_tracer(instrumenting_module_name, instrumenting_library_version, schema_url, attributes)
+            # FastAPI and OTel's global proxy both cache tracers. Resolve the
+            # SDK provider when a span starts so these tracers survive restart.
+            class RoutingTracer(trace.Tracer):
+                def _target(self) -> trace.Tracer:
+                    if (target := resolve()) is not None:
+                        return target.get_tracer(
+                            instrumenting_module_name, instrumenting_library_version, schema_url, attributes
+                        )
+                    return trace.NoOpTracer()
+
+                def start_span(self, *args: Any, **kwargs: Any) -> trace.Span:
+                    return self._target().start_span(*args, **kwargs)
+
+                def start_as_current_span(self, *args: Any, **kwargs: Any) -> Any:
+                    return self._target().start_as_current_span(*args, **kwargs)
+
+            return RoutingTracer()
+
+    return RoutingProvider()
+
+
+def _install_routing_tracer() -> None:
+    from opentelemetry import trace
 
     global _routing_provider
     if _routing_provider is None and isinstance(trace.get_tracer_provider(), trace.ProxyTracerProvider):
-        _routing_provider = RoutingProvider()
+        _routing_provider = _make_routing_provider(lambda: _current_provider)
         trace.set_tracer_provider(_routing_provider)
+
+
+def register_http_tracing(app: FastAPI) -> bool:
+    """Register dormant HTTP instrumentation before the app builds its ASGI stack."""
+    if not settings.TRACING_ENABLED:
+        return False
+    if getattr(app.state, "http_tracing_registered", False):
+        return True
+    try:
+        from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
+        from opentelemetry.metrics import NoOpMeterProvider
+
+        FastAPIInstrumentor.instrument_app(
+            app,
+            tracer_provider=_make_routing_provider(lambda: getattr(app.state, "tracing_provider", None)),
+            meter_provider=NoOpMeterProvider(),
+        )
+    except Exception:
+        logger.warning("FastAPI telemetry instrumentation unavailable")
+        return False
+
+    app.state.http_tracing_registered = True
+    return True
+
+
+def _shutdown_provider(provider: Any) -> None:
+    try:
+        provider.shutdown()
+    except Exception:
+        logger.debug("OpenTelemetry resource shutdown failed")
 
 
 def configure_tracing(app: FastAPI) -> TracerProvider | None:
     """Enable telemetry once per app, degrading safely on configuration failures."""
+    global _current_provider
     if not settings.TRACING_ENABLED:
         return None
     if existing := getattr(app.state, "tracing_provider", None):
         return existing
+    if not register_http_tracing(app):
+        return None
 
     providers: list[Any] = []
+    pending: Any = None
     try:
         from hecate_llm.service import install_inference_observer
-        from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
-        from opentelemetry.metrics import NoOpMeterProvider
         from opentelemetry.sdk._logs import LoggerProvider
         from opentelemetry.sdk._logs.export import BatchLogRecordProcessor, ConsoleLogRecordExporter
         from opentelemetry.sdk.metrics import MeterProvider
@@ -113,40 +164,36 @@ def configure_tracing(app: FastAPI) -> TracerProvider | None:
 
         provider = TracerProvider(resource=RESOURCE, shutdown_on_exit=False)
         providers.append(provider)
-        provider.add_span_processor(
-            SafeSpanProcessor(
-                BatchSpanProcessor(
-                    build_span_exporter(),
-                    max_queue_size=2048,
-                    max_export_batch_size=256,
-                )
-            )
-        )
-        if settings.OTEL_EXPORTER_OTLP_ENDPOINT:
+        pending = build_span_exporter()
+        pending = BatchSpanProcessor(pending, max_queue_size=2048, max_export_batch_size=256)
+        provider.add_span_processor(SafeSpanProcessor(pending))
+        pending = None
+
+        endpoint = settings.OTEL_EXPORTER_OTLP_ENDPOINT
+        if endpoint:
             from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
             from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
 
             headers = parse_otlp_headers(settings.OTEL_EXPORTER_OTLP_HEADERS)
-            metric_exporter = OTLPMetricExporter(endpoint=_otlp_url("metrics"), headers=headers, timeout=_TIMEOUT)
-            event_exporter = OTLPLogExporter(endpoint=_otlp_url("logs"), headers=headers, timeout=_TIMEOUT)
+            pending = OTLPMetricExporter(endpoint=_otlp_url("metrics"), headers=headers, timeout=_TIMEOUT)
         else:
-            metric_exporter = ConsoleMetricExporter()
-            event_exporter = ConsoleLogRecordExporter()
-        meter_provider = MeterProvider(
-            resource=RESOURCE,
-            metric_readers=[PeriodicExportingMetricReader(metric_exporter, export_interval_millis=60_000)],
-            shutdown_on_exit=False,
-        )
+            pending = ConsoleMetricExporter()
+
+        pending = PeriodicExportingMetricReader(pending, export_interval_millis=60_000)
+        meter_provider = MeterProvider(resource=RESOURCE, metric_readers=[pending], shutdown_on_exit=False)
         providers.append(meter_provider)
+        pending = None
+
         event_provider = LoggerProvider(resource=RESOURCE, shutdown_on_exit=False)
         providers.append(event_provider)
-        event_provider.add_log_record_processor(
-            BatchLogRecordProcessor(
-                event_exporter,
-                max_queue_size=1024,
-                max_export_batch_size=128,
-            )
-        )
+        if endpoint:
+            pending = OTLPLogExporter(endpoint=_otlp_url("logs"), headers=headers, timeout=_TIMEOUT)
+        else:
+            pending = ConsoleLogRecordExporter()
+        pending = BatchLogRecordProcessor(pending, max_queue_size=1024, max_export_batch_size=128)
+        event_provider.add_log_record_processor(pending)
+        pending = None
+
         evaluation_emitter = EvaluationEventEmitter(event_provider)
         processor = None
         if settings.TRACE_DB_EXPORT_ENABLED:
@@ -156,20 +203,19 @@ def configure_tracing(app: FastAPI) -> TracerProvider | None:
             processor = HecateTraceSpanProcessor(metrics_store=get_metrics_store())
             provider.add_span_processor(processor)
 
-        FastAPIInstrumentor.instrument_app(app, tracer_provider=provider, meter_provider=NoOpMeterProvider())
         _install_routing_tracer()
         genai.bind_signals(provider.get_tracer(genai.SCOPE, genai.VERSION), meter_provider.get_meter(genai.SCOPE))
-        global _current_provider
         install_inference_observer(genai.start_inference)
+        install_evaluation_observer(evaluation_emitter)
         _current_provider = provider
         app.state.tracing_provider = provider
         app.state.telemetry_providers = providers
         app.state.trace_db_processor = processor
-        install_evaluation_observer(evaluation_emitter)
     except Exception:
+        if pending is not None:
+            _shutdown_provider(pending)
         for initialized in reversed(providers):
-            with suppress(Exception):
-                initialized.shutdown()
+            _shutdown_provider(initialized)
         logger.warning("OpenTelemetry setup unavailable")
         return None
     return provider
@@ -193,19 +239,26 @@ async def shutdown_tracing(app: FastAPI) -> None:
         install_inference_observer(None)
         genai.bind_signals()
         reset_span_registry()
+    processor = getattr(app.state, "trace_db_processor", None)
     app.state.telemetry_providers = ()
     app.state.tracing_provider = None
-    try:
-        from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
+    app.state.trace_db_processor = None
 
-        FastAPIInstrumentor.uninstrument_app(app)
+    # Keep the middleware registered and dormant for the next lifespan.
+    # Drain the DB bridge while its event loop is still running, then stop
+    # the independent SDK exporters using their bounded shutdown calls.
+    try:
+        if processor is not None:
+            try:
+                await processor.aclose()
+            finally:
+                # The drain can time out before its stop marker enters a
+                # full queue, leaving the consumer waiting for more work.
+                task = processor._consumer_task
+                if task is not None and not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
     except Exception:
-        logger.debug("FastAPI telemetry cleanup failed")
-    if processor := getattr(app.state, "trace_db_processor", None):
-        await processor.aclose()
-        app.state.trace_db_processor = None
-    for provider in reversed(providers):
-        try:
-            await asyncio.to_thread(provider.shutdown)
-        except Exception:
-            logger.debug("OpenTelemetry provider shutdown failed")
+        logger.debug("OpenTelemetry database processor shutdown failed")
+    finally:
+        await asyncio.gather(*(asyncio.to_thread(_shutdown_provider, provider) for provider in reversed(providers)))
