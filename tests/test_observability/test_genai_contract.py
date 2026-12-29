@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Iterator
-from contextlib import aclosing
+from contextlib import aclosing, contextmanager
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
 from threading import Thread
+from time import sleep
 from types import SimpleNamespace
 from uuid import UUID
 
@@ -34,7 +35,7 @@ from hecate.core.config import settings
 from hecate.ops import otel_setup
 from hecate.ops.evaluation.observation import EvaluationObservationV1, emit_evaluation_observation
 from hecate.ops.span_adapter import create_otel_span, end_otel_span
-from hecate.ops.telemetry import genai
+from hecate.ops.telemetry import genai, lifecycle
 from hecate.ops.telemetry.evaluation import EvaluationEventEmitter
 from hecate.ops.telemetry.redaction import SafeSpanProcessor
 
@@ -65,13 +66,14 @@ def sdk() -> Iterator[tuple[InMemorySpanExporter, InMemoryMetricReader, InMemory
     logs = InMemoryLogRecordExporter()
     events = LoggerProvider()
     events.add_log_record_processor(SimpleLogRecordProcessor(logs))
-    genai.bind_signals(provider.get_tracer(genai.SCOPE), meters.get_meter(genai.SCOPE))
+    signals = genai.make_signals(provider.get_tracer(genai.SCOPE), meters.get_meter(genai.SCOPE))
+    scope = lifecycle.TelemetryScope(lifecycle.TelemetryResources(provider, (), signals, lambda _: None, None))
     service.install_inference_observer(genai.start_inference)
     try:
-        yield spans, reader, logs, events
+        with lifecycle.bind(scope):
+            yield spans, reader, logs, events
     finally:
         service.install_inference_observer(None)
-        genai.bind_signals()
         provider.shutdown()
         meters.shutdown()
         events.shutdown()
@@ -242,8 +244,10 @@ def test_refused_sampling_can_keep_metrics(sdk) -> None:
         provider.shutdown()
 
 
-@pytest.fixture
-def receiver() -> Iterator[tuple[str, list[tuple[str, bytes, str]]]]:
+@contextmanager
+def otlp_receiver(
+    *, status: int = 200, delay: float = 0, response_body: bytes = b""
+) -> Iterator[tuple[str, list[tuple[str, bytes, str]]]]:
     """Collect the actual OTLP protobuf requests over loopback."""
     received = []
 
@@ -251,9 +255,17 @@ def receiver() -> Iterator[tuple[str, list[tuple[str, bytes, str]]]]:
         def do_POST(self) -> None:
             body = self.rfile.read(int(self.headers["Content-Length"]))
             received.append((self.path, body, self.headers["Content-Type"]))
-            self.send_response(200)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
+            if delay:
+                sleep(delay)
+            try:
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(response_body)))
+                self.end_headers()
+                if response_body:
+                    self.wfile.write(response_body)
+            except (ConnectionResetError, BrokenPipeError):
+                # The deliberately delayed fault can outlive the exporter's timeout.
+                pass
 
         def log_message(self, fmt, *args) -> None:
             pass
@@ -266,6 +278,12 @@ def receiver() -> Iterator[tuple[str, list[tuple[str, bytes, str]]]]:
         finally:
             server.shutdown()
             thread.join(timeout=2)
+
+
+@pytest.fixture
+def receiver() -> Iterator[tuple[str, list[tuple[str, bytes, str]]]]:
+    with otlp_receiver() as collected:
+        yield collected
 
 
 async def test_actual_otlp_signals_and_fastapi_redaction(receiver, monkeypatch) -> None:
@@ -370,3 +388,44 @@ def test_console_export_and_enqueue_failure_are_content_free() -> None:
         assert '"name": "span"' in data
     finally:
         provider.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("name", "client", "metric_name"),
+    [
+        ("invoke_agent", False, "gen_ai.invoke_agent.duration"),
+        ("invoke_agent", True, "gen_ai.client.invoke_agent.duration"),
+        ("chat", True, "gen_ai.client.inference.duration"),
+        ("execute_tool", False, "gen_ai.execute_tool.duration"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("error", "classification"),
+    [(None, None), (ValueError, "_OTHER"), (TimeoutError, "timeout"), (asyncio.CancelledError, "cancelled")],
+    ids=["success", "exception", "timeout", "cancelled"],
+)
+def test_genai_terminal_signals_are_seconds_and_complete_once(
+    sdk, monkeypatch, name, client, metric_name, error, classification
+):
+    spans, reader, _, _ = sdk
+    clock = iter((10.0, 10.125))
+    monkeypatch.setattr(genai, "monotonic", lambda: next(clock))
+    operation = genai.Operation(name, client=client, model="gpt-4o", tool="execute_code")
+    if error is None:
+        with operation.activate():
+            pass
+        operation.finish()
+    else:
+        with pytest.raises(error), operation.activate():
+            raise error(MARKER)
+    operation.finish(error="connection_error")
+    (recorded,) = spans.get_finished_spans()
+    assert recorded.kind == (trace.SpanKind.CLIENT if client else trace.SpanKind.INTERNAL)
+    assert recorded.attributes.get(genai.ERROR_TYPE) == classification
+    assert recorded.status.status_code == (trace.StatusCode.ERROR if error else trace.StatusCode.UNSET)
+    assert recorded.status.description is None and not recorded.events
+    duration = _metrics(reader)[metric_name]
+    assert duration.unit == "s"
+    (point,) = duration.data.data_points
+    assert point.count == 1 and point.sum == 0.125
+    assert point.attributes.get(genai.ERROR_TYPE) == classification

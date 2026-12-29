@@ -4,20 +4,24 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit, urlunsplit
 
 from hecate.core.config import settings
-from hecate.ops.telemetry import genai
+from hecate.ops.telemetry import genai, lifecycle
+from hecate.ops.telemetry.lifecycle import TelemetryResources, TelemetryScope
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
     from opentelemetry.sdk.trace import TracerProvider
 
+    from hecate.ops.evaluation.observation import EvaluationObservationV1
+    from hecate.ops.span_processor import HecateTraceSpanProcessor
+
 logger = logging.getLogger(__name__)
 _TIMEOUT = 2
-_current_provider: TracerProvider | None = None
 _routing_provider: Any = None
 
 
@@ -86,12 +90,25 @@ def _make_routing_provider(resolve: Callable[[], TracerProvider | None]) -> Any:
     return RoutingProvider()
 
 
+def _active_provider() -> TracerProvider | None:
+    scope = lifecycle.current()
+    resources = scope.resources if scope is not None else None
+    return resources.provider if resources is not None else None
+
+
+def _route_evaluation(event: EvaluationObservationV1) -> None:
+    scope = lifecycle.current()
+    resources = scope.resources if scope is not None else None
+    if resources is not None:
+        resources.observe_evaluation(event)
+
+
 def _install_routing_tracer() -> None:
     from opentelemetry import trace
 
     global _routing_provider
     if _routing_provider is None and isinstance(trace.get_tracer_provider(), trace.ProxyTracerProvider):
-        _routing_provider = _make_routing_provider(lambda: _current_provider)
+        _routing_provider = _make_routing_provider(_active_provider)
         trace.set_tracer_provider(_routing_provider)
 
 
@@ -125,20 +142,67 @@ def _shutdown_provider(provider: Any) -> None:
         logger.debug("OpenTelemetry resource shutdown failed")
 
 
+@contextmanager
+def tracing_context(app: FastAPI) -> Iterator[None]:
+    """Resolve request telemetry against the app's current generation."""
+    with lifecycle.bind(getattr(app.state, "telemetry_scope", None)):
+        yield
+
+
+@contextmanager
+def tracing_lifespan(app: FastAPI) -> Iterator[TelemetryScope]:
+    """Bind ownership before any startup services can create tasks."""
+    with lifecycle.lifecycle_lock:
+        scope = getattr(app.state, "telemetry_scope", None)
+        if scope is None:
+            scope = TelemetryScope()
+            app.state.telemetry_scope = scope
+            app.state.tracing_provider = None
+            app.state.telemetry_providers = ()
+            app.state.trace_db_processor = None
+            lifecycle.register(scope)
+    with lifecycle.bind(scope):
+        yield scope
+
+
 def configure_tracing(app: FastAPI) -> TracerProvider | None:
     """Enable telemetry once per app, degrading safely on configuration failures."""
-    global _current_provider
     if not settings.TRACING_ENABLED:
         return None
-    if existing := getattr(app.state, "tracing_provider", None):
-        return existing
-    if not register_http_tracing(app):
-        return None
+    with lifecycle.lifecycle_lock:
+        scope: TelemetryScope | None = getattr(app.state, "telemetry_scope", None)
+        if scope is not None and scope.resources is not None:
+            return scope.resources.provider
+        if not register_http_tracing(app):
+            return None
+        resources = _build_resources()
+        if resources is None:
+            return None
+        if scope is None:
+            scope = TelemetryScope()
+            app.state.telemetry_scope = scope
+            lifecycle.register(scope)
+        scope.resources = resources
+        app.state.tracing_provider = resources.provider
+        app.state.telemetry_providers = resources.providers
+        app.state.trace_db_processor = resources.db_processor
+        return resources.provider
 
+
+def _set_observers(enabled: bool) -> None:
+    from hecate_llm.service import install_inference_observer
+
+    from hecate.ops.evaluation.observation import install_evaluation_observer
+
+    install_inference_observer(genai.start_inference if enabled else None)
+    install_evaluation_observer(_route_evaluation if enabled else None)
+
+
+def _build_resources() -> TelemetryResources | None:
     providers: list[Any] = []
     pending: Any = None
+    processor: HecateTraceSpanProcessor | None = None
     try:
-        from hecate_llm.service import install_inference_observer
         from opentelemetry.sdk._logs import LoggerProvider
         from opentelemetry.sdk._logs.export import BatchLogRecordProcessor, ConsoleLogRecordExporter
         from opentelemetry.sdk.metrics import MeterProvider
@@ -146,7 +210,6 @@ def configure_tracing(app: FastAPI) -> TracerProvider | None:
         from opentelemetry.sdk.trace import TracerProvider
         from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
-        from hecate.ops.evaluation.observation import install_evaluation_observer
         from hecate.ops.telemetry.evaluation import EvaluationEventEmitter
         from hecate.ops.telemetry.redaction import RESOURCE, SafeExporterDiagnostics, SafeSpanProcessor
 
@@ -194,8 +257,10 @@ def configure_tracing(app: FastAPI) -> TracerProvider | None:
         event_provider.add_log_record_processor(pending)
         pending = None
 
+        signals = genai.make_signals(
+            provider.get_tracer(genai.SCOPE, genai.VERSION), meter_provider.get_meter(genai.SCOPE)
+        )
         evaluation_emitter = EvaluationEventEmitter(event_provider)
-        processor = None
         if settings.TRACE_DB_EXPORT_ENABLED:
             from hecate.ops.monitoring import get_metrics_store
             from hecate.ops.span_processor import HecateTraceSpanProcessor
@@ -204,13 +269,9 @@ def configure_tracing(app: FastAPI) -> TracerProvider | None:
             provider.add_span_processor(processor)
 
         _install_routing_tracer()
-        genai.bind_signals(provider.get_tracer(genai.SCOPE, genai.VERSION), meter_provider.get_meter(genai.SCOPE))
-        install_inference_observer(genai.start_inference)
-        install_evaluation_observer(evaluation_emitter)
-        _current_provider = provider
-        app.state.tracing_provider = provider
-        app.state.telemetry_providers = providers
-        app.state.trace_db_processor = processor
+        if not lifecycle.has_observers():
+            _set_observers(True)
+        return TelemetryResources(provider, tuple(providers), signals, evaluation_emitter, processor)
     except Exception:
         if pending is not None:
             _shutdown_provider(pending)
@@ -218,32 +279,31 @@ def configure_tracing(app: FastAPI) -> TracerProvider | None:
             _shutdown_provider(initialized)
         logger.warning("OpenTelemetry setup unavailable")
         return None
-    return provider
 
 
-async def shutdown_tracing(app: FastAPI) -> None:
-    """Detach the active app and release all of its telemetry resources."""
-    providers = getattr(app.state, "telemetry_providers", ())
-    if not providers:
-        return
-    global _current_provider
-    if _current_provider is app.state.tracing_provider:
-        from hecate_llm.service import install_inference_observer
+async def shutdown_tracing(app: FastAPI, *, expected_scope: TelemetryScope | None = None) -> None:
+    """Detach the app generation before draining its independent resources."""
+    with lifecycle.lifecycle_lock:
+        scope: TelemetryScope | None = getattr(app.state, "telemetry_scope", None)
+        if scope is None or (expected_scope is not None and scope is not expected_scope):
+            return
+        resources = scope.resources
+        lifecycle.unregister(scope)
+        scope.resources = None
+        app.state.telemetry_scope = None
+        app.state.telemetry_providers = ()
+        app.state.tracing_provider = None
+        app.state.trace_db_processor = None
+        if resources is None:
+            return
+        if not lifecycle.has_observers():
+            _set_observers(False)
 
-        from hecate.ops.evaluation.observation import install_evaluation_observer
-        from hecate.ops.span_adapter import reset_span_registry
+    from hecate.ops.span_adapter import reset_span_registry
 
-        install_evaluation_observer(None)
-
-        _current_provider = None
-        install_inference_observer(None)
-        genai.bind_signals()
-        reset_span_registry()
-    processor = getattr(app.state, "trace_db_processor", None)
-    app.state.telemetry_providers = ()
-    app.state.tracing_provider = None
-    app.state.trace_db_processor = None
-
+    reset_span_registry(scope)
+    processor = resources.db_processor
+    providers = resources.providers
     # Keep the middleware registered and dormant for the next lifespan.
     # Drain the DB bridge while its event loop is still running, then stop
     # the independent SDK exporters using their bounded shutdown calls.
