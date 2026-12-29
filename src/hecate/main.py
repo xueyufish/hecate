@@ -82,7 +82,7 @@ from hecate.ops.api.security_findings import router as security_findings_router
 from hecate.ops.api.tool_analytics import router as tool_analytics_router
 from hecate.ops.api.tool_decisions import router as tool_decisions_router
 from hecate.ops.api.traces import router as traces_router
-from hecate.ops.otel_setup import register_http_tracing
+from hecate.ops.otel_setup import register_http_tracing, shutdown_tracing, tracing_context, tracing_lifespan
 from hecate.studio.api.agent_templates import router as agent_templates_router
 from hecate.studio.api.agent_versions import router as agent_versions_router
 from hecate.studio.api.agents import router as agents_router
@@ -141,8 +141,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     logger.info("AI disclosure policy loaded", extra={"ai_disclosure_mode": _settings.AI_DISCLOSURE_MODE})
     try:
-        async with compose_application(app):
-            yield
+        with tracing_lifespan(app) as telemetry_scope:
+            try:
+                async with compose_application(app):
+                    yield
+            finally:
+                # This also covers failures before composition configures tracing.
+                await shutdown_tracing(app, expected_scope=telemetry_scope)
     finally:
         # The engine is owned by the entry point and must also be released
         # when composition fails before yielding.
@@ -216,7 +221,8 @@ async def _request_counter_dispatch(request: Request, call_next: RequestResponse
     global ACTIVE_REQUESTS
     ACTIVE_REQUESTS += 1
     try:
-        return await call_next(request)
+        with tracing_context(request.app):
+            return await call_next(request)
     finally:
         ACTIVE_REQUESTS -= 1
 

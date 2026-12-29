@@ -295,7 +295,7 @@ def configure_tracing(app: FastAPI) -> None:
     try:
         from hecate.ops.otel_setup import configure_tracing as _configure
 
-        app.state.tracing_provider = _configure(app)
+        _configure(app)
     except ImportError:
         logger.warning("observability extras not installed — tracing disabled")
 
@@ -609,8 +609,11 @@ async def compose_application(app: FastAPI) -> AsyncIterator[None]:
     await start_meta_agents(app)
     await register_im_channels(app)
     start_budget_scheduler()
+    telemetry_scope = getattr(app.state, "telemetry_scope", None)
     try:
         configure_tracing(app)
+        if telemetry_scope is None:
+            telemetry_scope = getattr(app.state, "telemetry_scope", None)
         start_monitoring()
         await start_audit_batch_writer()
         await prewarm_sandbox_pool()
@@ -690,7 +693,8 @@ async def compose_application(app: FastAPI) -> AsyncIterator[None]:
     finally:
         from hecate.ops.otel_setup import shutdown_tracing
 
-        await shutdown_tracing(app)
+        if telemetry_scope is not None:
+            await shutdown_tracing(app, expected_scope=telemetry_scope)
         meta_scheduler = getattr(app.state, "meta_scheduler", None)
         if meta_scheduler is not None:
             try:

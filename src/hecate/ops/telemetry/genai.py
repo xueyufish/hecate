@@ -6,8 +6,11 @@ import asyncio
 import logging
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 from time import monotonic
 from typing import Any, TypeGuard
+
+from hecate.ops.telemetry import lifecycle
 
 logger = logging.getLogger(__name__)
 
@@ -87,12 +90,22 @@ DURATION = {
 SECONDS_BUCKETS = (0.01, 0.02, 0.04, 0.08, 0.16, 0.32, 0.64, 1.28, 2.56, 5.12, 10.24, 20.48, 40.96, 81.92)
 TOKEN_BUCKETS = (1, 4, 16, 64, 256, 1024, 4096, 16384, 65536, 262144, 1048576, 4194304, 16777216, 67108864)
 
+
+# The standalone tracer hook is used by callers outside an application lifespan.
+# Application startup always binds its own Signals on the generation.
 _tracer: Any = None
-_instruments: dict[str, Any] = {}
 
 
-def bind_signals(tracer: Any = None, meter: Any = None) -> None:
-    """Install the process's bounded set of GenAI instruments."""
+@dataclass(frozen=True)
+class Signals:
+    """The tracer and bounded set of instruments for one SDK configuration."""
+
+    tracer: Any
+    instruments: Mapping[str, Any]
+
+
+def make_signals(tracer: Any, meter: Any = None) -> Signals:
+    """Create GenAI instruments on the supplied generation's meter."""
     instruments = {}
     if meter is not None:
         for name in DURATION.values():
@@ -104,13 +117,23 @@ def bind_signals(tracer: Any = None, meter: Any = None) -> None:
             instruments[name] = meter.create_histogram(
                 name, unit="{token}", explicit_bucket_boundaries_advisory=TOKEN_BUCKETS
             )
-    global _tracer, _instruments
-    _tracer, _instruments = tracer, instruments
+    return Signals(tracer, instruments)
+
+
+def _signals() -> Signals | None:
+    scope = lifecycle.current()
+    resources = scope.resources if scope is not None else None
+    if resources is not None:
+        return resources.signals
+    if _tracer is not None and lifecycle.is_standalone():
+        return Signals(_tracer, {})
+    return None
 
 
 def tracer() -> Any:
     """Return the current app tracer, if telemetry is configured."""
-    return _tracer
+    signals = _signals()
+    return signals.tracer if signals is not None else None
 
 
 def token_count(value: Any) -> TypeGuard[int]:
@@ -145,11 +168,13 @@ class Operation:
         client: bool = False,
         parent: Any = None,
         span_tracer: Any = None,
+        signals: Signals | None = None,
     ) -> None:
         self.name = name
         self._metric_name = DURATION.get((name, client))
         self._started = monotonic()
-        self._instruments = _instruments
+        signals = signals if signals is not None else _signals()
+        self._instruments = signals.instruments if signals is not None else {}
         self._finished = False
         self.span: Any = None
         self.attributes: dict[str, Any] = {OPERATION: name}
@@ -171,7 +196,9 @@ class Operation:
                 self.attributes[REQUEST_MODEL] = model_name
         safe_suffix = self.attributes.get(REQUEST_MODEL) or self.attributes.get(TOOL_NAME)
         span_name = f"{name} {safe_suffix}" if safe_suffix else name
-        target = span_tracer if span_tracer is not None else _tracer
+        target = span_tracer
+        if target is None and signals is not None:
+            target = signals.tracer
         if target is not None:
             try:
                 from opentelemetry.trace import SpanKind
@@ -294,4 +321,6 @@ class Operation:
 
 def start_inference(model: str) -> Operation | None:
     """Start an inference attempt when either tracing or metrics are enabled."""
-    return Operation("chat", model=model, client=True) if _tracer is not None or _instruments else None
+    if (signals := _signals()) is None:
+        return None
+    return Operation("chat", model=model, client=True, signals=signals)
