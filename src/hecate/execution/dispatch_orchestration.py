@@ -591,6 +591,10 @@ async def _execute(
     # read entries resolve authorization on every use.
     entry_evidence_tracker = self._evidence_tracker(context, snapshot, str(engine_session))
     outcome = await entry.execute(
+        worker_run_ref=run_ref,
+        input_artifact_refs=list(context.input_artifact_refs),
+        artifact_binding=context.artifact_binding,
+        artifact_scopes=allowed_scopes if context.input_artifact_refs else None,
         resume_interrupted=resume_interrupted,
         execution_context={
             "session_id": str(engine_session),
@@ -657,20 +661,28 @@ async def _execute(
             await events.append_resequenced(envelope, workspace_id=context.workspace_id)
             if envelope.payload.get("type") == "message" and envelope.payload.get("content"):
                 content_parts.append(str(envelope.payload["content"]))
-        return {"status": "succeeded", "content": "".join(content_parts)}
+        return {
+            "status": "succeeded",
+            "content": "".join(content_parts),
+            **({"artifact_refs": outcome.artifact_refs} if outcome.artifact_refs else {}),
+        }
     result = outcome.result
     if not isinstance(result, dict):
         raise ValueError(f"unexpected entry result type {type(result)}")
     if context.agent_child_parent is not None:
         from hecate_runtime.accepted_decision import RunRef
 
-        return self._evaluate_delivery(
+        delivery = self._evaluate_delivery(
             str(result.get("content") or ""),
             context,
             task_ref=task_ref,
             run_ref=RunRef(issuer_domain=run_ref.issuer_domain, run_id=run_ref.id),
         )
-    return self._child_result(result, context)
+    else:
+        delivery = self._child_result(result, context)
+    if delivery.get("status") == "succeeded" and outcome.artifact_refs:
+        delivery["artifact_refs"] = outcome.artifact_refs
+    return delivery
 
 
 async def _issue_child_callback(
@@ -1049,6 +1061,7 @@ async def _run(
             "status": projection.get("state", "failed"),
             "content": str(projection.get("result_preview") or ""),
             "error": str(raw_error) if raw_error is not None else None,
+            **({"artifact_refs": projection["artifacts"]} if projection.get("artifacts") else {}),
         }
         await self._finish(
             db,
@@ -1321,6 +1334,31 @@ async def _run(
             if not any(action.get("pending_reconciliation") or action.get("active_claim") for action in actions):
                 raise
             exc = ExecutionStoppedError("reconciliation_required", str(exc), exc.action_ref)
+        if isinstance(exc, ExecutionStoppedError) and exc.reason_category == "artifact_binding_unverified":
+            actions = (
+                await asyncio.to_thread(self._store.list_run_actions, r_ref)
+                if hasattr(self._store, "list_run_actions")
+                else []
+            )
+            if any(action.get("pending_reconciliation") or action.get("active_claim") for action in actions):
+                exc = ExecutionStoppedError("reconciliation_required", "action outcome is not established")
+            else:
+                await self._finish(
+                    db,
+                    task_ref,
+                    r_ref,
+                    context,
+                    {
+                        "status": "failed",
+                        "content": "",
+                        "error": exc.detail,
+                        "error_category": exc.reason_category,
+                    },
+                    run=run,
+                    expected_revision=live_revision["value"],
+                    lease=lease,
+                )
+                return
         if isinstance(exc, ExecutionStoppedError) and exc.reason_category.startswith("approval_"):
             await self._finish(
                 db,

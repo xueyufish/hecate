@@ -276,6 +276,8 @@ class TaskRunRegistry:
             "authorization_snapshot",
             "authorization_surface",
             "harness_binding",
+            "input_artifact_refs",
+            "artifact_binding",
         }
         actual = {k: v for k, v in (run.execution_snapshot or {}).items() if k not in bookkeeping}
         expected = {k: v for k, v in (await self._execution_snapshot(deployment)).items() if k not in bookkeeping}
@@ -378,6 +380,9 @@ class TaskRunRegistry:
                     projection["artifacts"] = previous["artifacts"]
             elif outcome.get("error_category"):
                 projection["error_category"] = outcome["error_category"]
+        verified_refs = outcome.get("artifact_refs")
+        if state == "succeeded" and verified_refs:
+            projection["artifacts"] = verified_refs
         if projection != previous:
             run.projection = deepcopy(projection)
             await self._session.flush()

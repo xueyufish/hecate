@@ -73,6 +73,7 @@ class ChatCompletionRequest(BaseModel):
 
     model: str
     messages: list[ChatMessage]
+    input_artifact_refs: list[dict[str, str]] = Field(default_factory=list)
     stream: bool = False
     stream_options: ChatStreamOptions | None = None
     temperature: float | None = Field(None, ge=0, le=2)
@@ -88,6 +89,14 @@ class ChatCompletionRequest(BaseModel):
         default=None,
         description="Optional JSON Schema the final assistant content must satisfy (step5e structured output)",
     )
+
+    @field_validator("input_artifact_refs")
+    @classmethod
+    def validate_artifact_refs(cls, value: list[dict[str, str]]) -> list[dict[str, str]]:
+        """Validate and normalize the structured execution references."""
+        from hecate.execution.entry_events import normalize_artifact_refs
+
+        return normalize_artifact_refs(value)
 
     @field_validator("output_schema")
     @classmethod
@@ -550,7 +559,12 @@ async def _process_chat_impl(
         # never switch path mid-conversation.
         await record_session_path(db, request.session_id, resolved_path)
     use_enhanced = (
-        parsed_kb_ids or request.generate_opening or request.generate_suggestions or use_engine_loop or legacy_session
+        parsed_kb_ids
+        or request.generate_opening
+        or request.generate_suggestions
+        or use_engine_loop
+        or legacy_session
+        or request.input_artifact_refs
     )
 
     provider_cfg = await _get_provider_config(db, effective_model)
@@ -640,6 +654,7 @@ async def _process_chat_impl(
                     enable_suggestions=request.generate_suggestions,
                     skill_ref_manifest=getattr(agent, "_resolved_ref_manifest", None),
                     correlation=correlation_input,
+                    input_artifact_refs=request.input_artifact_refs,
                 )
                 result_gen = outcome.result
 
@@ -742,6 +757,12 @@ async def _process_chat_impl(
 
             async def retry_final(feedback: str) -> Any:
                 nonlocal usage
+                if request.input_artifact_refs:
+                    from hecate_runtime.errors import ExecutionStoppedError
+
+                    raise ExecutionStoppedError(
+                        "artifact_binding_unverified", "Artifact output repair requires a new governed turn"
+                    )
                 # Repair only the final answer: restarting the graph with tools
                 # would allow a formatting retry to repeat business actions.
                 retry = await call_llm.chat(
@@ -785,6 +806,7 @@ async def _process_chat_impl(
             enable_suggestions=request.generate_suggestions,
             skill_ref_manifest=getattr(agent, "_resolved_ref_manifest", None),
             correlation=correlation_input,
+            input_artifact_refs=request.input_artifact_refs,
             process_result=validate_final_result if request.output_schema is not None else None,
             output_schema=request.output_schema,
         )

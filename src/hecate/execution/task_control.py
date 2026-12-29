@@ -598,6 +598,16 @@ class TaskControlService:
                     "authorization intersection is enforced"
                 )
 
+        from hecate.execution.entry_events import normalize_artifact_refs
+
+        try:
+            artifact_refs = normalize_artifact_refs(input.get("input_artifact_refs", []))
+        except ValueError as exc:
+            raise TaskControlValidationError(str(exc)) from exc
+        if artifact_refs and any(input.get(key) is not None for key in ("handler", "workflow", "workflow_parent")):
+            raise TaskControlValidationError("Artifact inputs require an Agent execution")
+        if "input_artifact_refs" in input:
+            input = {**input, "input_artifact_refs": artifact_refs}
         digest_facts: dict[str, Any] = {"goal": goal, "agent_id": str(agent_id), "input": input, "stream": stream}
         if result_delivery is not None:
             # Only an explicit binding enters the digest: submissions made
@@ -620,6 +630,20 @@ class TaskControlService:
         authorization_grant = await self._task_authorization_policy.derive(
             self._db, workspace_id=workspace_id, agent_id=agent_id, user_id=user_id
         )
+        artifact_binding = None
+        if artifact_refs:
+            from hecate.execution.entry_service import ArtifactInputError, read_artifact_projection
+
+            if authorization_grant is None or user_id is None:
+                raise TaskControlValidationError("Artifact authority is unavailable")
+            try:
+                artifact_binding = (
+                    await read_artifact_projection(
+                        self._db, workspace_id, artifact_refs, authorization_grant.snapshot.source_scopes
+                    )
+                ).binding
+            except ArtifactInputError as exc:
+                raise TaskControlValidationError(str(exc)) from exc
         if "workflow" in input:
             # step6e: fail fast on a malformed declaration instead of
             # silently degrading the task into a plain agent run.
@@ -649,6 +673,8 @@ class TaskControlService:
             "workspace_id": str(workspace_id),
             "user_id": str(user_id) if user_id else None,
             "messages": messages,
+            **({"input_artifact_refs": artifact_refs} if "input_artifact_refs" in input else {}),
+            **({"artifact_binding": artifact_binding} if artifact_binding is not None else {}),
             "model": input.get("model"),
             "stream": stream,
             "identity_chain": chain.to_dict(),
@@ -2064,7 +2090,7 @@ class TaskControlService:
             )
         child_ref = task_ref_of(child.id)
         try:
-            await verify_child_call(self._store, t_ref, contract, wait=wait)
+            child_input = await verify_child_call(self._store, t_ref, contract, wait=wait)
         except (KeyError, TypeError, ValueError) as exc:
             return await self._reject_callback(
                 command_id, task, str(exc), issuer=issuer, callback_digest=callback_digest
@@ -2087,7 +2113,6 @@ class TaskControlService:
                 issuer=issuer,
                 callback_digest=callback_digest,
             )
-        child_input = await asyncio.to_thread(self._store.get_task_input, child_ref) or {}
         stamp = agent_child_stamp(child_input.get("agent_child_parent"))
         if (
             stamp is None
@@ -2143,6 +2168,53 @@ class TaskControlService:
             "usage": None,
             "budget": budget_facts,
         }
+        refs = child_input.get("input_artifact_refs")
+        if refs:
+            from hecate.contracts.execution.request import TaskAuthorizationSnapshot
+            from hecate.execution.entry_service import ArtifactInputError, read_artifact_projection
+            from hecate.execution.governance_revocation import read_freeze_verdict
+
+            # The wake's durable supplement carries only the verified child
+            # identity. The parent resolves fields again at its model boundary.
+            child_summary["content"] = None
+            child_summary["error"] = None
+            scopes: set[str] | None = None
+            parent_input = await asyncio.to_thread(self._store.get_task_input, t_ref) or {}
+            for task_id_at_source, persisted in ((task.id, parent_input), (child.id, child_input)):
+                run_id = uuid_or_none(persisted.get("platform_run_id"))
+                agent_id = uuid_or_none(persisted.get("agent_id"))
+                user_id = uuid_or_none(persisted.get("user_id"))
+                if run_id is None or agent_id is None or user_id is None:
+                    break
+                authority = await read_task_authority(
+                    self._db, workspace_id=workspace_id, task_id=task_id_at_source, run_id=run_id
+                )
+                run = await self._db.get(RunModel, run_id, populate_existing=True)
+                if authority.reason is not None or run is None:
+                    break
+                freeze = await read_freeze_verdict(
+                    self._db, workspace_id=workspace_id, agent_id=agent_id, deployment_id=run.deployment_id
+                )
+                if freeze.frozen:
+                    break
+                snapshot = (run.execution_snapshot or {}).get("authorization_snapshot")
+                grant = await self._task_authorization_policy.derive(
+                    self._db, workspace_id=workspace_id, agent_id=agent_id, user_id=user_id
+                )
+                if snapshot is None or grant is None:
+                    break
+                allowed = set(TaskAuthorizationSnapshot.from_dict(snapshot).source_scopes)
+                allowed &= set(grant.snapshot.source_scopes)
+                scopes = allowed if scopes is None else scopes & allowed
+            else:
+                binding = child_input.get("artifact_binding")
+                if child_state == "succeeded" and scopes is not None and isinstance(binding, str):
+                    try:
+                        await read_artifact_projection(self._db, workspace_id, refs, scopes, expected_binding=binding)
+                    except ArtifactInputError:
+                        pass
+                    else:
+                        child_summary["artifact_delivery"] = True
         # Close the delegation's quota loop: the acceptance hold settles to
         # the trusted used figure (unknown holds stay held, proven-zero
         # releases). The settle is idempotent per call identity and runs

@@ -366,6 +366,8 @@ class _DispatchContext:
     model: str | None
     stream: bool
     provided: dict[str, Any] | None
+    input_artifact_refs: tuple[dict[str, str], ...] = ()
+    artifact_binding: str | None = None
     # step6e: declarative child-step plan (parent side) and the parent
     # stamp (child side). Both come from the persisted task input.
     workflow_plan: WorkflowPlan | None = None
@@ -710,9 +712,28 @@ class PlatformTaskDispatcher:
                             )
                         ):
                             return None
-                        scopes &= await admitted_scopes(
-                            session, parent_input.get("platform_run_id"), uuid.UUID(parent_ref.id)
-                        )
+                        parent_run_id = parent_input.get("platform_run_id")
+                        scopes &= await admitted_scopes(session, parent_run_id, uuid.UUID(parent_ref.id))
+                        if scopes and context.input_artifact_refs and parent_run_id is not None:
+                            from hecate.execution.governance_revocation import read_freeze_verdict
+
+                            parent_run = await session.get(RunModel, uuid.UUID(parent_run_id))
+                            if parent_run is None:
+                                return None
+                            parent_authority = await read_task_authority(
+                                session,
+                                workspace_id=context.workspace_id,
+                                task_id=uuid.UUID(parent_ref.id),
+                                run_id=parent_run.id,
+                            )
+                            parent_freeze = await read_freeze_verdict(
+                                session,
+                                workspace_id=context.workspace_id,
+                                agent_id=parent_agent,
+                                deployment_id=parent_run.deployment_id,
+                            )
+                            if parent_authority.reason is not None or parent_freeze.frozen:
+                                return None
                         scopes &= await live_scopes(session, parent_agent)
                     return sorted(scopes)
             except Exception:  # noqa: BLE001 — unreadable authority cannot release protected evidence
@@ -724,6 +745,128 @@ class PlatformTaskDispatcher:
     def _allowed_source_scopes(self, context: _DispatchContext) -> Any:
         """Return the live, task-bounded evidence resolver for dispatch."""
         return self._source_scope_resolver(context)
+
+    async def _bind_artifact_port(
+        self,
+        db: AsyncSession,
+        port: Any,
+        context: _DispatchContext,
+        run_id: uuid.UUID,
+        tools: list[Any],
+        *,
+        controlled_rest_tool: str | None,
+    ) -> Any:
+        from hecate.execution.entry_service import (
+            ArtifactInputError,
+            ArtifactProjectionPort,
+            guard_artifact_surface,
+            read_artifact_projection,
+        )
+
+        task_ref = BackendRef(RefKind.TASK, PLATFORM_ISSUER, str(context.task_id))
+        list_revisions = getattr(self._store, "list_input_revisions", None)
+        revisions = (
+            await asyncio.to_thread(list_revisions, task_ref)
+            if list_revisions and context.controller_agent_children
+            else []
+        )
+        deliveries = [
+            row["content"]["child_task_id"]
+            for row in revisions
+            if row.get("source") == "agent_child_result" and row["content"].get("artifact_delivery") is True
+        ]
+        if not context.input_artifact_refs and not deliveries:
+            return port
+        await guard_artifact_surface(db, context.workspace_id, tools, controlled_rest_tool=controlled_rest_tool)
+
+        async def project() -> list[dict[str, Any]]:
+            from hecate.execution.governance_revocation import read_freeze_verdict
+
+            scopes = await self._allowed_source_scopes(context)()
+            if scopes is None:
+                raise ArtifactInputError("Artifact authority is unavailable")
+            async with self._db() as session:
+                run = await session.get(RunModel, run_id)
+                if run is None or run.workspace_id != context.workspace_id or run.task_id != context.task_id:
+                    raise ArtifactInputError("Artifact authority is unavailable")
+                freeze = await read_freeze_verdict(
+                    session,
+                    workspace_id=context.workspace_id,
+                    agent_id=context.agent_id,
+                    deployment_id=run.deployment_id,
+                )
+                authority = await read_task_authority(
+                    session, workspace_id=context.workspace_id, task_id=context.task_id, run_id=run_id
+                )
+                if freeze.frozen or authority.reason is not None:
+                    raise ArtifactInputError("Artifact authority is unavailable")
+                values: list[dict[str, Any]] = []
+                if context.input_artifact_refs:
+                    if context.artifact_binding is None:
+                        raise ArtifactInputError("Artifact authority is unavailable")
+                    values = (
+                        await read_artifact_projection(
+                            session,
+                            context.workspace_id,
+                            context.input_artifact_refs,
+                            scopes,
+                            expected_binding=context.artifact_binding,
+                        )
+                    ).fields
+                for child_id in deliveries:
+                    child_ref = BackendRef(RefKind.TASK, task_ref.issuer_domain, child_id)
+                    payload = await asyncio.to_thread(self._store.get_task_input, child_ref) or {}
+                    child = self._context_of(child_ref, payload)
+                    stamp = child.agent_child_parent or {}
+                    if (
+                        child.workspace_id != context.workspace_id
+                        or stamp.get("task_ref") != task_ref.to_dict()
+                        or not child.input_artifact_refs
+                        or child.artifact_binding is None
+                    ):
+                        raise ArtifactInputError("Artifact authority is unavailable")
+                    child_authority = await read_task_authority(
+                        session, workspace_id=context.workspace_id, task_id=child.task_id
+                    )
+                    child_run_id = uuid_or_none(child.platform_run_id)
+                    if child_run_id is None:
+                        raise ArtifactInputError("Artifact authority is unavailable")
+                    child_run = await session.get(RunModel, child_run_id)
+                    if child_authority.reason is not None or child_run is None:
+                        raise ArtifactInputError("Artifact authority is unavailable")
+                    child_freeze = await read_freeze_verdict(
+                        session,
+                        workspace_id=context.workspace_id,
+                        agent_id=child.agent_id,
+                        deployment_id=child_run.deployment_id,
+                    )
+                    if child_freeze.frozen:
+                        raise ArtifactInputError("Artifact authority is unavailable")
+                    child_scopes = await self._allowed_source_scopes(child)()
+                    if child_scopes is None:
+                        raise ArtifactInputError("Artifact authority is unavailable")
+                    child_projection = await read_artifact_projection(
+                        session,
+                        context.workspace_id,
+                        child.input_artifact_refs,
+                        set(scopes) & set(child_scopes),
+                        expected_binding=child.artifact_binding,
+                    )
+                    values.extend(child_projection.fields)
+                return values
+
+        async def guard_tool(name: str) -> None:
+            async with self._db() as session:
+                await guard_artifact_surface(
+                    session,
+                    context.workspace_id,
+                    [*tools, name],
+                    controlled_rest_tool=controlled_rest_tool,
+                )
+
+        wrapped = ArtifactProjectionPort(port, project, guard_tool)
+        await wrapped.verify()
+        return wrapped
 
     def _evidence_tracker(self, context: _DispatchContext, snapshot: dict[str, Any], engine_session: str) -> Any:
         """Build the persisting evidence tracker for one dispatch (M1-T5a S07).
@@ -909,6 +1052,8 @@ class PlatformTaskDispatcher:
             ControllerContinuationPolicy.from_declaration(controller_continuation)
             if not isinstance(payload.get("acceptance"), dict):
                 raise ValueError("controller.continuation requires a declared acceptance block")
+        from hecate.execution.entry_events import normalize_artifact_refs
+
         return _DispatchContext(
             task_id=uuid.UUID(task_ref.id),
             workspace_id=workspace_id,
@@ -919,6 +1064,10 @@ class PlatformTaskDispatcher:
             model=payload.get("model"),
             stream=bool(payload.get("stream")),
             provided=payload.get("provided"),
+            input_artifact_refs=tuple(normalize_artifact_refs(payload.get("input_artifact_refs", []))),
+            artifact_binding=payload.get("artifact_binding")
+            if isinstance(payload.get("artifact_binding"), str)
+            else None,
             fixed_handler=fixed_handler,
             workflow_plan=WorkflowChildTaskAdapter.plan(payload),
             workflow_parent=(payload["workflow_parent"] if isinstance(payload.get("workflow_parent"), dict) else None),
@@ -1337,6 +1486,11 @@ class PlatformTaskDispatcher:
             },
             **port_kwargs,
         )
+        unbound_port = port
+        port = await self._bind_artifact_port(
+            db, port, context, run.id, list(tool_definitions.values()), controlled_rest_tool=controlled_rest_tool
+        )
+        prefetch_scopes = controller_allowed_scopes if port is unbound_port else None
         hook = None
         if hasattr(self._store, "claim_ex"):
             from hecate_durable.runtime_hook import SqlActionLedgerHook
@@ -1572,7 +1726,7 @@ class PlatformTaskDispatcher:
                 "on_behalf_of_user": str(context.user_id) if context.user_id else None,
                 # M1-T5a S07: live retrieval grant for the prefetch channel
                 # and the persisting evidence capture.
-                "resolve_source_scopes": controller_allowed_scopes,
+                "resolve_source_scopes": prefetch_scopes,
                 "evidence_tracker": controller_evidence_tracker,
             },
             # Consumed input wakes ride as durable revisions at their causal
@@ -2474,6 +2628,9 @@ class PlatformTaskDispatcher:
         def correction_should_cancel() -> bool:
             return self._controller_should_cancel(task_ref, context)
 
+        port = await self._bind_artifact_port(
+            db, port, context, run.id, effective_tools, controlled_rest_tool=controlled_rest_tool
+        )
         assembled = assemble_platform_harness(
             port=port,
             model_config=model_config,

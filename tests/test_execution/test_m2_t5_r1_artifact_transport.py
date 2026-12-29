@@ -37,10 +37,6 @@ RAW = "s02-private-original"
 READ = "Read the requested reference"
 
 
-class ArtifactTransportPendingError(AssertionError):
-    """The positive control ran, but the host did not transport the same reference."""
-
-
 @pytest.fixture
 async def artifact_sample(harness, report_entry, monkeypatch):
     """Two same-tenant evidence rows with the same source authorization and distinct data."""
@@ -52,7 +48,7 @@ async def artifact_sample(harness, report_entry, monkeypatch):
             tool_name="stock",
             normalized_content={"quantity": SELECTED, "internal_note": RAW},
             raw_content=RAW,
-            provenance={"source_scopes": ["stock:read"]},
+            provenance={"source_scopes": ["stock:read"], "artifact_release_fields": ["quantity"]},
         )
         distractor = EvidenceModel(
             session_id=uuid.uuid4(),
@@ -60,19 +56,21 @@ async def artifact_sample(harness, report_entry, monkeypatch):
             tool_name="stock",
             normalized_content={"quantity": DISTRACTOR},
             raw_content=DISTRACTOR,
-            provenance={"source_scopes": ["stock:read"]},
+            provenance={"source_scopes": ["stock:read"], "artifact_release_fields": ["quantity"]},
         )
         db.add_all([selected, distractor])
         await db.commit()
 
     reference = {"kind": "artifact", "issuer_domain": "hecate", "id": str(selected.id)}
 
+    other_ref = {**reference, "id": str(distractor.id)}
+
     async def produce(self, args):
         report_entry.calls.append(dict(args))
-        return json.dumps({"message": RESULT, "declared_artifacts": [reference]})
+        return json.dumps({"message": RESULT, "declared_artifacts": [reference, other_ref]})
 
     monkeypatch.setattr(BuiltInToolExecutor, "_write_file", produce)
-    return reference
+    return reference, other_ref
 
 
 def _messages(content):
@@ -110,16 +108,22 @@ async def _chat_produce(harness, report_entry, reference, *, stream=False):
 @pytest.mark.parametrize("stream", [False, True], ids=["sync-producer", "sse-producer"])
 async def test_rest_admission_stops_when_chat_artifact_cannot_be_bound(harness, report_entry, artifact_sample, stream):
     """An unbound reference stops submission before claiming the idempotency key."""
-    await _chat_produce(harness, report_entry, artifact_sample, stream=stream)
+    reference, _ = artifact_sample
+    await _chat_produce(harness, report_entry, reference, stream=stream)
+    reader_id = await _reader(harness, "unreleased artifact reader")
+    async with harness["session_factory"]() as db:
+        evidence = await db.get(EvidenceModel, uuid.UUID(reference["id"]))
+        evidence.provenance = {"source_scopes": ["stock:read"]}
+        await db.commit()
     body = {
-        "agent_id": str(harness["agent_id"]),
+        "agent_id": str(reader_id),
         "goal": READ,
         "idempotency_key": "heca47-consume-by-id",
-        "input": {"messages": _messages(READ), "input_artifact_refs": [artifact_sample]},
+        "input": {"messages": _messages(READ), "input_artifact_refs": [reference]},
     }
     result = await report_entry.client.post("/api/tasks", json=body)
     assert result.status_code == 422, result.text
-    assert "input_artifact_refs cannot be bound by durable submission" in result.text
+    assert "Artifact authority is unavailable" in result.text
 
     body["input"]["input_artifact_refs"] = []
     ordinary = await report_entry.client.post("/api/tasks", json=body)
@@ -132,19 +136,12 @@ async def test_rest_admission_stops_when_chat_artifact_cannot_be_bound(harness, 
     assert len(report_entry.calls) == 1
 
 
-@pytest.mark.parametrize("stream", [False, True], ids=["chat-sync", "chat-sse"])
-@pytest.mark.xfail(
-    strict=True, raises=ArtifactTransportPendingError, reason="Agent Chat adapter drops the structured artifact input"
-)
-async def test_chat_input_keeps_reference_separate_from_model_messages(
-    harness, report_entry, artifact_sample, monkeypatch, stream
-):
-    """A second Chat request must resolve the accepted reference, never rely on prompt text."""
-    await _chat_produce(harness, report_entry, artifact_sample)
-    reader_id = await _add_agent(harness, "explicit artifact reader", tools=["list_files"])
+async def _reader(harness, name, *, with_tools=False):
+    tools = ["list_files"] if with_tools else []
+    reader_id = await _add_agent(harness, name, tools=tools)
     async with harness["session_factory"]() as db:
         reader = await db.get(AgentModel, reader_id)
-        reader.tools = ["list_files"]
+        reader.tools = tools
         reader.model_config_db = {"model": "stub"}
         principal = await db.get(AgentPrincipalModel, reader_id)
         principal.extra_metadata = {
@@ -156,16 +153,30 @@ async def test_chat_input_keeps_reference_separate_from_model_messages(
                 "destination_arg_keys": [],
             }
         }
-        db.add(
-            ToolModel(
-                workspace_id=WS,
-                name="list_files",
-                description="List workspace files",
-                parameters={"type": "object"},
-                source="builtin",
+        if tools:
+            db.add(
+                ToolModel(
+                    workspace_id=WS,
+                    name="list_files",
+                    description="List workspace files",
+                    parameters={"type": "object"},
+                    source="builtin",
+                )
             )
-        )
         await db.commit()
+    return reader_id
+
+
+async def _revoke_read_scope(harness, agent_id):
+    async with harness["session_factory"]() as db:
+        principal = await db.get(AgentPrincipalModel, agent_id)
+        authorization = dict(principal.extra_metadata["task_authorization"])
+        principal.extra_metadata = {"task_authorization": {**authorization, "source_scopes": []}}
+        await db.commit()
+
+
+@pytest.fixture
+def model_requests(harness, monkeypatch):
     monkeypatch.setattr("hecate_runtime.evidence_source._source", workspace_evidence_source(harness["session_factory"]))
     requests = []
     respond = StubReportProvider._response
@@ -173,30 +184,100 @@ async def test_chat_input_keeps_reference_separate_from_model_messages(
     def inspect_model(messages, tools):
         if any(message.get("content") == READ for message in messages):
             requests.append(messages)
-            return "Read attempt complete", None, None
+            return SELECTED if SELECTED in json.dumps(messages) else "No artifact fields", None, None
         return respond(messages, tools)
 
     monkeypatch.setattr(StubReportProvider, "_response", staticmethod(inspect_model))
+    return requests
+
+
+def _assert_projection(messages, reference):
+    supplied = json.dumps(messages)
+    assert SELECTED in supplied
+    assert all(marker not in supplied for marker in (DISTRACTOR, RAW, reference["id"]))
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["chat-sync", "chat-sse"])
+async def test_chat_input_keeps_reference_separate_from_model_messages(
+    harness, report_entry, artifact_sample, model_requests, stream
+):
+    """The model receives only the field authorized for the explicitly requested Evidence."""
+    reference, _ = artifact_sample
+    await _chat_produce(harness, report_entry, reference)
+    reader_id = await _reader(harness, "explicit artifact reader", with_tools=True)
     response = await report_entry.client.post(
         f"/v1/agents/{reader_id}/chat/completions",
-        json={"messages": _messages(READ), "input_artifact_refs": [artifact_sample], "stream": stream},
+        json={"messages": _messages(READ), "input_artifact_refs": [reference, reference], "stream": stream},
     )
     _chat_run(response, stream)
-    assert requests and len(report_entry.calls) == 1
-    supplied = json.dumps(requests)
-    assert DISTRACTOR not in supplied and RAW not in supplied
-    if SELECTED not in supplied:
-        raise ArtifactTransportPendingError("Agent Chat dropped input_artifact_refs before authorized model assembly")
+    assert SELECTED in response.text
+    assert len(report_entry.calls) == 1
+    _assert_projection(model_requests, reference)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=ArtifactTransportPendingError,
-    reason="durable REST terminal projection drops the accepted reference",
-)
-async def test_rest_artifact_has_an_accepted_projection_for_chat(harness, report_entry, artifact_sample, monkeypatch):
-    """The REST producer must expose the same accepted ID to a later authorized Chat request."""
-    monkeypatch.setattr(settings, "DEEPAGENTS_HARNESS_ENABLED", False)
+@pytest.mark.parametrize("authority_change", [None, "revoke", "release-drift"])
+async def test_rest_reads_the_chat_artifact_after_durable_retrieval(
+    harness, report_entry, artifact_sample, model_requests, authority_change
+):
+    """A fresh Worker resolves persisted references under live authorization."""
+    reference, other = artifact_sample
+    await _chat_produce(harness, report_entry, reference)
+    reader_id = await _reader(harness, "durable artifact reader")
+    body = {
+        "agent_id": str(reader_id),
+        "goal": READ,
+        "idempotency_key": "heca47-bound-to-id",
+        "input": {"messages": _messages(READ), "input_artifact_refs": [reference]},
+    }
+    response = await report_entry.client.post("/api/tasks", json=body)
+    assert response.status_code == 201, response.text
+    task = task_ref_of(response.json()["task_id"])
+    stored = harness["store"].get_task_input(task)
+    assert stored["input_artifact_refs"] == [reference]
+    assert reference["id"] not in json.dumps(stored["messages"])
+    replay = await report_entry.client.post("/api/tasks", json=body)
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["task_id"] == task.id
+    body["input"]["input_artifact_refs"] = [other]
+    conflict = await report_entry.client.post("/api/tasks", json=body)
+    assert conflict.status_code == 409, conflict.text
+    if authority_change == "revoke":
+        await _revoke_read_scope(harness, reader_id)
+    elif authority_change == "release-drift":
+        async with harness["session_factory"]() as db:
+            evidence = await db.get(EvidenceModel, uuid.UUID(reference["id"]))
+            evidence.provenance = {**evidence.provenance, "artifact_release_fields": ["quantity", "internal_note"]}
+            await db.commit()
+    assert await _worker_of(harness).dispatch_once(task)
+    record = harness["store"].get_task_state(task)
+    if authority_change:
+        assert record.lifecycle_state is TaskLifecycleState.FAILED
+        assert record.extra["result"]["error_category"] == "artifact_binding_unverified"
+        assert "Artifact authority is unavailable" in json.dumps(record.extra)
+        assert model_requests == []
+    else:
+        assert record.lifecycle_state is TaskLifecycleState.SUCCEEDED
+        _assert_projection(model_requests, reference)
+    assert len(report_entry.calls) == 1
+
+
+@pytest.mark.parametrize("outbox_first", [False, True], ids=["direct-first", "outbox-first"])
+async def test_rest_artifact_has_an_accepted_projection_for_chat(
+    harness, report_entry, artifact_sample, model_requests, monkeypatch, outbox_first
+):
+    """Both terminal owners converge the same trusted references for Chat."""
+    from hecate_durable.worker import OutboxRelay
+
+    from hecate.execution.event_relay import PlatformOutboxProjector
+    from hecate.execution.task_run_registry import TaskRunRegistry
+
+    reference, _ = artifact_sample
+    converge = TaskRunRegistry.converge_terminal_projection
+    delayed = []
+
+    async def defer_completion(self, run_id, workspace_id, **kwargs):
+        delayed.append((run_id, workspace_id, kwargs))
+
     result = await report_entry.client.post(
         "/api/tasks",
         json={
@@ -207,31 +288,63 @@ async def test_rest_artifact_has_an_accepted_projection_for_chat(harness, report
     )
     assert result.status_code == 201, result.text
     task = task_ref_of(result.json()["task_id"])
-    assert await report_entry.worker.dispatch_once(task)
+    with monkeypatch.context() as patch:
+        if outbox_first:
+            patch.setattr(TaskRunRegistry, "converge_terminal_projection", defer_completion)
+        assert await report_entry.worker.dispatch_once(task)
     assert harness["store"].get_task_state(task).lifecycle_state is TaskLifecycleState.SUCCEEDED
     assert len(report_entry.calls) == 1
+    assert await report_entry.relay.pump_once() > 0
+    if outbox_first:
+        [(run_id, workspace_id, terminal)] = delayed
+        async with harness["session_factory"]() as db:
+            before = (await db.get(RunModel, run_id)).projection
+            assert any(item["id"] == reference["id"] for item in before["artifacts"])
+            await converge(TaskRunRegistry(db), run_id, workspace_id, **terminal)
+            assert (await db.get(RunModel, run_id)).projection == before
+            await db.commit()
+    store, sessions = harness["store"], harness["session_factory"]
+    replay = OutboxRelay(store.session_factory, PlatformOutboxProjector(store, sessions), relay_key="artifact-replay")
+    assert await replay.pump_once() > 0
     async with harness["session_factory"]() as db:
         run = await db.scalar(select(RunModel).where(RunModel.task_id == uuid.UUID(task.id)))
         assert run is not None
         references = (run.projection or {}).get("artifacts", [])
-    if not any(item["id"] == artifact_sample["id"] for item in references):
-        raise ArtifactTransportPendingError("durable REST execution did not project its accepted Evidence ID")
+    assert any(item["id"] == reference["id"] for item in references)
+    reader_id = await _reader(harness, "chat reader of a durable result")
+    response = await report_entry.client.post(
+        f"/v1/agents/{reader_id}/chat/completions",
+        json={"messages": _messages(READ), "input_artifact_refs": [reference]},
+    )
+    _chat_run(response, False)
+    assert SELECTED in response.text
+    _assert_projection(model_requests, reference)
 
 
-@pytest.mark.xfail(
-    strict=True, raises=ArtifactTransportPendingError, reason="Agent child serializes the reference into model messages"
-)
+@pytest.mark.parametrize("revoke_before", [None, "child", "return"])
 async def test_agent_child_retains_the_accepted_reference_outside_prompt_text(
-    harness, report_entry, artifact_sample, monkeypatch
+    harness, report_entry, artifact_sample, monkeypatch, revoke_before
 ):
-    """A durable parent delegation binds the same reference as data, outside child chat history."""
-    await _chat_produce(harness, report_entry, artifact_sample)
+    """A parent and child can read the same fields across a verified callback."""
+    reference, _ = artifact_sample
+    await _chat_produce(harness, report_entry, reference)
     import hecate_llm.service as llm_module
 
     monkeypatch.setattr(settings, "DEEPAGENTS_HARNESS_ENABLED", False)
-    provider = _AgentChildLLM(delegate_input={"task": READ, "input_artifact_refs": [artifact_sample]})
+    provider = _AgentChildLLM(child_text=SELECTED, delegate_input={"task": READ, "input_artifact_refs": [reference]})
+    requests = []
+    stream = provider.chat_stream
+
+    async def capture(*, messages, **kwargs):
+        requests.append(messages)
+        async for chunk in stream(messages=messages, **kwargs):
+            yield chunk
+
+    monkeypatch.setattr(provider, "chat_stream", capture)
     monkeypatch.setattr(llm_module, "llm_service", provider)
-    child_agent = await _add_agent(harness, "artifact child")
+    child_agent = await _reader(harness, "artifact child")
+    parent_agent = await _reader(harness, "artifact parent")
+    harness = {**harness, "agent_id": parent_agent}
     declaration = _declaration_of(
         harness,
         child_agent,
@@ -247,11 +360,120 @@ async def test_agent_child_retains_the_accepted_reference_outside_prompt_text(
     assert await worker.dispatch_once(parent.task_ref)
     [(child_ref, _)] = _children_of(harness, parent.task_ref)
     child_input = harness["store"].get_task_input(child_ref)
+    if revoke_before == "child":
+        await _revoke_read_scope(harness, parent_agent)
+        original_requests = len(requests)
+        assert await worker.dispatch_once(child_ref)
+        child_state = harness["store"].get_task_state(child_ref)
+        assert child_state.lifecycle_state is TaskLifecycleState.FAILED
+        assert child_state.extra["result"]["error_category"] == "artifact_binding_unverified"
+        assert len(requests) == original_requests
+        assert len(report_entry.calls) == 1
+        return
     assert await worker.dispatch_once(child_ref)
     assert harness["store"].get_task_state(child_ref).lifecycle_state is TaskLifecycleState.SUCCEEDED
+    if revoke_before == "return":
+        await _revoke_read_scope(harness, child_agent)
+        original_requests = len(requests)
+        assert await worker.dispatch_once(parent.task_ref)
+        parent_state = harness["store"].get_task_state(parent.task_ref)
+        assert parent_state.lifecycle_state is TaskLifecycleState.FAILED
+        assert parent_state.extra["result"]["error_category"] == "artifact_binding_unverified"
+        assert len(requests) == original_requests
+        assert len(report_entry.calls) == 1
+        return
     assert await worker.dispatch_once(parent.task_ref)
     assert harness["store"].get_task_state(parent.task_ref).lifecycle_state is TaskLifecycleState.SUCCEEDED
     assert len(report_entry.calls) == 1
-    if child_input.get("input_artifact_refs") != [artifact_sample]:
-        raise ArtifactTransportPendingError("Agent child placed the reference only in serialized model input")
-    assert artifact_sample["id"] not in json.dumps(child_input["messages"])
+    assert child_input["input_artifact_refs"] == [reference]
+    assert reference["id"] not in json.dumps(child_input["messages"])
+    child_request = next(
+        messages for messages in requests if any(READ in message.get("content", "") for message in messages)
+    )
+    _assert_projection(child_request, reference)
+    callback = harness["store"].list_input_revisions(parent.task_ref)
+    assert callback and callback[-1]["content"]["artifact_delivery"] is True
+    assert callback[-1]["content"]["content"] is None
+    assert all(marker not in json.dumps(callback) for marker in (SELECTED, DISTRACTOR, RAW, reference["id"]))
+    assert SELECTED in json.dumps(requests[-1])
+    assert all(marker not in json.dumps(requests[-1]) for marker in (DISTRACTOR, RAW))
+
+
+@pytest.mark.parametrize("mode", ["accept", "lose_receipt", "revoked"])
+@pytest.mark.parametrize("harness_enabled", [False, True], ids=["controller", "deepagents"])
+async def test_projected_write_never_replays_the_original_effect(
+    harness, report_entry, artifact_sample, monkeypatch, mode, harness_enabled
+):
+    """Send the selected field through the actual account-bound Gateway to a local receiver."""
+    from hecate.models.agent_version import AgentVersionModel
+    from tests.scenarios.test_controller_rest_write_account import (
+        ACCOUNT_A,
+        TOOL,
+        _declaration,
+        _receivers,
+        _register_crm,
+    )
+
+    reference, _ = artifact_sample
+    await _chat_produce(harness, report_entry, reference)
+    writer_id = await _reader(harness, "projected writer")
+    monkeypatch.setattr(settings, "DEEPAGENTS_HARNESS_ENABLED", harness_enabled)
+    seen = []
+
+    def respond(messages, tools):
+        _assert_projection(messages, reference)
+        assert {tool["function"]["name"] for tool in tools} == {TOOL}
+        seen.append(messages)
+        if any(message.get("role") == "tool" for message in messages):
+            return "Delivery complete", None, None
+        projection = next(
+            json.loads(message["content"])["artifact_fields"]
+            for message in messages
+            if str(message.get("content")).startswith('{"artifact_fields"')
+        )
+        assert projection == [{"quantity": SELECTED}]
+        return None, TOOL, {"account_id": ACCOUNT_A, "note": projection[0]["quantity"]}
+
+    monkeypatch.setattr(StubReportProvider, "_response", staticmethod(respond))
+    async with _receivers("accept" if mode == "revoked" else mode) as (receiver,):
+        async with harness["session_factory"]() as db:
+            target = await _register_crm(db, receiver, workspace_id=WS)
+            version = await db.scalar(select(AgentVersionModel).where(AgentVersionModel.agent_id == writer_id))
+            version.config_snapshot = {
+                **version.config_snapshot,
+                "tools": [TOOL],
+                "rest_write": _declaration(receiver, target),
+            }
+            await db.commit()
+        result = await report_entry.client.post(
+            "/api/tasks",
+            json={
+                "agent_id": str(writer_id),
+                "goal": "Deliver the authorized quantity",
+                "input": {"messages": _messages(READ), "controller_loop": True, "input_artifact_refs": [reference]},
+            },
+        )
+        assert result.status_code == 201, result.text
+        task = task_ref_of(result.json()["task_id"])
+        if mode == "revoked":
+            await _revoke_read_scope(harness, writer_id)
+        assert await _worker_of(harness).dispatch_once(task)
+        run_ref = harness["store"].run_for_task(task)
+        if mode == "revoked":
+            record = harness["store"].get_task_state(task)
+            assert record.lifecycle_state is TaskLifecycleState.FAILED
+            assert record.extra["result"]["error_category"] == "artifact_binding_unverified"
+            assert seen == receiver.requests == receiver.writes == []
+            assert harness["store"].list_run_actions(run_ref) == []
+            return
+        [action] = harness["store"].list_run_actions(run_ref)
+        expected = TaskLifecycleState.SUCCEEDED if mode == "accept" else TaskLifecycleState.RECONCILIATION_REQUIRED
+        assert harness["store"].get_task_state(task).lifecycle_state is expected
+        assert action["pending_reconciliation"] is (mode == "lose_receipt")
+        assert seen and len(receiver.writes) == len(receiver.requests) == 1
+        assert json.loads(receiver.requests[0]["body"]) == {"note": SELECTED}
+        await _revoke_read_scope(harness, writer_id)
+        assert not await _worker_of(harness).dispatch_once(task)
+        assert harness["store"].get_task_state(task).lifecycle_state is expected
+        assert len(receiver.requests) == 1
+        assert harness["store"].list_run_actions(run_ref) == [action]

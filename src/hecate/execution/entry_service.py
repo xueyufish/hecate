@@ -18,9 +18,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
+import math
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
@@ -57,6 +59,7 @@ class CorrelationInput:
     session_id: uuid.UUID | None = None
     goal: str | None = None
     existing_task_id: uuid.UUID | None = None
+    artifact_refs: tuple[dict[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -93,10 +96,208 @@ class ExecutionOutcome:
 
     result: Any
     correlation: CorrelationResult = field(default_factory=lambda: _MISSING)
+    artifact_refs: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def correlated(self) -> bool:
         return self.correlation.status == CORRELATION_REGISTERED
+
+
+class ArtifactInputError(ValueError):
+    """A protected input cannot be released under the bound authority."""
+
+
+def _trusted_string_list(value: Any, *, allow_empty: bool) -> set[str]:
+    if (
+        not isinstance(value, list)
+        or (not allow_empty and not value)
+        or any(not isinstance(item, str) or not item or item.strip() != item for item in value)
+    ):
+        raise ArtifactInputError("Artifact authority is unavailable")
+    return set(value)
+
+
+@dataclass(frozen=True, slots=True)
+class ArtifactProjection:
+    """Permitted values and the server-owned release authority bound at admission."""
+
+    fields: list[dict[str, Any]]
+    binding: str
+
+
+async def read_artifact_projection(
+    db: AsyncSession,
+    workspace_id: uuid.UUID,
+    refs: Collection[dict[str, str]],
+    allowed_scopes: Collection[str],
+    *,
+    expected_binding: str | None = None,
+) -> ArtifactProjection:
+    """Resolve only accepted IDs and disclose only fields authorized by evidence provenance."""
+    from hecate_runtime.action_ledger import tool_arguments_digest
+    from sqlalchemy import cast, func
+    from sqlalchemy.dialects.postgresql import JSONB
+
+    from hecate.models.evidence import EvidenceModel
+    from hecate.models.run import RunModel, RunOrigin
+
+    dialect = db.get_bind().dialect.name
+    projected = []
+    bindings = []
+    for ref in refs:
+        evidence = await db.scalar(
+            select(EvidenceModel)
+            .where(
+                EvidenceModel.id == uuid.UUID(ref["id"]),
+                EvidenceModel.workspace_id == workspace_id,
+                ~EvidenceModel.deleted,
+                ~EvidenceModel.is_error,
+            )
+            .execution_options(populate_existing=True)
+        )
+        if evidence is None or not isinstance(evidence.provenance, dict):
+            raise ArtifactInputError("Artifact authority is unavailable")
+        if dialect == "postgresql":
+            matches = cast(RunModel.projection["artifacts"], JSONB).contains([ref])
+        elif dialect == "sqlite":
+            entries = func.json_each(RunModel.projection, "$.artifacts").table_valued("value")
+            matches = (
+                select(1)
+                .select_from(entries)
+                .where(*(func.json_extract(entries.c.value, f"$.{key}") == value for key, value in ref.items()))
+                .correlate(RunModel)
+                .exists()
+            )
+        else:
+            raise ArtifactInputError("Artifact authority is unavailable")
+        production = (
+            await db.execute(
+                select(RunModel.id, RunModel.projection["artifacts"])
+                .where(
+                    RunModel.workspace_id == workspace_id,
+                    RunModel.issuer_domain == ref["issuer_domain"],
+                    RunModel.origin == RunOrigin.PLATFORM,
+                    RunModel.control_owner == "platform",
+                    ~RunModel.deleted,
+                    RunModel.projection["state"].as_string() == "succeeded",
+                    matches,
+                )
+                .order_by(RunModel.created_at, RunModel.id)
+                .limit(1)
+            )
+        ).one_or_none()
+        if production is None:
+            raise ArtifactInputError("Artifact authority is unavailable")
+        producer_id, artifacts = production
+        accepted = next(
+            (
+                item
+                for item in artifacts or []
+                if isinstance(item, dict) and all(item.get(key) == value for key, value in ref.items())
+            ),
+            None,
+        )
+        if accepted is None:
+            raise ArtifactInputError("Artifact authority is unavailable")
+        required = _trusted_string_list(evidence.provenance.get("source_scopes"), allow_empty=True)
+        required |= _trusted_string_list(accepted.get("source_scopes", []), allow_empty=True)
+        if not required.issubset(allowed_scopes):
+            raise ArtifactInputError("Artifact authority is unavailable")
+
+        fields = _trusted_string_list(evidence.provenance.get("artifact_release_fields"), allow_empty=False)
+        content = evidence.normalized_content
+        if not isinstance(content, dict) or not fields <= content.keys():
+            raise ArtifactInputError("Artifact projection is unavailable")
+        projection = {name: content[name] for name in sorted(fields)}
+        if any(
+            value is not None
+            and (type(value) not in (str, int, float, bool) or (isinstance(value, float) and not math.isfinite(value)))
+            for value in projection.values()
+        ):
+            raise ArtifactInputError("Artifact projection is unavailable")
+        projected.append(projection)
+        bindings.append(
+            {**ref, "producer_run_id": str(producer_id), "required_scopes": sorted(required), "fields": sorted(fields)}
+        )
+    binding = tool_arguments_digest(bindings)
+    if expected_binding is not None and binding != expected_binding:
+        raise ArtifactInputError("Artifact authority is unavailable")
+    return ArtifactProjection(projected, binding)
+
+
+async def guard_artifact_surface(
+    db: AsyncSession, workspace_id: uuid.UUID, tools: list[Any], *, controlled_rest_tool: str | None = None
+) -> None:
+    """Count the explicit Evidence channel as untrusted and confidential input."""
+    from hecate.tools.skill.governance import (
+        CONFIDENTIAL,
+        UNTRUSTED,
+        SkillGovernanceError,
+        check_rule_of_two,
+        tool_capabilities,
+        tool_names,
+    )
+
+    names = tool_names(tools)
+    capabilities = await tool_capabilities(db, workspace_id, names, controlled_rest_tool=controlled_rest_tool)
+    try:
+        check_rule_of_two(capabilities | UNTRUSTED | CONFIDENTIAL)
+        if controlled_rest_tool is not None and controlled_rest_tool in names:
+            other_capabilities = await tool_capabilities(db, workspace_id, names - {controlled_rest_tool})
+            if other_capabilities & CONFIDENTIAL:
+                raise SkillGovernanceError("A projected write cannot reacquire confidential input through other tools")
+    except SkillGovernanceError as exc:
+        raise ExecutionStoppedError("skill_governance_blocked", str(exc)) from exc
+
+
+class ArtifactProjectionPort:
+    """Supply a newly authorized projection only at the model boundary."""
+
+    def __init__(
+        self,
+        inner: Any,
+        projection: Callable[[], Awaitable[list[dict[str, Any]]]],
+        tool_guard: Callable[[str], Awaitable[None]],
+    ) -> None:
+        self._inner = inner
+        self._projection = projection
+        self._tool_guard = tool_guard
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    async def verify(self) -> list[dict[str, Any]]:
+        """Fail before disclosing a projection if current authority cannot release it."""
+        try:
+            return await self._projection()
+        except ArtifactInputError as exc:
+            raise ExecutionStoppedError("artifact_binding_unverified", str(exc)) from exc
+
+    async def _messages(self, messages: list[dict]) -> list[dict]:
+        fields = await self.verify()
+        return [*messages, {"role": "user", "content": json.dumps({"artifact_fields": fields})}]
+
+    async def llm_invoke(self, messages: list[dict], config: dict) -> AsyncIterator[str]:
+        """Scope text-model input to the explicitly requested fields."""
+        async for chunk in self._inner.llm_invoke(await self._messages(messages), config):
+            yield chunk
+
+    async def llm_invoke_structured(self, messages: list[dict], config: dict) -> AsyncIterator[dict[str, Any]]:
+        """Scope structured model input without persisting artifact content in history."""
+        async for chunk in self._inner.llm_invoke_structured(await self._messages(messages), config):
+            yield chunk
+
+    async def tool_execute(self, name: str, args: dict, context: dict | None = None) -> Any:
+        """Recheck the artifact and current tool before dispatch."""
+        await self.verify()
+        await self._tool_guard(name)
+        return await self._inner.tool_execute(name, args, context)
+
+    async def tool_execute_sandbox(self, name: str, args: dict, context: dict | None = None) -> Any:
+        """Recheck the artifact and current tool before a sandbox dispatch."""
+        await self.verify()
+        await self._tool_guard(name)
+        return await self._inner.tool_execute_sandbox(name, args, context)
 
 
 class EntryExecutionService:
@@ -157,20 +358,16 @@ class EntryExecutionService:
         # rollback; without one the legacy savepoint path keeps the caller's
         # transaction semantics and durability is not guaranteed.
         self._registry_session_factory = registry_session_factory
-        self._service = ControllerEntryEngine(
-            port=port,
-            db=db,
-            event_store=self._event_store,
-            checkpoint_store=self._checkpoint_store,
-            access_policy=access_policy,
-            approval_callback=approval_callback,
-            tool_policy_rules=tool_policy_rules,
-            middleware_chains=middleware_chains,
-            denial_tracker=denial_tracker,
-            suggestion_service=suggestion_service,
-            action_hook=action_hook if action_hook is not None else InProcessActionLedger(),
-            durable_store=durable_store,
-        )
+        self._controller_kwargs = {
+            **self._engine_kwargs,
+            "db": db,
+            "event_store": self._event_store,
+            "checkpoint_store": self._checkpoint_store,
+            "suggestion_service": suggestion_service,
+            "action_hook": action_hook if action_hook is not None else InProcessActionLedger(),
+            "durable_store": durable_store,
+        }
+        self._service = ControllerEntryEngine(port=port, **self._controller_kwargs)
 
     @staticmethod
     async def submit_task(
@@ -188,10 +385,6 @@ class EntryExecutionService:
         verified_schedule_trigger: bool = False,
     ) -> SubmitResult:
         """Submit one durable execution through the shared task control service."""
-        if input.get("input_artifact_refs", []) != []:
-            from hecate.execution.task_control import TaskControlValidationError
-
-            raise TaskControlValidationError("input_artifact_refs cannot be bound by durable submission")
         return await task_control.submit(
             workspace_id=workspace_id,
             user_id=user_id,
@@ -323,6 +516,10 @@ class EntryExecutionService:
         process_result: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
         output_schema: dict[str, Any] | None = None,
         legacy_session_registry: Any | None = None,
+        worker_run_ref: BackendRef | None = None,
+        input_artifact_refs: list[dict[str, str]] | None = None,
+        artifact_binding: str | None = None,
+        artifact_scopes: Callable[[], Awaitable[list[str] | None]] | None = None,
         **execute_kwargs: Any,
     ) -> ExecutionOutcome:
         """Delegate to the platform adapter and correlate the execution.
@@ -338,6 +535,10 @@ class EntryExecutionService:
         For a harness run, output_schema is accepted inside its durable terminal boundary.
         """
         correlation = correlation or CorrelationInput()
+        from hecate.execution.entry_events import normalize_artifact_refs
+
+        refs = normalize_artifact_refs(input_artifact_refs if input_artifact_refs is not None else [])
+        correlation = replace(correlation, artifact_refs=tuple(refs))
         session_id = execute_kwargs.get("session_id")
         has_supplied_session_id = session_id is not None or correlation.session_id is not None
         if session_id is None:
@@ -385,6 +586,11 @@ class EntryExecutionService:
         # One mapper per execution keeps the run's envelope sequence monotonic
         # across stream events and the terminal envelope.
         mapper = self._mapper(correlation_result)
+        artifact_correlation = correlation_result
+        if worker_run_ref is not None:
+            if correlation_result.task_ref is None or correlation.existing_task_id is None:
+                raise ExecutionStoppedError("artifact_binding_unverified", "Worker Run requires a registered Task")
+            artifact_correlation = replace(correlation_result, run_ref=worker_run_ref)
         if correlation_result.run_ref is not None:
             # The correlated run is the controller chain's identity: a resume
             # or approval wake replays this run's committed decisions instead
@@ -410,7 +616,31 @@ class EntryExecutionService:
             execute_kwargs["ownership"] = DecisionOwnership(
                 lease_key=f"entry:{owner_id}", fence_token=1, holder=f"entry:{owner_id}"
             )
+        artifact_port = None
         try:
+            if refs:
+                if self._db is None or workspace_id is None or artifact_correlation.run_ref is None:
+                    raise ExecutionStoppedError("artifact_binding_unverified", "Artifact Run authority is unavailable")
+                if worker_run_ref is None and has_supplied_session_id:
+                    raise ExecutionStoppedError(
+                        "artifact_binding_unverified", "Artifact input requires a fresh session"
+                    )
+                await guard_artifact_surface(self._db, workspace_id, execute_kwargs.get("tools") or [])
+
+                async def guard_tool(name: str) -> None:
+                    async with self._finalize_txn() as registry:
+                        await guard_artifact_surface(registry.session, workspace_id, [name])
+
+                artifact_port = ArtifactProjectionPort(
+                    self._port,
+                    self._artifact_projection_loader(
+                        correlation, artifact_correlation.run_ref, artifact_scopes, artifact_binding
+                    ),
+                    guard_tool,
+                )
+                await artifact_port.verify()
+                context = execute_kwargs.get("execution_context") or {}
+                execute_kwargs["execution_context"] = {**context, "resolve_source_scopes": None}
             if admission_error is not None:
                 raise admission_error
             if legacy_session_registry is not None:
@@ -435,13 +665,32 @@ class EntryExecutionService:
                 # approval decision surface cannot resolve responsibility.
                 execute_kwargs.setdefault("agent_id", correlation.agent_id)
                 execute_kwargs.setdefault("user_id", correlation.user_id)
-                result = await self._harness.execute(output_schema=output_schema, **execute_kwargs)
+                harness = self._harness
+                if artifact_port is not None:
+                    from hecate.execution.harness_entry import HarnessEntryEngine
+
+                    harness = HarnessEntryEngine(
+                        artifact_port,
+                        db=self._db,
+                        checkpoint_store=self._checkpoint_store,
+                        event_store=self._event_store,
+                        registry_session_factory=self._registry_session_factory,
+                        **self._engine_kwargs,
+                    )
+                result = await harness.execute(output_schema=output_schema, **execute_kwargs)
                 if output_schema is not None:
                     process_result = None  # The harness has already accepted its final output.
             else:
                 await self._guard_evidence_prefetch(execute_kwargs, workspace_id)
-                result = await self._service.execute(**execute_kwargs)
+                service = self._service
+                if artifact_port is not None:
+                    from hecate.execution.controller_entry import ControllerEntryEngine
+
+                    service = ControllerEntryEngine(port=artifact_port, **self._controller_kwargs)
+                result = await service.execute(**execute_kwargs)
             if not hasattr(result, "__aiter__"):
+                if artifact_port is not None:
+                    await artifact_port.verify()
                 await self._record_engine_events(correlation_result, result, mapper=mapper)
                 if process_result is not None:
                     if not isinstance(result, dict):
@@ -452,11 +701,15 @@ class EntryExecutionService:
                 await self._finalize_failure(correlation_result, workspace_id, exc, mapper=mapper)
             raise
         if hasattr(result, "__aiter__"):
+            artifact_refs: list[dict[str, Any]] = []
             return ExecutionOutcome(
-                result=self._finalizing_stream(result, correlation_result, workspace_id),
+                result=self._finalizing_stream(
+                    result, correlation_result, workspace_id, artifact_correlation, artifact_refs, artifact_port
+                ),
                 correlation=correlation_result,
+                artifact_refs=artifact_refs,
             )
-        accepted, rejected = await self._extract_artifacts(result, correlation_result, workspace_id)
+        accepted, rejected = await self._extract_artifacts(result, artifact_correlation, workspace_id)
         if mapper is not None:
             with contextlib.suppress(Exception):
                 await mapper.write_terminal_envelope(
@@ -467,7 +720,64 @@ class EntryExecutionService:
         await self._finalize_success(
             correlation_result, workspace_id, result, artifacts=accepted or None, mapper=mapper
         )
-        return ExecutionOutcome(result=result, correlation=correlation_result)
+        return ExecutionOutcome(result=result, correlation=correlation_result, artifact_refs=accepted)
+
+    def _artifact_projection_loader(
+        self,
+        correlation: CorrelationInput,
+        bound_run: BackendRef,
+        artifact_scopes: Callable[[], Awaitable[list[str] | None]] | None,
+        artifact_binding: str | None,
+    ) -> Callable[[], Awaitable[list[dict[str, Any]]]]:
+        async def read() -> list[dict[str, Any]]:
+            from hecate.contracts.execution.request import TaskAuthorizationSnapshot
+            from hecate.execution.governance_revocation import read_freeze_verdict
+            from hecate.execution.task_authorization import PrincipalTaskAuthorizationPolicy
+            from hecate.execution.wake_authorization import read_task_authority
+            from hecate.models.run import RunModel
+
+            async with self._finalize_txn() as registry:
+                db = registry.session
+                workspace = correlation.workspace_id
+                agent = correlation.agent_id
+                if workspace is None or agent is None or correlation.user_id is None:
+                    raise ArtifactInputError("Artifact authority is unavailable")
+                run = await db.get(RunModel, uuid.UUID(bound_run.id))
+                if run is None or run.deleted or run.workspace_id != workspace:
+                    raise ArtifactInputError("Artifact authority is unavailable")
+                frozen = await read_freeze_verdict(
+                    db, workspace_id=workspace, agent_id=agent, deployment_id=run.deployment_id
+                )
+                authority = await read_task_authority(db, workspace_id=workspace, task_id=run.task_id, run_id=run.id)
+                if frozen.frozen or authority.reason is not None:
+                    raise ArtifactInputError("Artifact authority is unavailable")
+                if artifact_scopes is None:
+                    snapshot = run.execution_snapshot or {}
+                    if snapshot.get("input_artifact_refs") != list(correlation.artifact_refs):
+                        raise ArtifactInputError("Artifact authority is unavailable")
+                    binding = snapshot.get("artifact_binding")
+                    stored = snapshot.get("authorization_snapshot")
+                    grant = await PrincipalTaskAuthorizationPolicy().derive(
+                        db, workspace_id=workspace, agent_id=agent, user_id=correlation.user_id
+                    )
+                    if stored is None or grant is None:
+                        raise ArtifactInputError("Artifact authority is unavailable")
+                    scopes = set(TaskAuthorizationSnapshot.from_dict(stored).source_scopes)
+                    scopes &= set(grant.snapshot.source_scopes)
+                else:
+                    binding = artifact_binding
+                    live = await artifact_scopes()
+                    if live is None:
+                        raise ArtifactInputError("Artifact authority is unavailable")
+                    scopes = set(live)
+                if not isinstance(binding, str):
+                    raise ArtifactInputError("Artifact authority is unavailable")
+                projection = await read_artifact_projection(
+                    db, workspace, correlation.artifact_refs, scopes, expected_binding=binding
+                )
+                return projection.fields
+
+        return read
 
     async def _guard_evidence_prefetch(self, execution: dict[str, Any], workspace_id: uuid.UUID | None) -> None:
         """Count the Controller's automatic cited evidence as a reachable input."""
@@ -619,8 +929,12 @@ class EntryExecutionService:
         statement = select(RunModel.execution_snapshot).where(
             RunModel.id == uuid.UUID(correlation_result.run_ref.id),
             RunModel.workspace_id == workspace_id,
+            RunModel.issuer_domain == correlation_result.task_ref.issuer_domain,
             ~RunModel.deleted,
         )
+        task_id = getattr(correlation_result.task_ref, "id", None)
+        if task_id is not None:
+            statement = statement.where(RunModel.task_id == uuid.UUID(task_id))
         if self._registry_session_factory is not None:
             async with self._registry_session_factory() as session:
                 snapshot = (await session.execute(statement)).scalar_one()
@@ -789,7 +1103,15 @@ class EntryExecutionService:
         text = str(content).strip()
         return text[:500] if text else None
 
-    def _finalizing_stream(self, gen: Any, correlation_result: CorrelationResult, workspace_id: uuid.UUID | None):
+    def _finalizing_stream(
+        self,
+        gen: Any,
+        correlation_result: CorrelationResult,
+        workspace_id: uuid.UUID | None,
+        artifact_correlation: CorrelationResult,
+        artifact_refs: list[dict[str, Any]],
+        artifact_port: ArtifactProjectionPort | None,
+    ):
         """Wrap a streaming result so its terminal projection is written."""
 
         async def wrapped():
@@ -804,6 +1126,12 @@ class EntryExecutionService:
             declared_artifacts: list[dict[str, Any]] | None = None
             try:
                 async for chunk in gen:
+                    if (
+                        artifact_port is not None
+                        and isinstance(chunk, dict)
+                        and chunk.get("type") in {"message", "values"}
+                    ):
+                        await artifact_port.verify()
                     if isinstance(chunk, dict):
                         if mapper is not None:
                             await mapper.map_stream_event(chunk)
@@ -829,8 +1157,9 @@ class EntryExecutionService:
                             await gen.aclose()
                 raise
             accepted, rejected = await self._extract_artifacts(
-                {"declared_artifacts": declared_artifacts}, correlation_result, workspace_id
+                {"declared_artifacts": declared_artifacts}, artifact_correlation, workspace_id
             )
+            artifact_refs.extend(accepted)
             if mapper is not None:
                 with contextlib.suppress(Exception):
                     await mapper.write_terminal_envelope(
@@ -938,13 +1267,44 @@ class EntryExecutionService:
         if deployment is None:
             reason = "agent has no default deployment; run not opened"
         else:
+            grant = None
+            if correlation.artifact_refs:
+                from hecate.execution.task_authorization import PrincipalTaskAuthorizationPolicy
+
+                grant = await PrincipalTaskAuthorizationPolicy().derive(
+                    registry.session,
+                    workspace_id=correlation.workspace_id,
+                    agent_id=correlation.agent_id,
+                    user_id=correlation.user_id,
+                )
             run = await registry.create_run(
                 task_id=task.id,
                 workspace_id=correlation.workspace_id,
                 deployment_id=deployment.id,
                 identity_chain=chain,
                 backend_run_ref=run_ref(deployment.issuer_domain, str(session_id)),
+                authorization_snapshot=grant.snapshot if grant is not None else None,
+                authorization_surface=grant.surface.to_dict() if grant is not None else None,
             )
+            if correlation.artifact_refs:
+                binding = None
+                if grant is not None:
+                    try:
+                        projected = await read_artifact_projection(
+                            registry.session,
+                            correlation.workspace_id,
+                            correlation.artifact_refs,
+                            grant.snapshot.source_scopes,
+                        )
+                    except ArtifactInputError:
+                        pass  # The entry will record a typed refusal when it verifies this Run.
+                    else:
+                        binding = projected.binding
+                run.execution_snapshot = {
+                    **(run.execution_snapshot or {}),
+                    "input_artifact_refs": list(correlation.artifact_refs),
+                    "artifact_binding": binding,
+                }
             run_ref_result = BackendRef(RefKind.RUN, run.issuer_domain, str(run.id))
             await registry.update_projection(
                 run.id, correlation.workspace_id, projection={"entry_name": self._entry_name}

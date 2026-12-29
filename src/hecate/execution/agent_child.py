@@ -431,12 +431,19 @@ async def _verify_submitted_child(
     if len(messages) != 1 or not isinstance(messages[0], dict):
         raise ValueError("agent child input is malformed")
     authored = json.loads(messages[0].get("content", ""))
+    if not isinstance(authored, dict) or "input" not in authored:
+        raise ValueError("agent child input digest mismatch")
+    original = authored["input"]
+    if "input_artifact_refs" in child_input:
+        from hecate.execution.entry_events import normalize_artifact_refs
+
+        refs = child_input["input_artifact_refs"]
+        if refs != normalize_artifact_refs(refs) or not isinstance(original, dict) or "input_artifact_refs" in original:
+            raise ValueError("agent child artifact binding mismatch")
+        original = {**original, "input_artifact_refs": refs}
     if (
-        not isinstance(authored, dict)
-        or "input" not in authored
-        or input_digest_of(authored["input"]) != contract["input_digest"]
-        or tool_arguments_digest({"alias": contract["alias"], "input": authored["input"]})
-        != contract["arguments_digest"]
+        input_digest_of(original) != contract["input_digest"]
+        or tool_arguments_digest({"alias": contract["alias"], "input": original}) != contract["arguments_digest"]
     ):
         raise ValueError("agent child input digest mismatch")
     return child_input
@@ -926,9 +933,25 @@ class AgentChildDelegateTool:
             )
 
         input_obj = args.get("input")
+        if not isinstance(input_obj, dict):
+            return refusal("agent child input must be an object")
         problem = child_input_ok(input_obj, target.get("input_schema"))
         if problem is not None:
             return refusal(problem)
+
+        artifact_input = {}
+        model_input = input_obj
+        if "input_artifact_refs" in input_obj:
+            from hecate.execution.entry_events import normalize_artifact_refs
+
+            try:
+                refs = normalize_artifact_refs(input_obj["input_artifact_refs"])
+            except ValueError as exc:
+                return refusal(str(exc))
+            if refs != input_obj["input_artifact_refs"]:
+                return refusal("agent child Artifact references must be canonical and unique")
+            artifact_input = {"input_artifact_refs": refs}
+            model_input = {key: value for key, value in input_obj.items() if key != "input_artifact_refs"}
 
         from hecate.tools.skill.governance import SkillGovernanceError
 
@@ -982,7 +1005,8 @@ class AgentChildDelegateTool:
         if isinstance(parent_deadline, str) and parent_deadline.strip():
             child_controller["deadline"] = parent_deadline
         child_input = {
-            "messages": child_messages(input_obj),
+            "messages": child_messages(model_input),
+            **artifact_input,
             "controller_loop": True,
             "controller": child_controller,
             **({"output_schema": target["output_schema"]} if target.get("output_schema") else {}),
