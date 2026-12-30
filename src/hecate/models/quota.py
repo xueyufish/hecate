@@ -12,7 +12,7 @@ from enum import StrEnum
 
 from pydantic import BaseModel as PydanticBase
 from pydantic import ConfigDict, Field, computed_field
-from sqlalchemy import Boolean, DateTime, Float, Index, String, Text, text
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from hecate.models.base import BaseModel
@@ -48,6 +48,14 @@ class EnforcementMode(StrEnum):
 
     HARD_REJECT = "hard_reject"
     SOFT_ALLOW = "soft_allow"
+
+
+class QuotaSettlementTarget(StrEnum):
+    """Identify how a known settlement affected quota usage."""
+
+    APPLIED = "applied"
+    UNMETERED = "unmetered"
+    RESET = "reset"
 
 
 class QuotaModel(BaseModel):
@@ -121,6 +129,10 @@ class QuotaReservationModel(BaseModel):
     settled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     unknown_hold: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     settled_units: Mapped[float | None] = mapped_column(Float, nullable=True)
+    settled_usage_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("quota_usage.id", name="fk_quota_reservations_settled_usage"), nullable=True, index=True
+    )
+    settlement_target: Mapped[str | None] = mapped_column(String(16), nullable=True)
     usage_status: Mapped[str | None] = mapped_column(String(20), nullable=True)
     detail: Mapped[str | None] = mapped_column(Text, nullable=True)
 

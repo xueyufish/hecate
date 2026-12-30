@@ -99,3 +99,59 @@ async def test_runtime_counts_each_provider_call_once(monkeypatch, gate: bool) -
                 assert model.calls == (3 if gate else 1)
     finally:
         await engine.dispose()
+
+
+async def test_automatic_model_repair_uses_the_same_sql_quota(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Charge both the original inference and its repair through the actual RuntimePort."""
+    from dataclasses import replace
+
+    from hecate_deepagents import ExecutionLimits
+
+    from hecate.execution.backend import RunState
+    from tests.test_execution.test_deepagents_backend import _make_backend, _make_request, _wait_for_terminal
+
+    monkeypatch.setattr(settings, "QUOTA_ENABLED", True)
+
+    class StubRepairModel:
+        calls = 0
+
+        async def chat_stream(self, **_kwargs):
+            self.calls += 1
+            yield {"content": "invalid output" if self.calls == 1 else '{"answer": 5}'}
+            yield {"content": None, "usage": {"prompt_tokens": 7, "completion_tokens": 4, "total_tokens": 11}}
+
+    model = StubRepairModel()
+    engine = engine_for_probe()
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with isolated_workspaces(sessions, 1) as (workspace,):
+            async with sessions.begin() as db:
+                quota_id = await add_quota(db, workspace, 100)
+            async with sessions() as db:
+                port = runtime_port_adapter.create_runtime_port(db, model, workspace_id=workspace)
+                backend = _make_backend()
+                request = _make_request(managed_stream=port.llm_invoke_structured)
+                request = replace(
+                    request,
+                    input={**request.input, "output_schema": {"type": "object", "required": ["answer"]}},
+                    backend_config_ns={
+                        "deepagents": {
+                            **request.backend_config_ns["deepagents"],
+                            "limits": ExecutionLimits(max_model_calls=2),
+                        },
+                    },
+                )
+                receipt = backend.submit(request)
+                assert backend.submit(request) == receipt
+                assert await _wait_for_terminal(backend, receipt.run_ref) is RunState.SUCCEEDED
+                assert backend.submit(request) == receipt
+            async with sessions() as db:
+                assert model.calls == 2
+                assert await usage_values(db, quota_id) == pytest.approx([22 * MODEL_TOKEN_UNIT_SCALE])
+                charges = list(
+                    await db.scalars(select(QuotaReservationModel).where(QuotaReservationModel.scope_id == workspace))
+                )
+                assert len(charges) == 2
+                assert all(charge.settled and charge.settled_usage_id is not None for charge in charges)
+    finally:
+        await engine.dispose()

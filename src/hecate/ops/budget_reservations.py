@@ -14,6 +14,7 @@ ledger per (workspace, entry) scope they choose to meter.
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -34,8 +35,10 @@ from hecate_governance.usage import (
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from hecate.models.quota import QuotaModel, QuotaReservationModel
+from hecate.models.quota import QuotaModel, QuotaReservationModel, QuotaSettlementTarget, QuotaUsageModel
 from hecate.ops.quota import _period_bounds, current_quota_usage, get_or_create_quota_usage, lock_quota_workspace
+
+logger = logging.getLogger(__name__)
 
 # The platform's model-metered token -> cost-unit conversion for quota
 # storage: every model-call settlement and every pre-allocated hold that
@@ -147,21 +150,23 @@ class QuotaBudgetLedger(BudgetLedger):
         )
         return sum(row.units for row in result.scalars())
 
-    async def _reservation(self, invocation_key: str) -> QuotaReservationModel | None:
-        result = await self._db.execute(
-            select(QuotaReservationModel)
-            .where(
-                QuotaReservationModel.invocation_key == invocation_key,
-                QuotaReservationModel.resource_type == self._resource_type,
-                QuotaReservationModel.scope == self._scope,
-                QuotaReservationModel.scope_id == self._workspace_id,
-                QuotaReservationModel.deleted.is_(False),
-            )
-            .execution_options(populate_existing=True)
-            .order_by(QuotaReservationModel.created_at.desc())
-            .limit(1)
+    async def _reservation(self, invocation_key: str, *, any_window: bool = False) -> QuotaReservationModel | None:
+        stmt = select(QuotaReservationModel).where(
+            QuotaReservationModel.invocation_key == invocation_key,
+            QuotaReservationModel.resource_type == self._resource_type,
+            QuotaReservationModel.scope == self._scope,
+            QuotaReservationModel.scope_id == self._workspace_id,
+            QuotaReservationModel.deleted.is_(False),
         )
-        return result.scalar_one_or_none()
+        if not any_window:
+            stmt = stmt.where(QuotaReservationModel.window_type == self._window_type)
+        return (
+            await self._db.execute(
+                stmt.execution_options(populate_existing=True)
+                .order_by(QuotaReservationModel.created_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
 
     def _remaining_window(self, quota: QuotaModel, used: float, open_holds: float) -> float:
         return max(0.0, quota.limit_value - used - open_holds)
@@ -178,7 +183,9 @@ class QuotaBudgetLedger(BudgetLedger):
         if units < 0:
             raise ValueError("reservation units must be non-negative")
         units = units * self._unit_scale
-        existing = await self._reservation(invocation_id)
+        existing = await self._reservation(invocation_id, any_window=True)
+        if existing is not None and existing.window_type != self._window_type:
+            return ReservationOutcome(ReservationStatus.CONFLICT, 0.0)
         if existing is not None and not existing.released and not existing.settled:
             if existing.units == units:
                 quota = await self._quota()
@@ -265,35 +272,81 @@ class QuotaBudgetLedger(BudgetLedger):
             await self._db.flush()
             return SettleOutcome(SettleStatus.SETTLED, record)
         units = record.units * self._unit_scale
-        previous_status = reservation.usage_status
+        if not math.isfinite(units) or units < 0:
+            return SettleOutcome(SettleStatus.CONFLICT, None)
+        if reservation.settled:
+            if reservation.settled_units == units and reservation.usage_status == record.status.value:
+                return SettleOutcome(SettleStatus.IDEMPOTENT_CONFIRMED, record)
+            problem = await self._revise_usage(reservation, units)
+            if problem is not None:
+                logger.warning("Quota settlement revision requires reconciliation: %s", problem)
+                return SettleOutcome(SettleStatus.CONFLICT, None)
+            status = SettleStatus.REVISED
+        else:
+            quota = await self._quota()
+            if quota is None:
+                reservation.settlement_target = QuotaSettlementTarget.UNMETERED
+            else:
+                usage = await get_or_create_quota_usage(self._db, quota)
+                usage.used_value += units
+                usage.last_updated = datetime.now(UTC)
+                reservation.settled_usage_id = usage.id
+                reservation.settlement_target = QuotaSettlementTarget.APPLIED
+            status = SettleStatus.SETTLED
+
+        reservation.settled = True
+        reservation.settled_units = float(units)
+        reservation.unknown_hold = False
         reservation.usage_status = record.status.value
         reservation.detail = record.detail
-        if reservation is not None and reservation.settled:
-            if reservation.settled_units == units and previous_status == record.status.value:
-                return SettleOutcome(SettleStatus.IDEMPOTENT_CONFIRMED, record)
-            # Late revision: merge into the same entry, refund/charge the delta.
-            delta = units - (reservation.settled_units or 0.0)
-            reservation.settled_units = float(units)
-            await self._apply_usage_delta(delta)
-            await self._db.flush()
-            return SettleOutcome(SettleStatus.REVISED, record)
-        quota = await self._quota()
-        if quota is not None:
-            usage = await get_or_create_quota_usage(self._db, quota)
-            usage.used_value += units
-        if reservation is not None:
-            reservation.settled = True
-            reservation.settled_units = float(units)
-            reservation.unknown_hold = False
         await self._db.flush()
-        return SettleOutcome(SettleStatus.SETTLED, record)
+        return SettleOutcome(status, record)
 
-    async def _apply_usage_delta(self, delta: float) -> None:
-        quota = await self._quota()
-        if quota is None:
-            return
-        usage = await get_or_create_quota_usage(self._db, quota)
-        usage.used_value = max(0.0, usage.used_value + delta)
+    async def _revise_usage(self, reservation: QuotaReservationModel, units: float) -> str | None:
+        previous = reservation.settled_units
+        if previous is None or not math.isfinite(previous) or previous < 0:
+            return "invalid_prior_units"
+        if reservation.settlement_target == QuotaSettlementTarget.UNMETERED:
+            return None if reservation.settled_usage_id is None else "inconsistent_unmetered_target"
+        if reservation.settlement_target == QuotaSettlementTarget.RESET:
+            return "usage_was_reset"
+        if reservation.settlement_target != QuotaSettlementTarget.APPLIED or reservation.settled_usage_id is None:
+            return "unattributed_settlement"
+
+        usage = await self._db.scalar(
+            select(QuotaUsageModel)
+            .join(QuotaModel, QuotaUsageModel.quota_id == QuotaModel.id)
+            .where(
+                QuotaUsageModel.id == reservation.settled_usage_id,
+                QuotaUsageModel.workspace_id == self._workspace_id,
+                QuotaUsageModel.deleted.is_(False),
+                QuotaUsageModel.period_start < QuotaUsageModel.period_end,
+                QuotaModel.workspace_id == self._workspace_id,
+                QuotaModel.scope_id == reservation.scope_id,
+                QuotaModel.resource_type == reservation.resource_type,
+                QuotaModel.scope == reservation.scope,
+                QuotaModel.window_type == reservation.window_type,
+                QuotaModel.deleted.is_(False),
+            )
+            .with_for_update(of=QuotaUsageModel)
+            .execution_options(populate_existing=True)
+        )
+        if usage is None:
+            return "invalid_usage_target"
+
+        unrelated_usage = usage.used_value - previous
+        # Subtraction can leave a tiny negative value when prior charges were
+        # accumulated as floats. A substantive shortfall means the old debit
+        # cannot be accounted for on this row.
+        if not math.isfinite(unrelated_usage) or unrelated_usage < -2 * math.ulp(previous):
+            return "unaccounted_prior_usage"
+        if units != previous:
+            revised = max(0.0, unrelated_usage) + units
+            if not math.isfinite(revised):
+                return "invalid_usage_total"
+            usage.used_value = revised
+            usage.last_updated = datetime.now(UTC)
+        return None
 
     async def can_reserve_units(self, units: int) -> bool:
         """Read whether the quota has headroom for the reservation's input meter units."""

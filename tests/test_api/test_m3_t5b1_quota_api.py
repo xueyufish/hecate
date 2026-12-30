@@ -49,7 +49,12 @@ async def test_current_usage_route(
     assert listed.status_code == 200, listed.text
     assert [row["id"] for row in listed.json()] == [quota_id]
     assert (await client.get(f"/api/quotas/{quota_id}")).json()["id"] == quota_id
-    assert (await service.get_quota(foreign.id)) is None
+    foreign_path = f"/api/quotas/{foreign.id}"
+    assert (await client.get(foreign_path)).status_code == 404
+    assert (await client.put(foreign_path, json={"limit_value": 99})).status_code == 404
+    assert (await client.post(f"{foreign_path}/reset")).status_code == 404
+    assert (await client.delete(foreign_path)).status_code == 404
+    assert (await other_service.get_quota(foreign.id)).limit_value == 10
 
     updated = await client.put(f"/api/quotas/{quota_id}", json={"limit_value": 11})
     assert updated.status_code == 200 and updated.json()["limit_value"] == 11

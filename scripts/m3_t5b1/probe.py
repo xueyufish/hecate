@@ -183,6 +183,8 @@ async def worker_main(workspace: uuid.UUID, operation: str, key: str, window: st
                 outcome = await ledger.remaining()
             elif operation == "reserve":
                 outcome = (await ledger.reserve(key, 1)).status.value
+            elif operation == "release":
+                outcome = (await ledger.release(key)).value
             elif operation == "settle":
                 outcome = (await ledger.settle(UsageRecord(key, 1, UsageStatus.ACTUAL))).status.value
             else:

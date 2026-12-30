@@ -185,7 +185,7 @@ def test_single_head_and_upgrade_twice_is_idempotent(monkeypatch: pytest.MonkeyP
     cfg = _make_config(monkeypatch)
     try:
         heads = ScriptDirectory.from_config(cfg).get_heads()
-        expected_head = "009_evaluation_envelope"
+        expected_head = "010_quota_settlement_target"
         assert heads == [expected_head], f"expected only {expected_head}, got {heads}"
 
         command.upgrade(cfg, "head")
@@ -339,6 +339,7 @@ RESTORED_FOREIGN_KEYS: tuple[tuple[str, str, str, str], ...] = (
     ("evidences", "workspace_id", "workspaces", "NO ACTION"),
     ("messages", "workspace_id", "workspaces", "NO ACTION"),
     ("prompt_versions", "workspace_id", "workspaces", "NO ACTION"),
+    ("quota_reservations", "settled_usage_id", "quota_usage", "NO ACTION"),
     ("sessions", "workspace_id", "workspaces", "NO ACTION"),
     ("skills", "workspace_id", "workspaces", "NO ACTION"),
     ("tools", "workspace_id", "workspaces", "NO ACTION"),
@@ -589,5 +590,68 @@ def test_scim_evidence_upgrades_legacy_rows_and_preserves_existing_restrictions(
         # mapping before claiming the historical candidate.
         asyncio.run(execute_sql("UPDATE users SET external_id = 'other-subject' WHERE id <> :id", id=candidate))
         asyncio.run(claim_and_disable())
+    finally:
+        asyncio.run(_drop_drift_db())
+
+
+@pytest.mark.skipif(not _pg_available(), reason="PostgreSQL not reachable; set DRIFT_ADMIN_URL or start docker compose")
+def test_quota_settlement_target_upgrade_preserves_legacy_facts(monkeypatch: pytest.MonkeyPatch):
+    """Upgrade a populated 009 database without inventing attribution, then exercise rollback."""
+    import asyncpg
+
+    workspace, quota_id, usage_id, reservation_id = [uuid.uuid4() for _ in range(4)]
+
+    async def seed() -> None:
+        db = await asyncpg.connect(DRIFT_ASYNC_URL.replace("+asyncpg://", "://"))
+        try:
+            await db.execute(
+                "INSERT INTO quota_usage "
+                "(id, quota_id, workspace_id, period_start, period_end, used_value, last_updated) "
+                "VALUES ($1, $2, $3, now(), now() + interval '1 day', 4, now())",
+                usage_id,
+                quota_id,
+                workspace,
+            )
+            await db.execute(
+                "INSERT INTO quota_reservations (id, invocation_key, resource_type, scope, scope_id, window_type, "
+                "units, released, settled, unknown_hold, settled_units, usage_status, detail) "
+                "VALUES ($1, 'legacy-settlement', 'cost', 'workspace', $2, 'monthly', 5, false, true, false, 4, "
+                "'estimated', 'retained')",
+                reservation_id,
+                workspace,
+            )
+
+        finally:
+            await db.close()
+
+    async def verify(*, migrated: bool) -> None:
+        db = await asyncpg.connect(DRIFT_ASYNC_URL.replace("+asyncpg://", "://"))
+        try:
+            row = await db.fetchrow(
+                "SELECT settled_units, usage_status, detail FROM quota_reservations WHERE id = $1",
+                reservation_id,
+            )
+            assert tuple(row) == (4, "estimated", "retained")
+            assert await db.fetchval("SELECT used_value FROM quota_usage WHERE id = $1", usage_id) == 4
+            if migrated:
+                target = await db.fetchrow(
+                    "SELECT settled_usage_id, settlement_target FROM quota_reservations WHERE id = $1",
+                    reservation_id,
+                )
+                assert tuple(target) == (None, None)
+        finally:
+            await db.close()
+
+    asyncio.run(_create_drift_db())
+    cfg = _make_config(monkeypatch)
+    try:
+        command.upgrade(cfg, "009_evaluation_envelope")
+        asyncio.run(seed())
+        command.upgrade(cfg, "head")
+        asyncio.run(verify(migrated=True))
+        command.downgrade(cfg, "009_evaluation_envelope")
+        asyncio.run(verify(migrated=False))
+        command.upgrade(cfg, "head")
+        asyncio.run(verify(migrated=True))
     finally:
         asyncio.run(_drop_drift_db())

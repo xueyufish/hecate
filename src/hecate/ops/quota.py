@@ -15,6 +15,8 @@ from hecate.models.alert import AlertState
 from hecate.models.quota import (
     EnforcementMode,
     QuotaModel,
+    QuotaReservationModel,
+    QuotaSettlementTarget,
     QuotaUsageModel,
     QuotaWindowType,
 )
@@ -276,6 +278,20 @@ class QuotaService:
         if quota is None:
             return False
         usage = await get_or_create_quota_usage(self._db, quota)
+        await self._db.execute(
+            update(QuotaReservationModel)
+            .where(
+                QuotaReservationModel.settled_usage_id == usage.id,
+                QuotaReservationModel.settlement_target == QuotaSettlementTarget.APPLIED,
+                QuotaReservationModel.settled.is_(True),
+                QuotaReservationModel.deleted.is_(False),
+                QuotaReservationModel.resource_type == quota.resource_type,
+                QuotaReservationModel.scope == quota.scope,
+                QuotaReservationModel.scope_id == quota.scope_id,
+                QuotaReservationModel.window_type == quota.window_type,
+            )
+            .values(settlement_target=QuotaSettlementTarget.RESET)
+        )
         usage.used_value = 0.0
         usage.soft_limit_triggered = False
         usage.last_updated = datetime.now(UTC)
