@@ -2,11 +2,13 @@
 
 ## 实施范围和调用链
 
-仓库 `xueyufish/hecate`，目标分支 `main`，实现提交
+仓库 `xueyufish/hecate`，目标分支 `main`，首轮实现提交
 `c1c98537f23aaf8124b03f76428a3775f22ea3d8`，任务分支
 `feat/heca-48-m3-t5b1-quota-concurrency`。初始基线
 `1e8a2e7395910d4231a9dc7185746c2eed2a7a8b`，Git Tree
-`510ca11e42648947b46aa73b0eab50f92cc2cc43`。环境为 Windows、
+`510ca11e42648947b46aa73b0eab50f92cc2cc43`。当前集成基线为
+`origin/main` 的 `6e4f878b8d3aec805e5e39a9efaee87f09070c64`，C42 实现提交为
+`463ab961ddaa85effd7b3c12a0f9922ae390ca80`。环境为 Windows、
 Python 3.12 和本机隔离 PostgreSQL 16.16。数据来自合成租户和模型替身。
 
 | 入口 | 权威数据和计量 | 事务与锁 | 失败语义及验证范围 |
@@ -311,17 +313,17 @@ L5 提交后发布指针为 V2 且收据为一条，L6 回滚后指针仍为 V1 
 | JC10 | 恢复后的并发配额回归 | 通过 · 010 恢复库两轮进程预算竞争和多租户负载核对。 |
 | JC11 | 参考部署连接池恢复 | 通过 · 010 恢复库三轮池耗尽和连接归还。 |
 | JC12 | 参考部署性能对照 | 通过 · 参考部署三阶段聚合对照记录在本节上方。 |
-| JC13 | Skill 模型调用计量 | 部分 · PostgreSQL 路由验证实际模型用量；S02 合法 Skill 与用量行尚未逐调用关联。 |
+| JC13 | Skill 模型调用计量 | 通过 · REST Worker 加载固定版本 Skill，两个 provider 调用各自关联开放预留、结算及同一已提交用量行；实际用量为 7 和 8 token。 |
 | JC14 | 父子预算切片 | 通过 · 双进程 Child Run 配额竞争和父子切片回归。 |
 | JC15 | 收窄 Child Run 授权 | 通过 · 收窄 Child Run 授权与父子预算上限在同一集成提交复验。 |
 | JC16 | 跨入口共享产物不重复计费 | 通过 · PostgreSQL S02 跨 Chat 与 REST 复用同一产物，提交重放无增量，仅按实际模型调用形成账本行。 |
-| JC17 | 分段调用独立计量 | 部分 · 分段业务路径回归通过；分段 SQL 用量未单独量化。 |
-| JC18 | 工具拒绝时保持真实计量 | 部分 · 工具拒绝及真实调用计量各自通过；逐入口合并断言待验。 |
+| JC17 | 分段调用独立计量 | 通过 · 同一产物经独立发布、授权读和受控写运行，分别增加 11、15 和 19 token。写入接收端仅收到获准字段。 |
+| JC18 | 工具拒绝时保持真实计量 | 通过 · REST Worker 在 7 token 的真实调用后拒绝越权账户。读取拒绝结果的真实后续调用计 8 token；两次调用各入账一次，接收端和重派零新增。 |
 | JC19 | Child Run 恢复及重复回调 | 通过 · Child Run 恢复、回调、结算回归及跨进程幂等通过。 |
 | JC20 | 撤权前后的用量归属 | 通过 · PostgreSQL S02 撤权后 Chat 被拒，模型次数、使用量和既有结算保持一致。 |
 | JC21 | 共同树核对多种持久化事实 | 通过 · 010 同一实现通过恢复账本和 S02 产物、Skill、Offload 核验。 |
 | JC22 | 恢复接管后的动作及预算幂等 | 通过 · S02 恢复后实测动作及审批未重复消费，010 结算重放幂等。 |
-| JC23 | 并发下授权、来源及预算隔离 | 部分 · 各专项分别验证多租户来源隔离、授权和预算；同一高并发恢复场景待验。 |
+| JC23 | 并发下授权、来源及预算隔离 | 通过 · 010 参考备份恢复后，两租户各持有一笔开放预留，同时验证预算竞争拒绝、同租户来源权限和跨租户隔离。恢复用量行分别只新增 5 和 7 token。 |
 | JC24 | 最终集成树的共享回归 | 通过 · 当前集成代码运行预算、配额、Child Run、S02、恢复、PG、迁移和共享静态检查。 |
 
 ## 首轮验证命令和结果
@@ -379,3 +381,28 @@ M3-T2 的 schema 隔离夹具通过 URL `options` 传入 `search_path`，
 `tests/test_migrations/test_upgrade_drift.py` 及
 `tests/scenarios/test_m2_t5_r1_recovery_integration.py::test_joint_artifact_recovery`。
 S02 容器节点使用与候选参考镜像同源的锁定开发依赖镜像。
+
+## 联合验收返工复验（JC13、JC17、JC18、JC23）
+
+| 检查 | 结果 |
+| --- | --- |
+| 入口、配额、模型门禁、S02 和冻结 Skill 回归 | 71 通过，退出 0。已有 REST 422 常量弃用警告 2 条。 |
+| PostgreSQL 16 专项 | 40 通过，退出 0。包括三条 S02 入口计量用例、配额与池压力、结算、发布、Child Run 和 M3-T2 回归。 |
+| 迁移 | 空库升级到 010 退出 0，迁移与漂移回归 6 通过，退出 0。 |
+| JC23 真实参考恢复 | 1 通过，退出 0。两个租户各保留两个历史结算，并发通过的读各结算一次，实际用量为 5 和 7 token。两个同租户竞争请求、两个无来源授权请求和两个跨租户引用请求均在模型前拒绝。 |
+| 共享检查 | `check all`、`hooks check`、专项脚本 Ruff、格式和 mypy、`git diff --check origin/main...HEAD` 均退出 0。 |
+
+JC23 通过公开参考脚本备份和恢复 PostgreSQL 与 MinIO。目标启动前及重启后均验证恢复保护，
+放行后通过真实 Chat 入口执行。两个租户的首个模型调用停留在 provider 边界并同时持有真实预留，
+再提交预算竞争、来源授权和跨租户请求。每个成功调用的 invocation key、归属、实际用量和原计量行
+从独立 SQL 会话核对。只使用合成主体、合成产物和可重复的模型响应。生产环境真实租户与流量验证留给
+M3-T5c，最终树的独立评审和 PR CI 仍按 C96 执行。
+
+在与实现同源的参考镜像上安装锁定的开发依赖后，设置
+`HECATE_M3_T5B1_JOINT_IMAGE` 并执行恢复联验。入口计量测试支持仓库默认 SQLite 夹具，
+也可用独立 PostgreSQL 的 `HECATE_STEP6_POSTGRES_URL` 复验。
+
+```powershell
+python scripts/dev.py test tests/test_execution/test_m3_t5b1_s02_metering.py -q -rs --tb=short
+python scripts/dev.py test tests/scenarios/test_m3_t5b1_s02_recovery.py -q -rs --tb=short
+```
