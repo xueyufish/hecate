@@ -47,6 +47,17 @@ async def list_quotas(
     return [QuotaReadSchema.model_validate(q) for q in quotas]
 
 
+@quotas_router.get("/quotas/usage")
+async def list_usage(
+    db: Annotated[AsyncSession, Depends(get_db)],
+    ctx: Annotated[AuthContext, Depends(get_auth_context)],
+    resource_type: Annotated[str | None, Query()] = None,
+) -> list[dict]:
+    """Get current usage for all quotas in the workspace."""
+    service = QuotaService(db, workspace_id=ctx.workspace_id)
+    return await service.list_usage(resource_type=resource_type)
+
+
 @quotas_router.get("/quotas/{quota_id}", response_model=QuotaReadSchema)
 async def get_quota(
     quota_id: uuid.UUID,
@@ -88,17 +99,6 @@ async def delete_quota(
     if not await service.delete_quota(quota_id):
         raise HTTPException(status_code=404, detail="Quota not found")
     await db.commit()
-
-
-@quotas_router.get("/quotas/usage")
-async def list_usage(
-    db: Annotated[AsyncSession, Depends(get_db)],
-    ctx: Annotated[AuthContext, Depends(get_auth_context)],
-    resource_type: Annotated[str | None, Query()] = None,
-) -> list[dict]:
-    """Get current usage for all quotas in the workspace."""
-    service = QuotaService(db, workspace_id=ctx.workspace_id)
-    return await service.list_usage(resource_type=resource_type)
 
 
 @quotas_router.post("/quotas/{quota_id}/reset")

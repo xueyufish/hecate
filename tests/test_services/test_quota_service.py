@@ -3,10 +3,7 @@
 from __future__ import annotations
 
 import uuid
-import uuid as _uuid
 from datetime import UTC, datetime, timedelta
-
-import pytest
 
 from hecate.models.quota import (
     EnforcementMode,
@@ -16,17 +13,7 @@ from hecate.models.quota import (
     QuotaUsageModel,
     QuotaWindowType,
 )
-from hecate.ops.quota import QuotaService, _invalidate_cache
-
-_DEFAULT_WS = _uuid.UUID("00000000-0000-0000-0000-000000000000")
-
-
-@pytest.fixture(autouse=True)
-def _clear_quota_cache():
-    """Clear the module-level quota cache between tests."""
-    _invalidate_cache(_DEFAULT_WS)
-    yield
-    _invalidate_cache(_DEFAULT_WS)
+from hecate.ops.quota import QuotaService
 
 
 class TestQuotaModels:
