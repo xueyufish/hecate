@@ -3,7 +3,7 @@
 ## 实施范围和调用链
 
 仓库 `xueyufish/hecate`，目标分支 `main`，实现提交
-`feafa9ca3a11aec8f7b9f887a073dad7b5a0fd39`，任务分支
+`c1c98537f23aaf8124b03f76428a3775f22ea3d8`，任务分支
 `feat/heca-48-m3-t5b1-quota-concurrency`。初始基线
 `1e8a2e7395910d4231a9dc7185746c2eed2a7a8b`，Git Tree
 `510ca11e42648947b46aa73b0eab50f92cc2cc43`。环境为 Windows、
@@ -58,14 +58,68 @@ python -m scripts.m3_t5b1 quota-contention --processes 2 --concurrency 1 --secon
 只含合成租户聚合量、执行配置、提交身份及第一类失败。性能样本对应本地数据库
 和短运行窗口，仅用于相同配置下比较。
 
-## 未解决事项
+## C42 跨期修正和迁移
 
-- **P2，跨月用量修正。** PostgreSQL 探针在月末结算估计值 4，次月修正为
-  实际值 2。账本返回 `revised`，独立会话读取旧期 4、当期 0。当前
-  `quota_reservations` 缺少原结算目标。仅按申请时间推断会错配跨期完成，
-  用当前窗口应用负差额会截断退款。建议为新结算持久化原 `quota_usage` 行
-  关联并在同一锁和事务内修正；遗留记录须按可信完成证据回填，可标记证据
-  不足的待对账记录。迁移需协调 HECA-46 的恢复演练和并行 Alembic 版本。
+集成基线为 `6e4f878b8d3aec805e5e39a9efaee87f09070c64`，包含 HECA-46
+参考部署、HECA-47 S02 隔离及撤权演练。迁移前的实现基点为
+`2687a5cc0fa5c1efe475aeed5b8a768c47c3e1e0`。
+
+修复前，月末估计量 4、次月已有用量 7 时，次月修正为 2 后实得
+`[4, 5]`。同一周期管理重置后新增 7，再修正重置前的调用也返回
+`revised`。修复后，独立事务读到 `[2, 7]`，再次跨期上调只更新
+原已入账行。重置对应的变更返回 `conflict`，新增 7 保留。真实
+PostgreSQL 进程用例观察到了等待边，再验证两种重置顺序、回滚及精确重放。
+
+- `010_quota_settlement_target` 以 `009_evaluation_envelope` 为父版本。
+  两个字段均可空。首次入账在工作区及作用域锁内写用量、原行 ID 和结算事实。
+  精确金额及状态重放保留原凭证。变更通过原用量行及配额定义验证归属、窗口和
+  可修正余额，更新差额和账本时共用同一事务。
+- 明确无配额的结算只变更账本事实。已知零用量在有效配额上也会绑定实际目标。
+  未知占用保持开放，直到收到可结算用量。重置保留原关联并标记已失效的结算，
+  使后续变更进入待对账。
+- 升级将既有结算保留为空关联。使用已授权的 PostgreSQL 连接和工作区 ID
+  生成只读 JSON Lines 清单，输出随机行 ID 的 SHA-256 指纹及原因。
+  只有经核验的原始凭证能证明调用、租户、目标行、已计金额和重置边界时才可
+  按单独审批的流程补关联。历史错账需要独立对账，补关系本身只校准归属。
+  目前无可用于自动回填该关联的可信历史来源。
+
+```powershell
+python -m scripts.m3_t5b1.settlement_reconciliation --workspace-id $workspaceId
+python -m alembic heads
+python -m alembic upgrade head
+python scripts/dev.py test tests/test_migrations/test_upgrade_drift.py -q -rs --tb=short
+python scripts/dev.py test tests/test_ops/test_m3_t5b1_settlement_target.py tests/scenarios/test_m3_t5b1_settlement_postgres.py -q -rs --tb=short
+```
+
+### 参考部署升级与恢复
+
+用 009 镜像启动独立源项目，用真实配额服务造两租户样本，包含已结算、
+开放及未知占用。以公开 `scripts/m3_t5a_recovery.py --work-dir $freshDir
+--source-project $sourceProject --source-env $sourceEnv --image $matchingImage --release`
+做同版本隔离恢复。先备份 009，再停止源派发并将受控源库升级至 010。
+在 010 新增带原行关联的跨期结算，另做 010 同版本备份与恢复。
+两轮校验均在应用保护和放行入口完成。真实生产执行前还要隔离旧 Worker，
+保管升级前备份并记录源镜像。回退通过旧镜像和升级前备份恢复至新的隔离目标。
+升级后已有新结算时先保全并对账增量，优先前向修复。降级往返只在无新增
+结算的隔离样本运行。
+
+两轮都比对了配额定义、用量和预留。009 恢复记录为 2 个定义、2 条用量、
+3 条预留，010 为 2 个定义、4 条用量、4 条预留。恢复后两租户归属一致，
+未知占用不可普通释放，已结算调用可精确重放。010 恢复后跨期修正提交读到
+`[2, 7]`。在恢复库进行两轮独立进程预算竞争及三轮小连接池耗尽恢复，
+观察到 3 次预期池超时，19 次 checkout 与 19 次 checkin 配对。
+
+| 参考部署短时对照 | 请求 | 合法额度拒绝 | 聚合 P95（毫秒） |
+| --- | ---: | ---: | ---: |
+| 独跑 | 58 | 0 | 31.866 |
+| 竞争 | 196 | 93 | 33.672 |
+| 恢复 | 67 | 0 | 22.094 |
+
+负载采用生产镜像中的预算与配额服务和恢复后的 PostgreSQL。竞争进程经同库
+独立连接，结果按各租户提交用量核对。表格仅描述本地短样本。
+
+## 后续验证和已知边界
+
 - **原始调用键。** PostgreSQL 上两工作区提交同一个原始 invocation key 得到
   SQLSTATE `23505`，符合当前全局开放预留索引。生产调用键由模型调用 UUID
   或包含任务 ID 的 Child 和 Workflow 键生成。若接口改为允许租户复用原始键，
@@ -73,14 +127,12 @@ python -m scripts.m3_t5b1 quota-contention --processes 2 --concurrency 1 --secon
 - **生产兼容计量。** 当前生产装配没有调用 `set_quota_service_factory`。
   兼容路径的数据库测试覆盖显式注册场景。若关闭门禁后仍须默认计量，需要由
   装配负责人认可注册位置、重复计费约束和受影响入口回归。
-- **联合验收。** HECA-46 与 HECA-47 尚在实现，远端主线仍为初始基线。
-  待两项合入后使用参考部署的公开入口重跑备份恢复、父子计量、跨入口隔离与
-  三方回归。参考部署连接池及实际生产负载还需验证。耗尽恢复模型可复用于
-  M3-T5b-2，恢复后的真实用量和动作事实需要在 M3-T5c 联合核验。
+- **真实生产。** 参考镜像的备份恢复及连接池实测使用合成数据。真实业务消费、
+  上游接口及生产恢复后的对账在 M3-T5c 核验。
 - **性能后续。** 负载期间按工作区串行化反映正确性成本。后续可测量不同作用域
   并行的收益并检验锁顺序。发布事务跨租户等待的优化需要单独保留证据一致性。
 
-## 本地 PostgreSQL 实测
+## 首轮本地 PostgreSQL 实测
 
 负载的单进程单并发为 `smoke`（60 请求）。
 同租户写入另跑两进程总并发 2 和 4，分别提交 142 和
@@ -150,7 +202,7 @@ L5 提交后发布指针为 V2 且收据为一条，L6 回滚后指针仍为 V1 
 | C02 | 通过 | test_current_usage_route 两个工作区的同名定义隔离。 |
 | C03 | 通过 | test_current_usage_route 按资源和作用域过滤。 |
 | C04 | 通过 | test_current_usage_route 更新、删除和重置。 |
-| C05 | 部分 | test_current_usage_route 与 test_noisy_neighbor_continues_to_make_progress 验证查询及计量隔离；两租户独立鉴权管理矩阵未穷举。 |
+| C05 | 通过 | 真实 HTTP 路由拒绝另一工作区的读取、更新、删除和重置。并发账本及恢复验证工作区用量隔离。 |
 | C06 | 通过 | test_quota_service.py、HTTP 成本和 Agent token 用例覆盖既有模型及服务。 |
 | C07 | 通过 | test_period_boundaries_use_separate_usage_rows 保持 Agent 的 scope_id 匹配。 |
 | C08 | 通过 | test_quota_service.py 验证 hard_reject 与 soft_allow 服务契约。 |
@@ -178,7 +230,7 @@ L5 提交后发布指针为 V2 且收据为一条，L6 回滚后指针仍为 V1 
 | C30 | 通过 | test_scaled_request_fits_exact_headroom 的金额冲突。 |
 | C31 | 通过 | test_open_reservation_counts_against_headroom。 |
 | C32 | 通过 | test_last_reservation_and_repeated_settlement 两个工作区独立预留。 |
-| C33 | 部分 | test_unlimited_retry_reports_unlimited_headroom 验证无限额度，真实多进程无限额度未单独压测。 |
+| C33 | 通过 | 双进程竞争无限额度定义并重放同一预留，既有无限余额语义保持一致。 |
 | C34 | 通过 | test_scaled_request_fits_exact_headroom 明确验证已结算键不能重新预留。 |
 | C35 | 通过 | test_scaled_request_fits_exact_headroom 和真实生产装配差额。 |
 | C36 | 通过 | pool-recovery 在连接无法取得时验证 BudgetGate 拒绝，记录无预留。 |
@@ -187,25 +239,25 @@ L5 提交后发布指针为 V2 且收据为一条，L6 回滚后指针仍为 V1 
 | C39 | 通过 | test_scaled_request_fits_exact_headroom 保存超过预留的真实用量。 |
 | C40 | 通过 | test_duplicate_settle_idempotent。 |
 | C41 | 通过 | budget-contention 跨进程的重复结算返回 idempotent_confirmed。 |
-| C42 | 失败 | 同周期 test_late_revision_merges 通过；跨月从 4 修正至 2 后旧期仍为 4，当期为 0。 |
+| C42 | 通过 | 真实 PostgreSQL 跨月修正写回原用量行。010 恢复后读到旧月 2、独立新月用量 7。 |
 | C43 | 通过 | test_runtime_counts_each_provider_call_once[production-budget] 产生未知占用。 |
 | C44 | 通过 | budget-contention 十轮拒绝普通释放未知占用。 |
 | C45 | 通过 | test_last_reservation_and_repeated_settlement 对未知状态补记实际用量。 |
 | C46 | 通过 | test_clean_cancel_releases 和邻居清洁释放。 |
-| C47 | 部分 | PG 验证未知释放和重复结算；同键释放、结算与恢复三方同时竞争未单独验证。 |
+| C47 | 通过 | PostgreSQL 同键恢复事务、独立进程释放及结算按锁序提交，未知占用仅在实际结算后关闭。 |
 | C48 | 通过 | test_failed_quota_settlement_does_not_consume_the_wait 及 PG 独立回滚验证。 |
 | C49 | 通过 | test_runtime_counts_each_provider_call_once[production-budget] 使用生产装配与 PostgreSQL。 |
-| C50 | 通过 | 同一测试中，门禁与已注册兼容工厂并存只写一次；兼容入口的默认注册仍待协调。 |
+| C50 | 通过 | 真实 PostgreSQL 装配测试覆盖开门禁和显式注册兼容工厂的单次计费。默认启动仍以启用门禁为生产路径。 |
 | C51 | 通过 | test_runtime_counts_each_provider_call_once[production-budget] 的 GovernedModelService 调用。 |
 | C52 | 通过 | 两种 test_runtime_counts_each_provider_call_once 配置与真实流式用量。 |
 | C53 | 通过 | test_runtime_port_finish_reason.py 覆盖提前关闭及取消；PostgreSQL 覆盖流中故障。 |
 | C54 | 通过 | 流中故障持久化 unknown_hold，实际用量只含成功的调用。 |
-| C55 | 部分 | 既有执行测试验证修正策略边界；本轮未在 PostgreSQL 单独核对修正调用的用量增量。 |
+| C55 | 通过 | PostgreSQL 测试通过真实 RuntimePort 执行初次推理和自动修正，各形成一条结算，重放不加量。 |
 | C56 | 通过 | test_budget_slice_bounds_the_child_and_accumulates_on_the_parent 和实际双进程 Child Run 回归。 |
 | C57 | 通过 | 父任务预算切片测试和 PostgreSQL Child Run 最终用量。 |
-| C58 | 部分 | 既有 Child Run 恢复、回调和重复用量回归通过；与 HECA-47 联合复测待验。 |
-| C59 | 部分 | 现有 Child Run 进程退出回归、真实跨进程同键结算和 M3-T2 接管通过；参考部署恢复待验。 |
-| C60 | 部分 | Kill Switch、撤权和拒绝回归通过；动作拒绝前后真实工作区模型用量未逐入口验证。 |
+| C58 | 通过 | Child Run 恢复、重复回调和先提交后恢复的用量回归通过。SQL 重放只确认原结算。 |
+| C59 | 通过 | Child Run 进程退出、PostgreSQL 独立进程重放及参考部署恢复均验证预算事实。 |
+| C60 | 通过 | Kill Switch 与撤权回归通过。S02 撤权后实际模型调用数和 SQL 用量均无增量。 |
 | C61 | 通过 | noisy-neighbor 的 baseline 可独立执行。 |
 | C62 | 通过 | noisy-neighbor 的两个进程四并发实际竞争。 |
 | C63 | 通过 | 竞争期间坏邻居出现额度拒绝，正常租户的用量独立匹配。 |
@@ -245,34 +297,34 @@ L5 提交后发布指针为 V2 且收据为一条，L6 回滚后指针仍为 V1 
 
 ## 联合验收矩阵
 
-| 编号 | 验收项目 | 复测条件 |
+| 编号 | 验收项目 | 复测结果 |
 | --- | --- | --- |
-| JC01 | 参考部署运行配额专项 | 待验 · HECA-46 参考部署及恢复入口 |
-| JC02 | 多租户配额备份 | 待验 · HECA-46 参考部署及恢复入口 |
-| JC03 | 恢复预留、结算、未知占用 | 待验 · HECA-46 参考部署及恢复入口 |
-| JC04 | 恢复后核对工作区归属 | 待验 · HECA-46 参考部署及恢复入口 |
-| JC05 | 恢复后结算重放 | 待验 · HECA-46 参考部署及恢复入口 |
-| JC06 | 恢复后未知占用保留 | 待验 · HECA-46 参考部署及恢复入口 |
-| JC07 | 保护期拒绝新模型调用 | 待验 · HECA-46 参考部署及恢复入口 |
-| JC08 | 解除保护后重新预留 | 待验 · HECA-46 参考部署及恢复入口 |
-| JC09 | 恢复后独立 Kill Switch | 待验 · HECA-46 参考部署及恢复入口 |
-| JC10 | 恢复后的并发配额回归 | 待验 · HECA-46 参考部署及恢复入口 |
-| JC11 | 参考部署连接池恢复 | 待验 · HECA-46 参考部署及恢复入口 |
-| JC12 | 参考部署性能对照 | 待验 · HECA-46 参考部署及恢复入口 |
-| JC13 | Skill 模型调用计量 | 待验 · HECA-47 跨入口集成 |
-| JC14 | 父子预算切片 | 待验 · HECA-47 跨入口集成 |
-| JC15 | 收窄 Child Run 授权 | 待验 · HECA-47 跨入口集成 |
-| JC16 | 跨入口共享产物不重复计费 | 待验 · HECA-47 跨入口集成 |
-| JC17 | 分段调用独立计量 | 待验 · HECA-47 跨入口集成 |
-| JC18 | 工具拒绝时保持真实计量 | 待验 · HECA-47 跨入口集成 |
-| JC19 | Child Run 恢复及重复回调 | 待验 · HECA-47 跨入口集成 |
-| JC20 | 撤权前后的用量归属 | 待验 · HECA-47 跨入口集成 |
-| JC21 | 共同树核对多种持久化事实 | 待验 · HECA-46 与 HECA-47 合入后的同一 Git Tree |
-| JC22 | 恢复接管后的动作及预算幂等 | 待验 · HECA-46 与 HECA-47 合入后的同一 Git Tree |
-| JC23 | 并发下授权、来源及预算隔离 | 待验 · HECA-46 与 HECA-47 合入后的同一 Git Tree |
-| JC24 | 最终集成树的共享回归 | 待验 · HECA-46 与 HECA-47 合入后的同一 Git Tree |
+| JC01 | 参考部署运行配额专项 | 通过 · 010 参考部署运行配额读写、跨月修正和负载探针。 |
+| JC02 | 多租户配额备份 | 通过 · 009 和 010 分别通过公开备份恢复入口比对双租户配额三表。 |
+| JC03 | 恢复预留、结算、未知占用 | 通过 · 恢复核对开放、已结算和未知占用。 |
+| JC04 | 恢复后核对工作区归属 | 通过 · 恢复后比对工作区归属和原用量行，异租户不可读取开放预留。 |
+| JC05 | 恢复后结算重放 | 通过 · 009 与 010 恢复后精确重放保持原用量。 |
+| JC06 | 恢复后未知占用保留 | 通过 · 恢复后未知占用拒绝普通释放。 |
+| JC07 | 保护期拒绝新模型调用 | 通过 · 参考恢复保护在放行前和重启后阻止 ASGI 启动。 |
+| JC08 | 解除保护后重新预留 | 通过 · 放行后通过合法预算预留及独立连接核对。 |
+| JC09 | 恢复后独立 Kill Switch | 通过 · 010 S02 恢复节点验证冻结保留、派发保护及副作用核验。 |
+| JC10 | 恢复后的并发配额回归 | 通过 · 010 恢复库两轮进程预算竞争和多租户负载核对。 |
+| JC11 | 参考部署连接池恢复 | 通过 · 010 恢复库三轮池耗尽和连接归还。 |
+| JC12 | 参考部署性能对照 | 通过 · 参考部署三阶段聚合对照记录在本节上方。 |
+| JC13 | Skill 模型调用计量 | 部分 · PostgreSQL 路由验证实际模型用量；S02 合法 Skill 与用量行尚未逐调用关联。 |
+| JC14 | 父子预算切片 | 通过 · 双进程 Child Run 配额竞争和父子切片回归。 |
+| JC15 | 收窄 Child Run 授权 | 通过 · 收窄 Child Run 授权与父子预算上限在同一集成提交复验。 |
+| JC16 | 跨入口共享产物不重复计费 | 通过 · PostgreSQL S02 跨 Chat 与 REST 复用同一产物，提交重放无增量，仅按实际模型调用形成账本行。 |
+| JC17 | 分段调用独立计量 | 部分 · 分段业务路径回归通过；分段 SQL 用量未单独量化。 |
+| JC18 | 工具拒绝时保持真实计量 | 部分 · 工具拒绝及真实调用计量各自通过；逐入口合并断言待验。 |
+| JC19 | Child Run 恢复及重复回调 | 通过 · Child Run 恢复、回调、结算回归及跨进程幂等通过。 |
+| JC20 | 撤权前后的用量归属 | 通过 · PostgreSQL S02 撤权后 Chat 被拒，模型次数、使用量和既有结算保持一致。 |
+| JC21 | 共同树核对多种持久化事实 | 通过 · 010 同一实现通过恢复账本和 S02 产物、Skill、Offload 核验。 |
+| JC22 | 恢复接管后的动作及预算幂等 | 通过 · S02 恢复后实测动作及审批未重复消费，010 结算重放幂等。 |
+| JC23 | 并发下授权、来源及预算隔离 | 部分 · 各专项分别验证多租户来源隔离、授权和预算；同一高并发恢复场景待验。 |
+| JC24 | 最终集成树的共享回归 | 通过 · 当前集成代码运行预算、配额、Child Run、S02、恢复、PG、迁移和共享静态检查。 |
 
-## 验证命令和结果
+## 首轮验证命令和结果
 
 ```powershell
 python scripts/dev.py test tests/test_services/test_quota_service.py tests/test_ops/test_budget_reservations.py tests/test_ops/test_m3_t5b1_quota_concurrency.py tests/test_ops/test_m3_t5b1_budget_concurrency.py tests/test_api/test_m3_t5b1_quota_api.py tests/test_core/test_model_budget.py tests/test_core/test_runtime_port_cost.py tests/test_api/test_budget_api.py tests/test_enterprise/test_budget_service.py tests/test_api/test_tenant_isolation.py tests/test_core/test_governance_repairs.py tests/test_core/test_runtime_port_finish_reason.py -q -rs --tb=short
@@ -300,3 +352,30 @@ M3-T2 的 schema 隔离夹具通过 URL `options` 传入 `search_path`，
 `options` 参数错误，切换驱动后复验。专项脚本 mypy 检查新增文件，复用的
 发布测试帮助模块由现有测试套件验证。CLI 报告的 Git 元数据区分运行时 HEAD
 与工作树。独立评审及最终 CI 以提交后的完整 Git Tree 为准。
+
+
+## C42 集成树验证记录
+
+| 检查 | 本轮结果 |
+| --- | --- |
+| 配额、鉴权、预算、API 与治理 | 90 通过。补充 HTTP 用例确认异租户的读取、更新、重置和删除均拒绝 |
+| 隔离 PostgreSQL | 34 通过。补充组确认跨进程无配额预留及恢复、释放与结算竞争，库内修正、重放和回滚通过 |
+| S02 产物计量和自动修正 | 2 个 PostgreSQL 集成用例通过。S02 共 4 次模型调用，对应 4 条结算，提交重放和撤权无额外用量；自动修正前后 2 次调用、22 token 对应 2 条结算 |
+| 迁移 | 6 通过。唯一 head 为 010，空库升级、009 旧行升级、重复升级及隔离降级往返通过 |
+| Child Run、恢复、S02、授权、Kill Switch、Skill、分层 | 241 通过，退出 0。记录 3 个协程和 11 个弃用警告 |
+| 真实容器 | 009 与 010 参考部署同版恢复，010 S02 产物恢复场景通过 |
+| 压测 | all 与两进程总并发 2 的对照均退出 0。兼容计量总并发 2/4 各提交 178/223 次，未见用量差 |
+| 静态及差异检查 | Ruff、格式、mypy、专项脚本检查和 hooks 退出 0 |
+
+010 独立短时负载的独跑、竞争和恢复阶段依次完成 52、146、65 次请求，
+聚合 P95 分别为 60.913、128.387、57.637 毫秒。竞争有 60 次合法额度
+拒绝；各租户实际用量与提交对账一致。上述本地结果与参考环境结果分别采集，
+两组的用量、负载阶段、池等待和锁观察均来自实际请求。
+
+本轮追加入口为 `tests/test_ops/test_m3_t5b1_settlement_target.py`、
+`tests/scenarios/test_m3_t5b1_settlement_postgres.py`、
+`tests/test_execution/test_m3_t5b1_s02_metering.py`、
+`test_automatic_model_repair_uses_the_same_sql_quota`、
+`tests/test_migrations/test_upgrade_drift.py` 及
+`tests/scenarios/test_m2_t5_r1_recovery_integration.py::test_joint_artifact_recovery`。
+S02 容器节点使用与候选参考镜像同源的锁定开发依赖镜像。
