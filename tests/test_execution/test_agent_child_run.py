@@ -2332,3 +2332,88 @@ async def test_child_catalog_and_offload_use_the_delegated_surface(
     state = harness["store"].get_task_state(child_ref)
     assert state.lifecycle_state is TaskLifecycleState.SUCCEEDED, state.extra
     assert llm_stub.child_saw_tools == [allowed]
+
+
+@pytest.mark.parametrize("revoke_parent", [False, True], ids=["bounded", "revoked"])
+async def test_child_evidence_respects_the_parent_sources(harness, llm_stub, monkeypatch, revoke_parent) -> None:
+    """Read the parent's authorized evidence through a real queued child run."""
+    from hecate.core.composition import runtime_port_adapter
+    from hecate.core.config import settings
+    from hecate.models.agent_principal import AgentPrincipalModel
+    from hecate.models.evidence import EvidenceModel
+
+    monkeypatch.setattr(settings, "DEEPAGENTS_HARNESS_ENABLED", False)
+    source_session = uuid.uuid4()
+    target_id = await _add_agent(harness, "evidence worker", tools=["load_skill"])
+
+    def authorization(scopes):
+        return {
+            "task_authorization": {
+                "max_grantable_scope": [],
+                "source_scopes": scopes,
+                "egress_policy": {},
+                "scope_tool_patterns": {},
+                "destination_arg_keys": [],
+            }
+        }
+
+    async with harness["session_factory"]() as db:
+        parent_principal = await db.get(AgentPrincipalModel, harness["agent_id"])
+        target_principal = await db.get(AgentPrincipalModel, target_id)
+        parent_principal.extra_metadata = authorization(["docs:read"])
+        target_principal.extra_metadata = authorization(["docs:read", "finance:read"])
+        db.add_all(
+            [
+                EvidenceModel(
+                    session_id=source_session,
+                    workspace_id=WS,
+                    tool_name="docs_source",
+                    raw_content="fixture-parent-approved",
+                    provenance={"source_scopes": ["docs:read"]},
+                ),
+                EvidenceModel(
+                    session_id=source_session,
+                    workspace_id=WS,
+                    tool_name="finance_source",
+                    raw_content="fixture-child-only",
+                    provenance={"source_scopes": ["finance:read"]},
+                ),
+            ]
+        )
+        await db.commit()
+
+    parent = await _submit_parent(harness, _declaration_of(harness, target_id))
+    worker = _worker_of(harness)
+    assert await worker.dispatch_once(parent.task_ref)
+    [(child_ref, _)] = _children_of(harness, parent.task_ref)
+    if revoke_parent:
+        async with harness["session_factory"]() as db:
+            parent_principal = await db.get(AgentPrincipalModel, harness["agent_id"])
+            parent_principal.extra_metadata = authorization([])
+            await db.commit()
+
+    child_ports = []
+    create_runtime_port = runtime_port_adapter.create_runtime_port
+
+    def capture_port(*args, **kwargs):
+        port = create_runtime_port(*args, **kwargs)
+        if kwargs.get("agent_id") == target_id:
+            child_ports.append(port)
+        return port
+
+    observed = []
+    chat_stream = llm_stub.chat_stream
+
+    async def observe(**kwargs):
+        assert child_ports
+        observed.extend(await child_ports[-1].evidence_query(source_session))
+        async for delta in chat_stream(**kwargs):
+            yield delta
+
+    monkeypatch.setattr(runtime_port_adapter, "create_runtime_port", capture_port)
+    monkeypatch.setattr(llm_stub, "chat_stream", observe)
+    assert await worker.dispatch_once(child_ref)
+    assert harness["store"].get_task_state(child_ref).lifecycle_state is TaskLifecycleState.SUCCEEDED
+    assert child_ports
+    expected = set() if revoke_parent else {"fixture-parent-approved"}
+    assert {row["raw_content"] for row in observed} == expected

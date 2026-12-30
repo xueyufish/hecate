@@ -205,6 +205,24 @@ class RunEventMapper:
         )
 
 
+def normalize_artifact_refs(value: Any) -> list[dict[str, str]]:
+    """Normalize existing platform Artifact references, independent of message content."""
+    if not isinstance(value, list) or len(value) > 32:
+        raise ValueError("input_artifact_refs must be a list of at most 32 platform references")
+    canonical: dict[str, dict[str, str]] = {}
+    for item in value:
+        if not isinstance(item, dict) or set(item) != {"kind", "issuer_domain", "id"}:
+            raise ValueError("input_artifact_refs must contain only kind, issuer_domain, and id")
+        if item["kind"] != RefKind.ARTIFACT.value or item["issuer_domain"] != "hecate":
+            raise ValueError("input_artifact_refs must identify platform artifacts")
+        try:
+            evidence_id = str(uuid.UUID(item["id"]))
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise ValueError("input_artifact_refs must carry Evidence UUIDs") from exc
+        canonical.setdefault(evidence_id, BackendRef(RefKind.ARTIFACT, "hecate", evidence_id).to_dict())
+    return list(canonical.values())
+
+
 def extract_declared_artifacts(
     declared: Any,
     *,
@@ -228,6 +246,7 @@ def extract_declared_artifacts(
         return [], [{"ref": declared, "reason": "declared artifacts must be a list"}]
     accepted: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
+    accepted_ids: set[str] = set()
     for item in declared:
         if not isinstance(item, dict):
             rejected.append({"ref": item, "reason": "artifact reference must be an object"})
@@ -247,7 +266,9 @@ def extract_declared_artifacts(
         if item_id not in verified_artifact_ids:
             rejected.append({"ref": item, "reason": "artifact ownership is not verified in workspace"})
             continue
-        accepted.append({"kind": kind, "issuer_domain": item_issuer, "id": item_id})
+        if item_id not in accepted_ids:
+            accepted.append({"kind": kind, "issuer_domain": item_issuer, "id": item_id})
+            accepted_ids.add(item_id)
     return accepted, rejected
 
 

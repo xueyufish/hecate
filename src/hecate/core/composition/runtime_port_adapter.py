@@ -920,13 +920,17 @@ class _ProductionRuntimePort(RuntimePort):
         rows are hidden — evidence that derives from restricted sources is
         never returned to a caller without the grant.
         """
-        provenance = row.provenance if isinstance(row.provenance, dict) else {}
-        item_scopes = {str(scope) for scope in provenance.get("source_scopes") or []}
-        if not item_scopes:
+        provenance = row.provenance
+        if provenance is None:
             return True
-        if allowed_source_scopes is None:
+        if not isinstance(provenance, dict):
             return False
-        return item_scopes <= allowed_source_scopes
+        item_scopes = provenance.get("source_scopes", [])
+        if not isinstance(item_scopes, list) or any(
+            not isinstance(scope, str) or not scope.strip() for scope in item_scopes
+        ):
+            return False
+        return not item_scopes or set(item_scopes) <= (allowed_source_scopes or set())
 
 
 def create_runtime_port(

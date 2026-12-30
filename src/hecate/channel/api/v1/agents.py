@@ -62,6 +62,8 @@ class AgentChatCompletionRequest(BaseModel):
         description="Ignored. The agent_id in the URL is authoritative.",
     )
     messages: list[ChatMessage]
+    input_artifact_refs: list[dict[str, str]] = Field(default_factory=list)
+    _validate_artifacts = field_validator("input_artifact_refs")(ChatCompletionRequest.validate_artifact_refs.__func__)
     stream: bool = False
     stream_options: ChatStreamOptions | None = None
     temperature: float | None = Field(None, ge=0, le=2)
@@ -91,6 +93,7 @@ def _request_to_chat_request(req: AgentChatCompletionRequest) -> ChatCompletionR
     return ChatCompletionRequest(
         model=req.model or "agent-resolved",  # placeholder; preloaded_agent wins
         messages=req.messages,
+        input_artifact_refs=req.input_artifact_refs,
         stream=req.stream,
         stream_options=req.stream_options,
         temperature=req.temperature,
