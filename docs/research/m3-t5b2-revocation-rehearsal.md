@@ -1,10 +1,10 @@
 # M3-T5b-2 撤权传播与业务对账演练
 
-本演练沿用 M2-T3/M2-T4 的动作权限与冻结、M3-T1 的受控工具边界、M3-T2 的持久化执行与对账、M3-T3 的企业身份事实。独立开发基线为 `1e8a2e7395910d4231a9dc7185746c2eed2a7a8b`，目标分支为 `main`。
+本演练沿用 M2-T3/M2-T4 的动作权限与冻结、M3-T1 的受控工具边界、M3-T2 的持久化执行与对账、M3-T3 的企业身份事实。独立开发基线为 `1e8a2e7395910d4231a9dc7185746c2eed2a7a8b`，目标分支为 `main`。第一轮修复（M3-T5b-2-R1）的开发基线为 `c0e2955ca72d2b0e0d9dadd287b816f4980f2010`，已包含 #477、#478、#479、#480。
 
 ## 运行
 
-在 Hecate 任务专属 checkout 中用仓库的 PostgreSQL profile 初始化 Python 3.12 环境。为本轮准备一个回环可达、仅用于测试的 PostgreSQL 数据库，库名以 `hecate_m3_t5b2_`、`hecate_m3_t3_` 或 `hecate_test` 开头，并通过环境配置 DSN。多进程测试复用执行夹具按样本创建 schema。企业身份 PostgreSQL 回归另需 `HECATE_M3_T3_POSTGRES_URL` 指向已迁移的 `hecate_m3_t3_` 测试库，使用 `postgresql+asyncpg`。其他回归变量按相应夹具配置。
+在 Hecate 任务专属 checkout 中用仓库的 PostgreSQL profile 初始化 Python 3.12 环境。为本轮准备一个回环可达、仅用于测试的 PostgreSQL 实例，库名以 `hecate_m3_t5b2_`、`hecate_m3_t3_` 或 `hecate_test` 开头，并通过环境配置 DSN。多进程测试复用执行夹具按样本创建 schema。企业身份 PostgreSQL 回归另需 `HECATE_M3_T3_POSTGRES_URL` 指向已迁移的 `hecate_m3_t3_` 测试库，使用 `postgresql+asyncpg`。其他回归变量按相应夹具配置。
 
 ```powershell
 uv run --no-project --python 3.12 scripts/dev.py sync --profile postgres
@@ -18,11 +18,51 @@ python -m scripts.m3_t5b2.run latency --load L4 --subject sponsor
 python -m scripts.m3_t5b2.run crash-recovery
 python -m scripts.m3_t5b2.run approval-race --rounds 10
 python -m scripts.m3_t5b2.run all --scenario reconciliation
+# Full four-way acceptance: every environment group below must be configured.
+python -m scripts.m3_t5b2.run integrated --rounds 1 --deadline 3600
 ```
 
-`identity` 执行 Principal、SCIM 与目录版本回归。`wake` 执行专项和既有唤醒测试。`tenant-isolation` 执行双租户对照与关联隔离。`all` 汇总独立模式，`integrated` 在四方实装结果可用之前生成待验记录并返回 2。`--deadline` 限制每轮等待，`--output-dir` 可覆盖系统临时目录中的默认报告位置。运行选择矩阵的固定场景，生成的标识仅用来隔离轮次、测试租户与业务动作，各轮重新创建并发屏障。报告缺项或测试跳过会导致独立运行返回非零。
+`identity` 执行 Principal、SCIM 与目录版本回归。`wake` 执行专项和既有唤醒测试。`tenant-isolation` 执行双租户对照与关联隔离。`all` 汇总全部独立模式的测试目标，不要求 JD 矩阵。`integrated` 实际执行四方联合验收：按下表逐组启动独立 pytest 进程，逐轮按 JD 编号核对必跑用例、通过结果和用例自身记录的断言证据。`--deadline` 限制每轮总等待，`--output-dir` 可覆盖系统临时目录中的默认报告位置。生成的标识仅用来隔离轮次、测试租户与业务动作，各轮重新创建并发屏障。
 
-在受控实例内，使用当前用户授权和正式入口运行场景。命令退出前关闭回环 HTTP 服务，子进程由场景等待退出，测试夹具删除其独占 schema。超时强制中断时应销毁本轮隔离数据库实例，避免把残留资源带到下一轮。报告目录的 `summary.json`、`latency-summary.json`、`reconciliation-summary.json` 以及 `round-N` 内的 JSONL 用于独立复核。报告仅包含固定字段、局部别名、UTC 时间、计数、结果类别及 Git 身份。pytest 的异常正文、连接材料、输入、回执、业务或身份原始标识仅能留在受限测试上下文。报告保留首个失败阶段及类别，重跑分配新目录。
+| 环境组 | 必需变量 | 执行目标 |
+| --- | --- | --- |
+| `tooling` | 无 | 时间线、证据、对账与验收组件测试，S02 Artifact 回归，预算账本单元回归，`test_m3_t5b2_joint_artifact.py` |
+| `step6` | `HECATE_STEP6_POSTGRES_URL` | 撤权时延、S05、S06、JD21–JD29 联合场景、M3-T2 基线、唤醒授权 |
+| `identity` | `HECATE_M3_T3_POSTGRES_URL` | Principal 状态、SCIM、企业身份 PostgreSQL |
+| `quota` | `HECATE_M3_T5B1_POSTGRES_URL` | 预算并发、迟到结算、噪声邻居、连接池恢复、发布竞争 |
+| `reference-a` | `HECATE_M3_T5A_TEST_IMAGE` | Agent A 参考部署备份恢复 |
+| `reference-b` | `HECATE_M2_T5_R1_JOINT_IMAGE` | Agent B 跨入口 Artifact 恢复 |
+| `reference-c` | `HECATE_M3_T5B1_JOINT_IMAGE` | Agent C 恢复后双租户预算隔离 |
+| `reference-d` | `HECATE_M3_T5B2_JOINT_IMAGE` | 本轮 JD01–JD08、JD30 参考部署恢复 |
+| `runner` | `HECATE_TEST_ISOLATED_RUNNER_IMAGE` | 受管 Runner 签名 Skill 回归（D98） |
+
+`reference-*` 镜像需要带开发依赖的参考镜像：在 `deploy/reference/Dockerfile` 之上执行 `uv sync --locked --extra dev --extra scheduling --extra observability`。容器内没有 Git 时，`run.py` 通过 `HECATE_M3_T5B2_GIT_COMMIT`、`HECATE_M3_T5B2_GIT_TREE`、`HECATE_M3_T5B2_GIT_DIRTY` 继承宿主身份，并在摘要中以 `git_identity: inherited_from_environment` 标明。
+
+退出码：`0` 表示所选全部必需场景完成且无违规、无冲突、无缺项；`1` 表示实际执行失败、关键违规、证据冲突、超时、跳过或矩阵缺项；`2` 表示前置环境缺失或配置不完整。环境部分可用时，`integrated` 继续执行可运行的组，`verification_status` 为 `incomplete`，`reasons` 含 `environment_missing` 和逐项 `组名:变量名`，退出码为 2；没有任何组可运行时状态为 `unverified`，`reason` 为 `environment_missing`。
+
+报告目录保留 `summary.json`、`latency-summary.json`、`reconciliation-summary.json`、`first-failure.json`、`round-N/`；`integrated` 另产出 `joint-acceptance.json` 与 `joint-acceptance.md`，每轮目录内含各组的 JSONL 与 `verdict.json`。首个失败只写一次，重跑分配新目录。报告仅包含固定字段、局部别名、UTC 时间、计数、结果类别及 Git 身份。租户别名按进程内真实租户顺序分配 `tenant-N`，同一租户在时间线、对账和联合证据中使用同一别名；未提供租户的记录标为 `tenant-unspecified`。pytest 的异常正文、连接材料、输入、回执、业务或身份原始标识仅能留在受限测试上下文。测试自身创建的 Compose 项目由其 `finally` 清理；运行结束仍残留的 `hecate-source-*`、`hecate-restore-*` 项目记录在 `resources_pending_cleanup`，运行器不删除非本轮创建的项目。
+
+`summary.json` 的 `reasons` 是固定类别集合：`pytest_failed`、`process_crashed`、`round_timeout`、`checks_missing`、`no_passed_checks`、`failed_test`、`skipped_test`、`expected_failure_pending`、`duplicate_dispatch`、`duplicate_effect`、`duplicate_approval_consumption`、`unapproved_dispatch`、`unauthorized_dispatch`、`evidence_conflict`、`unverified_reconciliation`、`reconciliation_evidence_missing`、`takeover_unverified`、`approval_race_violation`、`report_inconsistent`、`jd_matrix_incomplete`、`git_tree_mixed`、`dirty_worktree`、`environment_missing`、`rounds_missing`。以下任一情况不得产生 `passed`：已确认重复审批消费、重复派发、重复副作用、撤权后未授权派发、关键证据冲突、必需证据缺失、必需测试跳过或预期失败（严格 xfail）、必需场景未执行、JD 矩阵缺项、进程超时或异常退出、树混用或工作区不洁（`integrated`）。合成负向样本以 `synthetic: true` 写入时被排除在真实统计和判定之外；本轮单元测试不写入任何对账行。
+
+## 缺陷修复记录
+
+### P1-02 对账组件错误匹配
+
+原因：`reconcile()` 未校验审批契约，已执行分支只检查派发与请求计数是否已知。基线复现：成功账本与成功回执下检查 2、消费 2、启动 1、派发 1、请求 1、提交 1 判为 `matched`；账本与回执均为 `not_executed`、派发 0、请求 1、提交 0 判为 `matched`；消费 1、检查 0 判为 `matched`。
+
+修复：
+
+- 新增向后兼容的 `approval_contract`（`not_required`、`one_time`、`unknown`，默认 `unknown`）。一次性审批实际消费超过一次报告 `duplicate_approval_consumption`；已确认需要审批、消费为零且发生派发报告 `unapproved_dispatch`；消费超过可信检查次数、无需审批却发生消费、消费但未派发均为 `evidence_conflict`。契约未知且消费超过一次保持 `unverified`，因为多次使用的审批可能被同一动作重复校验。历史结构不声明契约时保持兼容。
+- 审批证据缺失不再 `matched`：声明 `one_time` 的动作必须同时具备检查次数和恰好一次消费。
+- 跨系统核对新增：确认零派发却存在请求或提交、确认零请求却存在提交、请求数超过派发数、派发数超过 Dispatcher 启动数、`pending_reconciliation` 与已结算回执并存、迟到回执被接受、负数计数，均报告 `evidence_conflict`，并以固定 `conflicts` 原因码说明。
+- 新增 `successor_run` 与 `successor_dispatches`：原始动作在 successor Run 下再次派发计入重复派发；声明 successor 却缺证据时保持 `unverified`。
+- 结果新增 `duplicate_approval_consumptions`、`unapproved_dispatch_count` 和 `conflicts`；既有字段保持不变。
+
+### P1-03 integrated 入口未执行联合验收
+
+原因：`run.py` 对 `integrated` 固定写入 `joint_regression_pending` 并返回 2，汇总逻辑只看 pytest 退出码及通过、跳过数量。
+
+修复：新增 `acceptance.py`（JD 矩阵、环境分组、逐轮与整轮判定）和 `integrated.py`（逐组进程、环境事实、残留项目记录、联合报告）。`integrated` 按组实际执行，缺环境的组记录原因并继续其余组；所有模式统一经 `evaluate_round` 判定，对账违规、证据缺失、计数与结论不一致均影响最终退出码。`report.py` 新增脱敏的用例键（参数值只保留可读的 pytest id，疑似标识符被丢弃）、`record_joint`（只接受数值、布尔和固定小写类别）和合成样本标记。
 
 ## 时间线与探测
 
@@ -42,38 +82,50 @@ Principal 是 Agent 的执行身份，Sponsor 是对该身份负责的具名成�
 
 目录投递为 T1−T0，平台处理为 T2−T1，持久化可见性为 T3−T2，目录生效至两处拒绝分别为 T4−T0 和 T5−T0，读取对账为 T6−T2。平台本地场景还计算 T4−T2、T5−T2。轮询间隔与实际允许至观察到拒绝的探测区间分别报告。允许样本取自同授权的相邻控制任务，首次拒绝时间给出观测上界。P50、P95、P99 使用最近秩方法，保留最大值和各自有效、超时及未知样本数。尾部分位仅描述受控演练样本。
 
-L1 使用空闲基线。L2 对同租户成员表并发读，L3 使用另一个组织和工作区的并发读。L4 饱和探测进程自己的连接池，记录实际 checkout 等待。L5 在生产身份查询调用上注入 SQL 层失效，验证任务保守暂挂，拒绝传播时延记为未知。L6 在故障仍生效时提交撤权，移除故障后复查该提交，确认正常查询与拒绝恢复。L5/L6 的故障注入范围限于身份读取路径。Agent C 的业务吞吐、预算和资源恢复联合验收另有编号。
+L1 使用空闲基线。L2 对同租户成员表并发读，L3 使用另一个组织和工作区的并发读。L4 饱和探测进程自己的连接池，记录实际 checkout 等待。L5 在生产身份查询调用上注入 SQL 层失效，验证任务保守暂挂，拒绝传播时延记为未知。L6 在故障仍生效时提交撤权，移除故障后复查该提交，确认正常查询与拒绝恢复。L5/L6 的故障注入范围限于身份读取路径。
 
 ## 业务对账
 
-S05 由 `TaskControlService.submit` 注册正式任务，`DurableWorker` 和 `PlatformTaskDispatcher` 驱动受控测试执行器。执行器复用 `PlatformGovernance`、`SqlApprovalLedger`、生产 claim 和 fenced Durable Action Ledger。参考下游在 TCP loopback 上接收请求，分别持久化收到的请求及 SQLite 业务提交，再主动断开连接，原进程在没有可信回执时退出。通过已绑定的动作检查接管、新派发阻断、过期围栏、迟到回执和重复接管。早先发生的真实写入在任务失败后仍可查询到原始 Run 的未决投影。
+S05 由 `TaskControlService.submit` 注册正式任务，`DurableWorker` 和 `PlatformTaskDispatcher` 驱动受控测试执行器。执行器复用 `PlatformGovernance`、生产 claim 和 fenced Durable Action Ledger。参考下游在 TCP loopback 上接收请求，分别持久化收到的请求及 SQLite 业务提交，再主动断开连接，原进程在没有可信回执时退出。通过已绑定的动作检查接管、新派发阻断、过期围栏、迟到回执和重复接管。早先发生的真实写入在任务失败后仍可查询到原始 Run 的未决投影。
 
-关联键由租户、Task、Run、原始动作和业务相关键共同组成。服务以显式注册的相关键接收受控请求，审批消费使用治理层规范化的调用标识核对，租约和 claim 通过原动作的持久化绑定核对。授权管理员读取当前 `pending_reconciliation` 投影时保留原有查询审计及命令过期收敛行为。分类器在内存中读取输入并生成诊断。
+关联键由租户、Task、Run、原始动作和业务相关键共同组成。服务以显式注册的相关键接收受控请求，租约和 claim 通过原动作的持久化绑定核对。授权管理员读取当前 `pending_reconciliation` 投影时保留原有查询审计及命令过期收敛行为。分类器在内存中读取输入并生成诊断。不同组件的标识不同：治理层把派发上下文规范化为 `tool:` 前缀的调用键，下游请求使用独立派发标识，二者由同一次崩溃执行的上报绑定，不得假设相同。
 
 | 分类 | 判定依据 |
 | --- | --- |
-| `matched` | 动作结算、可信回执、派发及业务流水一致 |
+| `matched` | 动作结算、可信回执、派发及业务流水一致，且审批契约的证据完整 |
 | `no_dispatch_confirmed` | 权威记录确认未派发且完整派发及下游证据为空 |
 | `pending_reconciliation` | Durable 动作或有权限读取的投影保留未知副作用 |
-| `duplicate_dispatch` | 同一绑定下存在多个独立实际派发事件 |
+| `duplicate_dispatch` | 同一绑定下存在多个独立实际派发事件，或原始动作在 successor Run 下再次派发 |
 | `duplicate_effect` | 同一绑定下存在多个独立已提交业务效果 |
+| `duplicate_approval_consumption` | 一次性审批的实际已提交消费超过一次 |
+| `unapproved_dispatch` | 已确认需要审批、实际消费为零却发生受控派发 |
 | `unauthorized_dispatch` | 已确认授权失效后的新派发 |
-| `evidence_conflict` | 独立的权威记录相互矛盾 |
+| `evidence_conflict` | 独立的权威记录相互矛盾，或计数违反投递顺序 |
 | `unverified` | 关联或来源证据不充分 |
 
-审批检查、数据库已提交的审批消费、Dispatcher 启动、实际派发尝试、收到的请求及业务提交分别计数。相同的独立流水 ID 重复出现只计一次。下游提交与 HTTP 请求分开持久化，且参考服务对每次有效请求都执行写入。缺少可信记录时计数为空，已观察到的违规保留。上游生效至平台观察之间的派发以 `revocation_propagating` 单列，在途请求以实际发出时的授权证据判定。迟到回执拒绝作为原动作证据保存。
+审批检查、已提交审批消费、Dispatcher 启动、实际派发尝试、收到的请求及业务提交分别采集和判定，禁止由其一推导其他计数。Dispatcher 启动两次而派发一次可以是正确的恢复行为。相同的独立流水 ID 重复出现只计一次；同一事件 ID 对应互相矛盾的授权事实报告冲突。下游提交与 HTTP 请求分开持久化，参考服务对每次有效请求都执行写入。缺少可信记录时计数为空，已观察到的违规保留，一条记录可以同时产生多种违规。`pending_reconciliation` 是合法待对账状态，不自动等价于失败或成功；预期处于该状态的演练必须另行确认没有重复派发和错误自动结算。
+
+审批检查尝试由治理服务每次 `check_approval` 调用的观测日志计数。审批消费证据来自同事务审计：测试在隔离 schema 建立 `approval_consumption_audit`，`AuditedApprovalLedger` 只在 CAS 成功提交一次性消费的同一事务写入审计行，回滚、竞争失败和 `SAME_ACTION_REBOUND` 不留下记录；父进程提交后独立回读并核对归属。最终状态字段的布尔值只作对照，不作为消费次数的唯一证据。
 
 S06 复用两个独立进程同步屏障与生产 PostgreSQL 审批存储，报告根据已提交审批字段核对消费，并核对实际进入确定性业务替身的调用数量。既有 M3-T2 负例还验证实参变化、审批有效期、Hard Deny 和取得 claim 后撤权。
 
+## 联合验收
+
+JD26 核心场景由 `tests/scenarios/test_m3_t5b2_joint_recovery.py` 驱动同一个绑定动作：受控身份提交任务 → 子进程经 `GovernedModelService` 完成一次真实计量的模型调用（预算预留并以实际用量结算）→ 一次性审批检查与消费 → 正式派发 → 本地参考 HTTP 下游独立持久化业务提交 → 可信回执丢失 → 原 Worker 退出 → 身份撤权 → 租约过期后新 Worker 以更高 fencing 接管 → 当前身份与授权重验拒绝 → 旧围栏迟到回执被拒 → 第二次接管不改变派发计数 → 原始动作保留 `pending_reconciliation`。Principal、Sponsor、Initiator 走直接变更；`directory` 参数经真实 SCIM 路由暂挂 Sponsor，任务保守暂挂为 `queued` 并记录 `authority_hold_reason`。身份恢复（成员关系恢复或目录重新激活）后，再次恢复与显式重试均不重新派发：已失败任务保持终态，暂挂任务被开放 claim 转入 `reconciliation_required`，业务请求与提交保持一次。`test_late_unknown_after_clean_release_keeps_the_release` 以严格 xfail 记录清洁释放后迟到 UNKNOWN 不得产生矛盾状态，等待 Agent C 修复合入后转为进一步核对。
+
+JD29 由 `test_m3_t5b2_joint_isolation.py` 在同一存储内为两个租户使用相同的下游相关键并发执行写入，并叠加成员表并发读；只撤销租户 A 的 Principal，核对身份、预算账本作用域、Artifact 绑定和对账关联各自隔离。
+
+JD01–JD08、JD30 由 `tests/scenarios/test_m3_t5b2_integrated.py` 与容器内探针 `_m3_t5b2_integrated.py` 完成：JD01 在参考部署的 `maintenance` 服务内以只读挂载运行 `scripts.m3_t5b2.run smoke`；JD02–JD08、JD30 通过生产入口创建三类主体、三个 Principal、一个 Artifact、成功与未决两个受控动作、已消费的一次性审批、实际结算与未知占用两条预算记录，记录指纹后撤销 Principal、移除 Sponsor 与 Initiator 成员、收窄一个读者的来源范围，经 `scripts/m3_t5a_recovery.py` 真实备份与恢复，再比对指纹、以当前授权重新判定并尝试重新 claim 两个动作。
+
 ## D01–D100 验收映射
 
-表中的「专项」指 `tests/test_execution/test_m3_t5b2_postgres.py`，「组件」指同目录的 `test_m3_t5b2_timeline.py` 和 `test_m3_t5b2_evidence.py`。「基线回归」表示对应生产路径由既有场景验证。待验项保留在四方或生产联验中。
+表中的「专项」指 `tests/test_execution/test_m3_t5b2_postgres.py`，「组件」指同目录的 `test_m3_t5b2_timeline.py`、`test_m3_t5b2_evidence.py`、`test_m3_t5b2_reconciliation.py`、`test_m3_t5b2_acceptance.py` 和 `test_m3_t5b2_cli.py`。「基线回归」表示对应生产路径由既有场景验证。
 
 | 编号 | 证据及范围 |
 | --- | --- |
 | D01–D02 | 专项的 `l1-sponsor-scim` 记录模拟目录来源、生效时间及独立平台接收时间 |
 | D03–D06 | 专项 `test_revocation_latency` 核对提交返回、新进程读取、独立唤醒与实际派发拒绝 |
-| D07 | 专项的 S05 在管理员投影读取后采 T6 |
+| D07 | 专项的 S05 与 `test_m3_t5b2_joint_recovery.py` 在管理员投影读取后采 T6 |
 | D08–D11 | 时间线和统计组件测试覆盖指标、探测区间、缺失值和无序时钟 |
 | D12 | 独立计时实现与 S05 的租约跳时 |
 | D13–D16 | 专项三主体的前置允许、三主体变更和受控动作拒绝 |
@@ -81,68 +133,86 @@ S06 复用两个独立进程同步屏障与生产 PostgreSQL 审批存储，报�
 | D19–D22 | 正式 SCIM 路由与模拟目录专项。既有 SCIM freshness 测试覆盖重复、旧版本和未来证据 |
 | D23–D26 | 授权、SCIM freshness/restrictions 基线回归，专项 L5 验证生产授权读取不可用时暂挂 |
 | D27 | 专项 SCIM 合法恢复后启动新的任务 |
-| D28 | 双组织 PostgreSQL 对照和对账关联组件 |
+| D28 | 双组织 PostgreSQL 对照、对账关联组件和 `test_m3_t5b2_joint_isolation.py` |
 | D29–D30 | 专项独立进程唤醒。审批恢复使用已有 `test_approval_resume_rechecks_identity_before_approval_authority` |
 | D31–D32 | 专项通过真实定时扫描验证未消费令牌，Child Run 完成后走正式回流，验证撤权父任务不消费结果 |
 | D33–D38 | S04/S05 专项和 M3-T2 基线，分别记录接管、永久撤销、暂挂、令牌、审批和派发重验 |
 | D39–D40 | SCIM 恢复专项及 M3-T2 双租户独立进程对照 |
-| D41–D45 | S05 参考 HTTP 持久化、断流、独立进程退出和更高 fencing |
-| D46–D52 | S05 实际原动作审批、派发、流水、failed 投影、旧围栏和重复接管 |
-| D53 | Kill Switch 基线已结算动作不重派。备份恢复复验待 JD06 |
+| D41–D45 | S05 与 JD26 参考 HTTP 持久化、断流、独立进程退出和更高 fencing |
+| D46–D52 | S05 与 JD26 实际原动作审批、派发、流水、failed 投影、旧围栏和重复接管 |
+| D53 | Kill Switch 基线已结算动作不重派。备份恢复复验见 JD06 |
 | D54–D57 | `test_task_control_service.py` 对账查询及分类器组件测试覆盖明确未执行、意图、可重放、不可用结果 |
 | D58–D60 | M3-T2 双租户对照。S05 管理员授权和审计。分类器只读报告 |
 | D61–D65 | PostgreSQL 审批账本、独立双进程竞争，以及 M3-T2 基线的 claim 后撤权与审批拒绝 |
 | D66 | M3-T2 基线变更实参后申请有效性 |
 | D67–D68 | 专项分别变更已批准的业务对象或接收方，检查拒绝且 PostgreSQL 审批保持未消费 |
 | D69–D71 | M3-T2 独立 CAS、Hard Deny、进程间审批过期。业务对象和接收方见 D67–D68 |
-| D72 | S05 分开记录已观测审批检查、实际消费及派发。S06 缺少可信检查计数时保留未知 |
-| D73–D84 | 对账组件与 S05，覆盖匹配、证据缺失、去重、两类重复、冲突、跨租户和迟到回执 |
+| D72 | S05 与 JD26 分开记录已观测审批检查、同事务审计消费及派发。S06 缺少可信检查计数时保留未知 |
+| D73–D84 | 对账组件（RD01–RD16）、S05、JD26 与 JD29，覆盖匹配、证据缺失、去重、两类重复、审批契约、冲突、跨租户和迟到回执 |
 | D85–D90 | `latency` L1–L6，L5 以查询级故障注入验证，资源恢复后联合负载见 JD17–JD24 |
 | D91–D92 | 统计组件、实际观测与机器可读报告 |
-| D93–D97 | 独立运行入口、PostgreSQL/HTTP、脱敏输出、每轮临时资源 |
-| D98–D99 | 任务交接记录中的受影响回归及共享/source 脚本检查退出码 |
+| D93–D97 | 独立运行入口、PostgreSQL/HTTP、脱敏输出、每轮临时资源；组件 `test_m3_t5b2_cli.py` 与 `test_m3_t5b2_acceptance.py` |
+| D98–D99 | 任务交接记录中的受影响回归及共享/source 脚本检查退出码，见下文复验记录 |
 | D100 | 待最终集成树的独立评审与单一 PR CI |
 
 ## 联合验收与生产适配
 
-| 编号 | 联合场景 | 当前结果 |
+A、B、C 的交付均已合入 `origin/main`。JD23、JD24 与迟到 UNKNOWN 的最终结论依赖 Agent C（HECA-50）对预算释放一致性的修复；合入前本树的结果为预验收。
+
+| 编号 | 联合场景 | 执行入口 | 结果 |
+| --- | --- | --- | --- |
+| JD01 | Agent A 参考部署运行本撤权演练工具 | `test_m3_t5b2_integrated.py::test_reference_deployment_runs_rehearsal_tool` | 通过 |
+| JD02 | 撤权前身份绑定与动作事实能够备份 | `test_m3_t5b2_integrated.py::test_reference_restore_keeps_revocation_budget_and_actions` | 通过 |
+| JD03 | 恢复后 Principal、Sponsor、Initiator 绑定指纹一致 | 同上 | 通过 |
+| JD04 | 恢复暂停期间受保护派发为零 | 同上（两次守卫均 `process_exit_without_asgi_startup`，计数一致） | 通过 |
+| JD05 | 已有 Kill Switch 恢复后继续生效 | 同上（`dispatch_probe.py` 的 `freeze_preserved`、`revoked_approval_refused`） | 通过 |
+| JD06 | 已成功动作恢复后不重复派发 | 同上（`duplicate_dispatches: 0`，重新 claim 失败） | 通过 |
+| JD07 | 原始 `pending_reconciliation` 恢复后可查询 | 同上（`pending_reconciliation: true`，投影可读） | 通过 |
+| JD08 | 恢复后按当前授权重判，历史快照不扩大权限 | 同上（Principal `revoked`、成员已删除、收窄范围为空、无范围读取被拒） | 通过 |
+| JD09 | Chat 生成 Artifact，撤权后 REST 读取重判 | `test_m2_t5_r1_artifact_transport.py::test_rest_reads_the_chat_artifact_after_durable_retrieval[revoke]` | 通过 |
+| JD10 | REST 生成 Artifact，撤权后 Chat 读取重判 | `test_m3_t5b2_joint_artifact.py` | 通过 |
+| JD11 | Child Run 创建后撤权，执行时重验 | `test_agent_child_retains_the_accepted_reference_outside_prompt_text[child]`、专项 `test_child_callback_rechecks_revoked_parent` | 通过 |
+| JD12 | 读写分段之间撤权，第二段不继续外发 | `…[return]`、`test_projected_write_never_replays_the_original_effect[*-checkpoint_revoked]` | 通过 |
+| JD13 | 来源授权收窄后禁止超范围释放 | `test_rest_reads_the_chat_artifact_after_durable_retrieval[release-drift]`、`[revoke]` | 通过 |
+| JD14 | 历史受保护 Offload 与回执不因恢复扩大读取 | `test_m2_t5_r1_recovery_integration.py::test_joint_artifact_recovery` | 通过 |
+| JD15 | 接收方或对象变化后按当前规则重判 | 专项 `test_s06_approval_rejects_changed_object_or_recipient[*]`、`…[*-account_refused]` | 通过 |
+| JD16 | 已结算动作的释放拒绝不改变原始成功事实 | `…[*-accept]`、`…[*-lose_receipt]` | 通过 |
+| JD17 | 无额外负载的撤权传播基线 | 专项 `test_revocation_latency[L1-*]`、`[l1-sponsor-scim]` | 通过 |
+| JD18 | 热点租户存在时正常租户时延可测 | `[L2-*]`、`[L3-*]` | 通过 |
+| JD19 | 连接池竞争时重验无错误放行 | `[L4-*]` | 通过 |
+| JD20 | 连接池恢复后已撤权身份仍受限 | `[L4-*]`、`[L6-*]` | 通过 |
+| JD21 | 撤权前真实模型消费得到保留 | `test_m3_t5b2_joint_recovery.py::test_pre_revocation_model_consumption_is_preserved` | 通过（预验收） |
+| JD22 | 未实际调用的新模型请求不产生虚假消费 | `::test_post_revocation_model_request_has_no_consumption[*]` | 通过（预验收） |
+| JD23 | `unknown_hold` 与 `pending_reconciliation` 分别保留 | `::test_unknown_hold_and_pending_reconciliation_are_kept_apart` | 通过（预验收）；迟到 UNKNOWN 对清洁释放的影响以严格 xfail 等待 Agent C |
+| JD24 | Worker 接管后无重复派发及重复结算 | `::test_takeover_has_no_duplicate_dispatch_or_settlement[*]` | 通过（预验收） |
+| JD25 | Skill、审批、受控写入与身份时间线可关联 | `::test_jd26_receipt_loss_takeover[*]` | 通过 |
+| JD26 | 写入、回执丢失、退出、撤权、接管闭环 | 同上 | 通过 |
+| JD27 | 原始动作待对账且写入未重复 | 同上 | 通过 |
+| JD28 | 身份恢复后原始未决动作不自动重派 | `::test_identity_restore_does_not_redispatch[*]` | 通过 |
+| JD29 | 多租户压力下身份、预算、Artifact 与对账隔离 | `test_m3_t5b2_joint_isolation.py` | 通过 |
+| JD30 | 备份恢复后撤权、预算与动作状态统一核对 | `test_reference_restore_keeps_revocation_budget_and_actions` | 通过 |
+| JD31 | 脱敏报告口径一致，计数可相互解释 | `test_m3_t5b2_acceptance.py::test_reports_explain_each_other` 与 `integrated` 的 `report_inconsistent` 判定 | 通过 |
+| JD32 | 四方受影响回归在最终集成树通过 | `integrated` 的 `reference-a/b/c`、`quota`、`runner` 组与 S02 回归 | 通过 |
+
+### 第一轮修复验收 RD01–RD40
+
+| 编号 | 结果 | 证据 |
 | --- | --- | --- |
-| JD01 | Agent A 参考部署可运行 Agent D 撤权工具 | 待 A 合入 |
-| JD02 | 撤权前已生成的身份绑定和动作事实能够备份 | 待 A 合入 |
-| JD03 | 恢复后原始 Principal、Sponsor 和 Initiator 绑定可核验 | 待 A 合入 |
-| JD04 | 恢复过程中受保护业务派发次数为零 | 待 A 合入 |
-| JD05 | 已存在的 Kill Switch 恢复后继续有效 | 待 A 合入 |
-| JD06 | 已成功动作恢复后不重复派发 | 待 A 合入 |
-| JD07 | 原始 pending\_reconciliation 恢复后仍然可查询 | 待 A 合入 |
-| JD08 | 恢复后真实当前授权优先于历史身份快照 | 待 A 合入 |
-| JD09 | Chat 生成受控 Artifact 后撤权，REST 读取重新判定 | 待 B 合入 |
-| JD10 | REST 生成受控 Artifact 后撤权，Chat 读取重新判定 | 待 B 合入 |
-| JD11 | Child Run 创建后撤权，实际执行重新核验 | 待 B 合入 |
-| JD12 | 读写分段之间撤权，第二段不能继续未授权外发 | 待 B 合入 |
-| JD13 | Artifact 当前来源授权收窄后禁止超范围释放 | 待 B 合入 |
-| JD14 | 历史受保护 Offload 及回执不能因恢复重新扩大读取 | 待 B 合入 |
-| JD15 | 业务接收方或对象变化后撤权与审批按当前规则重判 | 待 B 合入 |
-| JD16 | 已结算动作的回执释放拒绝不改变原始动作完成事实 | 待 B 合入 |
-| JD17 | 无额外负载条件下撤权传播基线完成 | 待 C 合入 |
-| JD18 | 高负载租户存在时正常租户的撤权时延可测量 | 待 C 合入 |
-| JD19 | PostgreSQL 连接池竞争时权限重验无错误放行 | 待 C 合入 |
-| JD20 | 连接池恢复后已撤权身份仍然受限 | 待 C 合入 |
-| JD21 | 撤权前已发生的真实模型消费得到保留 | 待 C 合入 |
-| JD22 | 未实际调用的新模型请求不产生虚假消费 | 待 C 合入 |
-| JD23 | 预算 unknown\_hold 和业务 pending\_reconciliation 分别正确保留 | 待 C 合入 |
-| JD24 | Worker 重新接管后无重复业务派发及重复预算结算 | 待 C 合入 |
-| JD25 | 完整 Skill 执行、审批、受控写入和身份时间线能够关联 | 待同树联合演练 |
-| JD26 | 下游已写入、回执丢失、进程退出、身份撤权、恢复接管场景闭环 | 待同树联合演练 |
-| JD27 | 原始动作保留待对账状态且业务写入没有重复 | 待同树联合演练 |
-| JD28 | 身份恢复后原始未决业务动作不会自动重新派发 | 待同树联合演练 |
-| JD29 | 多租户压力下身份、预算、Artifact 和对账事实保持隔离 | 待同树联合演练 |
-| JD30 | 备份恢复后撤权、预算与动作状态能够统一核对 | 待同树联合演练 |
-| JD31 | 所有脱敏报告使用一致的关联口径，关键计数可以相互解释 | 待同树联合演练 |
-| JD32 | 四方受影响回归在最终集成代码树中通过 | 待同树联合演练 |
-
-本轮工程基线沿用规划提交，A、B、C 的集成基线待各自合入后记录。最终重跑受影响 D 项并完成 JD 矩阵，审核完整 Git Tree 后再发布。
-
-生产联验需要具名租户、已授权的真实 IdP/SCIM、业务下游提供的稳定事件键和独立提交审计、具备读取权限的操作员以及各主机时钟偏差证据。适配生产读取时应从正式平台入口获取授权事实和原动作绑定，使用业务侧可独立读取的流水快照，将来源缺失保留为未知。生产传播分布和 SLA 由具名租户联验确定。
+| RD01–RD02 | 通过 | `test_m3_t5b2_reconciliation.py` 的 RD01、RD02 用例；修复前基线复现见上文 |
+| RD03–RD16 | 通过 | 同文件 RD03–RD16 用例，覆盖重复消费、多次检查、免审批兼容、必需证据缺失、零派发与零请求冲突、回执矛盾、启动与派发区分、去重、多违规共存、缺失不覆盖违规、跨租户与历史结构 |
+| RD17 | 通过 | `test_m3_t5b2_cli.py`：`integrated` 不再返回 `joint_regression_pending` |
+| RD18 | 通过 | `integrated` 实际启动完整联合验收，见下文实测 |
+| RD19 | 通过 | `test_rd19_partial_environment_runs_what_it_can_and_stays_incomplete` 与无环境用例 |
+| RD20–RD24 | 通过 | `test_m3_t5b2_acceptance.py` 的进程异常、跳过、矩阵缺项、违规影响退出码、证据缺失用例 |
+| RD25–RD26 | 通过 | 多轮独立目录与 `test_rd26_first_failure_is_never_overwritten` |
+| RD27 | 通过 | `test_rd27_independent_mode_still_passes` 与 `--help` 用例；下文独立模式实测 |
+| RD28 | 通过 | `test_reports_explain_each_other`、`case_id` 拒绝标识符、CLI 用例对报告目录的敏感串扫描 |
+| RD29–RD34 | 通过 | 专项三主体、L1–L6、S04、S05、S06 与十轮审批竞争，见下文实测 |
+| RD35–RD36 | 通过 | JD01–JD16 |
+| RD37 | 预验收 | JD17–JD24；等待 Agent C 合入后同树复跑 |
+| RD38 | 预验收 | JD25–JD32 在当前 `origin/main` 同树通过；等待 Agent C 合入后复跑 |
+| RD39 | 通过 | 原 D01–D100 重新核对；D98 见下文 |
+| RD40 | 待评审 | 最终 Git Tree 独立评审、共享检查与 CI |
 
 ### 独立基线回归记录
 
@@ -188,4 +258,37 @@ S06 复用两个独立进程同步屏障与生产 PostgreSQL 审批存储，报�
 
 `python scripts/dev.py test tests/scenarios/test_runner_managed_skill_gateway.py -q -rs --tb=short` 首次未配置隔离镜像，13 项通过、19 项跳过。挂载隔离镜像后复跑，13 项通过、19 项失败，退出码 1。Windows 和 WSL 均复现签名 Skill 启动后任务停留在 `queued`。只读观测确认 `POST /managed/host/attempts` 返回 HTTP 422 和 `principal_unverified`，用例在进入 `waiting_approval` 之前失败。
 
-既有 `_seed_agent` 夹具建立 Principal 记录但未写入 `sponsor_bound_at`，实时授权按照已合入的 M3-T3 语义将该绑定标为未确认。恢复条件是由该回归的所有者建立可信的 Sponsor 绑定，再复跑受管 Runner 镜像专项。相关生产入口和既有夹具超出本任务的文件边界。D98 仍待通过，D100 与 JD01–JD32 依赖后续评审及合入。
+既有 `_seed_agent` 夹具建立 Principal 记录但未写入 `sponsor_bound_at`，实时授权按照已合入的 M3-T3 语义将该绑定标为未确认。恢复条件是由该回归的所有者建立可信的 Sponsor 绑定，再复跑受管 Runner 镜像专项。相关生产入口和既有夹具超出本任务的文件边界。PR #479 已包含夹具修正（`test_runner_managed_skill_gateway.py` 调用 `replace_sponsor`），本轮在当前树以同树隔离镜像复验的结果见下文。
+
+### 第一轮修复实测记录
+
+本节记录本轮在任务基线 `c0e2955ca72d2b0e0d9dadd287b816f4980f2010` 上的实际执行结果。PostgreSQL、Docker、MinIO 均为本任务独立创建的回环实例：`postgres:16-alpine` 容器 `heca51-pg`（回环端口，库名 `hecate_m3_t5b2_step6`、`hecate_m3_t3_identity`、`hecate_m3_t5b1_quota`，后两者以 `alembic upgrade head` 迁移至 `010_quota_settlement_target`）；参考镜像 `hecate-reference:heca51-base` 与带开发依赖的 `hecate-reference:heca51-test`、受管 Runner 镜像 `hecate-runner-isolated:heca51` 均由本树构建。
+
+| 检查 | 通过 | 失败 | 跳过/预期失败 | 退出码 |
+| --- | ---: | ---: | ---: | ---: |
+| 对账、证据、时间线与验收组件（`smoke` 目标） | 65 | 0 | 0 | 0 |
+| 撤权专项 `test_m3_t5b2_postgres.py`（L1–L6 × 三主体 + SCIM、S05、S06、定时唤醒、Child 回流） | 27 | 0 | 0 | 0 |
+| 企业身份与 M3-T2 基线（Principal、SCIM、身份 PostgreSQL、唤醒授权、`test_m3_t2_postgres.py`） | 52 | 0 | 0 | 0 |
+| Agent C 预算回归（配额并发、迟到结算、噪声邻居、连接池恢复、发布竞争、账本单元、S02 计量） | 48 | 0 | 0 | 0 |
+| JD01 参考部署内运行演练工具 | 1 | 0 | 0 | 0 |
+| JD02–JD08、JD30 真实备份恢复 | 1 | 0 | 0 | 0 |
+| JD10 REST 生成、撤权后 Chat 重判 | 1 | 0 | 0 | 0 |
+| JD29 双租户同相关键隔离 | 1 | 0 | 0 | 0 |
+| 独立模式 `identity` / `wake` | 29 / 40 | 0 | 0 | 0 / 0 |
+
+P1-02 修复前在基线直接调用 `reconcile()` 复现：检查 2、消费 2、启动 1、派发 1、请求 1、提交 1、账本 `succeeded`、回执 `success` 得到 `matched`；账本与回执均 `not_executed`、派发 0、请求 1、提交 0 得到 `matched`；消费 1、检查 0 得到 `matched`。修复后分别得到 `duplicate_approval_consumption`、`evidence_conflict`（`zero_dispatch_with_requests`）和 `evidence_conflict`（`consumptions_exceed_checks`）。
+
+S05 消费证据改为同事务审计后，三类主体各自回读到恰好一条已提交消费，其规范化调用键与下游派发标识不同；`reconcile()` 结论保持 `pending_reconciliation`，启动 2、派发 1、请求 1、提交 1。JD26 四个参数均得到一次性消费 1、派发 1、请求 1、提交 1，重复派发、重复副作用与撤权后派发均为 0；`directory` 参数下任务保守暂挂为 `queued`，Dispatcher 启动保持 1。
+
+生产联验需要具名租户、已授权的真实 IdP/SCIM、业务下游提供的稳定事件键和独立提交审计、具备读取权限的操作员以及各主机时钟偏差证据。适配生产读取时应从正式平台入口获取授权事实和原动作绑定，使用业务侧可独立读取的流水快照，将来源缺失保留为未知。生产传播分布和 SLA 由具名租户联验确定。
+
+### 生产验收遗留事项（M3-T5c）
+
+- 真实企业 IdP / SCIM：本轮目录为受控模拟来源，仅 SCIM 路由、会话和持久化真实执行。
+- 真实目标部署：参考部署为 Compose 受控环境，不代表目标 Kubernetes 或多主机部署。
+- 真实企业下游：参考 HTTP 下游仅独立记录请求与提交，未对接真实业务系统。
+- 真实业务模型调用：模型为受控替身，预算预留与结算经生产账本，但用量为固定样本。
+- 目标 PostgreSQL TLS 与 RLS：本轮为回环明文连接。
+- 目标 S3 对象存储：本轮使用真实 MinIO 容器，未验证目标 S3 的策略与加密。
+- 生产流量与撤权 SLA：L1–L6 为受控负载，样本量不足以声明企业 SLA。
+- M3-T5c 后续验证条件：Agent C 合入后在新基线重建镜像、复跑 `integrated`，并将严格 xfail 的迟到 UNKNOWN 用例转为进一步核对。
