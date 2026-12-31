@@ -298,6 +298,7 @@ def test_rd26_first_failure_is_never_overwritten(tmp_path):
 
 def test_reports_explain_each_other(tmp_path, monkeypatch):
     """RD28 / JD31: one alias per tenant across files, counts that explain findings, no private values."""
+    session_output = os.environ.get(OUTPUT_ENV)
     monkeypatch.setenv(OUTPUT_ENV, str(tmp_path))
     other = replace(ACTION, tenant="other-workspace", action="private-action", correlation="private-correlation")
     pending = Evidence(
@@ -362,6 +363,19 @@ def test_reports_explain_each_other(tmp_path, monkeypatch):
     assert acceptance.reconciliation_reasons(tampered) == ("duplicate_dispatch", "report_inconsistent")
     matched_with_violation = [{**rows[0], "findings": ["matched"], "duplicate_dispatch_count": 1}]
     assert "report_inconsistent" in acceptance.reconciliation_reasons(matched_with_violation)
+    # The JD31 evidence belongs to the real session directory, not to this test's synthetic folder.
+    if session_output:
+        monkeypatch.setenv(OUTPUT_ENV, session_output)
+    else:
+        monkeypatch.delenv(OUTPUT_ENV)
+    record_joint(
+        "JD31",
+        tenant=ACTION.tenant,
+        tenants_aliased=len({row["tenant_alias"] for row in rows}),
+        findings_explain_counts=True,
+        private_values_leaked=0,
+        synthetic_rows_excluded=1,
+    )
 
 
 def test_case_ids_refuse_identifiers(tmp_path):
