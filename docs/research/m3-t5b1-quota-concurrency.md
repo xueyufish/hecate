@@ -122,10 +122,12 @@ python scripts/dev.py test tests/test_ops/test_m3_t5b1_settlement_target.py test
 
 ## 后续验证和已知边界
 
-- **原始调用键。** PostgreSQL 上两工作区提交同一个原始 invocation key 得到
-  SQLSTATE `23505`，符合当前全局开放预留索引。生产调用键由模型调用 UUID
-  或包含任务 ID 的 Child 和 Workflow 键生成。若接口改为允许租户复用原始键，
-  需协调索引与调用身份变更及历史兼容再实施。
+- **原始调用键。** 开放预留的唯一索引自 `011_quota_reservation_open_scope` 起按
+  `(scope_id, invocation_key)` 限定：两个工作区可以同时持有同一个原始键，各自读回、
+  释放和结算互不影响；同一工作区内跨窗口、跨资源类型的同键开放预留仍被拒绝。
+  生产调用键仍由模型调用 UUID 或包含任务 ID 的 Child 和 Workflow 键生成，键的格式
+  和解析方式没有变化。降级到 010 前必须先释放或结算跨租户同键的开放行，否则迁移
+  明确拒绝，不会在重建全局索引时以 `23505` 失败。
 - **生产兼容计量。** 当前生产装配没有调用 `set_quota_service_factory`。
   兼容路径的数据库测试覆盖显式注册场景。若关闭门禁后仍须默认计量，需要由
   装配负责人认可注册位置、重复计费约束和受影响入口回归。
@@ -406,3 +408,191 @@ M3-T5c，最终树的独立评审和 PR CI 仍按 C96 执行。
 python scripts/dev.py test tests/test_execution/test_m3_t5b1_s02_metering.py -q -rs --tb=short
 python scripts/dev.py test tests/scenarios/test_m3_t5b1_s02_recovery.py -q -rs --tb=short
 ```
+
+## 迟到结算与预算状态一致性（M3-T5b-1-R1）
+
+任务 HECA-50，分支 `fix/heca-50-m3-t5b1-late-settlement`，基线
+`c0e2955ca72d2b0e0d9dadd287b816f4980f2010`（PR #480 合入后主线）。环境为 Windows、
+Python 3.12、本任务独立启动的 PostgreSQL 16 容器（仅环回地址、独立库名、已迁移到
+`011_quota_reservation_open_scope`）和 Docker 29。数据全部来自合成租户和模型替身。
+
+### P1-01 原因与影响
+
+独立复评在 SQLite 和 PostgreSQL 上复现：上限 100，`reserve("r", 80)` 后 `release("r")`，
+随后迟到的 `settle(UNKNOWN)` 返回 `settled`，但账本行同时是 `released=true`、
+`unknown_hold=true`、`settled=false`。余额查询只排除 `released=false AND settled=false`
+之外的行，于是剩余回到 100，`reserve("other", 100)` 成功；原调用的未知用量没有任何
+预算占用。修复前的回归（`tests/test_ops/test_m3_t5b1_late_settlement.py`）在原实现上
+得到 14 个失败，PostgreSQL 分事务复现（`test_late_unknown_across_committed_transactions`）
+同样读到余额 100 并接受再次预留 100。
+
+根因在 `src/hecate/ops/budget_reservations.py`：`settle()` 只取最新行，UNKNOWN 分支
+无条件写 `unknown_hold=true` 并返回成功，不检查该行是否已释放；`_open_reservations_total()`
+又排除了已释放行。`hold_for_reconciliation()` 与 `release()` 对已释放行直接返回
+`false` / `no_reservation`，使调用方在冲突后无法补记占用。同类问题还影响已释放后
+迟到的可信 ACTUAL：首次结算一律记到当前账期的用量行，跨月的迟到消费被错误归入当月。
+
+### 状态转换规则
+
+账本的每次写入都在工作区 advisory lock → 作用域 advisory lock → 定义行锁之后进行，
+并先把同一租户、窗口和键的全部行读出，按状态而不是按时间归属。读取路径
+（`reserve` 的幂等与跨窗口检查、`usage_for`、`reservation_state`）按同一规则选取
+开放行 → 已结算行 → 最新的已释放行：`created_at` 在 SQLite 上只有整秒、在 PostgreSQL
+一个事务内是同一个 `now()`，释放后同秒重开同键时按时间排序会取回旧的已释放行，
+导致幂等重入触发唯一索引冲突、读到陈旧状态。
+
+| 证据 | 唯一的开放行 | 唯一的已结算行 | 唯一的已释放未结算行 | 多行且无法归属 |
+| --- | --- | --- | --- | --- |
+| UNKNOWN | 写 `unknown_hold`，预算不变 | `conflict`，已入账不回退 | 撤回释放，恢复原占用 | `conflict`，不改任何行 |
+| ACTUAL / ESTIMATED | 首次结算到当前用量行；占用由迟到 UNKNOWN 恢复时按原账期归入 | 幂等确认或按 010 修正原行 | 首次结算到预留所在账期的原用量行 | 开放行按自身结算；否则 `conflict` |
+| `release` | 持有未知占用返回 `held_for_reconciliation`，否则释放 | `no_reservation` | 无占用返回 `no_reservation`；遗留的已释放占用恢复并返回 `held_for_reconciliation` | 不改任何行 |
+| `hold_for_reconciliation` | 置位并返回 `true` | `false` | 撤回释放并返回 `true` | `false` |
+
+由此保持的约束：`released` 与 `unknown_hold` 不同时成立；可信结算后不再回到 UNKNOWN；
+未知用量要么占用预算，要么以明确冲突交给调用方；重复 ACTUAL 只记一次；清洁取消
+仍可释放；`reserve` 在释放后允许同键重开（Workflow 步骤重试依赖这一点），重开后的
+迟到证据不会写到新行上。
+
+### 迟到用量的处理语义
+
+- **释放后迟到 UNKNOWN（唯一已释放行）。** 同一事务内把 `released` 置回 `false`，
+  `unknown_hold=true`、`usage_status=unknown`。余额按原预留金额重新减少；普通
+  `release` 返回 `held_for_reconciliation`；可信 ACTUAL 到达后只扣一次并清除占用。
+  释放后额度已被他人使用时，恢复占用会让余额归零并拒绝新预留，这是对未知消费的
+  保守表达。
+- **释放或报告未知后的 ACTUAL。** 预留行曾被释放，或由迟到 UNKNOWN 恢复占用
+  （`unknown_hold=true`）时，按预留行 `created_at` 推算原账期：与当前账期相同（或数据库
+  时钟领先应用时钟）时记到当前用量行；原账期已关闭时记到原账期的用量行，并写入
+  `settled_usage_id` 和 `APPLIED`，后续修正仍落在该行；原账期用量行缺失时返回
+  `conflict`，不转扣当期。随后的重置仍按 010 把该行标为 `RESET`，再修正返回 `conflict`。
+  比较前把数据库读出的无时区时间戳和刚在内存中创建的当前账期行统一规范为 UTC，
+  当前账期的用量行只在确实记入时才创建。直接从开放状态结算的预留沿用既有行为，
+  记到当前账期。
+- **同键重开后的迟到证据。** `UsageRecord` 没有调用代次，键被释放后重开时迟到证据无法
+  区分属于哪次尝试。此时 UNKNOWN 返回 `conflict`，`hold_for_reconciliation` 返回
+  `false`，新行保持原状；可信 ACTUAL 仍按开放行结算，避免丢弃已确认消费。生产调用键
+  由 UUID、Child `call_id` 或 `workflow-step` 索引生成，重开只发生在已证明未提交的
+  Workflow 步骤重试上，因此该组合在现有调用方中不会出现。
+- **遗留矛盾行。** 修复前写入的 `released=true AND unknown_hold=true` 行仍计入余额，
+  唯一时在 `release` 或迟到 UNKNOWN 到达时恢复为正常占用；无法归属的行由
+  `scripts.m3_t5b1.settlement_reconciliation` 以 `released_unknown_hold` 原因列出。
+- **与业务状态独立。** `unknown_hold` 只表示模型消费未知；业务动作的
+  `pending_reconciliation`、审批消费和撤权状态由各自组件维护，互不等价。
+
+调用方识别冲突的方式没有变化：`PlatformGovernance.settle_model_call` 在 `conflict`
+后调用 `hold_model_call_unknown` 并抛出 `BudgetRefusedError`；子任务和 Workflow 步骤
+结算抛出 `TaskControlValidationError`。`tests/test_execution/test_agent_child_run.py`、
+`test_workflow_controller_steps.py` 和 `tests/test_core/test_governance_repairs.py` 在
+修复后重新通过。
+
+### 迁移 011 与租户隔离
+
+`uq_quota_reservations_open` 原先只含 `invocation_key`，两个租户同时开放同一键时第二个
+`reserve` 以 `23505` 失败（SQLite 回归同样复现 `UNIQUE constraint failed`）。
+`011_quota_reservation_open_scope` 以 010 为父版本，删除并按 `(scope_id, invocation_key)`
+重建同名索引，谓词不变，因此同租户内跨窗口、跨资源的同键开放预留仍被拒绝。ORM
+定义同步。降级先检查跨租户同键开放行，存在时抛出明确错误而不是在重建全局索引时
+失败。`tests/test_migrations/test_upgrade_drift.py` 新增
+`test_open_reservation_scope_upgrade_shares_keys_across_tenants_only`：010 旧行升级、
+第二租户开放成功、同租户重复键与跨窗口键仍 `23505`、降级先拒绝再在释放后成功。
+迁移在 `lock_timeout` 内取表级锁，长事务持锁时以 `55P03` 快速失败并可重试；旧 Worker
+不受影响，索引只是放宽了跨租户约束。没有新增字段、公共枚举或公共接口。
+
+### 验证矩阵 RC01–RC36
+
+| 编号 | 结果 | 测试与证据 |
+| --- | --- | --- |
+| RC01 | 通过 | SQLite `test_released_reservation_receiving_unknown_holds_budget_again`，修复前失败（矛盾状态、余额 100） |
+| RC02 | 通过 | PostgreSQL `test_late_unknown_across_committed_transactions`，独立会话读回 |
+| RC03 | 通过 | 每个迟到用例断言表内无 `released AND unknown_hold` 行；PG 各竞争逐轮读回 |
+| RC04 | 通过 | `test_clean_cancel_still_releases`，`test_budget_reservations.py::test_clean_cancel_releases` |
+| RC05 | 通过 | `test_restored_hold_closes_only_on_trusted_usage`；PG `unknown-then-release`、`release-committed-unknown-then-release` 各十轮返回 `held_for_reconciliation` |
+| RC06 | 通过 | `test_released_reservation_receiving_unknown_holds_budget_again`、`test_restored_hold_survives_headroom_already_respent` |
+| RC07 | 通过 | `test_late_actual_charges_once_and_keeps_revisions`、`test_late_actual_charges_its_original_period`、`test_late_actual_in_a_fresh_window_charges_the_original_row`、`test_unknown_then_actual_across_periods_charges_the_original_row`；PG `test_release_races_actual_settlement` |
+| RC08 | 通过 | `test_actual_then_unknown_never_regresses`，`test_m3_t5b1_settlement_target.py` 既有用例 |
+| RC09 | 通过 | `test_repeated_unknown_does_not_stack_holds`；PG `duplicate-unknown` 只保留一个占用 |
+| RC10 | 通过 | `test_restored_hold_closes_only_on_trusted_usage`、`test_unknown_usage_hold_blocks_release` |
+| RC11 | 通过 | `test_late_actual_charges_once_and_keeps_revisions`；PG `duplicate-actual` 返回 `idempotent_confirmed` |
+| RC12 | 通过 | `test_unknown_without_any_reservation_is_a_conflict`、`test_late_unknown_refuses_several_released_attempts` |
+| RC13 | 通过 | 100 上限、80 预留：修复后余额 20，再预留 100 被拒 |
+| RC14 | 通过 | `test_released_hold_still_counts_and_normalizes_on_release`、`test_unattributable_legacy_hold_is_listed_for_reconciliation` |
+| RC15 | 通过 | `test_late_actual_charges_once_and_keeps_revisions`、`test_zero_actual_after_release_is_distinct_from_unknown` |
+| RC16 | 通过 | `test_restored_hold_closes_only_on_trusted_usage`（预留 80 实际 100 记为 100）、`test_scaled_request_fits_exact_headroom` |
+| RC17 | 通过 | `test_zero_actual_after_release_is_distinct_from_unknown` |
+| RC18 | 通过 | `test_reopened_key_is_read_by_state_not_timestamp`（同秒重开，不回填时间戳）、`test_late_unknown_does_not_touch_reopened_reservation` |
+| RC19 | 通过 | `test_late_actual_charges_its_original_period`（`[4, 7]` 且绑定原行）、`test_late_actual_in_a_fresh_window_charges_the_original_row`、`test_late_actual_stamp_inside_the_new_window_charges_the_current_row`、`test_unknown_hold_settles_into_its_own_window`、`test_other_budget_window_cannot_take_over_key` |
+| RC20 | 通过 | `test_late_actual_then_reset_then_revision_conflicts`、`test_reset_invalidates_only_original_charges` |
+| RC21 | 通过 | `test_unmetered_late_actual_stays_unmetered`、`test_zero_settlement_records_its_target` |
+| RC22 | 通过 | `test_late_actual_without_original_usage_row_conflicts`、`test_invalid_attribution_preserves_settled_facts` |
+| RC23 | 通过 | PG `test_release_and_unknown_commit_in_lock_order[release-then-unknown]` 十轮，观察到等待边 |
+| RC24 | 通过 | PG `test_release_and_unknown_commit_in_lock_order[unknown-then-release]` 十轮 |
+| RC25 | 通过 | PG `test_release_races_actual_settlement` 两种顺序各十轮 |
+| RC26 | 通过 | PG `test_recovery_orders_late_unknown_and_release`，既有 C47 `test_recovery_lock_orders_unknown_release_and_settlement` |
+| RC27 | 通过 | PG `test_duplicate_workers_settle_the_same_late_record`，`test_cross_period_revision_and_duplicate_serialize` |
+| RC28 | 通过 | `test_rolled_back_restore_leaves_no_hold`，PG `test_rolled_back_late_settlement_leaves_the_release` |
+| RC29 | 通过 | PG `test_lock_timeout_keeps_state_and_retry_restores_the_hold`（`55P03` 后状态不变、重试成功），`test_m3_t5b1_pool_recovery.py` |
+| RC30 | 通过 | `test_same_invocation_key_in_two_tenants_is_isolated`，PG `test_same_key_across_tenants_stays_isolated_under_contention` 十轮，迁移 011 |
+| RC31 | 通过 | `test_m3_t5b1_noisy_neighbor.py`，`test_m3_t5b1_pool_recovery.py` |
+| RC32 | 通过 | 真实 PostgreSQL + MinIO 恢复：已释放占用在恢复后接受迟到 UNKNOWN 并重新占用，见下节 |
+| RC33 | 通过 | `tests/test_ops/test_budget_reservations.py`、C47 及既有 PG 结算、配额用例全部重新通过 |
+| RC34 | 通过 | JC05/06 由恢复场景重放与未知占用拒绝释放覆盖；JC24 见本节命令结果 |
+| RC35 | 通过 | `reserve`、`release`、`hold_for_reconciliation`、`settle`、`remaining`、`usage_for`、`reservation_state`、`locked_scope` 签名与六字段不变；`tests/test_execution/test_m3_t5b2_evidence.py`、`test_m3_t5b2_timeline.py` 通过 |
+| RC36 | 待验 | 最终 Git Tree 的独立评审与 PR CI 由后续工作流执行 |
+
+### 评审返工（第二轮）
+
+独立评审在复跑通过既有套件后指出三处缺陷，均先以失败回归固定再修复：
+
+| 问题 | 原因 | 修复与回归 |
+| --- | --- | --- |
+| 同秒释放后重开同键，`reservation_state()` 读到旧的已释放行，幂等 `reserve()` 触发 `23505` | `_reservation()` 仍按 `created_at DESC LIMIT 1` 取行 | 读取路径改为与写入路径相同的状态优先选择（`_attempts` + `_by_state`）；`test_reopened_key_is_read_by_state_not_timestamp`，并去掉重开用例里只为避开同秒而回填的时间戳 |
+| 新账期尚无用量行时，跨账期迟到 ACTUAL 在 SQLite 抛出 `TypeError` | 内存中新建的用量行带时区，数据库读出的 `created_at` 无时区 | 比较前统一规范为 UTC（`_utc`）；`test_late_actual_stamp_inside_the_new_window_charges_the_current_row`、`test_late_actual_in_a_fresh_window_charges_the_original_row` |
+| 已释放预留跨账期先收迟到 UNKNOWN 再收 ACTUAL，消费被记入当前账期 | 原账期归因只看 `released`，占用恢复后走了开放行分支 | 原账期归因同时覆盖 `unknown_hold=true` 的占用；`test_unknown_then_actual_across_periods_charges_the_original_row`、`test_unknown_hold_settles_into_its_own_window` |
+
+### 运行结果
+
+| 检查 | 本轮结果 |
+| --- | --- |
+| SQLite 迟到结算、预算、结算目标与配额并发 | 55 通过，退出 0（新增 24） |
+| 配额 API、服务、入口计量、撤权证据与时间线、子任务、Workflow 步骤、治理、RuntimePort 与任务控制回归（含上表用例） | 273 通过，退出 0 |
+| PostgreSQL 16 迟到结算、结算目标与配额专项 | 26 通过，退出 0（新增 12，关键竞争各十轮） |
+| 连接池恢复、噪声邻居、发布争用 | 4 通过，退出 0 |
+| 迁移漂移门禁（含 011 升级降级） | 7 通过，退出 0 |
+| 子任务 PostgreSQL 矩阵、M3-T2 与 Workflow 控制器矩阵 | 27 通过，退出 0，含双进程工作区额度竞争 |
+| 真实容器恢复 | 1 通过，退出 0。与实现同源并安装锁定开发依赖的参考镜像：两租户的已释放占用随备份与恢复仍为已释放；恢复后迟到 UNKNOWN 重新占用 2000 token 且余额相应减少，普通释放返回 `held_for_reconciliation`，可信 ACTUAL 3 token 只扣一次，重放返回 `idempotent_confirmed`，两租户账本互不影响 |
+| CLI `all` 验收 | 通过，退出 0。两进程十轮预算竞争均为 `insufficient` 等待者、`idempotent_confirmed` 重放、用量 1、邻居 0；三轮连接池恢复均为 `55P03`，19 次 checkout 与 checkin 配对 |
+| 共享检查 | `check all`（Ruff、格式、mypy）、`hooks check`、专项脚本 Ruff/格式/mypy、`git diff --check origin/main` 均退出 0 |
+
+```powershell
+python scripts/dev.py test tests/test_ops/test_m3_t5b1_late_settlement.py tests/test_ops/test_budget_reservations.py tests/test_ops/test_m3_t5b1_settlement_target.py tests/test_ops/test_m3_t5b1_budget_concurrency.py tests/test_ops/test_m3_t5b1_quota_concurrency.py -q -rs --tb=short
+python scripts/dev.py test tests/test_api/test_m3_t5b1_quota_api.py tests/test_services/test_quota_service.py tests/test_execution/test_m3_t5b1_s02_metering.py tests/test_execution/test_m3_t5b2_evidence.py tests/test_execution/test_m3_t5b2_timeline.py tests/test_execution/test_agent_child_run.py tests/test_execution/test_workflow_controller_steps.py -q -rs --tb=short
+python scripts/dev.py test tests/scenarios/test_m3_t5b1_late_settlement_postgres.py tests/scenarios/test_m3_t5b1_settlement_postgres.py tests/scenarios/test_m3_t5b1_quota_postgres.py -q -rs --tb=short
+python scripts/dev.py test tests/scenarios/test_m3_t5b1_pool_recovery.py tests/scenarios/test_m3_t5b1_noisy_neighbor.py tests/scenarios/test_m3_t5b1_publication_contention.py -q -rs --tb=short
+python scripts/dev.py test tests/test_migrations/test_upgrade_drift.py tests/test_execution/test_agent_child_postgres_matrix.py tests/test_execution/test_m3_t2_postgres.py tests/test_execution/test_workflow_controller_postgres.py -q -rs --tb=short
+python scripts/dev.py test tests/scenarios/test_m3_t5b1_s02_recovery.py -q -rs --tb=short
+python -m scripts.m3_t5b1 all --processes 2 --concurrency 2 --seconds 2 --warmup 0.2 --tenants 2 --quota-units 20 --window monthly --seed 50 --prefix heca50 --budget-rounds 10 --pool-rounds 3
+python scripts/dev.py check all
+git diff --check origin/main
+```
+
+### 给联合验收的接口说明
+
+- `reservation_state()` 典型结果：释放后迟到 UNKNOWN 为
+  `released=false, settled=false, unknown_hold=true, usage_status=unknown`；清洁释放为
+  `released=true, settled=false, unknown_hold=false, usage_status=None`；迟到 ACTUAL 为
+  `released=true, settled=true, unknown_hold=false, usage_status=actual`。
+- 验证实际扣减：`remaining()` 在恢复占用后减少原预留金额，可信 ACTUAL 后按实际用量计入；
+  重复提交返回 `idempotent_confirmed` 且 `quota_usage.used_value` 不变。
+- 可直接复用的入口：`tests/test_ops/test_m3_t5b1_late_settlement.py`（仓库 SQLite 夹具）、
+  `tests/scenarios/test_m3_t5b1_late_settlement_postgres.py`（`HECATE_M3_T5B1_POSTGRES_URL`，
+  隔离 PG16，已迁移到 011）、`tests/scenarios/test_m3_t5b1_s02_recovery.py`
+  （`HECATE_M3_T5B1_JOINT_IMAGE`，与实现同源并安装锁定开发依赖的参考镜像）。
+
+### 尚未完成的真实生产验收
+
+- 真实租户流量下的迟到结算与跨账期归因、生产库上的 011 升级窗口和回退演练。
+- 直接从开放状态结算的预留仍记到当前账期；本任务只对曾释放或由迟到 UNKNOWN 恢复
+  占用的记录引入原账期归因。若需要把同一规则扩展到所有开放记录，须单独评估历史测试
+  与调用方。
+- 同键重开后无法归属的迟到证据以 `conflict` 交给调用方，账本不保留该证据；引入调用代次
+  需要公共接口变更，另行评估。

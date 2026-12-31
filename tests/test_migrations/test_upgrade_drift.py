@@ -54,7 +54,7 @@ KEY_UNIQUE_CONSTRAINTS = {
         "source_sequence",
     ),
     ("platform_events", "uq_platform_events_unscoped_position"): ("run_issuer_domain", "run_ref_id", "source_sequence"),
-    ("quota_reservations", "uq_quota_reservations_open"): ("invocation_key",),
+    ("quota_reservations", "uq_quota_reservations_open"): ("scope_id", "invocation_key"),
     ("skill_versions", "uq_skill_versions_skill_version"): ("skill_id", "version"),
     ("durable_event_log", "uq_event_stream_position"): ("run_issuer", "run_id", "source", "source_sequence"),
     ("durable_budget_reservations", "uq_durable_budget_open"): ("invocation_key",),
@@ -185,7 +185,7 @@ def test_single_head_and_upgrade_twice_is_idempotent(monkeypatch: pytest.MonkeyP
     cfg = _make_config(monkeypatch)
     try:
         heads = ScriptDirectory.from_config(cfg).get_heads()
-        expected_head = "010_quota_settlement_target"
+        expected_head = "011_quota_reservation_open_scope"
         assert heads == [expected_head], f"expected only {expected_head}, got {heads}"
 
         command.upgrade(cfg, "head")
@@ -653,5 +653,78 @@ def test_quota_settlement_target_upgrade_preserves_legacy_facts(monkeypatch: pyt
         asyncio.run(verify(migrated=False))
         command.upgrade(cfg, "head")
         asyncio.run(verify(migrated=True))
+    finally:
+        asyncio.run(_drop_drift_db())
+
+
+@pytest.mark.skipif(not _pg_available(), reason="PostgreSQL not reachable; set DRIFT_ADMIN_URL or start docker compose")
+def test_open_reservation_scope_upgrade_shares_keys_across_tenants_only(monkeypatch: pytest.MonkeyPatch):
+    """011 lets two tenants hold one invocation key while keeping a tenant's own key unique.
+
+    Seeds a 010 database where a global index forbids the second tenant's open
+    row, upgrades, proves the tenant-scoped rule in both directions, and
+    proves the downgrade refuses to recreate the global index over rows that
+    would violate it.
+    """
+    import asyncpg
+
+    tenants = [uuid.uuid4() for _ in range(2)]
+    key = "shared-open-key"
+
+    async def insert_reservation(*, tenant: int, released: bool, window: str = "monthly", expect: str) -> None:
+        db = await asyncpg.connect(DRIFT_ASYNC_URL.replace("+asyncpg://", "://"))
+        try:
+            statement = (
+                "INSERT INTO quota_reservations (id, invocation_key, resource_type, scope, scope_id, window_type, "
+                "units, released, settled, unknown_hold) "
+                "VALUES ($1, $2, 'cost', 'workspace', $3, $4, 5, $5, false, false)"
+            )
+            if expect == "ok":
+                await db.execute(statement, uuid.uuid4(), key, tenants[tenant], window, released)
+                return
+            with pytest.raises(asyncpg.UniqueViolationError):
+                await db.execute(statement, uuid.uuid4(), key, tenants[tenant], window, released)
+        finally:
+            await db.close()
+
+    async def release_tenant_reservations(tenant) -> None:
+        db = await asyncpg.connect(DRIFT_ASYNC_URL.replace("+asyncpg://", "://"))
+        try:
+            await db.execute(
+                "UPDATE quota_reservations SET released = true WHERE scope_id = $1 AND invocation_key = $2 "
+                "AND released = false",
+                tenant,
+                key,
+            )
+        finally:
+            await db.close()
+
+    scoped = ("scope_id", "invocation_key")
+    asyncio.run(_create_drift_db())
+    cfg = _make_config(monkeypatch)
+    try:
+        command.upgrade(cfg, "010_quota_settlement_target")
+        asyncio.run(insert_reservation(tenant=0, released=False, expect="ok"))
+        asyncio.run(insert_reservation(tenant=1, released=True, expect="ok"))
+        asyncio.run(insert_reservation(tenant=1, released=False, expect="unique"))
+
+        command.upgrade(cfg, "head")
+        snapshot = asyncio.run(_inspect_migrated_schema())
+        assert snapshot.uniques["quota_reservations", "uq_quota_reservations_open"] == scoped
+        asyncio.run(insert_reservation(tenant=1, released=False, expect="ok"))
+        asyncio.run(insert_reservation(tenant=0, released=False, expect="unique"))
+        asyncio.run(insert_reservation(tenant=0, released=False, window="daily", expect="unique"))
+
+        with pytest.raises(RuntimeError, match="several tenants"):
+            command.downgrade(cfg, "010_quota_settlement_target")
+        snapshot = asyncio.run(_inspect_migrated_schema())
+        assert snapshot.uniques["quota_reservations", "uq_quota_reservations_open"] == scoped
+
+        asyncio.run(release_tenant_reservations(tenants[1]))
+        command.downgrade(cfg, "010_quota_settlement_target")
+        snapshot = asyncio.run(_inspect_migrated_schema())
+        assert snapshot.uniques["quota_reservations", "uq_quota_reservations_open"] == ("invocation_key",)
+        command.upgrade(cfg, "head")
+        asyncio.run(insert_reservation(tenant=1, released=False, expect="ok"))
     finally:
         asyncio.run(_drop_drift_db())

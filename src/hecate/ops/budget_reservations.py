@@ -2,10 +2,17 @@
 
 Maps the governance ``BudgetLedger`` seam onto the platform quota storage:
 reservations are rows in ``quota_reservations`` (one open reservation per
-``invocation_key`` via a partial unique index), settlements record usage
-against the applicable quotas idempotently, and unknown outcomes hold the
-reservation until reconciliation. The remaining budget is the quota limit
+tenant and ``invocation_key`` via a partial unique index), settlements record
+usage against the applicable quotas idempotently, and unknown outcomes hold
+the reservation until reconciliation. The remaining budget is the quota limit
 minus settled usage minus open (unreleased, unsettled) reservations.
+
+Usage evidence can arrive after its reservation was released. A late unknown
+outcome contradicts that release, so the hold is restored and counted again;
+a late trusted figure is charged to the period the budget was held in. A
+report that cannot be attributed to exactly one attempt — a key that was
+released and later reopened, or several released attempts — is refused as a
+conflict instead of being written onto the newer row.
 
 The workspace/entry switch lives at the composition layer: callers build one
 ledger per (workspace, entry) scope they choose to meter.
@@ -32,10 +39,11 @@ from hecate_governance.usage import (
     UsageRecord,
     UsageStatus,
 )
-from sqlalchemy import select, text
+from sqlalchemy import or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from hecate.models.quota import QuotaModel, QuotaReservationModel, QuotaSettlementTarget, QuotaUsageModel
+from hecate.ops import quota as quota_module
 from hecate.ops.quota import _period_bounds, current_quota_usage, get_or_create_quota_usage, lock_quota_workspace
 
 logger = logging.getLogger(__name__)
@@ -137,20 +145,29 @@ class QuotaBudgetLedger(BudgetLedger):
         return result.scalar_one_or_none()
 
     async def _open_reservations_total(self) -> float:
+        # Rows written before the hold invariant may still say both released
+        # and held; an unknown outcome always keeps its budget until trusted
+        # usage closes it, so they count like any other open reservation.
         result = await self._db.execute(
             select(QuotaReservationModel).where(
                 QuotaReservationModel.resource_type == self._resource_type,
                 QuotaReservationModel.scope == self._scope,
                 QuotaReservationModel.scope_id == self._workspace_id,
                 QuotaReservationModel.window_type == self._window_type,
-                QuotaReservationModel.released.is_(False),
                 QuotaReservationModel.settled.is_(False),
+                or_(QuotaReservationModel.released.is_(False), QuotaReservationModel.unknown_hold.is_(True)),
                 QuotaReservationModel.deleted.is_(False),
             )
         )
         return sum(row.units for row in result.scalars())
 
-    async def _reservation(self, invocation_key: str, *, any_window: bool = False) -> QuotaReservationModel | None:
+    async def _attempts(self, invocation_key: str, *, any_window: bool = False) -> list[QuotaReservationModel]:
+        """Return every live row for the key, newest first.
+
+        Creation stamps carry whole seconds on SQLite and one value per
+        PostgreSQL transaction, so ``id`` breaks ties; which attempt a report
+        or a reader belongs to is decided by state, never by this order.
+        """
         stmt = select(QuotaReservationModel).where(
             QuotaReservationModel.invocation_key == invocation_key,
             QuotaReservationModel.resource_type == self._resource_type,
@@ -160,13 +177,59 @@ class QuotaBudgetLedger(BudgetLedger):
         )
         if not any_window:
             stmt = stmt.where(QuotaReservationModel.window_type == self._window_type)
-        return (
-            await self._db.execute(
-                stmt.execution_options(populate_existing=True)
-                .order_by(QuotaReservationModel.created_at.desc())
-                .limit(1)
+        return list(
+            await self._db.scalars(
+                stmt.execution_options(populate_existing=True).order_by(
+                    QuotaReservationModel.created_at.desc(), QuotaReservationModel.id.desc()
+                )
             )
-        ).scalar_one_or_none()
+        )
+
+    @staticmethod
+    def _by_state(
+        rows: list[QuotaReservationModel],
+    ) -> tuple[list[QuotaReservationModel], list[QuotaReservationModel], list[QuotaReservationModel]]:
+        """Split attempts into ``(live, settled, released)`` and keep their order."""
+        live: list[QuotaReservationModel] = []
+        settled: list[QuotaReservationModel] = []
+        released: list[QuotaReservationModel] = []
+        for row in rows:
+            if row.settled:
+                settled.append(row)
+            elif row.released:
+                released.append(row)
+            else:
+                live.append(row)
+        return live, settled, released
+
+    async def _reservation(self, invocation_key: str, *, any_window: bool = False) -> QuotaReservationModel | None:
+        """The attempt that owns the key for readers: live, else settled, else newest released."""
+        live, settled, released = self._by_state(await self._attempts(invocation_key, any_window=any_window))
+        if live:
+            return live[0]
+        if settled:
+            return settled[0]
+        return released[0] if released else None
+
+    async def _target(self, invocation_key: str) -> tuple[QuotaReservationModel | None, bool]:
+        """Find the one attempt a usage report for ``invocation_key`` describes.
+
+        Returns ``(row, ambiguous)``. The live attempt — unreleased and
+        unsettled — owns the key; otherwise the single settled attempt does;
+        otherwise a single released attempt is the one a late report
+        describes. ``ambiguous`` marks a report that could belong to more
+        than one attempt, and ``None`` means no attempt exists. Both must be
+        refused rather than guessed: writing a released attempt's evidence
+        onto a reopened key would either free or freeze the wrong budget.
+        """
+        live, settled, released = self._by_state(await self._attempts(invocation_key))
+        if live:
+            return live[0], bool(released)
+        if settled:
+            return (settled[0], False) if len(settled) == 1 else (None, True)
+        if len(released) == 1:
+            return released[0], False
+        return None, bool(released)
 
     def _remaining_window(self, quota: QuotaModel, used: float, open_holds: float) -> float:
         return max(0.0, quota.limit_value - used - open_holds)
@@ -234,11 +297,16 @@ class QuotaBudgetLedger(BudgetLedger):
             async with self._factory.begin() as db:
                 return await self._transaction_ledger(db).release(invocation_id)
         await self._lock_scope()
-        reservation = await self._reservation(invocation_id)
-        if reservation is None or reservation.released or reservation.settled:
+        reservation, _ambiguous = await self._target(invocation_id)
+        if reservation is None or reservation.settled:
             return ReleaseStatus.NO_RESERVATION
         if reservation.unknown_hold:
+            # Clear a pre-invariant "released yet held" row; the hold stays.
+            reservation.released = False
+            await self._db.flush()
             return ReleaseStatus.HELD_FOR_RECONCILIATION
+        if reservation.released:
+            return ReleaseStatus.NO_RESERVATION
         reservation.released = True
         await self._db.flush()
         return ReleaseStatus.RELEASED
@@ -248,9 +316,12 @@ class QuotaBudgetLedger(BudgetLedger):
             async with self._factory.begin() as db:
                 return await self._transaction_ledger(db).hold_for_reconciliation(invocation_id)
         await self._lock_scope()
-        reservation = await self._reservation(invocation_id)
-        if reservation is None or reservation.released or reservation.settled:
+        reservation, ambiguous = await self._target(invocation_id)
+        if reservation is None or reservation.settled or ambiguous:
             return False
+        # An unknown outcome for a released attempt restores its hold, the
+        # same way a late unknown settlement does.
+        reservation.released = False
         reservation.unknown_hold = True
         await self._db.flush()
         return True
@@ -260,12 +331,17 @@ class QuotaBudgetLedger(BudgetLedger):
             async with self._factory.begin() as db:
                 return await self._transaction_ledger(db).settle(record)
         await self._lock_scope()
-        reservation = await self._reservation(record.invocation_id)
+        reservation, ambiguous = await self._target(record.invocation_id)
         if reservation is None:
             return SettleOutcome(SettleStatus.CONFLICT, None)
-        if reservation.settled and record.status is UsageStatus.UNKNOWN:
-            return SettleOutcome(SettleStatus.CONFLICT, None)
         if record.status is UsageStatus.UNKNOWN:
+            if ambiguous or reservation.settled:
+                # An established charge never regresses to unknown, and a
+                # report that could describe a reopened key is not written.
+                return SettleOutcome(SettleStatus.CONFLICT, None)
+            # The outcome is unknown: the full estimate stays on hold. When
+            # the attempt had been released, that release is withdrawn.
+            reservation.released = False
             reservation.unknown_hold = True
             reservation.usage_status = record.status.value
             reservation.detail = record.detail
@@ -283,11 +359,13 @@ class QuotaBudgetLedger(BudgetLedger):
                 return SettleOutcome(SettleStatus.CONFLICT, None)
             status = SettleStatus.REVISED
         else:
-            quota = await self._quota()
-            if quota is None:
+            usage, problem = await self._first_settlement_usage(reservation)
+            if problem is not None:
+                logger.warning("Quota settlement requires reconciliation: %s", problem)
+                return SettleOutcome(SettleStatus.CONFLICT, None)
+            if usage is None:
                 reservation.settlement_target = QuotaSettlementTarget.UNMETERED
             else:
-                usage = await get_or_create_quota_usage(self._db, quota)
                 usage.used_value += units
                 usage.last_updated = datetime.now(UTC)
                 reservation.settled_usage_id = usage.id
@@ -301,6 +379,53 @@ class QuotaBudgetLedger(BudgetLedger):
         reservation.detail = record.detail
         await self._db.flush()
         return SettleOutcome(status, record)
+
+    async def _first_settlement_usage(
+        self, reservation: QuotaReservationModel
+    ) -> tuple[QuotaUsageModel | None, str | None]:
+        """Locate the usage row a first settlement charges.
+
+        Returns ``(row, None)``, ``(None, None)`` for an unmetered scope, or
+        ``(None, reason)`` when no trusted row exists. An open reservation
+        charges the current window. A reservation that was released or
+        reported unknown is settled by reconciliation: its usage belongs to
+        the window the budget was held in, which may already have closed, and
+        is charged to that window's row — never to the current one.
+        """
+        quota = await self._quota()
+        if quota is None:
+            return None, None
+        if not (reservation.released or reservation.unknown_hold):
+            return await get_or_create_quota_usage(self._db, quota), None
+        # Read the active window through the clock that stamps new usage rows,
+        # and only materialize it when this settlement actually charges it.
+        now = quota_module.datetime.now(UTC)
+        current = await current_quota_usage(self._db, quota, now)
+        current_start = (
+            _utc(current.period_start) if current is not None else _utc(_period_bounds(quota.window_type, now)[0])
+        )
+        period_start, period_end = (
+            _utc(bound) for bound in _period_bounds(quota.window_type, _utc(reservation.created_at))
+        )
+        # A stamp inside the current window, or ahead of it because the
+        # database clock runs past the application's, still is this window.
+        if not period_start < current_start:
+            return (current if current is not None else await get_or_create_quota_usage(self._db, quota)), None
+        original = await self._db.scalar(
+            select(QuotaUsageModel)
+            .where(
+                QuotaUsageModel.quota_id == quota.id,
+                QuotaUsageModel.workspace_id == self._workspace_id,
+                QuotaUsageModel.period_start == period_start,
+                QuotaUsageModel.period_end == period_end,
+                QuotaUsageModel.deleted.is_(False),
+            )
+            .with_for_update(of=QuotaUsageModel)
+            .execution_options(populate_existing=True)
+        )
+        if original is None:
+            return None, "original_period_missing"
+        return original, None
 
     async def _revise_usage(self, reservation: QuotaReservationModel, units: float) -> str | None:
         previous = reservation.settled_units
@@ -402,6 +527,15 @@ class QuotaBudgetLedger(BudgetLedger):
             "unknown_hold": bool(reservation.unknown_hold),
             "usage_status": reservation.usage_status,
         }
+
+
+def _utc(value: datetime) -> datetime:
+    """Read a timestamp as UTC.
+
+    SQLite hands back naive stamps for tz-aware columns while a usage row
+    created moments ago is still aware; comparing the two must not fail.
+    """
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
 def _fits_in_window(units: float, remaining: float) -> bool:
