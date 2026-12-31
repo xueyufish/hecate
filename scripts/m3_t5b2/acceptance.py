@@ -27,14 +27,15 @@ RUNNER = SCENARIOS + "test_runner_managed_skill_gateway.py"
 RESTORE = JOINT_REFERENCE + "::test_reference_restore_keeps_revocation_budget_and_actions"
 
 # Environment groups: each key names the variables its targets need. The dict order is
-# the execution order: timing-sensitive and container-heavy groups run before the
-# reference deployments, whose volume teardown keeps the Docker daemon busy.
+# the execution order: the container-timing-sensitive runner group runs first on a quiet
+# host, the timing-sensitive PostgreSQL group follows, and the reference deployments whose
+# volume teardown keeps the Docker daemon busy run last.
 GROUPS: dict[str, tuple[str, ...]] = {
     "tooling": (),
+    "runner": ("HECATE_TEST_ISOLATED_RUNNER_IMAGE",),
     "identity": ("HECATE_M3_T3_POSTGRES_URL",),
     "quota": ("HECATE_M3_T5B1_POSTGRES_URL",),
     "step6": ("HECATE_STEP6_POSTGRES_URL",),
-    "runner": ("HECATE_TEST_ISOLATED_RUNNER_IMAGE",),
     "reference-a": ("HECATE_M3_T5A_TEST_IMAGE",),
     "reference-b": ("HECATE_M2_T5_R1_JOINT_IMAGE",),
     "reference-c": ("HECATE_M3_T5B1_JOINT_IMAGE",),
@@ -42,6 +43,9 @@ GROUPS: dict[str, tuple[str, ...]] = {
 }
 # Pause between groups so a previous group's containers and volumes are gone before the next starts.
 SETTLE_SECONDS = 20
+# Groups that need an external integration environment; without any of them the joint acceptance
+# cannot start, even though the component group still runs on its own.
+EXTERNAL = frozenset(group for group, names in GROUPS.items() if names)
 
 TARGETS: dict[str, tuple[str, ...]] = {
     "tooling": (
@@ -353,7 +357,10 @@ def _case_state(outcomes: Mapping[str, str], case: str) -> str:
     states = [state for key, state in outcomes.items() if key.split("::", 1)[0] == case]
     if not states:
         return "missing"
-    return "failed" if "failed" in states else "skipped" if "skipped" in states else "passed"
+    for state in ("failed", "skipped", "xfail"):
+        if state in states:
+            return state
+    return "passed"
 
 
 def count_evidence(rows: Iterable[Mapping[str, object]], *keys: str) -> dict[str, dict[str, int | None]]:

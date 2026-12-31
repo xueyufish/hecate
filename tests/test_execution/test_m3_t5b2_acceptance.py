@@ -416,10 +416,10 @@ def test_rd18_integrated_orchestration_without_docker(tmp_path, monkeypatch):
     )
     assert code == 0 and summary["verification_status"] == "passed", summary
     assert set(summary["matrix"].values()) == {"passed"}
-    # Container-heavy reference deployments run last so their teardown cannot starve earlier groups.
+    # The container-timing-sensitive runner group runs first, the reference deployments last.
     order = list(summary["rounds"][0]["processes"])
-    assert order.index("runner") < order.index("reference-a") < order.index("reference-d")
-    assert order.index("step6") < order.index("reference-a")
+    assert order.index("tooling") < order.index("runner") < order.index("step6") < order.index("reference-a")
+    assert order.index("reference-a") < order.index("reference-d")
     assert (tmp_path / "ok" / "joint-acceptance.md").read_text(encoding="utf-8").count("| JD") == 32
     assert (tmp_path / "ok" / "round-1" / "verdict.json").is_file()
     assert list(summary["groups"].values()) == [[] for _ in acceptance.GROUPS]
@@ -443,14 +443,42 @@ def test_rd18_integrated_orchestration_without_docker(tmp_path, monkeypatch):
     assert code == 2 and partial["verification_status"] == "incomplete"
     assert "environment_missing" in partial["reasons"] and "step6:HECATE_STEP6_POSTGRES_URL" in partial["reasons"]
     assert not (tmp_path / "partial" / "round-1" / "step6").exists()
+    assert (tmp_path / "partial" / "round-1" / "runner").exists()
+    # Without any external integration group the acceptance cannot start: the component
+    # group still runs, the status is unverified and the code stays 2.
+    for name in (name for names in acceptance.GROUPS.values() for name in names):
+        monkeypatch.delenv(name, raising=False)
+    (tmp_path / "unverified").mkdir()
+    bare = {"git_tree": "tree", "test_run_id": "run-4"}
+    code = integrated.execute(
+        folder=tmp_path / "unverified",
+        rounds=1,
+        deadline=60,
+        probe_interval=0.01,
+        concurrency=1,
+        summary=bare,
+        dirty=False,
+    )
+    assert code == 2 and bare["reason"] == "environment_missing" and bare["verification_status"] == "unverified"
+    assert bare["groups"]["tooling"] == [] and "runner:HECATE_TEST_ISOLATED_RUNNER_IMAGE" in bare["reasons"]
+    assert [path.name for path in (tmp_path / "unverified" / "round-1").iterdir() if path.is_dir()] == ["tooling"]
+    assert len(bare["rounds"]) == 1 and bare["rounds"][0]["cases"]["passed"] > 0
+    # Not even the component group can run: nothing is executed and nothing is claimed.
     monkeypatch.setattr(
         acceptance, "missing_environment", lambda env, groups=(): {group: ("X",) for group in acceptance.GROUPS}
     )
-    empty = {"git_tree": "tree", "test_run_id": "run-4"}
+    empty = {"git_tree": "tree", "test_run_id": "run-5"}
     code = integrated.execute(
-        folder=tmp_path / "empty", rounds=1, deadline=60, probe_interval=0.01, concurrency=1, summary=empty, dirty=False
+        folder=tmp_path / "empty",
+        rounds=1,
+        deadline=60,
+        probe_interval=0.01,
+        concurrency=1,
+        summary=empty,
+        dirty=False,
     )
     assert code == 2 and empty["reason"] == "environment_missing" and empty["verification_status"] == "unverified"
+    assert empty["rounds"] == [] and not (tmp_path / "empty" / "round-1").exists()
 
 
 def _fake_group(group: str, directory: Path, *, probe_interval: float, concurrency: float, timeout: float) -> dict:

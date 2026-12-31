@@ -16,9 +16,6 @@ from scripts.m3_t5b2.run import MODES, SCENARIOS
 
 ROOT = Path(__file__).resolve().parents[2]
 ALL_ENV = {name for names in acceptance.GROUPS.values() for name in names}
-SECRET_ENV = {
-    "HECATE_STEP6_POSTGRES_URL": "postgresql+psycopg://hecate:secret-password@127.0.0.1:55433/hecate_m3_t5b2_x"
-}
 
 
 def _run(*args: str, env: Mapping[str, str] | None = None, timeout: float = 600) -> tuple[int, dict, Path, str]:
@@ -64,35 +61,58 @@ def test_help_lists_every_mode_and_keeps_existing_arguments():
     assert set(MODES) == {*SCENARIOS, "integrated", "all"}
 
 
+@pytest.mark.timeout(900)
 def test_rd17_integrated_without_environment_reports_unverified(tmp_path):
-    """RD19: no environment means a fixed reason, no round and exit code 2."""
-    code, summary, folder, output = _run("integrated", "--output-dir", str(tmp_path), env=SECRET_ENV)
-    assert code == 2
+    """RD19: without any external integration group the joint acceptance cannot start.
+
+    The component group still runs on its own; the status is ``unverified`` with a fixed
+    reason, every missing variable is named group by group, and the exit code is 2.
+    """
+    code, summary, folder, output = _run("integrated", "--output-dir", str(tmp_path), "--deadline", "600")
+    assert code == 2, output
     assert summary["reason"] == "environment_missing" and summary["verification_status"] == "unverified"
-    assert summary["rounds"] == [] and not list(folder.glob("round-*"))
-    assert summary["groups"]["step6"] == ["HECATE_STEP6_POSTGRES_URL"]
+    assert summary["groups"]["tooling"] == [] and summary["groups"]["step6"] == ["HECATE_STEP6_POSTGRES_URL"]
     assert "HECATE_M3_T5B2_JOINT_IMAGE" in summary["groups"]["reference-d"]
+    for reason in (
+        "environment_missing",
+        "step6:HECATE_STEP6_POSTGRES_URL",
+        "runner:HECATE_TEST_ISOLATED_RUNNER_IMAGE",
+        "reference-d:HECATE_M3_T5B2_JOINT_IMAGE",
+    ):
+        assert reason in summary["reasons"]
+    assert [path.name for path in (folder / "round-1").iterdir() if path.is_dir()] == ["tooling"]
+    assert summary["rounds"][0]["cases"].get("failed") is None and summary["rounds"][0]["cases"]["passed"] > 0
+    assert set(summary["matrix"]) == set(acceptance.REQUIRED_CODES) and summary["matrix"]["JD31"] == "passed"
     assert "joint_regression_pending" not in output
-    assert "secret-password" not in json.dumps(summary)
+    assert "secret" not in json.dumps(summary).lower()
 
 
 @pytest.mark.timeout(900)
 def test_rd19_partial_environment_runs_what_it_can_and_stays_incomplete(tmp_path):
-    """Runnable groups still execute; the missing ones keep the run incomplete with exit 2."""
-    code, summary, folder, output = _run("integrated", "--output-dir", str(tmp_path), "--deadline", "600")
+    """RD19: runnable groups still execute; the missing ones keep the run incomplete with exit 2.
+
+    Only the quota variable is configured and points at a loopback port that refuses
+    connections: the group starts, fails fast, and its credentials never reach a report.
+    """
+    refused = "postgresql+asyncpg://hecate:secret-password@127.0.0.1:1/hecate_m3_t5b1_x"
+    code, summary, folder, output = _run(
+        "integrated", "--output-dir", str(tmp_path), "--deadline", "600", env={"HECATE_M3_T5B1_POSTGRES_URL": refused}
+    )
     assert code == 2 and summary["verification_status"] == "incomplete"
     assert "environment_missing" in summary["reasons"]
     assert "step6:HECATE_STEP6_POSTGRES_URL" in summary["reasons"]
-    assert summary["groups"]["tooling"] == [] and (folder / "round-1" / "tooling" / "checks.jsonl").is_file()
-    assert not (folder / "round-1" / "step6").exists()
+    assert summary["groups"]["tooling"] == [] and summary["groups"]["quota"] == []
+    assert (folder / "round-1" / "tooling" / "checks.jsonl").is_file()
+    assert (folder / "round-1" / "quota" / "checks.jsonl").is_file()
+    assert not (folder / "round-1" / "step6").exists() and not (folder / "round-1" / "runner").exists()
     assert (folder / "joint-acceptance.json").is_file() and (folder / "joint-acceptance.md").is_file()
     assert set(summary["matrix"]) == set(acceptance.REQUIRED_CODES)
     assert summary["matrix"]["JD31"] == "passed" and summary["matrix"]["JD26"] == "missing"
     assert summary["environment_facts"]["database"] == "postgresql"
-    assert "secret" not in output.lower()
     text = "".join(path.read_text(encoding="utf-8") for path in folder.rglob("*.json*"))
-    for private in ("private-workspace", "s02-private-original", "secret-password", "postgresql+psycopg://"):
+    for private in ("private-workspace", "s02-private-original", "secret-password", "postgresql+asyncpg://"):
         assert private not in text
+    assert "secret-password" not in output
 
 
 def test_rd27_independent_mode_still_passes(tmp_path):

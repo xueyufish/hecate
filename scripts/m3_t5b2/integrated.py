@@ -133,25 +133,29 @@ def execute(
     summary: dict,
     dirty: bool,
 ) -> int:
-    """Run every ready group per round, judge the matrix and return 0, 1 or 2."""
+    """Run every ready group per round, judge the matrix and return 0, 1 or 2.
+
+    The component group needs no environment and always runs. Without any external
+    integration group the joint acceptance cannot start: the status is ``unverified``
+    and the code is 2. With some external groups missing, the ready groups still run,
+    the status is ``incomplete`` and the code is 2. Otherwise the code follows the
+    verdict: 0 only for a complete, uncontradicted acceptance.
+    """
     missing = acceptance.missing_environment(os.environ)
     ready = [group for group, names in missing.items() if not names]
+    external_ready = [group for group in ready if group in acceptance.EXTERNAL]
+    environment_reasons = _environment_reasons(missing)
     summary["groups"] = {group: list(names) for group, names in missing.items()}
     summary["environment_facts"] = environment_facts(os.environ)
     summary["rounds"] = []
-    if not ready:
-        summary["reason"] = "environment_missing"
-        summary["reasons"] = _environment_reasons(missing)
-        summary["verification_status"] = "unverified"
-        return 2
     verdicts: list[dict] = []
     reconciliation: list[dict] = []
     timelines: list[dict] = []
     joint: list[dict] = []
-    for number in range(1, rounds + 1):
+    for number in range(1, rounds + 1) if ready else ():
         subdir = folder / f"round-{number}"
         subdir.mkdir()
-        started = time.monotonic()
+        round_started = time.monotonic()
         processes: dict[str, dict] = {}
         checks: list[dict] = []
         approval_races: list[dict] = []
@@ -162,16 +166,17 @@ def execute(
             directory.mkdir()
             if group != ready[0]:
                 # Let the previous group's containers and volumes disappear before the next one starts.
-                time.sleep(min(acceptance.SETTLE_SECONDS, max(0.0, deadline - (time.monotonic() - started))))
+                time.sleep(min(acceptance.SETTLE_SECONDS, max(0.0, deadline - (time.monotonic() - round_started))))
+            group_started = time.monotonic()
             outcome = _timed(
                 run_group(
                     group,
                     directory,
                     probe_interval=probe_interval,
                     concurrency=concurrency,
-                    timeout=max(1.0, deadline - (time.monotonic() - started)),
+                    timeout=max(1.0, deadline - (time.monotonic() - round_started)),
                 ),
-                started,
+                group_started,
             )
             processes[group] = outcome
             checks.extend(read_rows(directory / "checks.jsonl"))
@@ -206,14 +211,17 @@ def execute(
         reconciliation.extend(round_reconciliation)
         joint.extend(round_joint)
     final = acceptance.evaluate_run(verdicts, trees=[summary["git_tree"]], dirty=dirty)
-    reasons = list(final.reasons)
-    if len(ready) != len(acceptance.GROUPS):
-        reasons = sorted({*reasons, *_environment_reasons(missing)})
+    reasons = set(final.reasons)
+    if not external_ready:
+        summary["reason"] = "environment_missing"
+        status, code = "unverified", 2
+    elif environment_reasons:
         status, code = "incomplete", 2
     else:
         status, code = final.status, 0 if final.status == "passed" else 1
+    reasons.update(environment_reasons)
     summary["verification_status"] = status
-    summary["reasons"] = reasons
+    summary["reasons"] = sorted(reasons)
     summary["matrix"] = final.matrix
     summary["sample_count"] = len(timelines)
     summary["reconciliation"] = acceptance.count_evidence(
@@ -246,7 +254,9 @@ def execute(
 
 
 def _environment_reasons(missing: Mapping[str, tuple[str, ...]]) -> list[str]:
-    return ["environment_missing", *(f"{group}:{name}" for group, names in missing.items() for name in names)]
+    """Name every missing variable group by group, or nothing when the environment is complete."""
+    names = [f"{group}:{name}" for group, group_names in missing.items() for name in group_names]
+    return ["environment_missing", *names] if names else []
 
 
 def _flatten(folder: Path, rounds: int, ready: list[str]) -> None:
