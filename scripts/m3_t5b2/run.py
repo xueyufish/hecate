@@ -17,6 +17,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from . import acceptance, integrated
+from .evidence_contract import scope_of
 from .report import OUTPUT_ENV
 from .statistics import summarize
 from .timeline import Interval
@@ -33,6 +34,7 @@ SCENARIOS = {
         EXECUTION + "test_m3_t5b2_evidence.py",
         EXECUTION + "test_m3_t5b2_reconciliation.py",
         EXECUTION + "test_m3_t5b2_acceptance.py",
+        acceptance.COMPLETENESS,
     ),
     "identity": (
         EXECUTION + "test_m3_t3_principal_status.py",
@@ -48,7 +50,7 @@ SCENARIOS = {
         PG + "::test_revoked_timer_does_not_consume_wait",
         PG + "::test_child_callback_rechecks_revoked_parent",
     ),
-    "crash-recovery": (PG + "::test_s05_bound_business_effect_survives_revocation",),
+    "crash-recovery": (PG + "::test_s05_bound_business_effect_survives_revocation", acceptance.SKILL_CHAIN),
     "approval-race": (
         PG + "::test_s06_approval_race_evidence",
         PG + "::test_s06_approval_rejects_changed_object_or_recipient",
@@ -139,7 +141,7 @@ def _latency_summary(timelines: list[dict]) -> dict:
     metrics: dict[str, dict] = {}
     for row in timelines:
         group = row["load"] if row["scenario"] == "revocation" else row["scenario"]
-        for metric, sample in row["metrics"].items():
+        for metric, sample in (row.get("metrics") or {}).items():
             metrics.setdefault(group, {}).setdefault(metric, []).append(Interval(**sample))
     return {
         load: {metric: asdict(summarize(samples)) for metric, samples in group.items()}
@@ -148,17 +150,29 @@ def _latency_summary(timelines: list[dict]) -> dict:
 
 
 def _acceptance(
-    folder: Path, summary: dict, timelines: list[dict], reconciliation: list[dict], races: list[dict]
+    folder: Path,
+    summary: dict,
+    timelines: list[dict],
+    reconciliation: list[dict],
+    races: list[dict],
+    skills: list[dict],
 ) -> None:
+    """Publish the redacted summaries; every file states the run's single verdict."""
     _json(folder / "latency-summary.json", _latency_summary(timelines))
     _json(
         folder / "reconciliation-summary.json",
         {
+            "verification_status": summary["verification_status"],
+            "reasons": summary["reasons"],
+            "test_run_id": summary["test_run_id"],
+            "git_tree": summary["git_tree"],
             "reconciliation": acceptance.count_evidence(
                 acceptance.real_rows(reconciliation), *acceptance.RECONCILIATION_COUNTS
             ),
             "findings": dict(
-                Counter(finding for row in acceptance.real_rows(reconciliation) for finding in row["findings"])
+                Counter(
+                    finding for row in acceptance.real_rows(reconciliation) for finding in row.get("findings") or ()
+                )
             ),
             "synthetic_rows_excluded": len(reconciliation) - len(acceptance.real_rows(reconciliation)),
             "approval_races": acceptance.count_evidence(
@@ -169,6 +183,14 @@ def _acceptance(
                 "dispatch_attempts",
                 "downstream_requests",
                 "downstream_commits",
+            ),
+            "skill_evidence_rows": len(acceptance.real_rows(skills)),
+            "scopes": dict(
+                Counter(
+                    f"{scope['round']}:{scope['group']}"
+                    for row in (*reconciliation, *races, *timelines, *skills)
+                    if (scope := scope_of(row)) is not None
+                )
             ),
         },
     )
@@ -237,21 +259,24 @@ def main() -> int:
             _rows(folder / "timeline.jsonl"),
             _rows(folder / "reconciliation.jsonl"),
             _rows(folder / "approval-race.jsonl"),
+            _rows(folder / "skill.jsonl"),
         )
-        return code
+        return integrated.finalize(folder, summary, code)
 
     targets = _select(args.mode, args.scenario)
     reason = _preflight(targets)
     if reason:
         summary["reason"] = reason
         summary["reasons"] = [reason]
-        _acceptance(folder, summary, [], [], [])
+        _acceptance(folder, summary, [], [], [], [])
         return 2
 
     expression = " and ".join(value for value in (args.subject, args.load.lower() if args.load else None) if value)
     timelines: list[dict] = []
     reconciliation_rows: list[dict] = []
     approval_rows: list[dict] = []
+    joint_rows: list[dict] = []
+    skill_rows: list[dict] = []
     verdicts: list[dict] = []
     for number in range(1, args.rounds + 1):
         subdir = folder / f"round-{number}"
@@ -288,30 +313,60 @@ def main() -> int:
             result, reason = proc.returncode, "pytest_failed" if proc.returncode else None
         except subprocess.TimeoutExpired:
             result, reason = None, "round_timeout"
-        checks = _rows(subdir / "checks.jsonl")
-        timelines.extend(_rows(subdir / "timeline.jsonl"))
-        reconciliation_rows.extend(_rows(subdir / "reconciliation.jsonl"))
-        approval_rows.extend(_rows(subdir / "approval-race.jsonl"))
+        collected = {
+            name: acceptance.stamp(rows, round=number, group=selected)
+            for name in integrated.ROW_FILES
+            for rows in [integrated.read_rows(subdir / name)]
+        }
+        problems = [problem for name in integrated.ROW_FILES for problem in integrated.load_rows(subdir / name)[1]]
+        checks = collected["checks.jsonl"]
+        timelines.extend(collected["timeline.jsonl"])
+        reconciliation_rows.extend(collected["reconciliation.jsonl"])
+        approval_rows.extend(collected["approval-race.jsonl"])
+        joint_rows.extend(collected["joint.jsonl"])
+        skill_rows.extend(collected["skill.jsonl"])
         verdict = acceptance.evaluate_round(
             exit_code=result,
             reason=reason,
             checks=checks,
-            reconciliation=_rows(subdir / "reconciliation.jsonl"),
-            approval_races=_rows(subdir / "approval-race.jsonl"),
+            reconciliation=collected["reconciliation.jsonl"],
+            approval_races=collected["approval-race.jsonl"],
+            timelines=collected["timeline.jsonl"],
+            skills=collected["skill.jsonl"],
+            joint=collected["joint.jsonl"],
+            # An independent mode judges the codes whose every case it selected; the
+            # evidence of every selected scenario is judged regardless.
+            required=acceptance.applicable(acceptance.case_outcomes(checks)),
+            problems=problems,
         )
         verdict["round"] = number
+        verdict["report_problems"] = problems
         _json(subdir / "verdict.json", verdict)
         summary["rounds"].append(
-            {"round": number, "exit_code": result, "cases": verdict["cases"], "reasons": list(verdict["reasons"])}
+            {
+                "round": number,
+                "exit_code": result,
+                "cases": verdict["cases"],
+                "reasons": list(verdict["reasons"]),
+                "evidence_gaps": {code: len(rows) for code, rows in verdict["evidence"].items()},
+            }
         )
         verdicts.append(verdict)
         if verdict["reasons"]:
             _first_failure(folder, subdir, identifier, summary["git_tree"], summary["rounds"][-1])
-    final = acceptance.evaluate_run(verdicts, trees=[summary["git_tree"]], dirty=False)
+    final = acceptance.evaluate_run(
+        verdicts,
+        trees=[summary["git_tree"]],
+        dirty=False,
+        expected_rounds=args.rounds,
+    )
     summary["verification_status"] = "passed" if final.status == "passed" else "incomplete"
     summary["reasons"] = list(final.reasons)
+    summary["matrix"] = final.matrix
+    summary["details"] = final.details
+    summary["evidence"] = final.evidence
     summary["sample_count"] = len(timelines)
-    _acceptance(folder, summary, timelines, reconciliation_rows, approval_rows)
+    _acceptance(folder, summary, timelines, reconciliation_rows, approval_rows, skill_rows)
     return 0 if final.status == "passed" else 1
 
 
