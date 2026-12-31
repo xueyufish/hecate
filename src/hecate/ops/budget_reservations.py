@@ -7,12 +7,21 @@ usage against the applicable quotas idempotently, and unknown outcomes hold
 the reservation until reconciliation. The remaining budget is the quota limit
 minus settled usage minus open (unreleased, unsettled) reservations.
 
+A key names a logical call. A call that failed before it was sent releases
+its hold and may be reserved again, so one key can own several reservation
+attempts, each identified by its row ``id`` — the ``reservation_id`` every
+``RESERVED`` outcome returns. Callers that retry a key carry that identity on
+the evidence they settle, and a bound report only ever writes the attempt it
+names (checked against the tenant, resource, scope, window and key). A report
+without a binding is written only when exactly one attempt could own it.
+
 Usage evidence can arrive after its reservation was released. A late unknown
 outcome contradicts that release, so the hold is restored and counted again;
 a late trusted figure is charged to the period the budget was held in. A
 report that cannot be attributed to exactly one attempt — a key that was
 released and later reopened, or several released attempts — is refused as a
-conflict instead of being written onto the newer row.
+conflict instead of being written onto the newer row; the caller keeps the
+evidence for reconciliation.
 
 The workspace/entry switch lives at the composition layer: callers build one
 ledger per (workspace, entry) scope they choose to meter.
@@ -211,25 +220,69 @@ class QuotaBudgetLedger(BudgetLedger):
             return settled[0]
         return released[0] if released else None
 
-    async def _target(self, invocation_key: str) -> tuple[QuotaReservationModel | None, bool]:
-        """Find the one attempt a usage report for ``invocation_key`` describes.
+    @staticmethod
+    def _select(
+        live: list[QuotaReservationModel], settled: list[QuotaReservationModel], released: list[QuotaReservationModel]
+    ) -> tuple[QuotaReservationModel | None, bool]:
+        """Choose the one attempt an unbound report describes from the key's rows.
 
         Returns ``(row, ambiguous)``. The live attempt — unreleased and
-        unsettled — owns the key; otherwise the single settled attempt does;
-        otherwise a single released attempt is the one a late report
-        describes. ``ambiguous`` marks a report that could belong to more
-        than one attempt, and ``None`` means no attempt exists. Both must be
-        refused rather than guessed: writing a released attempt's evidence
-        onto a reopened key would either free or freeze the wrong budget.
+        unsettled — owns the key, but only while no earlier attempt exists:
+        a released or settled sibling could equally have produced the report,
+        and "the only open row" is not evidence of ownership. Otherwise the
+        single settled attempt, or a single released attempt (the one a late
+        report describes), is unambiguous. ``ambiguous`` marks a report that
+        could belong to more than one attempt, and ``None`` means no attempt
+        exists. Both must be refused rather than guessed: writing a released
+        attempt's evidence onto a reopened key would either free or freeze
+        the wrong budget, and revising a settled sibling would charge the
+        wrong call.
         """
-        live, settled, released = self._by_state(await self._attempts(invocation_key))
         if live:
-            return live[0], bool(released)
+            return live[0], bool(settled or released)
         if settled:
-            return (settled[0], False) if len(settled) == 1 else (None, True)
+            return (settled[0], False) if len(settled) == 1 and not released else (None, True)
         if len(released) == 1:
             return released[0], False
         return None, bool(released)
+
+    @staticmethod
+    def _bound(
+        rows: list[QuotaReservationModel], reservation_id: str
+    ) -> tuple[QuotaReservationModel | None, list[QuotaReservationModel]]:
+        """Resolve a bound report's attempt from the key's already-scoped rows.
+
+        Returns ``(row, other_live)``: the attempt whose ``id`` is the
+        binding, plus the live attempts other than it. ``_attempts`` has
+        already restricted ``rows`` to this tenant, resource, scope, window
+        and key, so a row found here belongs to the binding's scope; an
+        identifier that is not a UUID or names none of the rows resolves to
+        ``None`` and is never relaxed into a key lookup.
+        """
+        try:
+            row_id = uuid.UUID(str(reservation_id))
+        except ValueError:
+            return None, []
+        live, _settled, _released = QuotaBudgetLedger._by_state(rows)
+        for row in rows:
+            if row.id == row_id:
+                return row, [other for other in live if other.id != row_id]
+        return None, []
+
+    async def attempt_states(self, invocation_id: str) -> list[dict[str, Any]]:
+        """Read every attempt of a key without mutating anything.
+
+        Each entry is the :meth:`reservation_state` view of one attempt plus
+        its ``reservation_id`` — the identity a caller carries from the
+        ``RESERVED`` outcome to the evidence it settles. The order is the
+        ledger's reading order only: creation stamps tie within a second, so
+        callers identify an attempt by its ``reservation_id`` and its state,
+        never by position.
+        """
+        if self._factory is not None:
+            async with self._factory.begin() as db:
+                return await self._transaction_ledger(db).attempt_states(invocation_id)
+        return [{**self._state_of(row), "reservation_id": str(row.id)} for row in await self._attempts(invocation_id)]
 
     def _remaining_window(self, quota: QuotaModel, used: float, open_holds: float) -> float:
         return max(0.0, quota.limit_value - used - open_holds)
@@ -253,51 +306,60 @@ class QuotaBudgetLedger(BudgetLedger):
             if existing.units == units:
                 quota = await self._quota()
                 if quota is None:
-                    return ReservationOutcome(ReservationStatus.RESERVED, float("inf"))
+                    return ReservationOutcome(ReservationStatus.RESERVED, float("inf"), str(existing.id))
                 usage = await get_or_create_quota_usage(self._db, quota)
                 remaining = self._remaining_window(quota, usage.used_value, await self._open_reservations_total())
-                return ReservationOutcome(ReservationStatus.RESERVED, remaining)
+                return ReservationOutcome(ReservationStatus.RESERVED, remaining, str(existing.id))
             return ReservationOutcome(ReservationStatus.CONFLICT, 0.0)
         if existing is not None and existing.settled:
             return ReservationOutcome(ReservationStatus.CONFLICT, 0.0)
         quota = await self._quota()
+        row = QuotaReservationModel(
+            invocation_key=invocation_id,
+            resource_type=self._resource_type,
+            scope=self._scope,
+            scope_id=self._workspace_id,
+            window_type=self._window_type,
+            units=float(units),
+        )
         if quota is None:
             # No quota definition for this scope: unlimited headroom.
-            self._db.add(
-                QuotaReservationModel(
-                    invocation_key=invocation_id,
-                    resource_type=self._resource_type,
-                    scope=self._scope,
-                    scope_id=self._workspace_id,
-                    window_type=self._window_type,
-                    units=float(units),
-                )
-            )
+            self._db.add(row)
             await self._db.flush()
-            return ReservationOutcome(ReservationStatus.RESERVED, float("inf"))
+            return ReservationOutcome(ReservationStatus.RESERVED, float("inf"), str(row.id))
         usage = await get_or_create_quota_usage(self._db, quota)
         remaining = self._remaining_window(quota, usage.used_value, await self._open_reservations_total())
         if not _fits_in_window(units, remaining):
             return ReservationOutcome(ReservationStatus.INSUFFICIENT, remaining)
-        self._db.add(
-            QuotaReservationModel(
-                invocation_key=invocation_id,
-                resource_type=self._resource_type,
-                scope=self._scope,
-                scope_id=self._workspace_id,
-                window_type=self._window_type,
-                units=float(units),
-            )
-        )
+        self._db.add(row)
         await self._db.flush()
-        return ReservationOutcome(ReservationStatus.RESERVED, max(0.0, remaining - units))
+        return ReservationOutcome(ReservationStatus.RESERVED, max(0.0, remaining - units), str(row.id))
 
-    async def release(self, invocation_id: str) -> ReleaseStatus:
+    async def _attempt(
+        self, invocation_id: str, reservation_id: str | None
+    ) -> tuple[QuotaReservationModel | None, bool, list[QuotaReservationModel]]:
+        """Load the attempt an operation on ``invocation_id`` acts on.
+
+        Returns ``(row, ambiguous, other_live)``. A bound operation names its
+        attempt by ``reservation_id`` and is never ambiguous; ``other_live``
+        are the live attempts besides it, which a restored hold must not
+        join while the one-open-reservation rule stands. An unbound
+        operation is placed by :meth:`_select`.
+        """
+        rows = await self._attempts(invocation_id)
+        if reservation_id is not None:
+            row, other_live = self._bound(rows, reservation_id)
+            return row, False, other_live
+        live, settled, released = self._by_state(rows)
+        row, ambiguous = self._select(live, settled, released)
+        return row, ambiguous, live[1:]
+
+    async def release(self, invocation_id: str, *, reservation_id: str | None = None) -> ReleaseStatus:
         if self._factory is not None:
             async with self._factory.begin() as db:
-                return await self._transaction_ledger(db).release(invocation_id)
+                return await self._transaction_ledger(db).release(invocation_id, reservation_id=reservation_id)
         await self._lock_scope()
-        reservation, _ambiguous = await self._target(invocation_id)
+        reservation, _ambiguous, _other_live = await self._attempt(invocation_id, reservation_id)
         if reservation is None or reservation.settled:
             return ReleaseStatus.NO_RESERVATION
         if reservation.unknown_hold:
@@ -311,13 +373,18 @@ class QuotaBudgetLedger(BudgetLedger):
         await self._db.flush()
         return ReleaseStatus.RELEASED
 
-    async def hold_for_reconciliation(self, invocation_id: str) -> bool:
+    async def hold_for_reconciliation(self, invocation_id: str, *, reservation_id: str | None = None) -> bool:
         if self._factory is not None:
             async with self._factory.begin() as db:
-                return await self._transaction_ledger(db).hold_for_reconciliation(invocation_id)
+                return await self._transaction_ledger(db).hold_for_reconciliation(
+                    invocation_id, reservation_id=reservation_id
+                )
         await self._lock_scope()
-        reservation, ambiguous = await self._target(invocation_id)
+        reservation, ambiguous, other_live = await self._attempt(invocation_id, reservation_id)
         if reservation is None or reservation.settled or ambiguous:
+            return False
+        if reservation.released and other_live:
+            # The hold can only be restored while no newer attempt owns the key.
             return False
         # An unknown outcome for a released attempt restores its hold, the
         # same way a late unknown settlement does.
@@ -331,13 +398,20 @@ class QuotaBudgetLedger(BudgetLedger):
             async with self._factory.begin() as db:
                 return await self._transaction_ledger(db).settle(record)
         await self._lock_scope()
-        reservation, ambiguous = await self._target(record.invocation_id)
+        reservation, ambiguous, other_live = await self._attempt(record.invocation_id, record.reservation_id)
         if reservation is None:
+            if record.reservation_id is not None:
+                logger.warning(
+                    "Quota settlement binding does not resolve in this scope: key=%s reservation=%s",
+                    record.invocation_id,
+                    record.reservation_id,
+                )
             return SettleOutcome(SettleStatus.CONFLICT, None)
         if record.status is UsageStatus.UNKNOWN:
-            if ambiguous or reservation.settled:
-                # An established charge never regresses to unknown, and a
-                # report that could describe a reopened key is not written.
+            if ambiguous or reservation.settled or (reservation.released and other_live):
+                # An established charge never regresses to unknown, a report
+                # that could describe a reopened key is not written, and a
+                # released attempt's hold is not restored beside a newer one.
                 return SettleOutcome(SettleStatus.CONFLICT, None)
             # The outcome is unknown: the full estimate stays on hold. When
             # the attempt had been released, that release is withdrawn.
@@ -359,6 +433,16 @@ class QuotaBudgetLedger(BudgetLedger):
                 return SettleOutcome(SettleStatus.CONFLICT, None)
             status = SettleStatus.REVISED
         else:
+            if ambiguous:
+                # Evidence that could belong to an earlier attempt is kept by
+                # its caller for reconciliation rather than charged to this one.
+                logger.warning(
+                    "Quota settlement requires reconciliation: ambiguous attempt key=%s units=%s status=%s",
+                    record.invocation_id,
+                    record.units,
+                    record.status.value,
+                )
+                return SettleOutcome(SettleStatus.CONFLICT, None)
             usage, problem = await self._first_settlement_usage(reservation)
             if problem is not None:
                 logger.warning("Quota settlement requires reconciliation: %s", problem)
@@ -491,11 +575,17 @@ class QuotaBudgetLedger(BudgetLedger):
         used = usage.used_value if usage is not None else 0.0
         return self._remaining_window(quota, used, await self._open_reservations_total())
 
-    async def usage_for(self, invocation_id: str) -> UsageRecord | None:
+    async def _read_attempt(self, invocation_id: str, reservation_id: str | None) -> QuotaReservationModel | None:
+        """The row a reader sees: the bound attempt, else the attempt that owns the key."""
+        if reservation_id is None:
+            return await self._reservation(invocation_id)
+        return self._bound(await self._attempts(invocation_id), reservation_id)[0]
+
+    async def usage_for(self, invocation_id: str, *, reservation_id: str | None = None) -> UsageRecord | None:
         if self._factory is not None:
             async with self._factory.begin() as db:
-                return await self._transaction_ledger(db).usage_for(invocation_id)
-        reservation = await self._reservation(invocation_id)
+                return await self._transaction_ledger(db).usage_for(invocation_id, reservation_id=reservation_id)
+        reservation = await self._read_attempt(invocation_id, reservation_id)
         if reservation is None or reservation.usage_status is None:
             return None
         return UsageRecord(
@@ -505,20 +595,29 @@ class QuotaBudgetLedger(BudgetLedger):
             detail=reservation.detail or "",
         )
 
-    async def reservation_state(self, invocation_id: str) -> dict[str, Any] | None:
+    async def reservation_state(
+        self, invocation_id: str, *, reservation_id: str | None = None
+    ) -> dict[str, Any] | None:
         """Read one reservation's lifecycle facts without mutating anything.
 
         The workflow reclaim sweep classifies a step's hold (settled / already
         released / an open hold it may close) from this record instead of
-        guessing from ``usage_for``'s settle-only view.
+        guessing from ``usage_for``'s settle-only view. Without a binding the
+        record is the attempt that owns the key; with one it is exactly that
+        attempt.
         """
 
         if self._factory is not None:
             async with self._factory.begin() as db:
-                return await self._transaction_ledger(db).reservation_state(invocation_id)
-        reservation = await self._reservation(invocation_id)
+                return await self._transaction_ledger(db).reservation_state(
+                    invocation_id, reservation_id=reservation_id
+                )
+        reservation = await self._read_attempt(invocation_id, reservation_id)
         if reservation is None:
             return None
+        return self._state_of(reservation)
+
+    def _state_of(self, reservation: QuotaReservationModel) -> dict[str, Any]:
         return {
             "invocation_key": reservation.invocation_key,
             "units": round((reservation.units or 0.0) / self._unit_scale),

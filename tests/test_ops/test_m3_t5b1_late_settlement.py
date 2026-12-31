@@ -496,7 +496,14 @@ class TestReusedInvocationKey:
         assert (await ledger.reserve("retry", 30)).status is ReservationStatus.CONFLICT
         assert len(await _rows(db_session, "retry")) == 2
 
-        assert (await ledger.settle(UsageRecord("retry", 20, UsageStatus.ACTUAL))).status is SettleStatus.SETTLED
+        # The reopened attempt settles on its own row through the identity the
+        # reservation returned; an unbound figure could describe either
+        # attempt and is refused (M3-T5b-1-R2).
+        assert (await ledger.settle(UsageRecord("retry", 20, UsageStatus.ACTUAL))).status is SettleStatus.CONFLICT
+        settled = await ledger.settle(
+            UsageRecord("retry", 20, UsageStatus.ACTUAL, reservation_id=reopened.reservation_id)
+        )
+        assert settled.status is SettleStatus.SETTLED
         record = await ledger.usage_for("retry")
         assert record is not None and record.units == 20 and record.status is UsageStatus.ACTUAL
         state = await ledger.reservation_state("retry")
@@ -521,7 +528,10 @@ class TestReusedInvocationKey:
         assert await ledger.remaining() == pytest.approx(50.0)
 
         # The reopened call settles normally on its own row.
-        assert (await ledger.settle(UsageRecord("retry", 20, UsageStatus.ACTUAL))).status is SettleStatus.SETTLED
+        settled = await ledger.settle(
+            UsageRecord("retry", 20, UsageStatus.ACTUAL, reservation_id=reopened.reservation_id)
+        )
+        assert settled.status is SettleStatus.SETTLED
         assert not first.settled and second.settled
         assert await ledger.remaining() == pytest.approx(80.0)
         await _assert_hold_invariant(db_session)
