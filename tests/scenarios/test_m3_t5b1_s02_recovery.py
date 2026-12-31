@@ -19,6 +19,10 @@ AUDIT_IMAGE = "HECATE_M3_T5B1_JOINT_IMAGE"
 SCOPE = "stock:read"
 LIMIT = 0.07
 TOKENS = {"north": 5, "south": 7}
+# A hold released before the backup; its late unknown outcome is replayed after the restore.
+LATE_KEY = "model-late-{}"
+LATE_TOKENS = 2000
+LATE_ACTUAL_TOKENS = 3
 
 
 @pytest.mark.skipif(not os.getenv(AUDIT_IMAGE), reason="Requires a reference image with dev dependencies")
@@ -101,6 +105,13 @@ def test_concurrent_tenants_after_reference_restore(tmp_path):
         assert restored["budget_denials"] == 2
         assert restored["scope_denials"] == 2
         assert restored["foreign_denials"] == 2
+        from hecate.ops.budget_reservations import MODEL_TOKEN_UNIT_SCALE
+
+        for label in TOKENS:
+            late = restored["late_settlement"][label]
+            assert late["headroom"] - late["after_hold"] == pytest.approx(LATE_TOKENS * MODEL_TOKEN_UNIT_SCALE)
+            assert late["after_actual"] == pytest.approx(late["headroom"] - LATE_ACTUAL_TOKENS * MODEL_TOKEN_UNIT_SCALE)
+            assert late["charged"] == pytest.approx((10 + TOKENS[label] + LATE_ACTUAL_TOKENS) * MODEL_TOKEN_UNIT_SCALE)
     finally:
         try:
             if target.env_file.is_file():
@@ -264,10 +275,12 @@ async def _meter(factory, tenant):
 
 
 async def _seed(harness, storage, patch, entry):
+    from hecate_governance.usage import ReleaseStatus, ReservationStatus
+
     from hecate.core.storage import LOGICAL_PRIMARY_DATA
     from hecate.execution.entry_service import read_artifact_projection
     from hecate.models.evidence import EvidenceModel
-    from hecate.ops.budget_reservations import MODEL_TOKEN_UNIT_SCALE
+    from hecate.ops.budget_reservations import MODEL_TOKEN_UNIT_SCALE, QuotaBudgetLedger
     from hecate.tools.tool.builtin import BuiltInToolExecutor
     from tests.test_execution.test_unified_entry_cross_surface import RESULT, StubReportProvider
 
@@ -308,14 +321,23 @@ async def _seed(harness, storage, patch, entry):
             }
             await db.commit()
             projected = await read_artifact_projection(db, workspace, [reference], [SCOPE])
+            # A hold released before the backup (proven unexecuted at the time)
+            # must survive the restore as released, then accept a late outcome.
+            ledger = QuotaBudgetLedger(db, workspace_id=workspace, unit_scale=MODEL_TOKEN_UNIT_SCALE)
+            assert (await ledger.reserve(LATE_KEY.format(label), LATE_TOKENS)).status is ReservationStatus.RESERVED
+            assert await ledger.release(LATE_KEY.format(label)) is ReleaseStatus.RELEASED
+            await db.commit()
         usage_id, used, reservations = await _meter(factory, tenant)
-        assert len(reservations) == 2 and used == pytest.approx(10 * MODEL_TOKEN_UNIT_SCALE)
+        settled = sorted(key for key, row in reservations.items() if row.settled)
+        assert len(settled) == 2 and used == pytest.approx(10 * MODEL_TOKEN_UNIT_SCALE)
         backed_up[label] = {
             "binding": projected.binding,
             "usage_id": str(usage_id),
             "used": used,
-            "settled": sorted(reservations),
+            "settled": settled,
+            "released": sorted(key for key, row in reservations.items() if row.released),
         }
+        assert backed_up[label]["released"] == [LATE_KEY.format(label)]
         tenant["object_key"] = key
 
     await storage.upload(
@@ -325,8 +347,10 @@ async def _seed(harness, storage, patch, entry):
 
 
 async def _after_restore(harness, storage, patch, entry):
+    from hecate_governance.usage import ReleaseStatus, SettleStatus, UsageRecord, UsageStatus
+
     from hecate.execution.entry_service import read_artifact_projection
-    from hecate.ops.budget_reservations import MODEL_TOKEN_UNIT_SCALE
+    from hecate.ops.budget_reservations import MODEL_TOKEN_UNIT_SCALE, QuotaBudgetLedger
     from tests.test_execution.test_unified_entry_cross_surface import StubReportProvider
 
     factory = harness["session_factory"]
@@ -344,12 +368,16 @@ async def _after_restore(harness, storage, patch, entry):
                 db, uuid.UUID(tenant["workspace"]), [tenant["reference"]], [SCOPE]
             )
         usage_id, used, reservations = await _meter(factory, tenant)
-        assert all(row.settled for row in reservations.values())
+        settled = sorted(key for key, row in reservations.items() if row.settled)
+        released = sorted(key for key, row in reservations.items() if row.released)
+        assert all(row.settled or row.released for row in reservations.values())
+        assert all(not reservations[key].unknown_hold for key in released)
         baseline[label] = {
             "binding": projected.binding,
             "usage_id": str(usage_id),
             "used": used,
-            "settled": sorted(reservations),
+            "settled": settled,
+            "released": released,
         }
     assert before == baseline
 
@@ -438,11 +466,52 @@ async def _after_restore(harness, storage, patch, entry):
         usage_id, used, reservations = await _meter(factory, tenant)
         expected = TOKENS[label] * MODEL_TOKEN_UNIT_SCALE
         assert str(usage_id) == before[label]["usage_id"]
-        assert set(reservations) == {*before[label]["settled"], observed[label]}
+        assert set(reservations) == {*before[label]["settled"], *before[label]["released"], observed[label]}
         assert used - before[label]["used"] == pytest.approx(expected)
         actual = reservations[observed[label]]
         assert actual.settled and not actual.unknown_hold and actual.usage_status == "actual"
         assert actual.settled_units == pytest.approx(expected)
+
+    # The hold released before the backup accepts its late unknown outcome on the
+    # restored stack: the hold returns and binds budget, a plain release cannot
+    # free it, and one trusted figure closes it exactly once.
+    late = {}
+    for label, tenant in tenants.items():
+        workspace = uuid.UUID(tenant["workspace"])
+        key = LATE_KEY.format(label)
+        async with factory() as db:
+            ledger = QuotaBudgetLedger(db, workspace_id=workspace, unit_scale=MODEL_TOKEN_UNIT_SCALE)
+            restored = await ledger.reservation_state(key)
+            assert restored["released"] and not restored["unknown_hold"] and restored["usage_status"] is None
+            headroom = await ledger.remaining()
+            outcome = await ledger.settle(UsageRecord(key, 0, UsageStatus.UNKNOWN, "late after restore"))
+            await db.commit()
+            assert outcome.status is SettleStatus.SETTLED
+        held = await _late_state(factory, tenant, key)
+        assert (held["released"], held["unknown_hold"], held["usage_status"]) == (False, True, "unknown")
+        after_hold = await _late_remaining(factory, tenant)
+        assert headroom - after_hold == pytest.approx(LATE_TOKENS * MODEL_TOKEN_UNIT_SCALE)
+        async with factory() as db:
+            ledger = QuotaBudgetLedger(db, workspace_id=workspace, unit_scale=MODEL_TOKEN_UNIT_SCALE)
+            assert await ledger.release(key) is ReleaseStatus.HELD_FOR_RECONCILIATION
+            final = UsageRecord(key, LATE_ACTUAL_TOKENS, UsageStatus.ACTUAL)
+            assert (await ledger.settle(final)).status is SettleStatus.SETTLED
+            await db.commit()
+        async with factory() as db:
+            ledger = QuotaBudgetLedger(db, workspace_id=workspace, unit_scale=MODEL_TOKEN_UNIT_SCALE)
+            assert (await ledger.settle(final)).status is SettleStatus.IDEMPOTENT_CONFIRMED
+            await db.commit()
+        usage_id, used, reservations = await _meter(factory, tenant)
+        assert str(usage_id) == before[label]["usage_id"]
+        closed = reservations[key]
+        assert closed.settled and not closed.unknown_hold and closed.usage_status == "actual"
+        assert closed.settled_units == pytest.approx(LATE_ACTUAL_TOKENS * MODEL_TOKEN_UNIT_SCALE)
+        late[label] = {
+            "headroom": headroom,
+            "after_hold": after_hold,
+            "after_actual": await _late_remaining(factory, tenant),
+            "charged": used,
+        }
 
     return {
         "before": baseline,
@@ -450,7 +519,24 @@ async def _after_restore(harness, storage, patch, entry):
         "budget_denials": len(competing),
         "scope_denials": len(revoked),
         "foreign_denials": len(foreign),
+        "late_settlement": late,
     }
+
+
+def _late_ledger(tenant, db):
+    from hecate.ops.budget_reservations import MODEL_TOKEN_UNIT_SCALE, QuotaBudgetLedger
+
+    return QuotaBudgetLedger(db, workspace_id=uuid.UUID(tenant["workspace"]), unit_scale=MODEL_TOKEN_UNIT_SCALE)
+
+
+async def _late_state(factory, tenant, key: str) -> dict:
+    async with factory() as db:
+        return await _late_ledger(tenant, db).reservation_state(key)
+
+
+async def _late_remaining(factory, tenant) -> float:
+    async with factory() as db:
+        return await _late_ledger(tenant, db).remaining()
 
 
 async def _probe(phase):

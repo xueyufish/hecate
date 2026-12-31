@@ -100,17 +100,19 @@ class QuotaUsageModel(BaseModel):
 class QuotaReservationModel(BaseModel):
     """Per-invocation budget reservation (step7).
 
-    One open reservation per ``invocation_key`` (partial unique index over
-    unreleased/unsettled rows). Lifecycle: reserved → released (pre-dispatch
-    failure / clean cancel) | settled (actual usage) | held (unknown outcome,
-    kept until reconciliation). Settlement is idempotent per key; late
-    revisions merge into the same usage entry.
+    One open reservation per tenant and ``invocation_key`` (partial unique
+    index over unreleased/unsettled rows). Lifecycle: reserved → released
+    (pre-dispatch failure / clean cancel) | settled (actual usage) | held
+    (unknown outcome, kept until reconciliation). A released reservation
+    that later reports an unknown outcome returns to held. Settlement is
+    idempotent per key; late revisions merge into the same usage entry.
     """
 
     __tablename__ = "quota_reservations"
     __table_args__ = (
         Index(
             "uq_quota_reservations_open",
+            "scope_id",
             "invocation_key",
             unique=True,
             sqlite_where=text("released = 0 AND settled = 0"),
