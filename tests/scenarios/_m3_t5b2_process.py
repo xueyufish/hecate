@@ -9,6 +9,7 @@ import sys
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import httpx
@@ -16,7 +17,8 @@ from hecate_durable.storage.lease import LeaseHandle, LeaseManager, StaleFenceEr
 from hecate_durable.storage.store import LateOutcomeError
 from hecate_durable.worker import DurableWorker
 from hecate_governance.action import tool_arguments_digest
-from sqlalchemy import event
+from hecate_governance.approval import ActionRequest, ConsumeOutcome, ConsumeStatus
+from sqlalchemy import event, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -27,7 +29,12 @@ from hecate.contracts.execution.durable import (
     ControlCommandKind,
     ToolSideEffectClass,
 )
-from hecate.core.composition.governance import GovernanceMode, GovernanceService, PlatformGovernance
+from hecate.core.composition.governance import (
+    GovernanceDeniedError,
+    GovernanceMode,
+    GovernanceService,
+    PlatformGovernance,
+)
 from hecate.enterprise.governance_ledgers import SqlActionClaimLedger, SqlApprovalLedger
 from hecate.execution.governance_revocation import PrincipalLifecycleRevocation
 from hecate.execution.principal_status import AuthorityState, read_principal_authority
@@ -42,10 +49,85 @@ from tests.test_execution._m3_t2_approval_process import ARGUMENTS, TOOL, _ident
 
 CRASH_EXIT = 74
 APPROVAL = "m3-t5b2-crash-approval"
+CONSUMPTION_AUDIT = "approval_consumption_audit"
+MODEL_TOKENS = 5
 
 
 def _emit(**data):
     print(json.dumps(data, default=lambda value: value.isoformat(), allow_nan=False), flush=True)
+
+
+class AuditedApprovalLedger(SqlApprovalLedger):
+    """Record every committed one-time consumption in the same transaction as its CAS.
+
+    A lost race, a rebound of the same action or a rolled-back transaction leaves
+    no row, so the audit can be read back as the number of real transitions.
+    """
+
+    async def consume(self, approval_ref: str, request: ActionRequest, *, now: datetime) -> ConsumeOutcome:
+        if self._factory is not None:
+            async with self._factory.begin() as db:
+                return await AuditedApprovalLedger(db).consume(approval_ref, request, now=now)
+        outcome = await super().consume(approval_ref, request, now=now)
+        binding = outcome.binding
+        if outcome.status is ConsumeStatus.CONSUMED and binding is not None and binding.one_time:
+            await self._db.execute(
+                text(
+                    f"INSERT INTO {CONSUMPTION_AUDIT} (approval_ref, invocation_id, consumer_pid) "  # noqa: S608
+                    "VALUES (:approval_ref, :invocation_id, :pid)"
+                ),
+                {"approval_ref": approval_ref, "invocation_id": request.invocation_id, "pid": os.getpid()},
+            )
+        return outcome
+
+
+async def ensure_consumption_audit(session_factory) -> None:
+    """Create the audit table inside the isolated test schema before any child runs."""
+    async with session_factory.begin() as db:
+        await db.execute(
+            text(
+                f"CREATE TABLE IF NOT EXISTS {CONSUMPTION_AUDIT} ("  # noqa: S608
+                "seq BIGSERIAL PRIMARY KEY, approval_ref TEXT NOT NULL, invocation_id TEXT NOT NULL, "
+                "consumer_pid INTEGER NOT NULL, recorded_at TIMESTAMPTZ NOT NULL DEFAULT now())"
+            )
+        )
+
+
+async def committed_consumptions(session_factory, approval_ref: str) -> tuple[str, ...]:
+    """Read back committed transitions for one approval; the caller checks their ownership."""
+    async with session_factory() as db:
+        rows = await db.execute(
+            text(f"SELECT invocation_id FROM {CONSUMPTION_AUDIT} WHERE approval_ref = :ref ORDER BY seq"),  # noqa: S608
+            {"ref": approval_ref},
+        )
+        return tuple(row[0] for row in rows.all())
+
+
+async def _metered_model_call(sessions, workspace_id: str, *, fault: bool = False) -> None:
+    """Charge one provider call through the production budget gate of the workspace."""
+    from hecate.core.composition.governance import GovernedModelService, build_platform_governance
+    from hecate.core.config import settings
+
+    settings.QUOTA_ENABLED = True
+
+    class Provider:
+        async def chat(self, **kwargs):
+            if fault:
+                raise ConnectionError("controlled provider interruption")
+            return SimpleNamespace(
+                content="reference model result",
+                usage={"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": MODEL_TOKENS},
+            )
+
+    async with sessions() as db:
+        model = GovernedModelService(Provider(), build_platform_governance(db, workspace_id=UUID(workspace_id)))
+        if fault:
+            try:
+                await model.chat(messages=[{"role": "user", "content": "reference"}], max_tokens=8)
+            except ConnectionError:
+                return
+            raise RuntimeError("the controlled provider fault did not surface")
+        await model.chat(messages=[{"role": "user", "content": "reference"}], max_tokens=8)
 
 
 class _ObservedDispatcher(PlatformTaskDispatcher):
@@ -219,6 +301,11 @@ async def _write_then_exit(store, sessions, config, task_ref, payload, *, recove
         with Path(config["events"]).open("a", encoding="utf-8") as stream:
             stream.write(json.dumps({"kind": kind, "event": event, "recovery": recovering}) + "\n")
 
+    if not recovering and config.get("meter_model"):
+        # The Skill's model call is metered first and reported separately from the business write.
+        await _metered_model_call(sessions, payload["workspace_id"], fault=bool(config.get("model_fault")))
+        log("model_call_unknown" if config.get("model_fault") else "model_call", os.getpid())
+
     class ObservedGovernanceService(GovernanceService):
         async def check_approval(self, *args, **kwargs):
             log("approval_check")
@@ -272,7 +359,7 @@ async def _write_then_exit(store, sessions, config, task_ref, payload, *, recove
             governance = PlatformGovernance(
                 ObservedGovernanceService(
                     PipelinePolicyProfile(rules=[{"action": "ask", "tool_pattern": TOOL, "priority": 5}]),
-                    approval_ledger=SqlApprovalLedger(None, session_factory=sessions),
+                    approval_ledger=AuditedApprovalLedger(None, session_factory=sessions),
                     revocation=PrincipalLifecycleRevocation(db),
                 ),
                 GovernanceMode.ENFORCED,
@@ -281,9 +368,19 @@ async def _write_then_exit(store, sessions, config, task_ref, payload, *, recove
                 action_claims=SqlActionClaimLedger(None, session_factory=sessions),
                 evidence_writer=SqlDecisionEvidenceWriter(session_factory=sessions),
             )
-            return await governance.execute_tool(
-                ReferenceRegistry(), TOOL, ARGUMENTS, {"invocation_id": dispatch_id, "approval_ref": APPROVAL}
-            )
+            try:
+                return await governance.execute_tool(
+                    ReferenceRegistry(),
+                    TOOL,
+                    ARGUMENTS,
+                    {"invocation_id": dispatch_id, "approval_ref": config.get("approval", APPROVAL)},
+                )
+            except GovernanceDeniedError as denied:
+                # A restored identity may retry the held task; the spent one-time approval must refuse it.
+                log("governance_denied", denied.violation.value)
+                if not config.get("expect_refusal"):
+                    raise
+                return {"status": "refused", "violation": denied.violation.value}
 
     worker = DurableWorker(store, ReferenceDispatcher(store, sessions), leases=store.leases)
     if recovering:
@@ -294,6 +391,18 @@ async def _write_then_exit(store, sessions, config, task_ref, payload, *, recove
             pid=os.getpid(),
             state=state.lifecycle_state.value,
             reason=state.extra.get("last_error"),
+            hold_reason=state.extra.get("authority_hold_reason"),
+            dispatch_starts=state.extra.get("dispatch_starts"),
+        )
+    elif config.get("expect_refusal"):
+        await worker.dispatch_once(task_ref)
+        state = await asyncio.to_thread(store.get_task_state, task_ref)
+        assert state is not None
+        _emit(
+            pid=os.getpid(),
+            state=state.lifecycle_state.value,
+            reason=state.extra.get("last_error"),
+            hold_reason=state.extra.get("authority_hold_reason"),
             dispatch_starts=state.extra.get("dispatch_starts"),
         )
     else:
@@ -339,6 +448,18 @@ async def main():
             await _endpoint_probes(store, engine, sessions, config, task_ref, payload)
         elif mode in {"write", "recover"}:
             await _write_then_exit(store, sessions, config, task_ref, payload, recovering=mode == "recover")
+        elif mode == "dispatch":
+            # One plain dispatch of a fresh task: the execution callback must stay untouched when authority denies.
+            dispatcher = _ObservedDispatcher(store, sessions)
+            await DurableWorker(store, dispatcher, leases=store.leases).dispatch_once(task_ref)
+            state = await asyncio.to_thread(store.get_task_state, task_ref)
+            assert state is not None
+            _emit(
+                pid=os.getpid(),
+                state=state.lifecycle_state.value,
+                reason=state.extra.get("last_error"),
+                executions=len(dispatcher.executions),
+            )
         elif mode == "timer":
             now = datetime.now(UTC) + timedelta(minutes=1)
             count = await TimerWaitWaker(store, sessions, clock=lambda: now).wake_once()
