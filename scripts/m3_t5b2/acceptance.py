@@ -26,18 +26,22 @@ JOINT_REFERENCE = SCENARIOS + "test_m3_t5b2_integrated.py"
 RUNNER = SCENARIOS + "test_runner_managed_skill_gateway.py"
 RESTORE = JOINT_REFERENCE + "::test_reference_restore_keeps_revocation_budget_and_actions"
 
-# Environment groups: each key names the variables its targets need.
+# Environment groups: each key names the variables its targets need. The dict order is
+# the execution order: timing-sensitive and container-heavy groups run before the
+# reference deployments, whose volume teardown keeps the Docker daemon busy.
 GROUPS: dict[str, tuple[str, ...]] = {
     "tooling": (),
-    "step6": ("HECATE_STEP6_POSTGRES_URL",),
     "identity": ("HECATE_M3_T3_POSTGRES_URL",),
     "quota": ("HECATE_M3_T5B1_POSTGRES_URL",),
+    "step6": ("HECATE_STEP6_POSTGRES_URL",),
+    "runner": ("HECATE_TEST_ISOLATED_RUNNER_IMAGE",),
     "reference-a": ("HECATE_M3_T5A_TEST_IMAGE",),
     "reference-b": ("HECATE_M2_T5_R1_JOINT_IMAGE",),
     "reference-c": ("HECATE_M3_T5B1_JOINT_IMAGE",),
     "reference-d": ("HECATE_M3_T5B2_JOINT_IMAGE",),
-    "runner": ("HECATE_TEST_ISOLATED_RUNNER_IMAGE",),
 }
+# Pause between groups so a previous group's containers and volumes are gone before the next starts.
+SETTLE_SECONDS = 20
 
 TARGETS: dict[str, tuple[str, ...]] = {
     "tooling": (

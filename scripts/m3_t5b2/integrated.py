@@ -160,6 +160,9 @@ def execute(
         for group in ready:
             directory = subdir / group
             directory.mkdir()
+            if group != ready[0]:
+                # Let the previous group's containers and volumes disappear before the next one starts.
+                time.sleep(min(acceptance.SETTLE_SECONDS, max(0.0, deadline - (time.monotonic() - started))))
             outcome = _timed(
                 run_group(
                     group,

@@ -389,6 +389,7 @@ def test_rd18_integrated_orchestration_without_docker(tmp_path, monkeypatch):
     monkeypatch.setattr(integrated, "run_group", _fake_group)
     monkeypatch.setattr(integrated, "environment_facts", lambda env: {"docker": "test"})
     monkeypatch.setattr(integrated, "leftover_projects", lambda: [])
+    monkeypatch.setattr(acceptance, "SETTLE_SECONDS", 0)
     summary = {"git_tree": "tree", "test_run_id": "run"}
     for name in ("ok", "bad", "partial", "empty"):
         (tmp_path / name).mkdir()
@@ -397,6 +398,10 @@ def test_rd18_integrated_orchestration_without_docker(tmp_path, monkeypatch):
     )
     assert code == 0 and summary["verification_status"] == "passed", summary
     assert set(summary["matrix"].values()) == {"passed"}
+    # Container-heavy reference deployments run last so their teardown cannot starve earlier groups.
+    order = list(summary["rounds"][0]["processes"])
+    assert order.index("runner") < order.index("reference-a") < order.index("reference-d")
+    assert order.index("step6") < order.index("reference-a")
     assert (tmp_path / "ok" / "joint-acceptance.md").read_text(encoding="utf-8").count("| JD") == 32
     assert (tmp_path / "ok" / "round-1" / "verdict.json").is_file()
     assert list(summary["groups"].values()) == [[] for _ in acceptance.GROUPS]
