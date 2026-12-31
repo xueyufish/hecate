@@ -54,6 +54,7 @@ TARGETS: dict[str, tuple[str, ...]] = {
         OPS + "test_budget_reservations.py",
         OPS + "test_m3_t5b1_budget_concurrency.py",
         OPS + "test_m3_t5b1_settlement_target.py",
+        OPS + "test_m3_t5b1_late_settlement.py",
         EXECUTION + "test_m3_t5b1_s02_metering.py",
     ),
     "step6": (
@@ -73,6 +74,7 @@ TARGETS: dict[str, tuple[str, ...]] = {
     "quota": (
         SCENARIOS + "test_m3_t5b1_quota_postgres.py",
         SCENARIOS + "test_m3_t5b1_settlement_postgres.py",
+        SCENARIOS + "test_m3_t5b1_late_settlement_postgres.py",
         SCENARIOS + "test_m3_t5b1_noisy_neighbor.py",
         SCENARIOS + "test_m3_t5b1_pool_recovery.py",
         SCENARIOS + "test_m3_t5b1_publication_contention.py",
@@ -285,6 +287,8 @@ def _matrix() -> tuple[Requirement, ...]:
                 S02,
                 EXECUTION + "test_m3_t5b1_s02_metering.py",
                 OPS + "test_budget_reservations.py",
+                OPS + "test_m3_t5b1_late_settlement.py",
+                SCENARIOS + "test_m3_t5b1_late_settlement_postgres.py",
                 RUNNER,
             ),
         ),

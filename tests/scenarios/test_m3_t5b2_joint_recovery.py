@@ -367,18 +367,26 @@ async def test_unknown_hold_and_pending_reconciliation_are_kept_apart(harness, a
     assert (await asyncio.to_thread(harness["store"].recovery, flow["binding"].action)).pending_reconciliation
 
 
-@pytest.mark.xfail(strict=True, reason="requires the Agent C release/UNKNOWN consistency fix on origin/main")
-async def test_late_unknown_after_clean_release_keeps_the_release(harness, authority):
-    """A cleanly released reservation that later receives UNKNOWN usage must stay released (Agent C)."""
+async def test_late_unknown_after_clean_release_restores_the_hold(harness, authority):
+    """JD23: a cleanly released reservation that later reports UNKNOWN withdraws the release (Agent C).
+
+    The final Agent C semantics keep ``released`` and ``unknown_hold`` exclusive: the late unknown
+    outcome restores the hold instead of leaving a released-yet-held row.
+    """
     ledger = QuotaBudgetLedger(
         None, workspace_id=WS, session_factory=harness["session_factory"], unit_scale=MODEL_TOKEN_UNIT_SCALE
     )
     reserved = await ledger.reserve("model-late-unknown", 1)
     assert reserved.status is ReservationStatus.RESERVED
     assert await ledger.release("model-late-unknown") is ReleaseStatus.RELEASED
-    await ledger.settle(UsageRecord("model-late-unknown", 0, UsageStatus.UNKNOWN))
+    released = await ledger.reservation_state("model-late-unknown")
+    assert released["released"] and not released["settled"] and not released["unknown_hold"]
+    outcome = await ledger.settle(UsageRecord("model-late-unknown", 0, UsageStatus.UNKNOWN))
+    assert outcome.status is SettleStatus.SETTLED
     state = await ledger.reservation_state("model-late-unknown")
-    assert state["released"] and not state["settled"] and not state["unknown_hold"]
+    assert not state["released"] and not state["settled"] and state["unknown_hold"]
+    assert state["usage_status"] == "unknown"
+    record_joint("JD23", tenant=str(WS), late_unknown="release_withdrawn", released_and_held=0)
 
 
 @pytest.mark.parametrize("subject", ("principal", "sponsor", "initiator"))
