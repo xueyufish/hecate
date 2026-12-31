@@ -595,4 +595,232 @@ git diff --check origin/main
   占用的记录引入原账期归因。若需要把同一规则扩展到所有开放记录，须单独评估历史测试
   与调用方。
 - 同键重开后无法归属的迟到证据以 `conflict` 交给调用方，账本不保留该证据；引入调用代次
-  需要公共接口变更，另行评估。
+  需要公共接口变更，另行评估。（已由下节 M3-T5b-1-R2 解决。）
+
+## 调用尝试归属与迟到结算一致性（M3-T5b-1-R2）
+
+任务 HECA-52，分支 `fix/heca-52-m3-t5b1-attempt-settlement`，基线
+`c773d316c518bec648d2bb1b4a34180520464d60`（PR #482 合入后主线，迁移链到
+`011_quota_reservation_open_scope`）。环境为 Windows、Python 3.12、本任务独立启动的
+PostgreSQL 16 容器（仅环回地址、独立库名、已迁移到 011）、Docker 与 MinIO。数据全部来自
+合成租户和模型替身。没有新增数据库迁移。
+
+### P1-04 原始复现
+
+独立复评的序列：上限 100，`reserve("retry", 80)`、`release("retry")`、`reserve("retry", 50)`，
+随后原调用迟到的 ACTUAL 80、新调用 ACTUAL 20、原调用再次迟到 ACTUAL 80。修复前在基线上：
+
+| 存储 | 三次报告的返回 | 余额轨迹 | 持久化结果 |
+| --- | --- | --- | --- |
+| SQLite（仓库 `db_session` 夹具） | `settled`、`revised`、`revised` | 100 → 20 → 100 → 50 → 20 → 80 → 20 | 首行 80 仍为 `released`、未结算；新 50 行 `settled_units=80` |
+| PostgreSQL 独立会话、逐事务提交 | 同上 | 同上 | `quota_usage.used_value=[80]`，新调用的 20 被旧调用的 80 覆盖 |
+
+复现入口只使用修复前已有的按键 API：`test_reported_reproduction_is_refused` 在基线上以
+`SETTLED != CONFLICT` 失败；修复后三次无绑定报告均返回 `conflict`，余额保持 50，两行均未被写入。
+
+### 旧调用证据污染根因
+
+- `_target()` 对"开放行 + 已释放行"已返回 `ambiguous`，但 `settle()` 只在 UNKNOWN 分支检查它；
+  ACTUAL/ESTIMATED 分支继续把开放行当作目标，于是旧调用的迟到金额直接结算到新预留。
+- 新尝试结算后，键上的行变为"已结算行 + 已释放行"，`_target()` 退化为返回唯一的已结算行且
+  `ambiguous=false`，旧调用的重复到达被当作新调用的修正（`REVISED`）。
+- `UsageRecord` 没有调用代次，Workflow 步骤结算只按逻辑键 `workflow-step:{parent}:{step}` 查行，
+  而该键在"提交前失败 → 释放 → 重试"的合法流程中必然被重开；第一轮文档假设"重开只发生在已证明
+  未提交的步骤"只约束了调用方，账本本身无法区分同键的两次尝试。
+
+### 逻辑调用与执行尝试的关系
+
+| 概念 | 载体 | 含义 |
+| --- | --- | --- |
+| 逻辑调用 | `invocation_id` / `invocation_key` | 业务调用或逻辑步骤标识，可因重试被多次预留 |
+| 预留尝试 | `QuotaReservationModel.id`（服务端生成的 UUID） | 某次实际预算预留及其执行尝试，`reserve()` 每次 `RESERVED` 都返回 |
+| 结算证据 | `UsageRecord(..., reservation_id=...)` | 对应具体执行尝试的消费证据；`reservation_id=None` 为无绑定报告 |
+
+同一逻辑调用的多次重试对应不同预留行；同一次执行的重复回执按尝试幂等；不同尝试的回执互不覆盖。
+
+### 执行尝试可信归属方案
+
+- **身份来源。** `ReservationOutcome.reservation_id` 与 `UsageRecord.reservation_id` 是末尾可选字段，
+  `UsageRecord(id, units, status)` 与 `UsageRecord(id, units, status, detail)` 两种位置构造、
+  `reserve/release/hold_for_reconciliation/settle/remaining/usage_for/reservation_state/locked_scope`
+  的签名与返回类型不变；`MemoryBudgetLedger` 不生成尝试身份，忽略该字段。
+- **绑定解析。** 带绑定的操作先按租户、资源类型、scope、`scope_id`、窗口类型和调用键读出该键全部行
+  （`_attempts`），再在其中寻找 `id` 等于绑定的行；不是 UUID、不属于该键或该租户的绑定解析为空并
+  返回 `conflict`，绝不回落为按键查找。`release`、`hold_for_reconciliation`、`usage_for`、
+  `reservation_state` 接受同样的可选关键字，只作用于该尝试；`reservation_state()` 的六字段字典不变。
+- **无绑定证据。** `_select()` 只在键上恰好只有一个可能拥有该证据的尝试时才允许写入：唯一开放行且
+  没有其他尝试、唯一已结算行且没有已释放行、或唯一已释放行。开放行与已释放/已结算行并存、多个已释放行
+  均返回 `conflict`，并记录含键、金额和状态的告警；原始用量由调用方保留（Workflow 的
+  `budget_slice` 持久在 Child 任务上，终态 outbox 重试结算）。
+- **按尝试读取。** `attempt_states(key)` 返回键上每次尝试的六字段视图加 `reservation_id`；创建时间在
+  SQLite 上只有整秒，调用方凭 `reservation_id` 与状态识别尝试，不凭位置。
+- **Workflow 绑定。** `TaskControlService.submit()` 在受信提交路径上，为声明 `budget_units` 的
+  controller 步骤读取当时开放的步骤预留，把其 `id` 写入 Child 持久输入的 `workflow_budget_reservation_id`。
+  该字段不进入请求摘要（`canonical_request_digest` 只覆盖 `input`），重放仍解析到原 Child 与原绑定；
+  派发租约与步骤围栏由持久提交事务继续校验，传入的 `dispatch_parent_ref`/`dispatch_step_index`
+  必须与步骤印记一致。结算时 `settle_workflow_step_budget()` 核对 Child 的租户、父步骤印记、
+  终态 `budget_slice`，并在 `submission_for_key` 可用时确认步骤提交关联仍指向该 Child，否则抛出
+  `TaskControlValidationError`；通过后把绑定传入 `usage_for()` 与 `settle()`。
+- **可信原则对照。** 归属不依据相同 `invocation_id`、最近创建时间、最大 ID、唯一开放预留、相同金额、
+  同一 Worker 进程或客户端自填标识；绑定只来自服务端预留行及其持久化到 Child 输入的副本。
+
+### UNKNOWN、ACTUAL、ESTIMATED 状态转换
+
+| 证据 | 绑定到开放尝试 | 绑定到已释放尝试（旁有开放尝试） | 绑定到已释放尝试（无开放尝试） | 绑定到已结算尝试 | 无绑定，键上唯一尝试 | 无绑定，键上多个尝试 |
+| --- | --- | --- | --- | --- | --- | --- |
+| UNKNOWN | 写 `unknown_hold`，预算不变 | `conflict`（不得开出第二个开放行） | 撤回释放，恢复原占用 | `conflict`，已入账不回退 | 按第一轮规则写入 | `conflict`，不改任何行 |
+| ACTUAL / ESTIMATED | 首次结算到当前账期 | 首次结算到预留所在账期的原用量行 | 同左 | 幂等确认或按 010 修正原行 | 按第一轮规则写入 | `conflict`，不改任何行 |
+| `release` / `hold_for_reconciliation` | 只作用于该尝试 | `no_reservation` / `false`（旁有开放行时） | `no_reservation` / 恢复占用 | `no_reservation` / `false` | 按第一轮规则 | 按第一轮规则 |
+
+由此保持的约束：`released` 与 `unknown_hold` 不同时成立；已可信结算的记录不因 UNKNOWN 回退；
+已释放的旧尝试不关闭、不冻结新的活动预留；旧尝试的 ACTUAL 与修正不改新尝试的 `settled_units`
+与 `settlement_target`；同一消费重复提交只记一次；无法确定归属时返回冲突而不伪造成功；
+有效未知占用继续计入预算；超额真实消费全额入账、余额下限为零。
+
+一个值得注意的既有规则：键上任一尝试已结算后，`reserve()` 对该键返回 `conflict`（第一轮已有）。
+因此"旧尝试的迟到结算先于重试的预留提交"时，重试被拒绝——逻辑调用已被计费，不得再次执行。
+PostgreSQL 用例把这一顺序作为合法结果固定下来。
+
+### 历史数据兼容性
+
+- 预留行结构不变，历史行无需回填；APPLIED / UNMETERED / RESET 与 `settled_usage_id` 语义不变，
+  迁移 010 的原账期归因同样作用于带绑定的迟到结算与修正，迁移 011 的租户级开放唯一约束继续有效。
+- 修复前提交、持久输入中没有绑定的 Child 走无绑定路径：键上只有一个尝试时照常结算；键已重开时
+  返回 `conflict` 并进入既有对账路径，Child 的 `budget_slice` 保持不变，接管清扫凭提交关联保留其占用；
+  操作者用账本直接以该尝试的 `reservation_id` 结算即可归位（`test_child_without_binding_conflicts_after_a_reopen_and_keeps_its_evidence`）。
+- 修复前写入、缺少 `settlement_target` 的已结算行，其带绑定修正与无绑定修正都返回 `conflict`，
+  精确重放返回 `idempotent_confirmed`。
+- `scripts/m3_t5b1.settlement_reconciliation` 默认清单不变；新增 `superseded_attempt_rows()` 与
+  `--include-superseded`，以 `superseded_attempt` 原因列出被重开的已释放尝试（不占用预算），提示
+  操作者该尝试的迟到证据必须携带其 `reservation_id`。
+
+### Workflow 合法重试机制
+
+| 场景 | 行为 | 回归 |
+| --- | --- | --- |
+| 首次提交 | Child 输入携带开放预留的 `id`；重放同一提交返回同一 Child 与同一绑定；终态按绑定结算 | `test_step_child_carries_its_hold_identity_and_settles_through_it` |
+| 提交前失败 → 释放 → 同一步骤重试 | 首次占用被释放；重试预留得到新 `id`，Child 绑定新尝试；旧尝试保持已释放，无绑定的迟到金额被拒 | `test_pre_submit_failure_then_retry_binds_the_new_attempt` |
+| 已创建 Child 但确认丢失 / Worker 崩溃后接管 | 占用与绑定保留；下一个 dispatcher 重放原 Child，不再绑定新行 | `test_lost_confirmation_keeps_the_original_child_and_its_binding`、PG `test_takeover_worker_identifies_the_attempt_after_a_crash` |
+| 终态父任务的清扫 | 有提交关联的步骤保留其占用（`kept_submitted`）；无人提交的重开占用被关闭并释放（`reclaimed`） | `test_sweep_releases_a_superseded_hold_and_keeps_a_bound_childs` |
+| 提交关联不再指向该 Child | 绑定不被信任，结算拒绝 | `test_binding_that_contradicts_the_submission_association_is_refused` |
+| 取消、超时与原始 Child 迟到回执 | 键未被重开时迟到回执仍按第一轮语义结算唯一尝试；已重开时需绑定 | `test_late_callback_for_a_single_released_attempt_still_settles`、`test_workflow_controller_steps.py` 既有取消/截止用例 |
+
+以上用例同时在仓库 SQLite 夹具与 `HECATE_STEP6_POSTGRES_URL` 的 PostgreSQL 矩阵下运行。
+
+### 数据库迁移及回退要求
+
+没有新增迁移，Alembic 仍为单一 head `011_quota_reservation_open_scope`；`tests/test_migrations/test_upgrade_drift.py`
+在隔离 PostgreSQL 上全部通过。镜像要求：应用镜像需包含本次代码，参考镜像按现有 Dockerfile 重建即可；
+恢复专项使用与实现同源并安装锁定开发依赖（`--extra dev --extra postgres`）的镜像。回退时直接回退应用
+代码即可：Child 输入中的 `workflow_budget_reservation_id` 是旧代码不读取的附加键，预留行结构未变；
+回退后新提交的 Child 不再携带绑定，账本恢复为无绑定路径（键重开后的迟到证据将重新暴露第一轮的假设）。
+
+### RC18 重新验收
+
+`test_reopened_key_is_read_by_state_not_timestamp` 保留同秒重开读取与幂等预留断言，新尝试的 ACTUAL 20
+改为携带预留返回的身份结算，并断言无绑定的 20 返回 `conflict`；`test_late_unknown_does_not_touch_reopened_reservation`
+的迟到 UNKNOWN 断言不变，新尝试结算同样改为带绑定。
+
+### 验证矩阵 RC2-01–RC2-40
+
+| 编号 | 结果 | 测试与证据 |
+| --- | --- | --- |
+| RC2-01 | 通过 | SQLite `test_reported_reproduction_is_refused`，修复前在基线 `c773d316` 失败（`SETTLED`），余额轨迹 20 → 80 → 20 |
+| RC2-02 | 通过 | PostgreSQL 独立会话逐事务提交在基线复现同样轨迹与 `used_value=[80]`；修复后 `test_late_old_settlement_races_the_reopen`、`test_old_and_new_settlements_race` |
+| RC2-03 | 通过 | `test_unbound_late_actual_no_longer_pollutes_the_reopened_attempt`、`test_bound_late_actual_settles_the_original_attempt_alone` |
+| RC2-04 | 通过 | 同上：无绑定 80 返回 `conflict`，新 50 行保持 50 |
+| RC2-05 | 通过 | 带绑定的 20 返回 `settled`，余额 80 |
+| RC2-06 | 通过 | `test_old_result_arriving_after_the_new_attempt_settled_is_refused`、`test_bound_revision_only_changes_its_own_attempt`；PG `test_old_replay_races_the_new_revision` |
+| RC2-07 | 通过 | `test_equal_reservation_amounts_keep_attempts_apart` |
+| RC2-08 | 通过 | `test_equal_actual_amounts_keep_attempts_apart` |
+| RC2-09 | 通过 | `test_three_reopens_settle_every_attempt_independently` |
+| RC2-10 | 通过 | `test_binding_that_does_not_resolve_is_refused_without_fallback`、Workflow `test_child_without_binding_conflicts_after_a_reopen_and_keeps_its_evidence` |
+| RC2-11 | 通过 | `test_unknown_outcomes_stay_with_their_attempt`（无绑定与绑定到旧尝试的 UNKNOWN 均不冻结新占用） |
+| RC2-12 | 通过 | `test_estimated_evidence_for_an_old_attempt_never_reaches_the_new_one` |
+| RC2-13 | 通过 | `test_unknown_outcomes_stay_with_their_attempt`（当前尝试 UNKNOWN 后带绑定 ACTUAL 结算） |
+| RC2-14 | 通过 | `test_bound_late_actual_settles_the_original_attempt_alone`；PG `test_replayed_old_receipt_never_charges_twice` |
+| RC2-15 | 通过 | `test_bound_revision_only_changes_its_own_attempt` |
+| RC2-16 | 通过 | `test_unknown_outcomes_stay_with_their_attempt`（结算后 UNKNOWN 返回 `conflict`） |
+| RC2-17 | 通过 | `test_clean_cancel_still_releases_a_retried_key` |
+| RC2-18 | 通过 | `test_binding_that_does_not_resolve_is_refused_without_fallback`、`test_missing_original_period_or_target_conflicts_conservatively` |
+| RC2-19 | 通过 | `test_old_result_arriving_after_the_new_attempt_settled_is_refused`；PG 两种提交顺序各十轮 |
+| RC2-20 | 通过 | 同上 |
+| RC2-21 | 通过 | `test_late_bound_actual_charges_its_original_period`（`[80, 27]`，旧尝试修正只动旧行） |
+| RC2-22 | 通过 | `test_reset_history_keeps_the_old_attempt_revision_in_conflict`（`[0, 27]`） |
+| RC2-23 | 通过 | `test_unmetered_attempts_stay_unmetered` |
+| RC2-24 | 通过 | `test_missing_original_period_or_target_conflicts_conservatively`（原账期缺失、遗留无目标行均 `conflict`） |
+| RC2-25 | 通过 | `test_binding_cannot_cross_keys_tenants_resources_or_windows`；PG `test_same_key_across_tenants_keeps_attempts_apart_under_contention` 十轮；恢复专项跨租户 |
+| RC2-26 | 通过 | 同上（跨资源、跨窗口绑定 `conflict`，跨窗口预留保持既有 `conflict`）；迁移 011 约束 |
+| RC2-27 | 通过 | `test_over_consumption_is_recorded_not_dropped`（120 入账、余额 0、再预留 `insufficient`） |
+| RC2-28 | 通过 | `tests/test_migrations/test_upgrade_drift.py` 在隔离 PG 上执行，无新增迁移 |
+| RC2-29 | 通过 | PG `test_late_old_settlement_races_the_reopen[old-settlement-first|reopen-first]` 各十轮，观察到等待边 |
+| RC2-30 | 通过 | PG `test_old_and_new_settlements_race[old-first|new-first]` 各十轮，含无绑定竞争者被拒 |
+| RC2-31 | 通过 | PG `test_old_replay_races_the_new_revision[replay-first|revision-first]` 各十轮，用量 `[105]` |
+| RC2-32 | 通过 | PG `test_recovery_lock_orders_release_and_the_old_attempt` 两种各十轮；SQLite `test_rolled_back_bound_settlement_leaves_both_attempts_untouched` |
+| RC2-33 | 通过 | PG `test_rolled_back_bound_settlement_leaves_both_attempts`；SQLite 同名回滚用例 |
+| RC2-34 | 通过 | PG `test_takeover_worker_identifies_the_attempt_after_a_crash` 十轮（身份跨进程持久）；Workflow 丢失确认用例 |
+| RC2-35 | 通过 | 真实 PostgreSQL + MinIO 恢复 `test_concurrent_tenants_after_reference_restore`，见下节 |
+| RC2-36 | 通过 | PG `test_replayed_old_receipt_never_charges_twice`；恢复专项三次重放均 `idempotent_confirmed` |
+| RC2-37 | 通过 | Workflow `test_pre_submit_failure_then_retry_binds_the_new_attempt`（SQLite 与 PG 矩阵） |
+| RC2-38 | 通过 | Workflow 绑定、关联不符、清扫、迟到回执用例；`test_workflow_controller_postgres.py` 既有恢复/取消矩阵 |
+| RC2-39 | 通过 | 第一轮套件复跑，见运行结果 |
+| RC2-40 | 待验 | 共享接口兼容与本地检查通过；最终 Git Tree 的独立评审与 PR CI 由后续工作流执行 |
+
+### 运行结果
+
+| 检查 | 本轮结果 |
+| --- | --- |
+| 修复前复现 | SQLite：`test_reported_reproduction_is_refused` 在基线 `c773d316` 失败（`SETTLED != CONFLICT`），整份新文件 23 失败；PostgreSQL 独立会话逐事务提交同样得到 `settled/revised/revised` 与余额 20 → 80 → 20 |
+| 预算单元回归（预算、迟到结算、尝试归属、并发、结算目标、治理 usage） | 96 通过，退出 0（新增 25：SQLite 尝试归属 23、治理契约 2；RC18 两处改为带绑定） |
+| Workflow 步骤、新增 Workflow 尝试用例、Agent Child、模型预算、治理修复、RuntimePort、入口计量、Agent D 证据/对账/时间线 | 201 通过，退出 0（SQLite；其中新增 Workflow 尝试用例 7） |
+| Agent D 验收与配额 API/服务 | 34 通过，退出 0 |
+| PostgreSQL 16 尝试归属专项（独立进程，`pg_blocking_pids` 等待边，关键竞争两种提交顺序各十轮） | 12 通过，退出 0 |
+| PostgreSQL 16 迟到结算、结算目标与配额专项 | 26 通过，退出 0 |
+| 连接池恢复、噪声邻居、发布争用 | 4 通过，退出 0 |
+| 迁移漂移门禁（隔离 `DRIFT_ADMIN_URL`，无新增迁移） | 7 通过，退出 0 |
+| Workflow 控制器 PostgreSQL 矩阵、新增 Workflow 尝试用例 PostgreSQL 矩阵 | 6 + 7 通过，退出 0，无跳过 |
+| Agent D 联合恢复（`HECATE_STEP6_POSTGRES_URL`） | 15 通过，退出 0，无跳过 |
+| 真实容器恢复（PostgreSQL + MinIO） | 1 通过，退出 0。镜像 `hecate-reference:heca52-r2-dev` 由当前树构建并安装锁定的开发依赖：备份前种下清洁释放、重开记录、UNKNOWN 占用、已结算与已修正记录；恢复后两租户的尝试身份逐行一致，无绑定与跨租户绑定均 `conflict`，旧尝试与新尝试的迟到金额分行入账，三次重放均 `idempotent_confirmed`，UNKNOWN 占用拒绝普通释放后按可信金额关闭，修正只增加差额，余额与用量按预期变化 |
+| 共享检查 | `check all`（Ruff、格式、mypy）退出 0；专项脚本 Ruff/格式/mypy 退出 0；`git diff --check origin/main` 退出 0 |
+
+```powershell
+python scripts/dev.py test tests/test_ops/test_m3_t5b1_attempt_settlement.py tests/test_ops/test_m3_t5b1_late_settlement.py tests/test_ops/test_budget_reservations.py -q -rs --tb=short
+python scripts/dev.py test tests/test_ops/test_m3_t5b1_budget_concurrency.py tests/test_ops/test_m3_t5b1_quota_concurrency.py tests/test_ops/test_m3_t5b1_settlement_target.py packages/hecate-governance/tests/test_usage.py -q -rs --tb=short
+python scripts/dev.py test tests/test_execution/test_m3_t5b1_workflow_attempts.py tests/test_execution/test_workflow_controller_steps.py -q -rs --tb=short
+python scripts/dev.py test tests/scenarios/test_m3_t5b1_attempt_settlement_postgres.py -q -rs --tb=short
+python scripts/dev.py test tests/scenarios/test_m3_t5b1_late_settlement_postgres.py tests/scenarios/test_m3_t5b1_settlement_postgres.py tests/scenarios/test_m3_t5b1_quota_postgres.py -q -rs --tb=short
+python scripts/dev.py test tests/scenarios/test_m3_t5b1_noisy_neighbor.py tests/scenarios/test_m3_t5b1_pool_recovery.py tests/scenarios/test_m3_t5b1_publication_contention.py -q -rs --tb=short
+python scripts/dev.py test tests/test_migrations/test_upgrade_drift.py -q -rs --tb=short
+python scripts/dev.py test tests/test_execution/test_workflow_controller_postgres.py tests/test_execution/test_m3_t5b1_workflow_attempts.py -q -rs --tb=short
+python scripts/dev.py test tests/test_execution/test_m3_t5b1_s02_metering.py tests/test_execution/test_m3_t5b2_evidence.py tests/test_execution/test_m3_t5b2_reconciliation.py tests/test_execution/test_m3_t5b2_acceptance.py -q -rs --tb=short
+python scripts/dev.py test tests/scenarios/test_m3_t5b2_joint_recovery.py -q -rs --tb=short
+python scripts/dev.py test tests/scenarios/test_m3_t5b1_s02_recovery.py -q -rs --tb=short
+python scripts/dev.py check all
+git diff --check origin/main
+```
+
+### 给联合验收的接口说明
+
+- **预算公共契约。** 第 8.1 节的调用方式、参数顺序、返回类型与 `UsageRecord` 两种位置构造不变；
+  `reservation_state()` 仍为六字段。新增：`ReservationOutcome.reservation_id`、`UsageRecord.reservation_id`、
+  `attempt_states(key)`，以及 `release/hold_for_reconciliation/usage_for/reservation_state` 的可选关键字
+  `reservation_id`。
+- **同键重开的正确调用方式。** 保留 `reserve()` 返回的 `reservation_id` 并随执行尝试持久化；结算时
+  `settle(UsageRecord(key, units, status, reservation_id=...))`。Workflow 调用方不需要改动：绑定由
+  `submit()` 写入 Child 输入、`settle_workflow_step_budget()` 读取。
+- **迟到结果处理语义。** 带绑定：只写入所命名的尝试，重复返回 `idempotent_confirmed`，变更返回 `revised`；
+  已释放尝试的 UNKNOWN 在旁有开放尝试时返回 `conflict`。无绑定：键上唯一尝试照常写入，多个尝试返回
+  `conflict`。`conflict` 时调用方保留原始用量（Child 的 `budget_slice`），操作者可凭 `attempt_states(key)`
+  的身份以绑定重放。键上任一尝试结算后再次 `reserve` 返回 `conflict`。
+- **可复用回归入口。** `tests/test_ops/test_m3_t5b1_attempt_settlement.py`（SQLite）、
+  `tests/test_execution/test_m3_t5b1_workflow_attempts.py`（SQLite 与 `HECATE_STEP6_POSTGRES_URL`）、
+  `tests/scenarios/test_m3_t5b1_attempt_settlement_postgres.py`（`HECATE_M3_T5B1_POSTGRES_URL`）、
+  `tests/scenarios/test_m3_t5b1_s02_recovery.py`（`HECATE_M3_T5B1_JOINT_IMAGE`）。命令见上节。
+
+### 尚未完成的真实生产验收
+
+- 真实租户流量下同键重开与迟到结算的归属、生产库上的回退窗口演练。
+- Agent Child 路径（`agent-child:{parent}:{call_id}`）的结算仍为无绑定：其释放只在未创建子任务时发生，
+  键不会被重开；若未来出现重开，无绑定证据将按本节规则返回 `conflict` 而非猜测。
+- 模型调用键为每次调用新建的 UUID，不存在重开，行为不变。
+- M3-T5 整体生产符合性仍由 Agent D 的最终联合验收单独确认。
