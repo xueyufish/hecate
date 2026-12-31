@@ -82,7 +82,8 @@ def test_rd04_repeated_checks_and_dispatcher_starts_stay_legal():
         _one_time(**SUCCEEDED, **ONE, approval_checks=3, dispatcher_starts=2),
     )
     assert result.findings == (Finding.MATCHED,)
-    assert result.duplicate_dispatch_count == 0 and result.duplicate_approval_consumptions is None
+    assert result.duplicate_dispatch_count == result.duplicate_approval_consumptions == 0
+    assert result.unapproved_dispatch_count == 0
 
 
 def test_rd05_actions_without_approval_remain_compatible():

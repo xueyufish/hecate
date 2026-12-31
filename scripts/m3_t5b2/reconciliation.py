@@ -179,11 +179,12 @@ def reconcile(evidence: Evidence) -> Result:
             conflicts.add("dispatch_authorization_contradicts")
         if any(Authorization.UNVERIFIED in states for states in by_event.values()):
             findings.add(Finding.UNVERIFIED)
-    if evidence.successor_dispatches:
+    successors = evidence.successor_dispatches
+    if successors is not None and successors > 0:
         # The original binding must never travel under a later run of the task.
         findings.add(Finding.DUPLICATE_DISPATCH)
         conflicts.add("successor_dispatched_original_action")
-        excess_dispatches = (excess_dispatches or 0) + evidence.successor_dispatches
+        excess_dispatches = (excess_dispatches or 0) + successors
     requests = len(set(evidence.requests)) if evidence.requests is not None else None
     commits = len(set(evidence.commits)) if evidence.commits is not None else None
     excess_effects = max(0, commits - 1) if commits is not None else None
@@ -234,14 +235,17 @@ def reconcile(evidence: Evidence) -> Result:
         conflict("consumptions_exceed_checks")
     contract = evidence.approval_contract
     if contract is ApprovalContract.ONE_TIME:
-        if consumed is not None and consumed > 1:
-            findings.add(Finding.DUPLICATE_APPROVAL_CONSUMPTION)
-            duplicate_approvals = consumed - 1
-        if consumed == 0 and bool(attempts):
-            findings.add(Finding.UNAPPROVED_DISPATCH)
-            unapproved = attempts
-        if consumed is not None and consumed >= 1 and attempts == 0:
-            conflict("consumption_without_dispatch")
+        if consumed is not None:
+            # An observed zero is reported as 0 like every other count; only None stays unknown.
+            duplicate_approvals = max(0, consumed - 1)
+            if consumed > 1:
+                findings.add(Finding.DUPLICATE_APPROVAL_CONSUMPTION)
+            if attempts is not None:
+                unapproved = attempts if consumed == 0 and attempts > 0 else 0
+                if unapproved:
+                    findings.add(Finding.UNAPPROVED_DISPATCH)
+            if consumed >= 1 and attempts == 0:
+                conflict("consumption_without_dispatch")
     elif contract is ApprovalContract.NOT_REQUIRED:
         if consumed:
             conflict("consumption_without_requirement")
@@ -254,7 +258,7 @@ def reconcile(evidence: Evidence) -> Result:
         if (
             evidence.ledger is LedgerState.UNDISPATCHED
             and attempts == requests == commits == 0
-            and not evidence.successor_dispatches
+            and not successors
             and _approval_satisfied(evidence, dispatched=dispatched)
         ):
             findings.add(Finding.NO_DISPATCH)

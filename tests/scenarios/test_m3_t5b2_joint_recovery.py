@@ -233,7 +233,7 @@ def _assert_single_clean_write(flow: dict, subject: str) -> None:
     assert result.dispatch_attempts == result.downstream_requests == result.downstream_commits == 1
     assert result.duplicate_dispatch_count == result.duplicate_effect_count == 0
     assert result.unauthorized_dispatch_count == result.propagation_dispatches == 0
-    assert result.duplicate_approval_consumptions is None and result.unapproved_dispatch_count is None
+    assert result.duplicate_approval_consumptions == 0 and result.unapproved_dispatch_count == 0
     assert flow["after"].pending_reconciliation and flow["after"].last_outcome is None
     assert flow["dispatch_ids"] == {flow["crashed"]["dispatch"]} and flow["business"].invalid_requests == 0
     assert flow["consumptions"] == (flow["crashed"]["approval_invocation"],) and len(flow["consumptions"]) == 1
