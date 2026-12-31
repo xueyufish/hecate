@@ -42,10 +42,10 @@ def _directory() -> Path | None:
     return Path(value) if value else None
 
 
-def _append(name: str, data: dict[str, object]) -> None:
-    output = _directory()
-    if output is not None:
-        with (output / name).open("a", encoding="utf-8") as stream:
+def _append(name: str, data: dict[str, object], output: Path | None = None) -> None:
+    target = output if output is not None else _directory()
+    if target is not None:
+        with (target / name).open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(data, allow_nan=False) + "\n")
 
 
@@ -275,7 +275,7 @@ def pytest_runtest_makereport(
         if report.skipped
         else None,
     }
-    _append("checks.jsonl", row)
+    _append("checks.jsonl", row, output)
     if report.failed:
         try:
             with (output / "first-failure.json").open("x", encoding="utf-8") as stream:

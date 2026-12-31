@@ -105,6 +105,10 @@ def test_rd27_independent_mode_still_passes(tmp_path):
     assert (
         json.loads((folder / "reconciliation-summary.json").read_text(encoding="utf-8"))["synthetic_rows_excluded"] == 0
     )
+    # Every passed test keeps an outcome row, including tests that redirect the evidence environment themselves.
+    rows = [json.loads(line) for line in (folder / "round-1" / "checks.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == summary["rounds"][0]["cases"]["passed"]
+    assert any(row["case"].endswith("::test_reports_explain_each_other") and row["result"] == "passed" for row in rows)
 
 
 def test_invalid_arguments_are_rejected_before_any_run(tmp_path):

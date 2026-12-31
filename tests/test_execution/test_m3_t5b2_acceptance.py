@@ -5,6 +5,7 @@ through the report writers with ``synthetic=True`` inside a temporary folder.
 """
 
 import json
+import os
 from dataclasses import replace
 from pathlib import Path
 
@@ -264,6 +265,9 @@ def test_matrix_case_ids_match_collected_items():
     import subprocess
     import sys
 
+    if os.environ.get("HECATE_REFERENCE_MODE"):
+        # The reference image cannot import the scenario fixtures (no hecate_runner); this is a host check.
+        return
     root = Path(__file__).resolve().parents[2]
     files = sorted({case.split("::", 1)[0] for requirement in MATRIX for case in requirement.cases})
     proc = subprocess.run(  # noqa: S603
