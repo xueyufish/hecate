@@ -26,21 +26,21 @@ python -m scripts.m3_t5b2.run integrated --rounds 1 --deadline 3600
 
 | 环境组 | 必需变量 | 执行目标 |
 | --- | --- | --- |
-| `tooling` | 无 | 时间线、证据、对账与验收组件测试，S02 Artifact 回归，预算账本单元回归，`test_m3_t5b2_joint_artifact.py` |
+| `tooling` | 无 | 时间线、证据、对账与验收组件测试，S02 Artifact 回归，预算账本单元回归（含 Agent C 迟到结算），`test_m3_t5b2_joint_artifact.py` |
+| `runner` | `HECATE_TEST_ISOLATED_RUNNER_IMAGE` | 受管 Runner 签名 Skill 回归（D98） |
 | `identity` | `HECATE_M3_T3_POSTGRES_URL` | Principal 状态、SCIM、企业身份 PostgreSQL |
 | `quota` | `HECATE_M3_T5B1_POSTGRES_URL` | 预算并发、迟到结算、噪声邻居、连接池恢复、发布竞争 |
 | `step6` | `HECATE_STEP6_POSTGRES_URL` | 撤权时延、S05、S06、JD21–JD29 联合场景、M3-T2 基线、唤醒授权 |
-| `runner` | `HECATE_TEST_ISOLATED_RUNNER_IMAGE` | 受管 Runner 签名 Skill 回归（D98） |
 | `reference-a` | `HECATE_M3_T5A_TEST_IMAGE` | Agent A 参考部署备份恢复 |
 | `reference-b` | `HECATE_M2_T5_R1_JOINT_IMAGE` | Agent B 跨入口 Artifact 恢复 |
 | `reference-c` | `HECATE_M3_T5B1_JOINT_IMAGE` | Agent C 恢复后双租户预算隔离 |
 | `reference-d` | `HECATE_M3_T5B2_JOINT_IMAGE` | 本轮 JD01–JD08、JD30 参考部署恢复 |
 
-组按表序执行，组间暂停 20 秒让前一组的容器与卷回收完毕。时延敏感的 `step6` 与依赖容器的 `runner` 排在参考部署之前：首轮运行把 `runner` 放在四个 Compose 项目（`pg_dump`、恢复、MinIO）之后，Docker 守护进程仍在回收卷时该组 32 项中 4 项失败并整体慢 3 倍，同一文件单独运行 32 项全部通过。
+组按表序执行，组间暂停 20 秒让前一组的容器与卷回收完毕。`tooling` 不需要外部环境，总是执行；没有任何外部集成组可用时联合验收无法开始：`verification_status` 为 `unverified`，`reason` 为 `environment_missing`，退出码 2，组件组结果仍保留在 `round-1/tooling`。对容器启动时序敏感的 `runner` 组排在外部组最前、宿主安静时执行，时延敏感的 `step6` 其次，卷回收会让 Docker 守护进程持续繁忙的参考部署最后：首轮运行把 `runner` 放在四个 Compose 项目（`pg_dump`、恢复、MinIO）之后，32 项中 4 项失败并整体慢 3 倍，同一文件单独运行 32 项全部通过。
 
 `reference-*` 镜像需要带开发依赖的参考镜像：在 `deploy/reference/Dockerfile` 之上执行 `uv sync --locked --extra dev --extra scheduling --extra observability`。容器内没有 Git 时，`run.py` 通过 `HECATE_M3_T5B2_GIT_COMMIT`、`HECATE_M3_T5B2_GIT_TREE`、`HECATE_M3_T5B2_GIT_DIRTY` 继承宿主身份，并在摘要中以 `git_identity: inherited_from_environment` 标明。
 
-退出码：`0` 表示所选全部必需场景完成且无违规、无冲突、无缺项；`1` 表示实际执行失败、关键违规、证据冲突、超时、跳过或矩阵缺项；`2` 表示前置环境缺失或配置不完整。环境部分可用时，`integrated` 继续执行可运行的组，`verification_status` 为 `incomplete`，`reasons` 含 `environment_missing` 和逐项 `组名:变量名`，退出码为 2；没有任何组可运行时状态为 `unverified`，`reason` 为 `environment_missing`。
+退出码：`0` 表示所选全部必需场景完成且无违规、无冲突、无缺项；`1` 表示实际执行失败、关键违规、证据冲突、超时、跳过或矩阵缺项；`2` 表示前置环境缺失或配置不完整。环境部分可用时，`integrated` 继续执行可运行的组，`verification_status` 为 `incomplete`，`reasons` 含 `environment_missing` 和逐项 `组名:变量名`；没有任何外部集成组可用时状态为 `unverified`，`reason` 为 `environment_missing`，`reasons` 同样逐项列出缺失变量，组件组照常执行。两种情况的退出码均为 2。
 
 报告目录保留 `summary.json`、`latency-summary.json`、`reconciliation-summary.json`、`first-failure.json`、`round-N/`；`integrated` 另产出 `joint-acceptance.json` 与 `joint-acceptance.md`，每轮目录内含各组的 JSONL 与 `verdict.json`。首个失败只写一次，重跑分配新目录。报告仅包含固定字段、局部别名、UTC 时间、计数、结果类别及 Git 身份。租户别名按进程内真实租户顺序分配 `tenant-N`，同一租户在时间线、对账和联合证据中使用同一别名；未提供租户的记录标为 `tenant-unspecified`。pytest 的异常正文、连接材料、输入、回执、业务或身份原始标识仅能留在受限测试上下文。测试自身创建的 Compose 项目由其 `finally` 清理；运行结束仍残留的 `hecate-source-*`、`hecate-restore-*` 项目记录在 `resources_pending_cleanup`，运行器不删除非本轮创建的项目。
 
@@ -58,7 +58,7 @@ python -m scripts.m3_t5b2.run integrated --rounds 1 --deadline 3600
 - 审批证据缺失不再 `matched`：声明 `one_time` 的动作必须同时具备检查次数和恰好一次消费。
 - 跨系统核对新增：确认零派发却存在请求或提交、确认零请求却存在提交、请求数超过派发数、派发数超过 Dispatcher 启动数、`pending_reconciliation` 与已结算回执并存、迟到回执被接受、负数计数，均报告 `evidence_conflict`，并以固定 `conflicts` 原因码说明。
 - 新增 `successor_run` 与 `successor_dispatches`：原始动作在 successor Run 下再次派发计入重复派发；声明 successor 却缺证据时保持 `unverified`。
-- 结果新增 `duplicate_approval_consumptions`、`unapproved_dispatch_count` 和 `conflicts`；既有字段保持不变。
+- 结果新增 `duplicate_approval_consumptions`、`unapproved_dispatch_count` 和 `conflicts`；既有字段保持不变。已观测的零违规按 0 输出（一次性契约下 `max(0, consumed - 1)`，已观测消费与派发时未授权派发为 0 或派发数），只有来源缺失才保持 `None`。
 
 ### P1-03 integrated 入口未执行联合验收
 
@@ -194,7 +194,7 @@ A、B、C 的交付均已合入 `origin/main`。下表结果在 Agent C 修复�
 | JD29 | 多租户压力下身份、预算、Artifact 与对账隔离 | `test_m3_t5b2_joint_isolation.py` | 通过 |
 | JD30 | 备份恢复后撤权、预算与动作状态统一核对 | `test_reference_restore_keeps_revocation_budget_and_actions` | 通过 |
 | JD31 | 脱敏报告口径一致，计数可相互解释 | `test_m3_t5b2_acceptance.py::test_reports_explain_each_other` 与 `integrated` 的 `report_inconsistent` 判定 | 通过 |
-| JD32 | 四方受影响回归在最终集成树通过 | `integrated` 的 `reference-a/b/c`、`quota`、`runner` 组、Agent C 迟到结算回归与 S02 回归 | A、B、C（含 #481 新增回归）与 S02 通过；受管 Runner 回归单独运行通过，在完整序列中负载敏感（见集成运行记录） |
+| JD32 | 四方受影响回归在最终集成树通过 | `integrated` 的 `reference-a/b/c`、`quota`、`runner` 组、Agent C 迟到结算回归与 S02 回归 | 通过（最终运行 `20261231T064706Z-306e2de7c388`，退出码 0；Runner 回归的历史负载敏感记录见集成运行记录） |
 
 ### 第一轮修复验收 RD01–RD40
 
@@ -204,7 +204,7 @@ A、B、C 的交付均已合入 `origin/main`。下表结果在 Agent C 修复�
 | RD03–RD16 | 通过 | 同文件 RD03–RD16 用例，覆盖重复消费、多次检查、免审批兼容、必需证据缺失、零派发与零请求冲突、回执矛盾、启动与派发区分、去重、多违规共存、缺失不覆盖违规、跨租户与历史结构 |
 | RD17 | 通过 | `test_m3_t5b2_cli.py`：`integrated` 不再返回 `joint_regression_pending` |
 | RD18 | 通过 | `integrated` 在全部环境组下实际启动并完成联合验收，见下文集成运行记录 |
-| RD19 | 通过 | `test_rd19_partial_environment_runs_what_it_can_and_stays_incomplete` 与无环境用例 |
+| RD19 | 通过 | `test_rd17_integrated_without_environment_reports_unverified`（无外部组：`unverified`、`environment_missing`、退出码 2、仅组件组执行）与 `test_rd19_partial_environment_runs_what_it_can_and_stays_incomplete`（部分环境：可运行组执行、`incomplete`、退出码 2、凭据不泄露） |
 | RD20–RD24 | 通过 | `test_m3_t5b2_acceptance.py` 的进程异常、跳过、矩阵缺项、违规影响退出码、证据缺失用例 |
 | RD25–RD26 | 通过 | 多轮独立目录与 `test_rd26_first_failure_is_never_overwritten` |
 | RD27 | 通过 | `test_rd27_independent_mode_still_passes` 与 `--help` 用例；下文独立模式实测 |
@@ -212,7 +212,7 @@ A、B、C 的交付均已合入 `origin/main`。下表结果在 Agent C 修复�
 | RD29–RD34 | 通过 | 专项三主体、L1–L6、S04、S05、S06 与十轮审批竞争，见下文实测 |
 | RD35–RD36 | 通过 | JD01–JD16 |
 | RD37 | 通过 | JD17–JD24 在 Agent C 合入后的基线 `1fed1f8d` 复跑，RC 受影响预算回归 84 项通过 |
-| RD38 | 通过（附说明） | JD25–JD31 在最终树通过；JD32 的受管 Runner 回归在完整序列中负载敏感，待其所有者复核 |
+| RD38 | 通过 | JD25–JD32 在最终树 `dc176105` 的集成运行中全部通过（`20261231T064706Z-306e2de7c388`） |
 | RD39 | 通过 | 原 D01–D100 重新核对；D98 见集成运行记录 |
 | RD40 | 待评审 | 最终 Git Tree 独立评审、共享检查与 CI |
 
@@ -268,7 +268,8 @@ A、B、C 的交付均已合入 `origin/main`。下表结果在 Agent C 修复�
 
 | 检查 | 通过 | 失败 | 跳过/预期失败 | 退出码 |
 | --- | ---: | ---: | ---: | ---: |
-| 对账、证据、时间线与验收组件（`smoke` 目标） | 65 | 0 | 0 | 0 |
+| 对账、证据、时间线与验收组件（`smoke` 目标） | 70 | 0 | 0 | 0 |
+| 命令行契约 `test_m3_t5b2_cli.py`（无外部环境 `unverified`、部分环境 `incomplete`、独立模式、参数校验） | 5 | 0 | 0 | 0 |
 | 撤权专项 `test_m3_t5b2_postgres.py`（L1–L6 × 三主体 + SCIM、S05、S06、定时唤醒、Child 回流） | 27 | 0 | 0 | 0 |
 | 企业身份与 M3-T2 基线（Principal、SCIM、身份 PostgreSQL、唤醒授权、`test_m3_t2_postgres.py`） | 52 | 0 | 0 | 0 |
 | Agent C 预算回归（配额并发、迟到结算、噪声邻居、连接池恢复、发布竞争、账本单元、S02 计量；#481 合入后含新增迟到结算回归） | 84 | 0 | 0 | 0 |
@@ -284,7 +285,7 @@ S05 消费证据改为同事务审计后，三类主体各自回读到恰好一�
 
 #### 集成运行记录
 
-全部环境组配置齐全后执行 `python -m scripts.m3_t5b2.run integrated --rounds 1 --deadline 3600`，Docker 29.10.1、Python 3.12.16、PostgreSQL 16，参考镜像与 Runner 镜像均由本树构建。每次运行使用独立目录，报告含 `joint-acceptance.json`、`joint-acceptance.md` 与逐组 `verdict.json`。同一任务共执行四次，如实并列：
+全部环境组配置齐全后执行 `python -m scripts.m3_t5b2.run integrated --rounds 1 --deadline 3600`，Docker 29.10.1、Python 3.12.16、PostgreSQL 16，参考镜像与 Runner 镜像均由本树构建。每次运行使用独立目录，报告含 `joint-acceptance.json`、`joint-acceptance.md` 与逐组 `verdict.json`。同一任务共执行六次，如实并列：
 
 | 运行编号 | 提交 / Git Tree | 通过 / 预期失败 / 失败 | 矩阵 | 结论与原因 |
 | --- | --- | --- | --- | --- |
@@ -293,39 +294,40 @@ S05 消费证据改为同事务审计后，三类主体各自回读到恰好一�
 | `20261231T025049Z-2602ad14e985` | `34e6eb35` / `6d06dc95` | 274 / 1 / 0 | JD31 `no_evidence`，其余 31 项通过 | `incomplete`：JD31 用例未把自身断言证据写入会话目录（已修复） |
 | `20261231T033932Z-462b0aff10fb` | `00cf36d2` / `0e221611` | 273 / 1 / 1 | JD01–JD31 通过；JD32 失败 | `incomplete`：`expected_failure_pending`（严格 xfail 等待 Agent C）与 `runner` 组 `test_signed_managed_runner_executes_frozen_skill_once[pre_dispatch]` 间歇失败 |
 | `20261231T050501Z-75274bb425e3` | `563099cf` / `724af92b`（Agent C 合入后 rebase） | 309 / 0 / 2 | JD01–JD31 通过；JD32 失败 | `incomplete`：仅 `runner` 组 `[takeover_final_release]`、`[schema_and_takeover]` 超时 |
+| `20261231T064706Z-306e2de7c388` | `dc176105` / `0c6ba193`（评审返工后） | 311 / 0 / 0 | JD01–JD32 全部通过 | `passed`，退出码 0，`reasons` 为空 |
 
-前四次运行在 Agent C 合入前的基线上执行；Agent C 的 #481 合入后，本分支 rebase 到 `1fed1f8d`，两个测试库升级至 `011_quota_reservation_open_scope`，三个镜像由 rebase 后的树重建，Agent C 新增的迟到结算回归纳入 `tooling`、`quota` 组与 JD32，严格 xfail 改为按最终语义的正向核对，再执行第五次运行。
+前四次运行在 Agent C 合入前的基线上执行；Agent C 的 #481 合入后，本分支 rebase 到 `1fed1f8d`，两个测试库升级至 `011_quota_reservation_open_scope`，三个镜像由 rebase 后的树重建，Agent C 新增的迟到结算回归纳入 `tooling`、`quota` 组与 JD32，严格 xfail 改为按最终语义的正向核对，再执行第五次运行。首轮评审退回后，修复了 `integrated` 无外部环境分支不可达与 CLI 用例自相矛盾、一次性审批零违规计数被记为未知、负数 successor 计数与逐组耗时口径，并把 `runner` 组移到外部组最前、宿主安静时执行，再执行第六次运行。
 
-最终运行 `20261231T050501Z-75274bb425e3` 在干净的 `563099cf` 上执行，总耗时约 41 分钟，逐组结果：
+最终运行 `20261231T064706Z-306e2de7c388` 在干净的 `dc176105` 上执行，总耗时约 35 分钟，逐组结果：
 
 | 组 | 通过 | 失败 | 退出码 | 用时 s |
 | --- | ---: | ---: | ---: | ---: |
-| `tooling` | 147 | 0 | 0 | 186 |
-| `identity` | 29 | 0 | 0 | 222 |
-| `quota` | 30 | 0 | 0 | 431 |
-| `step6` | 66 | 0 | 0 | 1092 |
-| `runner` | 30 | 2 | 1 | 1837 |
-| `reference-a` | 12 | 0 | 0 | 1950 |
-| `reference-b` | 1 | 0 | 0 | 2083 |
-| `reference-c` | 1 | 0 | 0 | 2307 |
-| `reference-d` | 2 | 0 | 0 | 2454 |
+| `tooling` | 147 | 0 | 0 | 181 |
+| `runner` | 32 | 0 | 0 | 586 |
+| `identity` | 29 | 0 | 0 | 17 |
+| `quota` | 30 | 0 | 0 | 197 |
+| `step6` | 66 | 0 | 0 | 648 |
+| `reference-a` | 12 | 0 | 0 | 90 |
+| `reference-b` | 1 | 0 | 0 | 188 |
+| `reference-c` | 1 | 0 | 0 | 103 |
+| `reference-d` | 2 | 0 | 0 | 115 |
 
-核心统计（19 条对账观测，全部为真实样本，合成样本 0）：审批检查 19、已提交审批消费 19、Dispatcher 启动 36、实际业务派发 19、下游请求 19、下游业务提交 19，重复派发 0、重复副作用 0、已确认撤权后未授权派发 0、传播期间派发 0；唯一结论为 `pending_reconciliation`（19）；`unknown_hold` 与 `pending_reconciliation` 在 JD23 中各保留 1 条，迟到 UNKNOWN 使清洁释放的预留撤回释放并恢复占用。所有必需计数 `unknown_samples` 为 0，`duplicate_approval_consumptions` 与 `unapproved_dispatch_count` 对 19 条均为空（未声明违规）。联合证据逐编号计数：JD25/26/27 各 4、JD22 2、JD23 2、JD24 3、JD28 3，其余各 1。
+核心统计（19 条对账观测，全部为真实样本，合成样本 0）：审批检查 19、已提交审批消费 19、Dispatcher 启动 36、实际业务派发 19、下游请求 19、下游业务提交 19，重复派发 0、重复副作用 0、已确认撤权后未授权派发 0、传播期间派发 0、重复审批消费 0、未授权审批派发 0；唯一结论为 `pending_reconciliation`（19）；`unknown_hold` 与 `pending_reconciliation` 在 JD23 中各保留 1 条，迟到 UNKNOWN 使清洁释放的预留撤回释放并恢复占用。所有计数 `unknown_samples` 为 0：已观测的零违规按 0 计入，不再混入未知样本。联合证据逐编号计数：JD25/26/27 各 4、JD22 2、JD23 2、JD24 3、JD28 3，其余各 1。
 
 最终运行一轮的撤权时延（每组 3 个主体样本，L1 另含 1 个 SCIM 样本）：
 
 | 负载 | 可见性有效样本 | 平台提交 P50 ms | 提交至可见 P50 ms | 提交至唤醒拒绝 P50/P95 ms | 提交至派发拒绝 P95/P99 ms | 超时 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| L1 | 4 | 8.9 | 22.3 | 133.6 / 150.0 | 175.8 / 175.8 | 0 |
-| L2 | 3 | 37.3 | 8.6 | 157.5 / 161.3 | 189.7 / 189.7 | 0 |
-| L3 | 3 | 27.4 | 17.6 | 152.4 / 159.3 | 184.6 / 184.6 | 0 |
-| L4 | 3 | 7.8 | 80.9 | 214.5 / 241.6 | 268.2 / 268.2 | 0 |
-| L5 | 0 | 8.0 | 未知 | 未知 / 未知 | 未知 / 未知 | 0 |
-| L6 | 3 | 14.3 | 30.9 | 137.8 / 159.9 | 180.7 / 180.7 | 0 |
+| L1 | 4 | 8.1 | 33.3 | 143.0 / 179.2 | 184.2 / 184.2 | 0 |
+| L2 | 3 | 41.7 | 11.8 | 169.1 / 176.2 | 194.5 / 194.5 | 0 |
+| L3 | 3 | 36.6 | 20.9 | 170.1 / 189.8 | 199.4 / 199.4 | 0 |
+| L4 | 3 | 8.7 | 83.2 | 198.7 / 221.1 | 237.8 / 237.8 | 0 |
+| L5 | 0 | 8.7 | 未知 | 未知 / 未知 | 未知 / 未知 | 0 |
+| L6 | 3 | 8.1 | 25.4 | 143.1 / 150.7 | 172.8 / 172.8 | 0 |
 
-L5 的拒绝传播按设计记为未知。模拟目录样本记录 7.2 ms 目录投递、161.1 ms 生效至唤醒拒绝、193.7 ms 生效至派发拒绝。尾部分位受样本数量限制，仅作为受控演练观察值，不构成企业撤权 SLA。
+L5 的拒绝传播按设计记为未知。模拟目录样本记录 6.8 ms 目录投递、184.6 ms 生效至唤醒拒绝、198.6 ms 生效至派发拒绝。尾部分位受样本数量限制，仅作为受控演练观察值，不构成企业撤权 SLA。
 
-受管 Runner 回归（D98）：PR #479 的夹具修正已消除 `principal_unverified` 阻塞。该文件对 Docker 宿主负载敏感：Agent C 合入前的树上单独运行两次均 32 项通过（12 分 45 秒），集成序列中四次运行分别失败 4、0、0、1 项；rebase 后的最终树 `563099cf` 上单独运行一次 27 项通过、5 项失败（紧接集成运行之后启动，Docker 仍在回收 Compose 项目），随后主机安静时再次单独运行 32 项全部通过（10 分 04 秒），集成序列中失败 2 项。失败参数各不相同且多为超时（`none`/`restart`/`schema_and_takeover`/`shrink`、`pre_dispatch`、`takeover_final_release`），每次单独复跑均通过，#481 未改变该结论。该文件与 `docker/runner-isolated.Dockerfile` 属只读范围，本轮未修改其语义，也未放宽判定；JD32 因此在最终运行中为 `failed`，记录为待其所有者在目标环境复核的负载敏感项。
+受管 Runner 回归（D98）：PR #479 的夹具修正已消除 `principal_unverified` 阻塞。该文件对 Docker 宿主负载敏感：Agent C 合入前的树上单独运行两次均 32 项通过（12 分 45 秒），集成序列中四次运行分别失败 4、0、0、1 项；rebase 后的树 `563099cf` 上单独运行一次 27 项通过、5 项失败（紧接集成运行之后启动，Docker 仍在回收 Compose 项目），随后主机安静时再次单独运行 32 项全部通过（10 分 04 秒），集成序列中失败 2 项。失败参数各不相同且多为超时（`none`/`restart`/`schema_and_takeover`/`shrink`、`pre_dispatch`、`takeover_final_release`），每次单独复跑均通过，#481 未改变该结论。返工把 `runner` 组移到外部组最前后，最终运行在集成序列中 32 项全部通过（586 秒）。该文件与 `docker/runner-isolated.Dockerfile` 属只读范围，本轮未修改其语义，也未放宽判定；上述负载敏感历史记录保留，供其所有者在目标环境复核。
 
 ### Agent C 预算联合验证
 
