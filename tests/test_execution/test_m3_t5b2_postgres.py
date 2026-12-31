@@ -43,6 +43,7 @@ from hecate.ops.tool_decisions import SqlDecisionEvidenceWriter
 from hecate.tools.policy.governance_adapter import PipelinePolicyProfile
 from scripts.m3_t5b2.reconciliation import (
     Action,
+    ApprovalContract,
     Authorization,
     Dispatch,
     Evidence,
@@ -54,7 +55,12 @@ from scripts.m3_t5b2.reconciliation import (
 )
 from scripts.m3_t5b2.report import record_approval_race, record_reconciliation, record_timeline
 from scripts.m3_t5b2.timeline import Point, Stamp
-from tests.scenarios._m3_t5b2_process import APPROVAL, CRASH_EXIT
+from tests.scenarios._m3_t5b2_process import (
+    APPROVAL,
+    CRASH_EXIT,
+    committed_consumptions,
+    ensure_consumption_audit,
+)
 from tests.scenarios._m3_t5b2_reference_service import ReferenceService
 from tests.test_execution._agent_child_db import child_environment
 from tests.test_execution._m3_t2_approval_process import TOOL, _identity, save_approval
@@ -341,6 +347,7 @@ async def test_revocation_latency(harness, authority, tmp_path, monkeypatch, sub
             directory=directory,
             probe_failure=reason,
             background_transaction_ms=transaction_times if worker_load else None,
+            tenant=str(WS),
         )
         raise
     assert exit_code == 0 and payload["pid"] != os.getpid()
@@ -360,6 +367,7 @@ async def test_revocation_latency(harness, authority, tmp_path, monkeypatch, sub
         authority_reads=payload["authority_reads"],
         last_authority_allowed=_stamp(payload["last_authority_allowed"]),
         background_transaction_ms=transaction_times if worker_load else None,
+        tenant=str(WS),
     )
     assert points[Point.COMMITTED].monotonic_ns < points[Point.WAKE_DENIED].monotonic_ns
     assert points[Point.COMMITTED].monotonic_ns < points[Point.DISPATCH_DENIED].monotonic_ns
@@ -386,6 +394,7 @@ async def test_s05_bound_business_effect_survives_revocation(harness, authority,
     store = harness["store"]
     sessions = harness["session_factory"]
     await save_approval(sessions, task_id, APPROVAL)
+    await ensure_consumption_audit(sessions)
     binding = Action(str(WS), task_id, submitted.run_ref.id, uuid4().hex, uuid4().hex)
     business = ReferenceService(tmp_path / "reference-ledger.sqlite", binding)
     original_exit, takeover_fence, late_receipt = None, None, None
@@ -428,6 +437,7 @@ async def test_s05_bound_business_effect_survives_revocation(harness, authority,
         finally:
             after = await asyncio.to_thread(store.recovery, binding.action)
             approvals = await SqlApprovalLedger(None, session_factory=sessions).get(APPROVAL)
+            consumptions = await committed_consumptions(sessions, APPROVAL)
             requests, effects, dispatch_ids = business.snapshot()
             events = (
                 [json.loads(line) for line in observed.read_text(encoding="utf-8").splitlines()]
@@ -460,9 +470,10 @@ async def test_s05_bound_business_effect_survives_revocation(harness, authority,
                 approval_checks=sum(row["kind"] == "approval_check" for row in events) if events is not None else None,
                 requests=bound_rows(binding, requests),
                 commits=bound_rows(binding, effects),
-                approval_consumptions=int(approvals.consumed_by_invocation_id is not None) if approvals else None,
+                approval_consumptions=len(consumptions),
                 dispatcher_starts=recovered.get("dispatch_starts"),
                 projection_pending=pending,
+                approval_contract=ApprovalContract.ONE_TIME,
             )
             action_alias = record_reconciliation(
                 report, original_worker_exited=original_exit == CRASH_EXIT, takeover_verified=takeover_fence is not None
@@ -475,12 +486,16 @@ async def test_s05_bound_business_effect_survives_revocation(harness, authority,
                 dispatch_allowed=None,
                 probe_interval_ms=0,
                 action_alias=action_alias,
+                tenant=str(WS),
             )
     assert recovered["state"] == "failed" and recovered["reason"] == f"{subject}_revoked"
     assert after.last_outcome is None and pending is True
     assert projection["tasks"][0]["lifecycle_state"] == "failed"
     assert business.invalid_requests == 0 and dispatch_ids == {crashed["dispatch"]}
     assert approvals is not None and approvals.consumed_by_invocation_id == crashed["approval_invocation"]
+    # The committed transition audit proves exactly one consumption; its normalized invocation key and the
+    # downstream dispatch identifier are different identifiers bound by the same crashed execution.
+    assert consumptions == (crashed["approval_invocation"],) and not consumptions[0].startswith(crashed["dispatch"])
     assert reconcile(report).findings == (Finding.PENDING,)
     assert len(report.requests) == len(report.commits) == 1
     async with sessions() as db:

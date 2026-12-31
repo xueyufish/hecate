@@ -16,11 +16,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
+from . import acceptance, integrated
 from .report import OUTPUT_ENV
 from .statistics import summarize
 from .timeline import Interval
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = integrated.ROOT
 EXECUTION = "tests/test_execution/"
 ENTERPRISE = "tests/test_enterprise/"
 PG = EXECUTION + "test_m3_t5b2_postgres.py"
@@ -30,6 +31,8 @@ SCENARIOS = {
     "smoke": (
         EXECUTION + "test_m3_t5b2_timeline.py",
         EXECUTION + "test_m3_t5b2_evidence.py",
+        EXECUTION + "test_m3_t5b2_reconciliation.py",
+        EXECUTION + "test_m3_t5b2_acceptance.py",
     ),
     "identity": (
         EXECUTION + "test_m3_t3_principal_status.py",
@@ -52,6 +55,7 @@ SCENARIOS = {
     ),
     "reconciliation": (
         EXECUTION + "test_m3_t5b2_evidence.py",
+        EXECUTION + "test_m3_t5b2_reconciliation.py",
         PG + "::test_s05_bound_business_effect_survives_revocation",
     ),
     "latency": (PG + "::test_revocation_latency",),
@@ -60,16 +64,9 @@ SCENARIOS = {
         EXECUTION + "test_m3_t5b2_evidence.py::test_full_binding_keeps_tenants_isolated",
     ),
 }
-
-
-def _json(path: Path, data: object) -> None:
-    path.write_text(json.dumps(data, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-
-
-def _rows(path: Path) -> list[dict]:
-    if not path.is_file():
-        return []
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+MODES = (*SCENARIOS, "integrated", "all")
+_json = integrated.write_json
+_rows = integrated.read_rows
 
 
 def _git(*args: str) -> str:
@@ -77,6 +74,33 @@ def _git(*args: str) -> str:
     if not executable:
         raise RuntimeError("Git is required to identify the rehearsal tree")
     return subprocess.check_output([executable, *args], cwd=ROOT, text=True).strip()  # noqa: S603
+
+
+GIT_COMMIT_ENV = "HECATE_M3_T5B2_GIT_COMMIT"
+GIT_TREE_ENV = "HECATE_M3_T5B2_GIT_TREE"
+GIT_DIRTY_ENV = "HECATE_M3_T5B2_GIT_DIRTY"
+
+
+def _identity() -> dict:
+    """Identify the tree with Git, or inherit the host identity inside a container that has no Git."""
+    try:
+        commit, tree = _git("rev-parse", "HEAD"), _git("rev-parse", "HEAD^{tree}")
+    except (RuntimeError, OSError, subprocess.CalledProcessError):
+        commit, tree = os.environ.get(GIT_COMMIT_ENV), os.environ.get(GIT_TREE_ENV)
+        if not commit or not tree:
+            raise
+        return {
+            "git_commit": commit,
+            "git_tree": tree,
+            "dirty_worktree": os.environ.get(GIT_DIRTY_ENV) == "1",
+            "git_identity": "inherited_from_environment",
+        }
+    return {
+        "git_commit": commit,
+        "git_tree": tree,
+        "dirty_worktree": bool(_git("status", "--porcelain")),
+        "git_identity": "git",
+    }
 
 
 def _preflight(scenarios: tuple[str, ...]) -> str | None:
@@ -111,29 +135,41 @@ def _select(mode: str, scenario: str | None) -> tuple[str, ...]:
     return tuple(target for target in targets if "::" not in target or target.split("::", 1)[0] not in targets)
 
 
-def _count_evidence(rows: list[dict], *keys: str) -> dict[str, dict[str, int | None]]:
-    totals = {}
-    for key in keys:
-        values = [row[key] for row in rows if row.get(key) is not None]
-        totals[key] = {
-            "observed_samples": len(values),
-            "unknown_samples": len(rows) - len(values),
-            "total": sum(values) if values else None,
-        }
-    return totals
-
-
-def _acceptance(folder: Path, summary: dict, timelines: list[dict]) -> None:
+def _latency_summary(timelines: list[dict]) -> dict:
     metrics: dict[str, dict] = {}
     for row in timelines:
         group = row["load"] if row["scenario"] == "revocation" else row["scenario"]
         for metric, sample in row["metrics"].items():
             metrics.setdefault(group, {}).setdefault(metric, []).append(Interval(**sample))
+    return {
+        load: {metric: asdict(summarize(samples)) for metric, samples in group.items()}
+        for load, group in metrics.items()
+    }
+
+
+def _acceptance(
+    folder: Path, summary: dict, timelines: list[dict], reconciliation: list[dict], races: list[dict]
+) -> None:
+    _json(folder / "latency-summary.json", _latency_summary(timelines))
     _json(
-        folder / "latency-summary.json",
+        folder / "reconciliation-summary.json",
         {
-            load: {metric: asdict(summarize(samples)) for metric, samples in group.items()}
-            for load, group in metrics.items()
+            "reconciliation": acceptance.count_evidence(
+                acceptance.real_rows(reconciliation), *acceptance.RECONCILIATION_COUNTS
+            ),
+            "findings": dict(
+                Counter(finding for row in acceptance.real_rows(reconciliation) for finding in row["findings"])
+            ),
+            "synthetic_rows_excluded": len(reconciliation) - len(acceptance.real_rows(reconciliation)),
+            "approval_races": acceptance.count_evidence(
+                acceptance.real_rows(races),
+                "contenders",
+                "approval_check_attempts",
+                "approval_consumptions",
+                "dispatch_attempts",
+                "downstream_requests",
+                "downstream_commits",
+            ),
         },
     )
     _json(folder / "summary.json", summary)
@@ -147,9 +183,9 @@ def _acceptance(folder: Path, summary: dict, timelines: list[dict]) -> None:
 
 
 def main() -> int:
-    """Run the selected modes and return a nonzero code for incomplete evidence."""
+    """Run the selected modes and return 0 only for complete, uncontradicted evidence."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=(*SCENARIOS, "integrated", "all"))
+    parser.add_argument("mode", choices=MODES)
     parser.add_argument("--output-dir", type=Path, default=Path(tempfile.gettempdir()) / "hecate-m3-t5b2")
     parser.add_argument("--rounds", type=int, default=1)
     parser.add_argument("--deadline", type=float, default=900, help="maximum seconds per round")
@@ -170,34 +206,53 @@ def main() -> int:
         parser.error("--subject and --load require latency mode")
     identifier = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid4().hex[:12]
     folder = (args.output_dir / identifier).resolve()
-    dirty = bool(_git("status", "--porcelain"))
+    identity = _identity()
+    dirty = identity["dirty_worktree"]
     folder.mkdir(parents=True, exist_ok=False)
     print(folder, flush=True)
+    selected = args.scenario or args.mode
     summary = {
-        "report_version": 1,
+        "report_version": 2,
         "test_run_id": identifier,
-        "git_commit": _git("rev-parse", "HEAD"),
-        "git_tree": _git("rev-parse", "HEAD^{tree}"),
-        "dirty_worktree": dirty,
-        "scenario": args.scenario or args.mode,
+        **identity,
+        "scenario": selected,
         "requested_rounds": args.rounds,
-        "environment": "component" if (args.scenario or args.mode) == "smoke" else "controlled_reference",
+        "environment": "component" if selected == "smoke" else "controlled_reference",
         "verification_status": "unverified",
         "rounds": [],
     }
+    if args.mode == "integrated":
+        code = integrated.execute(
+            folder=folder,
+            rounds=args.rounds,
+            deadline=args.deadline,
+            probe_interval=args.probe_interval,
+            concurrency=args.concurrency,
+            summary=summary,
+            dirty=dirty,
+        )
+        _acceptance(
+            folder,
+            summary,
+            _rows(folder / "timeline.jsonl"),
+            _rows(folder / "reconciliation.jsonl"),
+            _rows(folder / "approval-race.jsonl"),
+        )
+        return code
+
     targets = _select(args.mode, args.scenario)
-    reason = "joint_regression_pending" if args.mode == "integrated" else _preflight(targets)
+    reason = _preflight(targets)
     if reason:
         summary["reason"] = reason
-        _acceptance(folder, summary, [])
+        summary["reasons"] = [reason]
+        _acceptance(folder, summary, [], [], [])
         return 2
 
     expression = " and ".join(value for value in (args.subject, args.load.lower() if args.load else None) if value)
-    reports: list[dict] = []
-    timeline_rows: list[dict] = []
+    timelines: list[dict] = []
     reconciliation_rows: list[dict] = []
     approval_rows: list[dict] = []
-    exit_code = 0
+    verdicts: list[dict] = []
     for number in range(1, args.rounds + 1):
         subdir = folder / f"round-{number}"
         subdir.mkdir()
@@ -214,6 +269,8 @@ def main() -> int:
                     "--tb=no",
                     "-o",
                     "addopts=",
+                    "-p",
+                    "no:cacheprovider",
                     *(["-k", expression] if expression else []),
                 ],
                 cwd=ROOT,
@@ -228,60 +285,45 @@ def main() -> int:
                 timeout=args.deadline,
                 check=False,
             )
-            result = proc.returncode
-            reason = "pytest_failed" if result else None
+            result, reason = proc.returncode, "pytest_failed" if proc.returncode else None
         except subprocess.TimeoutExpired:
-            result, reason = 124, "round_timeout"
-        checks = Counter(row["result"] for row in _rows(subdir / "checks.jsonl"))
-        timeline_rows.extend(_rows(subdir / "timeline.jsonl"))
+            result, reason = None, "round_timeout"
+        checks = _rows(subdir / "checks.jsonl")
+        timelines.extend(_rows(subdir / "timeline.jsonl"))
         reconciliation_rows.extend(_rows(subdir / "reconciliation.jsonl"))
         approval_rows.extend(_rows(subdir / "approval-race.jsonl"))
-        reports.append({"round": number, "exit_code": result, "checks": dict(checks), "reason": reason})
-        if result or checks["skipped"] or not checks["passed"]:
-            exit_code = 1
-            try:
-                with (folder / "first-failure.json").open("x", encoding="utf-8") as stream:
-                    failure = subdir / "first-failure.json"
-                    detail = json.loads(failure.read_text(encoding="utf-8")) if failure.is_file() else None
-                    json.dump(
-                        {**reports[-1], "test_run_id": identifier, "git_tree": summary["git_tree"], "detail": detail},
-                        stream,
-                    )
-            except FileExistsError:
-                pass
-    summary["rounds"] = reports
-    summary["verification_status"] = "incomplete" if exit_code else "passed"
-    summary["sample_count"] = len(timeline_rows)
-    _json(
-        folder / "reconciliation-summary.json",
-        {
-            "reconciliation": _count_evidence(
-                reconciliation_rows,
-                "approval_check_attempts",
-                "approval_consumptions",
-                "dispatcher_starts",
-                "dispatch_attempts",
-                "downstream_requests",
-                "downstream_commits",
-                "duplicate_dispatch_count",
-                "duplicate_effect_count",
-                "unauthorized_dispatch_count",
-                "propagation_dispatches",
-            ),
-            "findings": dict(Counter(finding for row in reconciliation_rows for finding in row["findings"])),
-            "approval_races": _count_evidence(
-                approval_rows,
-                "contenders",
-                "approval_check_attempts",
-                "approval_consumptions",
-                "dispatch_attempts",
-                "downstream_requests",
-                "downstream_commits",
-            ),
-        },
-    )
-    _acceptance(folder, summary, timeline_rows)
-    return exit_code
+        verdict = acceptance.evaluate_round(
+            exit_code=result,
+            reason=reason,
+            checks=checks,
+            reconciliation=_rows(subdir / "reconciliation.jsonl"),
+            approval_races=_rows(subdir / "approval-race.jsonl"),
+        )
+        verdict["round"] = number
+        _json(subdir / "verdict.json", verdict)
+        summary["rounds"].append(
+            {"round": number, "exit_code": result, "cases": verdict["cases"], "reasons": list(verdict["reasons"])}
+        )
+        verdicts.append(verdict)
+        if verdict["reasons"]:
+            _first_failure(folder, subdir, identifier, summary["git_tree"], summary["rounds"][-1])
+    final = acceptance.evaluate_run(verdicts, trees=[summary["git_tree"]], dirty=False)
+    summary["verification_status"] = "passed" if final.status == "passed" else "incomplete"
+    summary["reasons"] = list(final.reasons)
+    summary["sample_count"] = len(timelines)
+    _acceptance(folder, summary, timelines, reconciliation_rows, approval_rows)
+    return 0 if final.status == "passed" else 1
+
+
+def _first_failure(folder: Path, subdir: Path, identifier: str, tree: str, report: dict) -> None:
+    """Keep the first failing round's diagnostic; later rounds never overwrite it."""
+    failure = subdir / "first-failure.json"
+    detail = json.loads(failure.read_text(encoding="utf-8")) if failure.is_file() else None
+    try:
+        with (folder / "first-failure.json").open("x", encoding="utf-8") as stream:
+            json.dump({**report, "test_run_id": identifier, "git_tree": tree, "detail": detail}, stream)
+    except FileExistsError:
+        pass
 
 
 if __name__ == "__main__":
