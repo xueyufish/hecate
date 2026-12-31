@@ -25,6 +25,16 @@ _HEX = re.compile(r"[0-9a-f]+")
 _observations = count(1)
 _cases = count(1)
 _tenants: dict[str, str] = {}
+# Outcome rows always go to the directory the session started with; a test that
+# redirects OUTPUT_ENV for its own synthetic rows must not hide its own outcome.
+_session_output: Path | None = None
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Freeze the outcome directory before any test can redirect the evidence environment."""
+    global _session_output
+    value = os.environ.get(OUTPUT_ENV)
+    _session_output = Path(value) if value else None
 
 
 def _directory() -> Path | None:
@@ -242,7 +252,7 @@ def pytest_runtest_makereport(
     report = yield
     if report.passed and report.when != "call":
         return report
-    output = _directory()
+    output = _session_output
     if output is None:
         return report
     # Parametrization and exception messages can contain private values.

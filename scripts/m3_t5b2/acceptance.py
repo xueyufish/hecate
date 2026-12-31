@@ -117,7 +117,8 @@ def _codes(first: int, last: int) -> list[str]:
 
 
 def _latency(loads: str, *subjects: str, scim: bool = False) -> tuple[str, ...]:
-    cases = [f"{PG}::test_revocation_latency[L{digit}-{subject}]" for digit in loads for subject in subjects]
+    """Latency cases for every load digit and subject; pytest ids are lower case."""
+    cases = [f"{PG}::test_revocation_latency[l{digit}-{subject}]" for digit in loads for subject in subjects]
     return (*cases, f"{PG}::test_revocation_latency[l1-sponsor-scim]") if scim else tuple(cases)
 
 
@@ -172,7 +173,7 @@ def _matrix() -> tuple[Requirement, ...]:
             "Revocation between the read and write segments stops unauthorized egress",
             (
                 f"{S02}::test_agent_child_retains_the_accepted_reference_outside_prompt_text[return]",
-                *_s02("checkpoint_revoked", "True", "False"),
+                *_s02("checkpoint_revoked", "True"),
             ),
         ),
         Requirement(
@@ -194,7 +195,7 @@ def _matrix() -> tuple[Requirement, ...]:
             (
                 f"{PG}::test_s06_approval_rejects_changed_object_or_recipient[sku-different-order]",
                 f"{PG}::test_s06_approval_rejects_changed_object_or_recipient[recipient-different-receiver]",
-                *_s02("account_refused", "False", "True"),
+                *_s02("account_refused", "True"),
             ),
         ),
         Requirement(
@@ -202,34 +203,35 @@ def _matrix() -> tuple[Requirement, ...]:
             "A refused release or replay never changes the original settled fact",
             (*_s02("accept", "False", "True"), *_s02("lose_receipt", "False", "True")),
         ),
-        Requirement("JD17", "Revocation propagation baseline without extra load", _latency("L1", *subjects, scim=True)),
-        Requirement("JD18", "Normal tenant latency stays measurable next to a hot tenant", _latency("L23", *subjects)),
-        Requirement("JD19", "Connection-pool contention never yields a false allow", _latency("L4", *subjects)),
-        Requirement("JD20", "A revoked identity stays restricted after the pool recovers", _latency("L46", *subjects)),
-        *(
-            Requirement(code, expectation, (f"{JOINT_RECOVERY}::{case}",))
-            for code, expectation, case in (
-                (
-                    "JD21",
-                    "Real model consumption before revocation is preserved",
-                    "test_pre_revocation_model_consumption_is_preserved",
-                ),
-                (
-                    "JD22",
-                    "A refused new model request produces no consumption",
-                    "test_post_revocation_model_request_has_no_consumption",
-                ),
-                (
-                    "JD23",
-                    "unknown_hold and pending_reconciliation stay apart",
-                    "test_unknown_hold_and_pending_reconciliation_are_kept_apart",
-                ),
-                (
-                    "JD24",
-                    "Takeover causes no duplicate dispatch or settlement",
-                    "test_takeover_has_no_duplicate_dispatch_or_settlement",
-                ),
-            )
+        Requirement("JD17", "Revocation propagation baseline without extra load", _latency("1", *subjects, scim=True)),
+        Requirement("JD18", "Normal tenant latency stays measurable next to a hot tenant", _latency("23", *subjects)),
+        Requirement("JD19", "Connection-pool contention never yields a false allow", _latency("4", *subjects)),
+        Requirement("JD20", "A revoked identity stays restricted after the pool recovers", _latency("46", *subjects)),
+        Requirement(
+            "JD21",
+            "Real model consumption before revocation is preserved",
+            (f"{JOINT_RECOVERY}::test_pre_revocation_model_consumption_is_preserved",),
+        ),
+        Requirement(
+            "JD22",
+            "A refused new model request produces no consumption",
+            tuple(
+                f"{JOINT_RECOVERY}::test_post_revocation_model_request_has_no_consumption[{subject}]"
+                for subject in ("principal", "sponsor")
+            ),
+        ),
+        Requirement(
+            "JD23",
+            "unknown_hold and pending_reconciliation stay apart",
+            (f"{JOINT_RECOVERY}::test_unknown_hold_and_pending_reconciliation_are_kept_apart",),
+        ),
+        Requirement(
+            "JD24",
+            "Takeover causes no duplicate dispatch or settlement",
+            tuple(
+                f"{JOINT_RECOVERY}::test_takeover_has_no_duplicate_dispatch_or_settlement[{subject}]"
+                for subject in subjects
+            ),
         ),
         *(
             Requirement(

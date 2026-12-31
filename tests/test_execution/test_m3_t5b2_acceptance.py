@@ -200,7 +200,7 @@ def test_rd18_full_matrix_with_recorded_evidence_passes_only_when_complete():
     missing_case = evaluate_round(
         exit_code=0,
         reason=None,
-        checks=[row for row in _all_checks() if "L4-" not in row["case"]],
+        checks=[row for row in _all_checks() if "l4-" not in row["case"]],
         reconciliation=[],
         approval_races=[],
         required=MATRIX,
@@ -210,7 +210,7 @@ def test_rd18_full_matrix_with_recorded_evidence_passes_only_when_complete():
     skipped = evaluate_round(
         exit_code=0,
         reason=None,
-        checks=[_check(case, "skipped") if "L1-" in case else _check(case) for case in _all_cases()],
+        checks=[_check(case, "skipped") if "l1-" in case else _check(case) for case in _all_cases()],
         reconciliation=[],
         approval_races=[],
         required=MATRIX,
@@ -257,6 +257,27 @@ def test_matrix_references_existing_cases():
     codes = [requirement.code for requirement in MATRIX]
     assert codes == [f"JD{number:02d}" for number in range(1, 33)]
     assert len({case for requirement in MATRIX for case in requirement.cases}) > 50
+
+
+def test_matrix_case_ids_match_collected_items():
+    """Every parametrized case key equals an id pytest really collects, so the matrix cannot drift."""
+    import subprocess
+    import sys
+
+    root = Path(__file__).resolve().parents[2]
+    files = sorted({case.split("::", 1)[0] for requirement in MATRIX for case in requirement.cases})
+    proc = subprocess.run(  # noqa: S603
+        [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", *files],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=900,
+        check=False,
+    )
+    collected = {line.strip() for line in proc.stdout.splitlines() if "::" in line}
+    missing = [case for requirement in MATRIX for case in requirement.cases if "::" in case and case not in collected]
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    assert not missing, missing
 
 
 def test_rd26_first_failure_is_never_overwritten(tmp_path):
