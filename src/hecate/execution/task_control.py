@@ -666,6 +666,19 @@ class TaskControlService:
                 handler_decl = normalize_handler_declaration(handler_decl, source="task input")
             except ValueError as exc:
                 raise TaskControlValidationError(str(exc)) from exc
+        # A metered controller step settles through the workspace hold that is
+        # open for the step while its child is minted: that hold is this
+        # child's execution attempt. Its identity rides the durable input —
+        # never the request digest — so a replayed submission resolves to the
+        # original child's hold and a retried step settles its own attempt.
+        budget_reservation_id = None
+        if workflow_controller_step and type(workflow_step.get("budget_units")) is int:
+            budget_reservation_id = await self._workflow_step_attempt(
+                workspace_id=workspace_id,
+                stamp=input["workflow_parent"],
+                dispatch_parent_ref=dispatch_parent_ref,
+                dispatch_step_index=dispatch_step_index,
+            )
         persisted_input = {
             "goal": goal,
             "agent_id": str(agent_id),
@@ -700,6 +713,10 @@ class TaskControlService:
             "workflow_parent": input.get("workflow_parent"),
             "workflow_step": workflow_step,
             **({"workflow_controller_step": True} if workflow_controller_step else {}),
+            # The workspace hold this step child executes under (see
+            # ``_workflow_step_attempt``); absent for unmetered and legacy
+            # steps, whose settlement falls back to the key's single attempt.
+            **({"workflow_budget_reservation_id": budget_reservation_id} if budget_reservation_id else {}),
             # Persistent Agent child call: the child carries its parent's
             # stamp (task ref, call identity, frozen target narrowing) the
             # same durable way workflow children carry theirs.
@@ -2350,6 +2367,49 @@ class TaskControlService:
             await self._db.commit()
         return outcome.status is not SettleStatus.IDEMPOTENT_CONFIRMED
 
+    async def _workflow_step_attempt(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        stamp: Any,
+        dispatch_parent_ref: BackendRef | None,
+        dispatch_step_index: int | None,
+    ) -> str | None:
+        """Resolve the workspace hold a metered controller step child executes under.
+
+        The host adapter reserves the step's slice before the child exists and
+        submits under the parent's dispatch lease, so the hold open for the
+        step at submission is this child's execution attempt. The identifier
+        is read from the committed reservation rows: a step that was released
+        and reserved again binds its new hold, while the original child's
+        input keeps the first one. ``None`` means no hold is open — a step
+        nobody reserved for, whose settlement falls back to the key's single
+        attempt. The creation fence itself stays with the durable submission.
+        """
+
+        from hecate.ops.budget_reservations import MODEL_TOKEN_UNIT_SCALE, QuotaBudgetLedger
+
+        if not isinstance(stamp, dict) or not isinstance(stamp.get("task_ref"), dict):
+            raise TaskControlValidationError("workflow step budget binding requires a parent stamp")
+        parent_id = str(stamp["task_ref"].get("id") or "")
+        step_index = stamp.get("step_index")
+        if not parent_id or type(step_index) is not int:
+            raise TaskControlValidationError("workflow step budget binding requires the parent task and step index")
+        if dispatch_parent_ref is not None and (
+            dispatch_parent_ref.id != parent_id or dispatch_step_index != step_index
+        ):
+            raise TaskControlValidationError("dispatch fencing does not match the workflow step stamp")
+        ledger = QuotaBudgetLedger(
+            self._db,
+            workspace_id=workspace_id,
+            session_factory=self._session_factory,
+            unit_scale=MODEL_TOKEN_UNIT_SCALE,
+        )
+        for attempt in await ledger.attempt_states(f"workflow-step:{parent_id}:{step_index}"):
+            if not attempt["released"] and not attempt["settled"]:
+                return str(attempt["reservation_id"])
+        return None
+
     async def reserve_workflow_step_budget(
         self,
         *,
@@ -2682,17 +2742,66 @@ class TaskControlService:
             parent_task_id=str(raw_ref.get("id")),
             step_index=int(stamp.get("step_index")),
             budget=budget,
+            reservation_id=await self._workflow_step_binding(
+                workspace_id=workspace_id,
+                child_ref=child_ref,
+                parent_ref=BackendRef.from_dict(raw_ref),
+                step_index=int(stamp.get("step_index")),
+                binding=payload.get("workflow_budget_reservation_id"),
+            ),
         )
         return budget, changed
 
+    async def _workflow_step_binding(
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        child_ref: BackendRef,
+        parent_ref: BackendRef,
+        step_index: int,
+        binding: Any,
+    ) -> str | None:
+        """Verify a step child's persisted hold identity before settling through it.
+
+        The binding was written by :meth:`submit` from the server's own
+        reservation rows, never from request data, and the child's workspace
+        and parent stamp were checked by the caller. What remains is that the
+        step's durable submission still resolves to this child: a binding on a
+        child the submission no longer points at describes no attempt of this
+        step and must not settle anyone's hold. ``None`` (no binding) keeps
+        the legacy path, where the ledger writes only a single unambiguous
+        attempt for the key.
+        """
+        from hecate.execution.workflow_child import WorkflowChildTaskAdapter
+
+        if not isinstance(binding, str) or not binding:
+            return None
+        lookup = getattr(self._store, "submission_for_key", None)
+        if lookup is not None:
+            association = await asyncio.to_thread(
+                lookup, WorkflowChildTaskAdapter.submission_key(parent_ref, step_index)
+            )
+            if association is not None and association.task_ref != child_ref:
+                raise TaskControlValidationError("workflow step budget binding does not match the step's submission")
+        return binding
+
     async def _settle_workflow_step_reservation(
-        self, *, workspace_id: uuid.UUID, parent_task_id: str, step_index: int, budget: dict[str, Any]
+        self,
+        *,
+        workspace_id: uuid.UUID,
+        parent_task_id: str,
+        step_index: int,
+        budget: dict[str, Any],
+        reservation_id: str | None = None,
     ) -> bool:
         """Settle one step's workspace hold to its trusted used figure.
 
         Identical semantics to the Agent child settlement: actual/estimated
         figures settle (revisions merge the delta), unknown usage keeps its
-        hold (never charged as zero), a proven-zero call releases.
+        hold (never charged as zero), a proven-zero call releases. With
+        ``reservation_id`` the evidence names the attempt the child executed
+        under, so a step that was released and reserved again settles its own
+        hold and an older attempt's evidence never rewrites it.
         """
 
         from hecate_governance.usage import UsageRecord, UsageStatus
@@ -2711,11 +2820,16 @@ class TaskControlService:
             unit_scale=MODEL_TOKEN_UNIT_SCALE,
         )
         key = f"workflow-step:{parent_task_id}:{step_index}"
-        previous = await ledger.usage_for(key)
+        previous = await ledger.usage_for(key, reservation_id=reservation_id)
         if previous is not None and previous.status is UsageStatus.UNKNOWN and usage_status is UsageStatus.UNKNOWN:
             return False
         outcome = await ledger.settle(
-            UsageRecord(invocation_id=key, units=int(budget.get("used") or 0), status=usage_status)
+            UsageRecord(
+                invocation_id=key,
+                units=int(budget.get("used") or 0),
+                status=usage_status,
+                reservation_id=reservation_id,
+            )
         )
         from hecate_governance.usage import SettleStatus
 

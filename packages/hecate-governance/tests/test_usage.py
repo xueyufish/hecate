@@ -7,6 +7,7 @@ from hecate_governance.usage import (
     BudgetGate,
     MemoryBudgetLedger,
     ReleaseStatus,
+    ReservationOutcome,
     ReservationStatus,
     SettleStatus,
     UsageRecord,
@@ -148,3 +149,22 @@ class TestGateFailClosed:
     def test_negative_limit_rejected(self) -> None:
         with pytest.raises(ValueError, match="limit"):
             MemoryBudgetLedger(limit=-1)
+
+
+class TestAttemptIdentityContract:
+    """The optional attempt identity keeps every existing constructor and the memory ledger intact."""
+
+    def test_positional_construction_is_unchanged(self) -> None:
+        assert UsageRecord("call", 3, UsageStatus.ACTUAL) == UsageRecord("call", 3, UsageStatus.ACTUAL, "")
+        assert UsageRecord("call", 3, UsageStatus.ACTUAL).reservation_id is None
+        assert UsageRecord("call", 3, UsageStatus.ACTUAL, "detail", "attempt-1").reservation_id == "attempt-1"
+        assert ReservationOutcome(ReservationStatus.RESERVED, 5.0).reservation_id is None
+        assert ReservationOutcome(ReservationStatus.RESERVED, 5.0, "attempt-1").reservation_id == "attempt-1"
+
+    async def test_memory_ledger_mints_no_identity_and_ignores_bindings(self) -> None:
+        ledger = MemoryBudgetLedger(limit=100)
+        reserved = await ledger.reserve("tool-a", 10)
+        assert reserved.status is ReservationStatus.RESERVED and reserved.reservation_id is None
+        settled = await ledger.settle(UsageRecord("tool-a", 4, UsageStatus.ACTUAL, reservation_id="unknown"))
+        assert settled.status is SettleStatus.SETTLED
+        assert (await ledger.usage_for("tool-a")).units == 4

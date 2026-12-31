@@ -23,6 +23,26 @@ TOKENS = {"north": 5, "south": 7}
 LATE_KEY = "model-late-{}"
 LATE_TOKENS = 2000
 LATE_ACTUAL_TOKENS = 3
+# Reservation attempts seeded before the backup (M3-T5b-1-R2): a retried logical
+# call (released, then reserved again), an unknown hold, a settled figure and a
+# revised one. Each carries the attempt identity the ledger minted, which must
+# survive the restore so late evidence keeps landing on its own attempt.
+RETRY_KEY = "model-retry-{}"
+RETRY_FIRST, RETRY_SECOND, RETRY_LATE = 400, 300, 100
+HOLD_KEY = "model-hold-{}"
+HOLD_TOKENS, HOLD_ACTUAL = 200, 50
+SETTLED_KEY = "model-settled-{}"
+SETTLED_RESERVED, SETTLED_ACTUAL = 100, 60
+REVISED_KEY = "model-revised-{}"
+REVISED_RESERVED, REVISED_ESTIMATED, REVISED_ACTUAL, REVISED_FINAL = 100, 40, 25, 30
+# Usage charged by the seeded attempts: 60 settled + 25 revised (the estimate was corrected down).
+SEEDED_USAGE_TOKENS = SETTLED_ACTUAL + REVISED_ACTUAL
+# Usage charged after the restore through the restored identities.
+RESTORED_ATTEMPT_TOKENS = RETRY_LATE * 2 + HOLD_ACTUAL + (REVISED_FINAL - REVISED_ACTUAL)
+
+
+def _attempt_keys(label: str) -> set[str]:
+    return {RETRY_KEY.format(label), HOLD_KEY.format(label), SETTLED_KEY.format(label), REVISED_KEY.format(label)}
 
 
 @pytest.mark.skipif(not os.getenv(AUDIT_IMAGE), reason="Requires a reference image with dev dependencies")
@@ -111,7 +131,22 @@ def test_concurrent_tenants_after_reference_restore(tmp_path):
             late = restored["late_settlement"][label]
             assert late["headroom"] - late["after_hold"] == pytest.approx(LATE_TOKENS * MODEL_TOKEN_UNIT_SCALE)
             assert late["after_actual"] == pytest.approx(late["headroom"] - LATE_ACTUAL_TOKENS * MODEL_TOKEN_UNIT_SCALE)
-            assert late["charged"] == pytest.approx((10 + TOKENS[label] + LATE_ACTUAL_TOKENS) * MODEL_TOKEN_UNIT_SCALE)
+            assert late["charged"] == pytest.approx(
+                (10 + SEEDED_USAGE_TOKENS + TOKENS[label] + LATE_ACTUAL_TOKENS) * MODEL_TOKEN_UNIT_SCALE
+            )
+        # The attempt identities survived the backup and restore: every late or
+        # replayed receipt landed on its own attempt, unbound evidence was refused
+        # on the reopened key, and no identity crossed the tenant boundary.
+        for attempts in restored["attempts"].values():
+            assert attempts["identity_kept"] is True
+            assert attempts["unbound_refused"] is True
+            assert attempts["foreign_refused"] is True
+            assert attempts["replays"] == ["idempotent_confirmed"] * 3
+            assert attempts["retry"] == ["settled", "settled"]
+            assert attempts["hold"] == "held_for_reconciliation"
+            assert attempts["hold_settlement"] == "settled"
+            assert attempts["revised"] == "revised"
+            assert attempts["charged"] == pytest.approx(RESTORED_ATTEMPT_TOKENS * MODEL_TOKEN_UNIT_SCALE)
     finally:
         try:
             if target.env_file.is_file():
@@ -231,7 +266,11 @@ async def _seed_tenant(factory, label):
             identity[role] = str(agent.id)
         await db.commit()
 
-    return {**identity, "reference": {"kind": "artifact", "issuer_domain": "hecate", "id": str(evidence)}}
+    return {
+        **identity,
+        "label": label,
+        "reference": {"kind": "artifact", "issuer_domain": "hecate", "id": str(evidence)},
+    }
 
 
 def _chat(entry, tenant, role, prompt, refs=()):
@@ -271,7 +310,70 @@ async def _meter(factory, tenant):
         assert row.invocation_key.startswith("model-") and row.resource_type == "cost"
         if row.settled:
             assert row.settled_usage_id == usage.id
-    return usage.id, usage.used_value, {row.invocation_key: row for row in rows}
+    # A retried key owns several rows; the keyed view keeps one per key, and the
+    # seeded attempts are read attempt by attempt through _attempt_facts.
+    attempt_keys = _attempt_keys(tenant["label"])
+    return (
+        usage.id,
+        usage.used_value,
+        {row.invocation_key: row for row in rows if row.invocation_key not in attempt_keys},
+    )
+
+
+async def _seed_attempts(ledger, label: str) -> None:
+    """Create one of every attempt shape the restore has to keep apart."""
+    from hecate_governance.usage import ReleaseStatus, ReservationStatus, SettleStatus, UsageRecord, UsageStatus
+
+    def record(key: str, units: int, status: UsageStatus, reservation_id: str | None = None) -> UsageRecord:
+        return UsageRecord(key, units, status, reservation_id=reservation_id)
+
+    retry = RETRY_KEY.format(label)
+    first = await ledger.reserve(retry, RETRY_FIRST)
+    assert first.status is ReservationStatus.RESERVED and first.reservation_id
+    assert await ledger.release(retry) is ReleaseStatus.RELEASED
+    second = await ledger.reserve(retry, RETRY_SECOND)
+    assert second.status is ReservationStatus.RESERVED and second.reservation_id != first.reservation_id
+    hold = HOLD_KEY.format(label)
+    reserved = await ledger.reserve(hold, HOLD_TOKENS)
+    assert reserved.status is ReservationStatus.RESERVED
+    settled = await ledger.settle(record(hold, 0, UsageStatus.UNKNOWN, reserved.reservation_id))
+    assert settled.status is SettleStatus.SETTLED
+    closed = SETTLED_KEY.format(label)
+    reserved = await ledger.reserve(closed, SETTLED_RESERVED)
+    assert reserved.status is ReservationStatus.RESERVED
+    settled = await ledger.settle(record(closed, SETTLED_ACTUAL, UsageStatus.ACTUAL, reserved.reservation_id))
+    assert settled.status is SettleStatus.SETTLED
+    revised = REVISED_KEY.format(label)
+    reserved = await ledger.reserve(revised, REVISED_RESERVED)
+    assert reserved.status is ReservationStatus.RESERVED
+    estimated = await ledger.settle(record(revised, REVISED_ESTIMATED, UsageStatus.ESTIMATED, reserved.reservation_id))
+    assert estimated.status is SettleStatus.SETTLED
+    corrected = await ledger.settle(record(revised, REVISED_ACTUAL, UsageStatus.ACTUAL, reserved.reservation_id))
+    assert corrected.status is SettleStatus.REVISED
+
+
+async def _attempt_facts(factory, tenant) -> list[dict]:
+    """A deterministic, JSON-safe view of every seeded attempt for the before/after comparison."""
+    from hecate.ops.budget_reservations import MODEL_TOKEN_UNIT_SCALE, QuotaBudgetLedger
+
+    label = tenant["label"]
+    facts = []
+    async with factory() as db:
+        ledger = QuotaBudgetLedger(db, workspace_id=uuid.UUID(tenant["workspace"]), unit_scale=MODEL_TOKEN_UNIT_SCALE)
+        for key in sorted(_attempt_keys(label)):
+            for state in await ledger.attempt_states(key):
+                facts.append(
+                    {
+                        "invocation_key": key,
+                        "reservation_id": state["reservation_id"],
+                        "released": state["released"],
+                        "settled": state["settled"],
+                        "unknown_hold": state["unknown_hold"],
+                        "usage_status": state["usage_status"],
+                        "units": state["units"],
+                    }
+                )
+    return sorted(facts, key=lambda fact: (fact["invocation_key"], fact["reservation_id"]))
 
 
 async def _seed(harness, storage, patch, entry):
@@ -326,16 +428,18 @@ async def _seed(harness, storage, patch, entry):
             ledger = QuotaBudgetLedger(db, workspace_id=workspace, unit_scale=MODEL_TOKEN_UNIT_SCALE)
             assert (await ledger.reserve(LATE_KEY.format(label), LATE_TOKENS)).status is ReservationStatus.RESERVED
             assert await ledger.release(LATE_KEY.format(label)) is ReleaseStatus.RELEASED
+            await _seed_attempts(ledger, label)
             await db.commit()
         usage_id, used, reservations = await _meter(factory, tenant)
         settled = sorted(key for key, row in reservations.items() if row.settled)
-        assert len(settled) == 2 and used == pytest.approx(10 * MODEL_TOKEN_UNIT_SCALE)
+        assert len(settled) == 2 and used == pytest.approx((10 + SEEDED_USAGE_TOKENS) * MODEL_TOKEN_UNIT_SCALE)
         backed_up[label] = {
             "binding": projected.binding,
             "usage_id": str(usage_id),
             "used": used,
             "settled": settled,
             "released": sorted(key for key, row in reservations.items() if row.released),
+            "attempts": await _attempt_facts(factory, tenant),
         }
         assert backed_up[label]["released"] == [LATE_KEY.format(label)]
         tenant["object_key"] = key
@@ -378,6 +482,7 @@ async def _after_restore(harness, storage, patch, entry):
             "used": used,
             "settled": settled,
             "released": released,
+            "attempts": await _attempt_facts(factory, tenant),
         }
     assert before == baseline
 
@@ -513,6 +618,9 @@ async def _after_restore(harness, storage, patch, entry):
             "charged": used,
         }
 
+    attempts = {
+        label: await _verify_attempts_restored(factory, before, label, tenant) for label, tenant in tenants.items()
+    }
     return {
         "before": baseline,
         "provider_tokens": TOKENS,
@@ -520,6 +628,90 @@ async def _after_restore(harness, storage, patch, entry):
         "scope_denials": len(revoked),
         "foreign_denials": len(foreign),
         "late_settlement": late,
+        "attempts": attempts,
+    }
+
+
+async def _verify_attempts_restored(factory, before, label: str, tenant) -> dict:
+    """Settle the restored attempts through their restored identities and prove each stayed apart."""
+    from hecate_governance.usage import SettleStatus, UsageRecord, UsageStatus
+
+    from hecate.ops.budget_reservations import MODEL_TOKEN_UNIT_SCALE, QuotaBudgetLedger
+
+    workspace = uuid.UUID(tenant["workspace"])
+    facts = before[label]["attempts"]
+    identity_kept = await _attempt_facts(factory, tenant) == facts
+    assert identity_kept, "the restore kept every attempt row and identity"
+    by_key: dict[str, list[dict]] = {}
+    for fact in facts:
+        by_key.setdefault(fact["invocation_key"], []).append(fact)
+    retry = RETRY_KEY.format(label)
+    first = next(fact for fact in by_key[retry] if fact["released"])
+    second = next(fact for fact in by_key[retry] if not fact["released"])
+    [hold] = by_key[HOLD_KEY.format(label)]
+    [closed] = by_key[SETTLED_KEY.format(label)]
+    [revised] = by_key[REVISED_KEY.format(label)]
+    other_label = next(name for name in TOKENS if name != label)
+    foreign = next(
+        fact["reservation_id"]
+        for fact in before[other_label]["attempts"]
+        if fact["invocation_key"] == RETRY_KEY.format(other_label) and not fact["released"]
+    )
+    replays: list[str] = []
+
+    def record(key: str, units: int, status: UsageStatus, reservation_id: str) -> UsageRecord:
+        return UsageRecord(key, units, status, reservation_id=reservation_id)
+
+    _, used_before, _ = await _meter(factory, tenant)
+    async with factory() as db:
+        ledger = QuotaBudgetLedger(db, workspace_id=workspace, unit_scale=MODEL_TOKEN_UNIT_SCALE)
+        unbound = await ledger.settle(UsageRecord(retry, RETRY_LATE, UsageStatus.ACTUAL))
+        foreign_outcome = await ledger.settle(record(retry, RETRY_LATE, UsageStatus.ACTUAL, foreign))
+        retry_outcomes = [
+            (await ledger.settle(record(retry, RETRY_LATE, UsageStatus.ACTUAL, first["reservation_id"]))).status,
+            (await ledger.settle(record(retry, RETRY_LATE, UsageStatus.ACTUAL, second["reservation_id"]))).status,
+        ]
+        replays.append(
+            (await ledger.settle(record(retry, RETRY_LATE, UsageStatus.ACTUAL, first["reservation_id"]))).status.value
+        )
+        hold_release = await ledger.release(HOLD_KEY.format(label))
+        hold_outcome = (
+            await ledger.settle(record(HOLD_KEY.format(label), HOLD_ACTUAL, UsageStatus.ACTUAL, hold["reservation_id"]))
+        ).status
+        replays.append(
+            (
+                await ledger.settle(
+                    record(SETTLED_KEY.format(label), SETTLED_ACTUAL, UsageStatus.ACTUAL, closed["reservation_id"])
+                )
+            ).status.value
+        )
+        replays.append(
+            (
+                await ledger.settle(
+                    record(REVISED_KEY.format(label), REVISED_ACTUAL, UsageStatus.ACTUAL, revised["reservation_id"])
+                )
+            ).status.value
+        )
+        revised_outcome = (
+            await ledger.settle(
+                record(REVISED_KEY.format(label), REVISED_FINAL, UsageStatus.ACTUAL, revised["reservation_id"])
+            )
+        ).status
+        await db.commit()
+    _, used_after, _ = await _meter(factory, tenant)
+    after = await _attempt_facts(factory, tenant)
+    assert all(fact["settled"] for fact in after), after
+    assert all(not (fact["released"] and fact["unknown_hold"]) for fact in after), after
+    return {
+        "identity_kept": identity_kept,
+        "unbound_refused": unbound.status is SettleStatus.CONFLICT,
+        "foreign_refused": foreign_outcome.status is SettleStatus.CONFLICT,
+        "retry": [outcome.value for outcome in retry_outcomes],
+        "hold": hold_release.value,
+        "hold_settlement": hold_outcome.value,
+        "replays": sorted(replays),
+        "revised": revised_outcome.value,
+        "charged": used_after - used_before,
     }
 
 

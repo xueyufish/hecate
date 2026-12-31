@@ -7,6 +7,14 @@ only budget-worthy calls are admitted. Settlement is idempotent per
 same entry. Unknown usage is recorded explicitly as unknown (never zero) and
 keeps its reservation until reconciliation or the timeout policy resolves it.
 
+An ``invocation_id`` names a logical call; a key may be released and reserved
+again when the call is retried, so one key can hold several reservation
+attempts. Each attempt is identified by the ``reservation_id`` the ledger
+mints on reservation. Evidence that carries it settles exactly that attempt;
+evidence without it is only written when the key has a single attempt that
+could own it, and is refused as a conflict otherwise — never guessed onto the
+newest row.
+
 Release rules: a reservation whose dispatch failed before sending is released;
 a cancelled run with no unknown usage releases; while an outcome is unknown the
 reservation is held.
@@ -63,12 +71,20 @@ class ReleaseStatus(StrEnum):
 
 @dataclass(frozen=True)
 class UsageRecord:
-    """One settled usage entry; ``units`` is an adapter-defined meter."""
+    """One settled usage entry; ``units`` is an adapter-defined meter.
+
+    ``reservation_id`` is the ledger-minted identity of the reservation
+    attempt the evidence describes, copied from the attempt's trusted
+    production record. ``None`` is an unbound report: the ledger writes it
+    only when exactly one attempt could own it. Ledgers that do not mint
+    attempt identities ignore the field.
+    """
 
     invocation_id: str
     units: int
     status: UsageStatus
     detail: str = ""
+    reservation_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -80,8 +96,16 @@ class Reservation:
 
 @dataclass(frozen=True)
 class ReservationOutcome:
+    """Outcome of a reservation attempt.
+
+    ``reservation_id`` names the attempt a ``RESERVED`` outcome holds; callers
+    that settle a retried key carry it on their evidence. It is ``None`` for
+    refused outcomes and for ledgers without attempt identities.
+    """
+
     status: ReservationStatus
     remaining: float = 0.0
+    reservation_id: str | None = None
 
 
 @dataclass(frozen=True)
