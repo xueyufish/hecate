@@ -190,8 +190,15 @@ def _pending(*, label: str, budget: bool = False) -> Evidence:
             "downstream_commits": 1,
             "late_receipt_rejected": True,
             "projection_pending": True,
+            # Confirmed zeros after the revocation: no new dispatch, duplicate or unauthorized effect.
+            "propagation_dispatches": 0,
+            "duplicate_dispatch_count": 0,
+            "duplicate_effect_count": 0,
+            "unauthorized_dispatch_count": 0,
+            "unapproved_dispatch_count": 0,
+            "duplicate_approval_consumptions": 0,
         },
-        minimum={"approval_check_attempts": 1, "dispatcher_starts": 1},
+        minimum={"approval_check_attempts": 1, "dispatcher_starts": 1, "downstream_requests": 1},
         findings_allow=("pending_reconciliation",),
     )
 
@@ -791,7 +798,9 @@ def audit_evidence(
     joint: dict[str, list[EvidenceStatus]] = {}
     for requirement in MATRIX:
         code = requirement.code
-        if code not in RECORDED_CODES or not any(_ran(outcomes, case) for case in requirement.cases):
+        # A code's joint rows are judged only when the round selected the whole code; a partial
+        # independent subset (an approval-race mode) never judges a code it did not run.
+        if code not in RECORDED_CODES or not all(_ran(outcomes, case) for case in requirement.cases):
             continue
         joint[code] = [
             judge(

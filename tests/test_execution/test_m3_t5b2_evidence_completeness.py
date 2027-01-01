@@ -107,6 +107,35 @@ def test_rd2_05_missing_approval_race_evidence_blocks():
     assert "evidence_missing" in verdict["reasons"]
 
 
+def test_rd2_05b_partial_selection_judges_only_what_ran():
+    """The approval-race mode judges its race row and never a code it did not select."""
+    cases = [
+        RACE,
+        "tests/test_execution/test_m3_t5b2_postgres.py::test_s06_approval_rejects_changed_object_or_recipient[sku-different-order]",
+        "tests/test_execution/test_m3_t5b2_postgres.py::test_s06_approval_rejects_changed_object_or_recipient[recipient-different-receiver]",
+    ]
+    checks = [_check(case) for case in cases]
+    evidence = complete_evidence(set(cases))
+    assert evidence["approval-race"] and evidence["joint"]
+
+    def judge(races: list[dict]) -> dict:
+        return evaluate_round(
+            exit_code=0,
+            reason=None,
+            checks=checks,
+            reconciliation=evidence["reconciliation"],
+            approval_races=races,
+            timelines=evidence["timeline"],
+            skills=evidence["skill"],
+            joint=evidence["joint"],
+            required=acceptance.applicable(acceptance.case_outcomes(checks)),
+        )
+
+    verdict = judge(evidence["approval-race"])
+    assert verdict["reasons"] == () and verdict["matrix"] == {}
+    assert "evidence_missing" in judge([])["reasons"]
+
+
 @pytest.mark.parametrize(
     ("case", "code"),
     [("l1-principal", "JD17"), ("l3-initiator", "JD18"), ("l4-sponsor", "JD19"), ("l6-principal", "JD20")],
@@ -136,6 +165,30 @@ def test_rd2_06b_timeline_must_belong_to_its_load_and_show_the_denial():
     verdict = _round(_all_checks(), evidence)
     assert verdict["matrix"]["JD19"] == "no_evidence"  # an unmeasured denial is a gap, not a contradiction
     assert any("field_missing:dispatch_window.milliseconds" in item for item in verdict["details"]["JD19"])
+
+
+def test_rd2_06c_timeline_points_must_be_readable_instants():
+    """A present but unreadable point is a damaged observation, never a measurement."""
+    evidence = complete_evidence(ALL)
+    case = "tests/test_execution/test_m3_t5b2_postgres.py::test_revocation_latency[l1-principal]"
+    row = next(row for row in evidence["timeline"] if row["case"] == case)
+    row["points"]["t3"] = "not-a-timestamp"
+    verdict = _round(_all_checks(), evidence)
+    assert verdict["matrix"]["JD17"] == "failed"
+    assert any("invalid_timestamp:points.t3" in item for item in verdict["details"]["JD17"])
+
+
+def test_rd2_06d_confirmed_zeros_after_revocation_are_required_per_row():
+    """A pending action must show no new, duplicate or unauthorized effect after the revocation."""
+    evidence = complete_evidence(ALL)
+    chain = next(row for row in evidence["reconciliation"] if row["case"] in CHAIN)
+    chain["unauthorized_dispatch_count"] = 1
+    chain["findings"] = ["pending_reconciliation", "unauthorized_dispatch"]
+    verdict = _round(_all_checks(), evidence)
+    assert verdict["matrix"]["JD26"] == "failed"
+    assert "unauthorized_dispatch" in verdict["reasons"]  # the row-level classifier names it too
+    assert any("value_mismatch:unauthorized_dispatch_count" in item for item in verdict["details"]["JD26"])
+    assert any("finding_not_allowed:unauthorized_dispatch" in item for item in verdict["details"]["JD26"])
 
 
 def test_rd2_07_synthetic_samples_never_replace_real_joint_evidence():

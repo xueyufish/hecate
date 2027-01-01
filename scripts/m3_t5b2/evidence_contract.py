@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 SOURCES = ("reconciliation", "approval-race", "timeline", "joint", "skill")
@@ -138,6 +139,14 @@ def _row_problems(
     for path in spec.required:
         if lookup(row, path) is None:
             problems.append(f"field_missing:{path}")
+    for path in (*spec.required, *spec.equal):
+        value = lookup(row, path)
+        if (path.startswith("points.") or path.endswith("_last_allowed")) and isinstance(value, str):
+            # A point that is present but unreadable is a damaged observation, not a measurement.
+            try:
+                datetime.fromisoformat(value)
+            except ValueError:
+                problems.append(f"invalid_timestamp:{path}")
     for path, expected in spec.equal.items():
         value = lookup(row, path)
         if value is None:
