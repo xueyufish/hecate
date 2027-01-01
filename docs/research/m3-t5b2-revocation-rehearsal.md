@@ -355,9 +355,9 @@ A、B、C 的交付均已合入 `origin/main`。下表为第一轮在 Agent C �
 | RD2-43 | 通过（预验收） | 链（Sponsor、Initiator、目录）：恢复后再次恢复不重派，对照任务成功 |
 | RD2-44 | 待办 | 依赖 Agent C P1-04 合入；JD23/JD24 的 §11.2 扩展见「Agent C 预算联合验证」 |
 | RD2-45 | 通过（预验收） | 链已接入 `GROUPS`/`TARGETS`/`MATRIX` 的 JD25、JD26 |
-| RD2-46 | 待办 | JD31、JD32 完整证据须在包含 Agent C 修复的最终集成树重跑 |
-| RD2-47 | 预验收 | 见「第二轮联合验收预验收」；最终树重跑待 Agent C 合入 |
-| RD2-48 | 待办 | 第一轮 RD 回归随预验收执行；独立评审、共享检查与 CI 在最终树 |
+| RD2-46 | 部分通过（预验收） | JD31 通过（报告回读审计无问题）；JD32 因 Agent C 范围内 `test_m3_t5b1_late_settlement.py` 的 4 项跨年失败未通过，须在修复后的最终集成树重跑 |
+| RD2-47 | 预验收 | JD01–JD31 在 `20270101T004430Z-321404bfcbfb` 全部重新执行并提供映射；JD32 见 RD2-46；最终树重跑待 Agent C 合入 |
+| RD2-48 | 待办 | 第一轮 RD 回归随预验收执行（除上述 4 项外全部通过）；独立评审、共享检查与 CI 在最终树 |
 
 ### 第二轮联合验收预验收
 
@@ -365,28 +365,85 @@ A、B、C 的交付均已合入 `origin/main`。下表为第一轮在 Agent C �
 
 | 编号 | 测试文件及名称 | 对应场景与核心断言 | 脱敏证据位置 | 预验收状态 |
 | --- | --- | --- | --- | --- |
-| JD01 | `test_m3_t5b2_integrated.py::test_reference_deployment_runs_rehearsal_tool` | 参考部署 `maintenance` 内运行 `smoke`，退出码 0，Git 身份继承 | `joint.jsonl` JD01 | 见集成运行记录 |
-| JD02–JD08、JD30 | `::test_reference_restore_keeps_revocation_budget_and_actions` | 真实 `pg_dump`/恢复、守卫、Kill Switch、指纹、当前授权重判 | `joint.jsonl` JD02–JD08、JD30 | 见集成运行记录 |
-| JD09 | `test_m2_t5_r1_artifact_transport.py::test_rest_reads_the_chat_artifact_after_durable_retrieval[revoke]` | 撤权后 REST 读取重判 | `checks.jsonl` | 见集成运行记录 |
-| JD10 | `test_m3_t5b2_joint_artifact.py` | REST 生成、撤权后 Chat 重判 | `joint.jsonl` JD10 | 见集成运行记录 |
-| JD11 | S02 `…[child]`、专项 `test_child_callback_rechecks_revoked_parent` | Child Run 执行时重验 | `checks.jsonl` | 见集成运行记录 |
-| JD12 | S02 `…[return]`、`…[True-checkpoint_revoked]` | 读写分段之间撤权阻止外发 | `checks.jsonl` | 见集成运行记录 |
-| JD13 | S02 `…[release-drift]`、`…[revoke]` | 来源收窄后禁止超范围释放 | `checks.jsonl` | 见集成运行记录 |
-| JD14 | `test_m2_t5_r1_recovery_integration.py::test_joint_artifact_recovery` | 历史受保护 Offload 恢复后不扩大读取 | `checks.jsonl` | 见集成运行记录 |
-| JD15 | 专项 `test_s06_approval_rejects_changed_object_or_recipient[*]`、S02 `…[True-account_refused]` | 对象或接收方变化后审批未消费 | `joint.jsonl` JD15（`consumed=false`、`violation=approval_binding_invalid`） | 见集成运行记录 |
-| JD16 | S02 `…[accept]`、`…[lose_receipt]` | 释放拒绝不改变原结算事实 | `checks.jsonl` | 见集成运行记录 |
-| JD17–JD20 | 专项 `test_revocation_latency[l{1..6}-*]`、`[l1-sponsor-scim]` | 三主体 × 负载的撤权传播、唤醒与派发拒绝；L5 保守暂挂 | `timeline.jsonl`（每个实例一行，含实测区间） | 见集成运行记录 |
-| JD21 | `test_m3_t5b2_joint_recovery.py::test_pre_revocation_model_consumption_is_preserved` | 参考组件回归：撤权前模型消费保留 | `reconciliation.jsonl`、`joint.jsonl` JD21 | 见集成运行记录 |
-| JD22 | `::test_post_revocation_model_request_has_no_consumption[*]` | 撤权后新请求无虚假消费 | `joint.jsonl` JD22 | 见集成运行记录 |
-| JD23 | `::test_unknown_hold_and_pending_reconciliation_are_kept_apart`、`::test_late_unknown_after_clean_release_restores_the_hold` | 两类未知分别保留；迟到 UNKNOWN 撤回释放 | `joint.jsonl` JD23（两行） | 见集成运行记录；§11.2 扩展待 Agent C |
-| JD24 | `::test_takeover_has_no_duplicate_dispatch_or_settlement[*]` | 接管后无重复派发与结算 | `reconciliation.jsonl`、`joint.jsonl` JD24 | 见集成运行记录；§11.2 扩展待 Agent C |
-| JD25 | `test_m3_t5b2_joint_skill_chain.py::test_jd26_frozen_skill_chain_takeover[*]` | 冻结 Skill、审批、受控写入、预算与时间线可信关联 | `reconciliation.jsonl`、`timeline.jsonl`、`skill.jsonl`、`joint.jsonl` JD25 | 见集成运行记录 |
-| JD26 | 同上 + 专项 `test_s06_approval_race_evidence` | 真实写入、回执丢失、退出、撤权、更高 fencing 接管闭环；一次性审批竞争 | 同上 + `approval-race.jsonl` | 见集成运行记录 |
-| JD27 | 同上 | 原动作待对账且写入未重复 | 同上 + `joint.jsonl` JD27 | 见集成运行记录 |
-| JD28 | 同上（Sponsor、Initiator、directory） | 身份恢复后不自动重派原未决动作 | 同上 + `joint.jsonl` JD28 | 见集成运行记录 |
-| JD29 | `test_m3_t5b2_joint_isolation.py::test_same_local_identifiers_stay_isolated` | 多租户同相关键下身份、预算、Artifact 与对账隔离 | `reconciliation.jsonl`、`joint.jsonl` JD29 | 见集成运行记录 |
-| JD31 | `test_m3_t5b2_acceptance.py::test_reports_explain_each_other` 与 `integrated.finalize()` 的报告回读审计 | 脱敏报告口径一致、计数可相互解释 | `joint.jsonl` JD31、`summary.json` 的 `report_problems` | 见集成运行记录 |
-| JD32 | `reference-a/b/c`、`quota`、`runner` 组与 S02、迟到结算回归 | 四方受影响回归在同一树通过 | `checks.jsonl` | 见集成运行记录 |
+| JD01 | `test_m3_t5b2_integrated.py::test_reference_deployment_runs_rehearsal_tool` | 参考部署 `maintenance` 内运行 `smoke`，退出码 0，Git 身份继承 | `joint.jsonl` JD01 | 通过（预验收，`20270101T004430Z-321404bfcbfb`） |
+| JD02–JD08、JD30 | `::test_reference_restore_keeps_revocation_budget_and_actions` | 真实 `pg_dump`/恢复、守卫、Kill Switch、指纹、当前授权重判 | `joint.jsonl` JD02–JD08、JD30 | 通过（预验收，`20270101T004430Z-321404bfcbfb`） |
+| JD09 | `test_m2_t5_r1_artifact_transport.py::test_rest_reads_the_chat_artifact_after_durable_retrieval[revoke]` | 撤权后 REST 读取重判 | `checks.jsonl` | 通过（预验收，`20270101T004430Z-321404bfcbfb`） |
+| JD10 | `test_m3_t5b2_joint_artifact.py` | REST 生成、撤权后 Chat 重判 | `joint.jsonl` JD10 | 通过（预验收，`20270101T004430Z-321404bfcbfb`） |
+| JD11 | S02 `…[child]`、专项 `test_child_callback_rechecks_revoked_parent` | Child Run 执行时重验 | `checks.jsonl` | 通过（预验收，`20270101T004430Z-321404bfcbfb`） |
+| JD12 | S02 `…[return]`、`…[True-checkpoint_revoked]` | 读写分段之间撤权阻止外发 | `checks.jsonl` | 通过（预验收，`20270101T004430Z-321404bfcbfb`） |
+| JD13 | S02 `…[release-drift]`、`…[revoke]` | 来源收窄后禁止超范围释放 | `checks.jsonl` | 通过（预验收，`20270101T004430Z-321404bfcbfb`） |
+| JD14 | `test_m2_t5_r1_recovery_integration.py::test_joint_artifact_recovery` | 历史受保护 Offload 恢复后不扩大读取 | `checks.jsonl` | 通过（预验收，`20270101T004430Z-321404bfcbfb`） |
+| JD15 | 专项 `test_s06_approval_rejects_changed_object_or_recipient[*]`、S02 `…[True-account_refused]` | 对象或接收方变化后审批未消费 | `joint.jsonl` JD15（`consumed=false`、`violation=approval_binding_invalid`） | 通过（预验收，`20270101T004430Z-321404bfcbfb`） |
+| JD16 | S02 `…[accept]`、`…[lose_receipt]` | 释放拒绝不改变原结算事实 | `checks.jsonl` | 通过（预验收，`20270101T004430Z-321404bfcbfb`） |
+| JD17–JD20 | 专项 `test_revocation_latency[l{1..6}-*]`、`[l1-sponsor-scim]` | 三主体 × 负载的撤权传播、唤醒与派发拒绝；L5 保守暂挂 | `timeline.jsonl`（每个实例一行，含实测区间） | 通过（预验收，`20270101T004430Z-321404bfcbfb`） |
+| JD21 | `test_m3_t5b2_joint_recovery.py::test_pre_revocation_model_consumption_is_preserved` | 参考组件回归：撤权前模型消费保留 | `reconciliation.jsonl`、`joint.jsonl` JD21 | 通过（预验收，`20270101T004430Z-321404bfcbfb`） |
+| JD22 | `::test_post_revocation_model_request_has_no_consumption[*]` | 撤权后新请求无虚假消费 | `joint.jsonl` JD22 | 通过（预验收，`20270101T004430Z-321404bfcbfb`） |
+| JD23 | `::test_unknown_hold_and_pending_reconciliation_are_kept_apart`、`::test_late_unknown_after_clean_release_restores_the_hold` | 两类未知分别保留；迟到 UNKNOWN 撤回释放 | `joint.jsonl` JD23（两行） | 通过（预验收）；§11.2 扩展待 Agent C |
+| JD24 | `::test_takeover_has_no_duplicate_dispatch_or_settlement[*]` | 接管后无重复派发与结算 | `reconciliation.jsonl`、`joint.jsonl` JD24 | 通过（预验收）；§11.2 扩展待 Agent C |
+| JD25 | `test_m3_t5b2_joint_skill_chain.py::test_jd26_frozen_skill_chain_takeover[*]` | 冻结 Skill、审批、受控写入、预算与时间线可信关联 | `reconciliation.jsonl`、`timeline.jsonl`、`skill.jsonl`、`joint.jsonl` JD25 | 通过（预验收，`20270101T004430Z-321404bfcbfb`） |
+| JD26 | 同上 + 专项 `test_s06_approval_race_evidence` | 真实写入、回执丢失、退出、撤权、更高 fencing 接管闭环；一次性审批竞争 | 同上 + `approval-race.jsonl` | 通过（预验收，`20270101T004430Z-321404bfcbfb`） |
+| JD27 | 同上 | 原动作待对账且写入未重复 | 同上 + `joint.jsonl` JD27 | 通过（预验收，`20270101T004430Z-321404bfcbfb`） |
+| JD28 | 同上（Sponsor、Initiator、directory） | 身份恢复后不自动重派原未决动作 | 同上 + `joint.jsonl` JD28 | 通过（预验收，`20270101T004430Z-321404bfcbfb`） |
+| JD29 | `test_m3_t5b2_joint_isolation.py::test_same_local_identifiers_stay_isolated` | 多租户同相关键下身份、预算、Artifact 与对账隔离 | `reconciliation.jsonl`、`joint.jsonl` JD29 | 通过（预验收，`20270101T004430Z-321404bfcbfb`） |
+| JD31 | `test_m3_t5b2_acceptance.py::test_reports_explain_each_other` 与 `integrated.finalize()` 的报告回读审计 | 脱敏报告口径一致、计数可相互解释 | `joint.jsonl` JD31、`summary.json` 的 `report_problems` | 通过（预验收，`20270101T004430Z-321404bfcbfb`） |
+| JD32 | `reference-a/b/c`、`quota`、`runner` 组与 S02、迟到结算回归 | 四方受影响回归在同一树通过 | `checks.jsonl` | 未通过：仅 `test_m3_t5b1_late_settlement.py` 4 项（Agent C 范围，自 2027-01-01 起的跨年时钟问题，见实测记录）；其余全部通过 |
+
+#### 第二轮实测记录
+
+环境均为本任务独立创建的回环实例：`postgres:16-alpine` 容器 `heca53-pg`，库 `hecate_m3_t5b2_step6`、`hecate_m3_t3_identity`、`hecate_m3_t5b1_quota`，后两者以 `alembic upgrade head` 迁移至 `011_quota_reservation_open_scope`；参考镜像 `hecate-reference:heca53` 与带开发依赖的 `hecate-reference:heca53-test`、受管 Runner 镜像 `hecate-runner-isolated:heca53` 均由本树构建，并核对镜像内 `budget_reservations.py` 的摘要与宿主一致。Runner 配置要求 `deepagents.isolated_worker_image` 为 `sha256:` 形式的本地镜像 ID，因此 `HECATE_TEST_ISOLATED_RUNNER_IMAGE` 必须填镜像 ID 而不是 `名称:标签`。
+
+独立模式（最终树 `20d2c4db` / `cae3d11c`，退出码均为 0）：
+
+| 模式 | 结果 |
+| --- | --- |
+| `identity` | 29 通过 |
+| `wake` | 40 通过 |
+| `latency --rounds 3 --concurrency 4 --probe-interval 0.025` | 三轮各 19 项通过，57 个时间线样本，JD17–JD20 按证据契约判定通过 |
+| `crash-recovery --rounds 3` | 三轮各 7 项（S05 × 3 与真实 Skill 链 × 4），21 条对账观测全部 `pending_reconciliation`，JD25、JD27、JD28 通过 |
+| `approval-race --rounds 10` | 十轮各 3 项，20 个进程参与，审批消费 10、业务调用 10 |
+| `reconciliation`、`tenant-isolation` | 通过 |
+| `test_runner_managed_skill_gateway.py` 单独执行 | 32 通过、0 失败 |
+| `test_m3_t5b2_cli.py` | 5 通过（无外部环境 `unverified`、部分环境 `incomplete`、独立模式、参数校验、`--help`） |
+
+独立运行期间修正了一处判定缺陷：`approval-race` 模式只选中了 JD26 的竞争用例，却因缺少未选中的链用例的 `joint` 行而被判 `evidence_missing`；现在只有整条编号的全部用例都被选中时才判定该编号的 `joint` 证据（`test_rd2_05b_partial_selection_judges_only_what_ran`）。
+
+`integrated --rounds 1 --deadline 3600` 共执行两次，如实并列：
+
+| 运行编号 | 提交 / Git Tree | 通过 / 失败 | 矩阵 | 结论与原因 |
+| --- | --- | --- | --- | --- |
+| `20261231T170844Z-eadb2f362bfb` | `2ce48ef6` / `7ff9fadf`（启动时工作区含编辑中的文档与契约改动） | 330 / 19 | JD01–JD31 通过；JD32 失败 | `incomplete`：`runner` 组 19 项在 `start_runner` 退出，原因是把镜像标签填入了只接受镜像 ID 的变量；另含 `dirty_worktree` |
+| `20270101T004430Z-321404bfcbfb` | `20d2c4db` / `cae3d11c`（干净） | 346 / 4 | JD01–JD31 通过；JD32 失败 | `incomplete`：仅 `tooling` 组中 Agent C 范围的 `test_m3_t5b1_late_settlement.py` 4 项失败（见下文）；`runner` 组在集成序列中 32 项全部通过 |
+
+第二次运行逐组结果：
+
+| 组 | 通过 | 失败 | 退出码 | 用时 s |
+| --- | ---: | ---: | ---: | ---: |
+| `tooling` | 177 | 4 | 1 | 108 |
+| `runner` | 32 | 0 | 0 | 601 |
+| `identity` | 29 | 0 | 0 | 15 |
+| `quota` | 30 | 0 | 0 | 169 |
+| `step6` | 71 | 0 | 0 | 498 |
+| `reference-a` | 12 | 0 | 0 | 92 |
+| `reference-b` | 1 | 0 | 0 | 184 |
+| `reference-c` | 1 | 0 | 0 | 96 |
+| `reference-d` | 2 | 0 | 0 | 106 |
+
+第二次运行的核心统计（23 条对账观测，全部为真实样本，合成样本 0，`unknown_samples` 均为 0）：审批检查 23、已提交审批消费 23、Dispatcher 启动 47、实际业务派发 23、下游请求 23、下游业务提交 23，重复派发 0、重复副作用 0、已确认撤权后未授权派发 0、传播期间派发 0、重复审批消费 0、未授权审批派发 0；唯一结论为 `pending_reconciliation`。真实冻结 Skill 链 4 次执行（Principal、Sponsor、Initiator、目录各 1）：Skill 执行 4、链内模型调用 8（每次执行 2 轮，均由 `begin_model_call` 在执行链内观察）、链内预留 8 全部以 `actual` 结算、同租户对照调用 4（每次执行 1，键不在链键集合中）、未知占用 0、清洁释放 0、每次执行结算用量 10；审批检查 4、已提交审批消费 4、Dispatcher 启动 11（目录场景 2，其余 3）、派发 4、下游请求 4、下游提交 4、更高 fencing 接管 4、迟到回执拒绝 4、身份恢复后重派 0。审批竞争 2 个进程、消费 1、派发 1。联合证据逐编号计数：JD25/26/27 各 4、JD28 4（Principal 场景记 `identity_restored=false`、`control_task=not_applicable`，JD28 只判定 Sponsor、Initiator、目录三个实例）、JD22 2、JD23 2、JD24 3、JD15 2，其余各 1；时间线样本 40（19 条传播观测、3 条 S05、14 条参考组件回归、4 条真实 Skill 链），Skill 观测 4。整轮判定未出现 `evidence_missing`、`evidence_contract_violation`、`report_corrupted` 或 `report_inconsistent`，报告回读审计无问题，逐轮 Git Tree 与起始树一致。
+
+第二次运行的撤权时延（每组 3 个主体样本，L1 另含 1 个 SCIM 样本）：
+
+| 负载 | 可见性有效样本 | 平台提交 P50 ms | 提交至可见 P50 ms | 提交至唤醒拒绝 P50/P95 ms | 提交至派发拒绝 P95/P99 ms | 超时 |
+| --- | ---: | ---: | ---: | --- | --- | ---: |
+| L1 | 4 | 7.2 | 16.7 | 137.6 / 161.6 | 179.2 / 179.2 | 0 |
+| L2 | 3 | 26.7 | 23.8 | 189.5 / 230.1 | 243.8 / 243.8 | 0 |
+| L3 | 3 | 28.4 | 28.2 | 168.3 / 213.7 | 239.0 / 239.0 | 0 |
+| L4 | 3 | 5.4 | 84.9 | 207.6 / 227.9 | 245.8 / 245.8 | 0 |
+| L5 | 0 | 6.3 | 未知 | 未知 / 未知 | 未知 / 未知 | 0 |
+| L6 | 3 | 5.8 | 17.0 | 137.0 / 158.4 | 164.1 / 164.1 | 0 |
+
+模拟目录样本记录目录投递 6.3 ms、提交至唤醒拒绝 137.6 ms、提交至派发拒绝 150.5 ms。L5 的拒绝传播按设计记为未知。尾部分位受样本数量限制，仅作为受控演练观察值，不构成企业撤权 SLA。
+
+Agent C 范围内的跨年失败：`tests/test_ops/test_m3_t5b1_late_settlement.py` 的 `TestReleasedThenActual` 中 `test_late_actual_charges_its_original_period`、`test_late_actual_stamp_inside_the_new_window_charges_the_current_row`、`test_unknown_then_actual_across_periods_charges_the_original_row`、`test_unknown_hold_settles_into_its_own_window` 自 2027-01-01 起在任意日期失败（单独复跑同样 4 项失败，退出码 1）：`assert await ledger.remaining() == pytest.approx(93.0)`（或 96.0）得到 100.0，而同一用例的用量行、`settled_usage_id` 与 `settlement_target` 断言都通过。只读核对的原因：`period_clock` 夹具把结算路径的时钟固定在 2026-12-01，而 `QuotaBudgetLedger.remaining()` 以真实 `datetime.now(UTC)` 读取当前月用量；2026-12 期间真实当月与夹具月份一致，进入 2027-01 后 12 月的用量不再计入。该文件与 `src/hecate/ops/budget_reservations.py` 均在 Agent C 的独占修改范围内，本任务未改动，已记录到 HECA-52；恢复条件是 Agent C 让 `remaining()` 与结算路径使用同一时钟来源并补跨期回归，之后在 rebase 后的树上复跑 `tooling` 组与 `integrated`。因此本轮预验收的结论是：本任务交付的验收组件、真实冻结 Skill 链与其余全部环境组在同一树上通过，JD01–JD31 的证据完整；JD32 与整轮 `passed` 要等 Agent C 的修复合入并在最终树重跑后才能成立。
 
 ### 独立基线回归记录
 
