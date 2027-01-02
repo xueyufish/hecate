@@ -355,13 +355,13 @@ A、B、C 的交付均已合入 `origin/main`。下表为第一轮在 Agent C �
 | RD2-43 | 通过（预验收） | 链（Sponsor、Initiator、目录）：恢复后再次恢复不重派，对照任务成功 |
 | RD2-44 | 通过 | 链与 `test_m3_t5b2_joint_budget_attempts.py[*]`：#483 合入后 rebase 到 `2ef3fc49`，§11.2 后三行按最终尝试归属语义通过，接入 JD23/JD24（最终树 `5fb42198` 集成运行 `step6` 组通过） |
 | RD2-45 | 通过（预验收） | 链已接入 `GROUPS`/`TARGETS`/`MATRIX` 的 JD25、JD26 |
-| RD2-46 | 部分通过（最终树） | JD31 通过（报告回读审计无问题）；JD32 因 `main` 上 Agent C 范围内 `test_m3_t5b1_late_settlement.py` 的 4 项跨年失败未通过，须在该修复后的干净树重跑 |
-| RD2-47 | 部分通过（最终树） | JD01–JD31 在 `20270102T100733Z-f988a4ca9c57` 全部重新执行并提供映射；JD32 见 RD2-46 |
-| RD2-48 | 待办 | 第一轮 RD 回归随最终树执行（除上述 4 项外全部通过）；独立评审、共享检查与 CI 在最终树 |
+| RD2-46 | 通过 | JD31 通过（报告回读审计无问题）；JD32 在修复跨年时钟后的最终树 `23517862` 通过（`20270102T110610Z-af4345741646`） |
+| RD2-47 | 通过 | JD01–JD32 在最终集成树全部重新执行并提供映射，整轮 `passed`，退出码 0 |
+| RD2-48 | 待评审 | RD2-01–RD2-47 在最终树通过；独立评审、共享检查与 CI 在该树待完成 |
 
 ### 第二轮联合验收预验收
 
-本节结果在 Agent C 第二轮修复（P1-04）合入前的基线之上执行，均为预验收；合入后在本分支 `git fetch origin`、`git rebase origin/main`，核验新基线、迁移、公共预算接口与镜像后，在最终集成树重跑全部项目并替换本节。第一轮 JD25–JD28 由参考执行器证明的记录保留为历史，不再作为冻结 Skill 完整执行的证据。
+本节的 JD01–JD32 结果先在 Agent C 第二轮修复（P1-04）合入前的基线上以预验收方式执行；合入并修复跨年时钟问题后，同一映射在最终集成树 `23517862` 全部重新执行并通过（JD01–JD32，整轮 `passed`，见「最终集成树运行记录」）。第一轮 JD25–JD28 由参考执行器证明的记录保留为历史，不再作为冻结 Skill 完整执行的证据。
 
 | 编号 | 测试文件及名称 | 对应场景与核心断言 | 脱敏证据位置 | 预验收状态 |
 | --- | --- | --- | --- | --- |
@@ -386,7 +386,7 @@ A、B、C 的交付均已合入 `origin/main`。下表为第一轮在 Agent C �
 | JD28 | 同上（Sponsor、Initiator、directory） | 身份恢复后不自动重派原未决动作 | 同上 + `joint.jsonl` JD28 | 通过（预验收，`20270101T004430Z-321404bfcbfb`） |
 | JD29 | `test_m3_t5b2_joint_isolation.py::test_same_local_identifiers_stay_isolated` | 多租户同相关键下身份、预算、Artifact 与对账隔离 | `reconciliation.jsonl`、`joint.jsonl` JD29 | 通过（预验收，`20270101T004430Z-321404bfcbfb`） |
 | JD31 | `test_m3_t5b2_acceptance.py::test_reports_explain_each_other` 与 `integrated.finalize()` 的报告回读审计 | 脱敏报告口径一致、计数可相互解释 | `joint.jsonl` JD31、`summary.json` 的 `report_problems` | 通过（预验收，`20270101T004430Z-321404bfcbfb`） |
-| JD32 | `reference-a/b/c`、`quota`、`runner` 组与 S02、迟到结算回归 | 四方受影响回归在同一树通过 | `checks.jsonl` | 未通过：仅 `test_m3_t5b1_late_settlement.py` 4 项（Agent C 范围，自 2027-01-01 起的跨年时钟问题，见实测记录）；其余全部通过 |
+| JD32 | `reference-a/b/c`、`quota`、`runner` 组与 S02、迟到结算回归 | 四方受影响回归在同一树通过 | `checks.jsonl` | 通过（最终树 `23517862`，`20270102T110610Z-af4345741646`） |
 
 #### 第二轮实测记录
 
@@ -461,7 +461,20 @@ Agent C 的 P1-04 以 #483 合入后，本分支 rebase 到最终基线 `2ef3fc4
 
 该运行的撤权时延：L1 可见性有效样本 4、平台提交 P50 5.0 ms、提交至唤醒拒绝 P50/P95 99.0/154.1 ms；L2 172.3/181.6 ms；L3 166.8/209.4 ms；L4 164.5/184.2 ms；L6 118.8/151.8 ms；L5 按设计未知；模拟目录样本 86.9 ms（提交至唤醒拒绝）与 101.5 ms（提交至派发拒绝）。仅为受控演练观察值。
 
-#483 没有改变上文的跨年失败：最终树上 `test_m3_t5b1_late_settlement.py` 的同样 4 项仍然失败，Agent C 自己的 `test_m3_t5b1_attempt_settlement.py` 另有 2 项（`test_late_bound_actual_charges_its_original_period`、`test_reset_history_keeps_the_old_attempt_revision_in_conflict`）因同一原因失败（`remaining()` 得到 100.0，期望 73.0）；该文件不在本任务的 `integrated` 目标内。这 6 项都在 Agent C 的独占修改范围内，现已随 #483 位于 `main`。恢复条件不变：让 `remaining()` 与结算路径使用同一时钟来源并补跨期回归，然后在干净树上重跑 `tooling` 组与 `integrated`；在此之前 JD32 与整轮 `passed` 不能成立，本任务不得建议合入。
+#483 没有改变上文的跨年失败：最终树上 `test_m3_t5b1_late_settlement.py` 的同样 4 项仍然失败，Agent C 自己的 `test_m3_t5b1_attempt_settlement.py` 另有 2 项（`test_late_bound_actual_charges_its_original_period`、`test_reset_history_keeps_the_old_attempt_revision_in_conflict`）因同一原因失败（`remaining()` 得到 100.0，期望 73.0）；该文件不在本任务的 `integrated` 目标内。这 6 项都在 Agent C 的独占修改范围内，随 #483 位于 `main`。
+
+经任务负责人授权扩大范围后修复：`QuotaBudgetLedger.remaining()` 改为与结算路径、用量记录和配额服务共用同一用量时钟（`quota_module.datetime`），不再读取墙钟；生产中两者是同一时刻，差异只出现在移动该时钟的跨期用例。`tests/test_ops/test_m3_t5b1_late_settlement.py` 新增 `test_remaining_reads_the_usage_clock_not_the_wall_clock`，把时钟跨过两个周期边界核对余额。修复后 6 项全部通过，`tests/test_ops/test_m3_t5b1_*.py` 与 `test_budget_reservations.py` 共 75 项通过。
+
+修复后在干净的最终待评审提交 `235178624a803ed34142f7c6a3f91ae6bc0d3c91`（Git Tree `428a0c0dc7bb10f679d0a45d37bc1cf3a655c21e`，镜像由该树重建，镜像内 `budget_reservations.py` 摘要与宿主一致，Runner 镜像 ID 以 `sha256:3bb6d646` 开头）上执行：
+
+| 命令 | 运行编号 | 结果 |
+| --- | --- | --- |
+| `smoke` | `20270102T110553Z-3ce8aed30278` | 通过，退出码 0 |
+| `integrated --rounds 1 --deadline 3600` | `20270102T110610Z-af4345741646` | **`passed`，退出码 0**：354 通过 / 0 失败 / 0 跳过，JD01–JD32 全部通过，`reasons` 为空，报告回读审计无问题 |
+
+逐组结果：`tooling` 182 / 0（105 s）、`runner` 32 / 0（549 s）、`identity` 29 / 0（14 s）、`quota` 30 / 0（159 s）、`step6` 74 / 0（486 s）、`reference-a` 12 / 0（90 s）、`reference-b` 1 / 0（164 s）、`reference-c` 1 / 0（96 s）、`reference-d` 2 / 0（110 s），总用时约 32 分钟。核心统计与上一节一致：23 条对账观测全部 `pending_reconciliation`，重复派发、重复副作用、撤权后未授权派发、重复审批消费均为 0；真实冻结 Skill 链 4 次执行，模型调用 8、链内预留 8（全部 `actual` 结算）、对照调用 4、审批消费 4、派发 4、下游提交 4、恢复后重派 0；审批竞争 2 个进程、消费 1、派发 1；时间线样本 40、Skill 观测 4。该运行的撤权时延：L1 可见性有效样本 4、平台提交 P50 6.0 ms、提交至唤醒拒绝 P50/P95 119.6/154.9 ms；L2 196.3/203.1 ms；L3 173.1/189.4 ms；L4 186.1/199.0 ms；L6 127.0/128.4 ms；L5 按设计未知；模拟目录样本 69.9 ms（提交至唤醒拒绝）。仅为受控演练观察值。
+
+至此 RD2-01–RD2-47 在最终集成树全部通过；RD2-48 的独立评审、共享检查与 CI 在该树待完成。该结果仍是受控参考环境的联合验收，不代表真实企业生产符合性。
 
 ### 独立基线回归记录
 
