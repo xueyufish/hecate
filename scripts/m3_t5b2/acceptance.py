@@ -32,6 +32,8 @@ JOINT_ISOLATION = SCENARIOS + "test_m3_t5b2_joint_isolation.py"
 JOINT_ARTIFACT = SCENARIOS + "test_m3_t5b2_joint_artifact.py"
 JOINT_REFERENCE = SCENARIOS + "test_m3_t5b2_integrated.py"
 JOINT_SKILL_CHAIN = SCENARIOS + "test_m3_t5b2_joint_skill_chain.py"
+JOINT_BUDGET_ATTEMPTS = SCENARIOS + "test_m3_t5b2_joint_budget_attempts.py"
+ATTEMPTS = JOINT_BUDGET_ATTEMPTS + "::test_budget_attempts_stay_with_their_action"
 RUNNER = SCENARIOS + "test_runner_managed_skill_gateway.py"
 RESTORE = JOINT_REFERENCE + "::test_reference_restore_keeps_revocation_budget_and_actions"
 COMPLETENESS = EXECUTION + "test_m3_t5b2_evidence_completeness.py"
@@ -82,6 +84,7 @@ TARGETS: dict[str, tuple[str, ...]] = {
         EXECUTION + "test_m3_t2_wake_authorization.py",
         JOINT_RECOVERY,
         JOINT_SKILL_CHAIN,
+        JOINT_BUDGET_ATTEMPTS,
         JOINT_ISOLATION,
     ),
     "identity": (
@@ -516,14 +519,19 @@ def _matrix() -> tuple[Requirement, ...]:
             (
                 f"{JOINT_RECOVERY}::test_unknown_hold_and_pending_reconciliation_are_kept_apart",
                 f"{JOINT_RECOVERY}::test_late_unknown_after_clean_release_restores_the_hold",
+                f"{ATTEMPTS}[late_unknown_after_release]",
+                f"{ATTEMPTS}[old_actual_after_reopen]",
             ),
         ),
         Requirement(
             "JD24",
             "Takeover causes no duplicate dispatch or settlement",
-            tuple(
-                f"{JOINT_RECOVERY}::test_takeover_has_no_duplicate_dispatch_or_settlement[{subject}]"
-                for subject in SUBJECTS
+            (
+                *(
+                    f"{JOINT_RECOVERY}::test_takeover_has_no_duplicate_dispatch_or_settlement[{subject}]"
+                    for subject in SUBJECTS
+                ),
+                f"{ATTEMPTS}[duplicate_old_receipt_after_settlement]",
             ),
         ),
         Requirement(
@@ -627,6 +635,28 @@ _requires(
         equal={"approval_consumptions": 1, "dispatch_attempts": 1},
     ),
 )
+# Agent C's attempt semantics (P1-04): each case records its own rule next to a pending action.
+_ATTEMPT_ROWS: dict[tuple[str, str], dict[str, object]] = {
+    ("JD23", "late_unknown_after_release"): {"facts.late_unknown": "release_withdrawn"},
+    (
+        "JD23",
+        "old_actual_after_reopen",
+    ): {
+        "facts.late_actual": "original_attempt_only",
+        "facts.reopened_attempt": "untouched",
+        "facts.unbound_reports": "refused",
+    },
+    ("JD24", "duplicate_old_receipt_after_settlement"): {"facts.settlement": "idempotent_confirmed"},
+}
+for (_attempt_code, _attempt_row), _attempt_facts in _ATTEMPT_ROWS.items():
+    _requires(
+        [f"{ATTEMPTS}[{_attempt_row}]"],
+        Evidence(
+            "joint",
+            label="attempt",
+            equal={"code": _attempt_code, "passed": True, "facts.action": "pending_reconciliation", **_attempt_facts},
+        ),
+    )
 
 
 @dataclass(frozen=True)

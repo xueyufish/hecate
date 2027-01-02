@@ -455,7 +455,10 @@ def test_reports_explain_each_other(tmp_path, monkeypatch):
     )
     assert "private-" not in text and "workspace" not in text and '"secret"' not in text
     rows = [json.loads(line) for line in (tmp_path / "reconciliation.jsonl").read_text(encoding="utf-8").splitlines()]
-    assert [row["tenant_alias"] for row in rows] == ["tenant-1", "tenant-2"]
+    # Aliases are per process: another test may have numbered this tenant already; what must hold is
+    # that two tenants never share one alias and that one tenant keeps one alias across files.
+    assert rows[0]["tenant_alias"] != rows[1]["tenant_alias"]
+    assert all(row["tenant_alias"].startswith("tenant-") for row in rows)
     assert rows[0]["approval_contract"] == "one_time" and "budget" not in rows[1]
     assert rows[0]["budget"] == {
         "model_calls": 1,
@@ -467,7 +470,7 @@ def test_reports_explain_each_other(tmp_path, monkeypatch):
     }
     timeline = json.loads((tmp_path / "timeline.jsonl").read_text(encoding="utf-8"))
     joint = json.loads((tmp_path / "joint.jsonl").read_text(encoding="utf-8"))
-    assert timeline["tenant_alias"] == joint["tenant_alias"] == "tenant-1"
+    assert timeline["tenant_alias"] == joint["tenant_alias"] == rows[0]["tenant_alias"]
     assert timeline["sample_alias"] != joint["sample_alias"]
     # Every row names the test that wrote it, so a report can prove which scenario produced it.
     own_case = "tests/test_execution/test_m3_t5b2_acceptance.py::test_reports_explain_each_other"
