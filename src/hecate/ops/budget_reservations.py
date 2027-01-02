@@ -571,7 +571,7 @@ class QuotaBudgetLedger(BudgetLedger):
         quota = await self._quota()
         if quota is None:
             return float("inf")
-        usage = await current_quota_usage(self._db, quota, datetime.now(UTC))
+        usage = await current_quota_usage(self._db, quota, quota_module.datetime.now(UTC))
         used = usage.used_value if usage is not None else 0.0
         return self._remaining_window(quota, used, await self._open_reservations_total())
 

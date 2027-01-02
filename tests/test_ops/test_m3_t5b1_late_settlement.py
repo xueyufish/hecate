@@ -678,3 +678,24 @@ class TestRollback:
         assert state["released"] and not state["unknown_hold"] and state["usage_status"] is None
         assert await ledger.remaining() == pytest.approx(100.0)
         assert await _usage(db_session, quota.id) == [0]
+
+
+async def test_remaining_reads_the_usage_clock_not_the_wall_clock(db_session: AsyncSession, period_clock) -> None:
+    """The balance follows the same period clock as settlement, whatever the real date is.
+
+    Before the fix ``remaining()`` read the wall clock: from the month after the
+    fixture period every cross-period case saw an empty current month and a full
+    balance.
+    """
+    workspace = uuid4()
+    await _create_quota(db_session, workspace)
+    ledger = QuotaBudgetLedger(db_session, workspace_id=workspace)
+    period_clock.instant = datetime(2026, 11, 30, 23, 0, tzinfo=UTC)
+    await QuotaService(db_session, workspace).record_usage("cost", "workspace", workspace, "monthly", 30)
+    period_clock.instant = datetime(2026, 12, 1, tzinfo=UTC)
+    await QuotaService(db_session, workspace).record_usage("cost", "workspace", workspace, "monthly", 7)
+    assert await ledger.remaining() == pytest.approx(93.0)
+    period_clock.instant = datetime(2027, 1, 1, tzinfo=UTC)
+    assert await ledger.remaining() == pytest.approx(100.0)
+    period_clock.instant = datetime(2026, 12, 15, tzinfo=UTC)
+    assert await ledger.remaining() == pytest.approx(93.0)

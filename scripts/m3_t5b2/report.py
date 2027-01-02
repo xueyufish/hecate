@@ -18,6 +18,27 @@ from .timeline import METRICS, Interval, Point, Stamp, denial_window, elapsed
 
 OUTPUT_ENV = "HECATE_M3_T5B2_OUTPUT"
 BUDGET_KEYS = ("model_calls", "reservations", "settled", "unknown_hold", "released", "settled_units")
+SKILL_KEYS = (
+    "skill_executions",
+    "frozen_version_pinned",
+    "frozen_version_executed",
+    "later_version_published",
+    "later_version_used",
+    "binding_verified",
+    "model_calls_in_chain",
+    "chain_reservations",
+    "control_reservations",
+    "approval_checks",
+    "approval_consumptions",
+    "dispatch_attempts",
+    "downstream_requests",
+    "downstream_commits",
+    "original_worker_exited",
+    "takeover_fencing",
+    "late_receipt_rejected",
+    "dispatcher_starts",
+    "restored_identity_redispatches",
+)
 UNKNOWN_TENANT = "tenant-unspecified"
 _SAFE_PARAMS = re.compile(r"[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*")
 _SAFE_FACT = re.compile(r"[a-z][a-z0-9_]*(?:[./-][a-z0-9_]+)*")
@@ -25,6 +46,9 @@ _HEX = re.compile(r"[0-9a-f]+")
 _observations = count(1)
 _cases = count(1)
 _tenants: dict[str, str] = {}
+# The test currently running: every evidence row it writes carries that case,
+# so the acceptance can prove which scenario produced which observation.
+_current_item: pytest.Item | None = None
 # Outcome rows always go to the directory the session started with; a test that
 # redirects OUTPUT_ENV for its own synthetic rows must not hide its own outcome.
 _session_output: Path | None = None
@@ -35,6 +59,40 @@ def pytest_configure(config: pytest.Config) -> None:
     global _session_output
     value = os.environ.get(OUTPUT_ENV)
     _session_output = Path(value) if value else None
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_runtest_setup(item: pytest.Item) -> None:
+    """Bind evidence written by this test (and its fixtures) to its case key."""
+    global _current_item
+    _current_item = item
+
+
+@pytest.hookimpl(wrapper=True, trylast=True)
+def pytest_runtest_teardown(item: pytest.Item, nextitem: pytest.Item | None) -> Generator[None, None, None]:
+    """Release the binding only after the test's own teardown finished."""
+    global _current_item
+    result = yield
+    if _current_item is item:
+        _current_item = None
+    return result
+
+
+def current_case() -> str | None:
+    """Matrix key of the running test, or ``None`` outside a test.
+
+    The plugin hooks bind the exact item; without the plugin (a plain pytest
+    run) pytest's own ``PYTEST_CURRENT_TEST`` marker names the node instead.
+    """
+    item = _current_item
+    if item is not None:
+        return case_id(item.path, item.config.rootpath, item.name)
+    marker = os.environ.get("PYTEST_CURRENT_TEST", "")
+    node = marker.rsplit(" (", 1)[0]
+    file, separator, name = node.partition("::")
+    if not separator or not file.startswith("tests/"):
+        return None
+    return case_id(Path(file), Path(), name)
 
 
 def _directory() -> Path | None:
@@ -110,6 +168,7 @@ def record_timeline(
     _append(
         "timeline.jsonl",
         {
+            "case": current_case(),
             "sample_alias": sample_alias or f"sample-{observation}",
             "tenant_alias": tenant_alias(tenant),
             "scenario": "crash-recovery" if action_alias else "revocation",
@@ -161,6 +220,7 @@ def record_reconciliation(
     observation = next(_observations)
     action_alias = f"action-{observation}"
     row = {
+        "case": current_case(),
         "sample_alias": sample_alias or f"sample-{observation}",
         "tenant_alias": tenant_alias(evidence.action.tenant),
         "action_alias": action_alias,
@@ -192,12 +252,14 @@ def record_approval_race(
     approval_check_attempts: int | None = None,
     downstream_requests: int | None = None,
     downstream_commits: int | None = None,
-) -> None:
+) -> str:
     """Report the committed approval and separately counted registry invocations."""
+    alias = f"sample-{next(_observations)}"
     _append(
         "approval-race.jsonl",
         {
-            "sample_alias": f"sample-{next(_observations)}",
+            "case": current_case(),
+            "sample_alias": alias,
             "contenders": contenders,
             "approval_check_attempts": approval_check_attempts,
             "approval_consumptions": approval_consumptions,
@@ -206,6 +268,7 @@ def record_approval_race(
             "downstream_commits": downstream_commits,
         },
     )
+    return alias
 
 
 def record_joint(
@@ -234,11 +297,55 @@ def record_joint(
     _append(
         "joint.jsonl",
         {
+            "case": current_case(),
             "code": code,
             "sample_alias": alias,
             "tenant_alias": tenant_alias(tenant),
             "passed": passed,
             "facts": safe,
+        },
+    )
+    return alias
+
+
+def record_skill(
+    *,
+    action_alias: str,
+    tenant: str | None = None,
+    sample_alias: str | None = None,
+    synthetic: bool = False,
+    **observations: object,
+) -> str:
+    """Record the frozen-Skill execution facts of one bound business action.
+
+    Only the allowlisted counts and categories survive; Skill content, package
+    digests, tool arguments and version identifiers stay in the test context.
+    """
+    if not re.fullmatch(r"action-\d+", action_alias):
+        raise ValueError("skill evidence requires a local action alias")
+    safe: dict[str, object] = {}
+    for key in SKILL_KEYS:
+        value = observations.pop(key, None)
+        if (
+            value is not None
+            and not isinstance(value, bool | int | float)
+            and not (isinstance(value, str) and _SAFE_FACT.fullmatch(value))
+        ):
+            raise ValueError("skill evidence must be counts or fixed categories")
+        safe[key] = value
+    if observations:
+        raise ValueError(f"unknown skill evidence: {sorted(observations)}")
+    observation = next(_observations)
+    alias = sample_alias or f"sample-{observation}"
+    _append(
+        "skill.jsonl",
+        {
+            "case": current_case(),
+            "sample_alias": alias,
+            "tenant_alias": tenant_alias(tenant),
+            "action_alias": action_alias,
+            "synthetic": synthetic,
+            "observations": safe,
         },
     )
     return alias

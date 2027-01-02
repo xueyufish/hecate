@@ -1,8 +1,13 @@
-"""One bound action across Skill metering, approval, controlled write, lost receipt, revocation and takeover.
+"""Reference-dispatcher component regression for one bound action.
 
 Every test drives the same action through real PostgreSQL, a governed child process,
 the reference HTTP downstream and the production budget ledger, then judges the
-evidence with the classifier and records its own joint acceptance facts (JD21–JD28).
+evidence with the classifier and records its own joint acceptance facts (JD21–JD24).
+The dispatcher here is a test-owned ``PlatformTaskDispatcher`` subclass whose
+executor calls the governed write directly, and the model call is metered before
+the dispatch. It keeps its component value for the budget and reconciliation
+semantics and is **not** evidence that a frozen Skill executed: that proof lives
+in ``test_m3_t5b2_joint_skill_chain.py`` (JD25–JD28).
 """
 
 from __future__ import annotations
@@ -254,8 +259,8 @@ def _assert_single_clean_write(flow: dict, subject: str) -> None:
 
 
 @pytest.mark.parametrize("subject", SUBJECTS)
-async def test_jd26_receipt_loss_takeover(harness, authority, tmp_path, monkeypatch, subject):
-    """JD25–JD27: the same action closes the loop with exactly one write and one consumption."""
+async def test_reference_dispatcher_receipt_loss_takeover(harness, authority, tmp_path, monkeypatch, subject):
+    """Component regression: the reference executor closes the loop with exactly one write and one consumption."""
     flow = await _joint(harness, authority, tmp_path, monkeypatch, subject)
     _assert_single_clean_write(flow, subject)
     assert flow["report"].projection_pending is True
@@ -271,37 +276,6 @@ async def test_jd26_receipt_loss_takeover(harness, authority, tmp_path, monkeypa
     assert settled["released"] is False and settled["settled"] is True and settled["unknown_hold"] is False
     assert settled["usage_status"] == "actual" and settled["units"] > MODEL_TOKENS
     assert flow["budget_after_takeover"]["usage"][key].units == MODEL_TOKENS
-    record_joint(
-        "JD25",
-        tenant=str(WS),
-        model_calls=flow["model_calls"],
-        approval_checks=flow["report"].approval_checks,
-        dispatch_attempts=1,
-        downstream_requests=len(flow["requests"]),
-        timeline_points=len(flow["points"]),
-        skill="frozen_tool_binding",
-    )
-    record_joint(
-        "JD26",
-        tenant=str(WS),
-        original_worker_exited=True,
-        takeover_fencing="higher",
-        approval_consumptions=len(flow["consumptions"]),
-        dispatch_attempts=1,
-        downstream_requests=len(flow["requests"]),
-        downstream_commits=len(flow["effects"]),
-        late_receipt="rejected",
-        ledger="pending_reconciliation",
-        settled_units=MODEL_TOKENS,
-    )
-    record_joint(
-        "JD27",
-        tenant=str(WS),
-        duplicate_dispatches=0,
-        duplicate_effects=0,
-        ledger="pending_reconciliation",
-        downstream_commits=len(flow["effects"]),
-    )
 
 
 async def test_pre_revocation_model_consumption_is_preserved(harness, authority, tmp_path, monkeypatch):

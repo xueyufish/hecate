@@ -53,7 +53,7 @@ from scripts.m3_t5b2.reconciliation import (
     bound_rows,
     reconcile,
 )
-from scripts.m3_t5b2.report import record_approval_race, record_reconciliation, record_timeline
+from scripts.m3_t5b2.report import record_approval_race, record_joint, record_reconciliation, record_timeline
 from scripts.m3_t5b2.timeline import Point, Stamp
 from tests.scenarios._m3_t5b2_process import (
     APPROVAL,
@@ -646,3 +646,11 @@ async def test_s06_approval_rejects_changed_object_or_recipient(harness, authori
         assert refused.value.violation.value == "approval_binding_invalid"
     binding = await approvals.get("bound-transfer")
     assert binding is not None and binding.consumed_by_invocation_id is None
+    record_joint(
+        "JD15",
+        tenant=str(WS),
+        consumed=False,
+        violation="approval_binding_invalid",
+        changed=field,
+        business_calls=0,
+    )
